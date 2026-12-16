@@ -1,0 +1,29 @@
+#!/bin/sh
+# BaseOS frontend entry point for FluxUI on Pocket AIS (RK3562).
+set -eu
+
+PKG_DIR="${BASEOS_PACKAGE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+BIN="$PKG_DIR/bin/fluxui"
+PLATFORMS="$PKG_DIR/config/platforms.toml"
+
+export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-kmsdrm}"
+export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}"
+export FLUXUI_GAMES_DIR="${BASEOS_GAMES_DIR:-/mnt/sdcard/Games}"
+export FLUXUI_SAVES_DIR="${BASEOS_SAVES_DIR:-/mnt/sdcard/Saves}"
+export FLUXUI_BIOS_DIR="${BASEOS_BIOS_DIR:-/mnt/sdcard/Bios}"
+export FLUXUI_INSTANCE_DIR="${BASEOS_INSTANCE_DIR:-/mnt/sdcard/.baseos/instances/fluxui--pocket-ais}"
+export FLUXUI_LED_SOCKET="${FLUXUI_LED_SOCKET:-/run/baseos-led.sock}"
+
+cleanup() {
+  if [ -x /usr/sbin/baseos-led ]; then
+    /usr/sbin/baseos-led restore >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if [ ! -x "$BIN" ]; then
+  echo "FluxUI binary missing: $BIN" >&2
+  exit 1
+fi
+
+"$BIN" --platforms "$PLATFORMS" --games "$FLUXUI_GAMES_DIR"
