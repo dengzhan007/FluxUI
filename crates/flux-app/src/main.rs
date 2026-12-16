@@ -1,3 +1,7 @@
+mod canvas;
+mod sdl2;
+mod ui;
+
 use flux_core::{PlatformCatalog, scan_library};
 use flux_led::LedClient;
 use flux_mod::ThemeScheme;
@@ -71,36 +75,39 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let led = LedClient::from_env();
     if led_test {
+        let led = LedClient::from_env();
         led.beat(4, "cyan");
         println!("sent LED beat test to baseos-ledd");
         return ExitCode::SUCCESS;
     }
 
-    let libraries = scan_library(&catalog, &games_dir);
-    let theme = ThemeScheme::default();
-    let web = WebConfig::default();
-
-    println!(
-        "FluxUI {VERSION} ready | theme={} | web={}:{} | active_platforms={}/{}",
-        theme.name,
-        web.bind_addr,
-        web.port,
-        libraries.len(),
-        catalog.platforms.len()
-    );
-    for lib in &libraries {
+    if scan_only {
+        let libraries = scan_library(&catalog, &games_dir);
+        let theme = ThemeScheme::default();
+        let web = WebConfig::default();
         println!(
-            "  - {} [{}]: {} game(s)",
-            lib.platform.name,
-            lib.platform.id,
-            lib.games.len()
+            "FluxUI {VERSION} ready | theme={} | web={}:{} | active_platforms={}/{}",
+            theme.name,
+            web.bind_addr,
+            web.port,
+            libraries.len(),
+            catalog.platforms.len()
         );
+        for lib in &libraries {
+            println!(
+                "  - {} [{}]: {} game(s)",
+                lib.platform.name,
+                lib.platform.id,
+                lib.games.len()
+            );
+        }
+        return ExitCode::SUCCESS;
     }
 
-    if !scan_only {
-        led.restore();
+    if let Err(err) = ui::run_ui(catalog, games_dir) {
+        eprintln!("FluxUI UI error: {err}");
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }
