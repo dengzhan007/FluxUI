@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Host Check & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked || cargo test --workspace
+
+  build-aarch64:
+    name: Build Pocket AIS (aarch64)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install aarch64 cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu zip
+      - name: Cross-compile fluxui for aarch64
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app
+      - name: Stage BaseOS frontend package
+        run: |
+          STAGE=dist/fluxui
+          mkdir -p "$STAGE/bin" "$STAGE/config" "$STAGE/profiles"
+          cp target/aarch64-unknown-linux-gnu/device/fluxui "$STAGE/bin/fluxui"
+          chmod 0755 "$STAGE/bin/fluxui"
+          cp config/platforms.toml "$STAGE/config/platforms.toml"
+          cp packaging/baseos/baseos-frontend.conf "$STAGE/baseos-frontend.conf"
+          cp packaging/baseos/profiles/pocket-ais.conf "$STAGE/profiles/pocket-ais.conf"
+          cp packaging/baseos/launch.sh "$STAGE/launch.sh"
+          chmod 0755 "$STAGE/launch.sh"
+          (cd dist && zip -r fluxui-pocket-ais.zip fluxui)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fluxui-pocket-ais
+          path: dist/fluxui-pocket-ais.zip
