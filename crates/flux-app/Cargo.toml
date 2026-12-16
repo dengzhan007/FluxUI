@@ -13,3 +13,7 @@ flux-core = { path = "../flux-core" }
 flux-led = { path = "../flux-led" }
 flux-mod = { path = "../flux-mod" }
 flux-web = { path = "../flux-web" }
+fontdue.workspace = true
+libc.workspace = true
+libloading.workspace = true
+png.workspace = true
