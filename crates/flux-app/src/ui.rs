@@ -130,18 +130,18 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
     led.mode(init_led);
 
     let mut axis_state = (0i8, 0i8);
-    let mut dirty = true;
+    let mut dirty_frames: u8 = 2;
 
     loop {
-        if dirty {
+        if dirty_frames > 0 {
             render_frame(&mut canvas, &mut state, &theme, 0.0);
             sdl.present(&canvas.pixels)?;
-            dirty = false;
+            dirty_frames -= 1;
         }
 
         let actions = sdl.poll_actions(&mut axis_state);
         for action in actions {
-            dirty = true;
+            dirty_frames = 2;
             state.status_msg = None;
 
             if state.show_grid {
