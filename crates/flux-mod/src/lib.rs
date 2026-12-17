@@ -104,8 +104,8 @@ impl ThemeScheme {
             hairline_alpha: 0.14,
             card_radius: 18,
             item_radius: 11,
-            list_ratio: 0.46,
-            visible_rows: 8,
+            list_ratio: 0.55,
+            visible_rows: 6,
             font_scale: 1.0,
             show_status_bar: true,
             show_category_bar: true,
@@ -140,8 +140,8 @@ impl ThemeScheme {
             hairline_alpha: 0.12,
             card_radius: 18,
             item_radius: 11,
-            list_ratio: 0.46,
-            visible_rows: 8,
+            list_ratio: 0.55,
+            visible_rows: 6,
             font_scale: 1.0,
             show_status_bar: true,
             show_category_bar: true,
@@ -154,7 +154,7 @@ impl ThemeScheme {
     }
 
     pub fn clamped_font_scale(&self) -> f32 {
-        self.font_scale.clamp(0.85, 1.35)
+        self.font_scale.clamp(0.80, 1.60)
     }
 
     pub fn scaled_font(&self, base: u16) -> u16 {
@@ -323,7 +323,7 @@ list_ratio = 0.44
         let scheme: ThemeScheme = toml::from_str(raw).expect("scheme should parse");
         assert_eq!(scheme.id, "custom-mint");
         assert_eq!(scheme.variant, ThemeVariant::Light);
-        assert_eq!(scheme.visible_rows, 8);
+        assert_eq!(scheme.visible_rows, 6);
         assert!((scheme.font_scale - 1.0).abs() < f32::EPSILON);
         assert!(scheme.show_status_bar);
     }
@@ -332,9 +332,9 @@ list_ratio = 0.44
     fn clamped_font_scale_respects_safe_bounds() {
         let mut s = ThemeScheme::default();
         s.font_scale = 0.5;
-        assert!((s.clamped_font_scale() - 0.85).abs() < f32::EPSILON);
+        assert!((s.clamped_font_scale() - 0.80).abs() < f32::EPSILON);
         s.font_scale = 2.0;
-        assert!((s.clamped_font_scale() - 1.35).abs() < f32::EPSILON);
+        assert!((s.clamped_font_scale() - 1.60).abs() < f32::EPSILON);
         s.font_scale = 1.1;
         assert_eq!(s.scaled_font(20), 22);
     }
