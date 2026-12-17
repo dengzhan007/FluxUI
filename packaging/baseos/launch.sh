@@ -8,11 +8,13 @@ PLATFORMS="$PKG_DIR/config/platforms.toml"
 
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-kmsdrm}"
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}"
-# Match baseos-emmc-bridge bind_runtime_dirs() precedence (/mnt/sdcard/Roms before /mnt/sdcard/Games)
-if [ -n "${BASEOS_GAMES_DIR:-}" ]; then
-  DEFAULT_GAMES_DIR="$BASEOS_GAMES_DIR"
-elif [ -d /mnt/sdcard/Roms ]; then
+# Match baseos-emmc-bridge bind_runtime_dirs() precedence:
+# whenever /mnt/sdcard/Roms exists, eMMC bridge binds /mnt/sdcard/Roms -> /storage/roms
+# regardless of BASEOS_GAMES_DIR, so FluxUI must prefer /mnt/sdcard/Roms first.
+if [ -d /mnt/sdcard/Roms ]; then
   DEFAULT_GAMES_DIR="/mnt/sdcard/Roms"
+elif [ -n "${BASEOS_GAMES_DIR:-}" ]; then
+  DEFAULT_GAMES_DIR="$BASEOS_GAMES_DIR"
 else
   DEFAULT_GAMES_DIR="/mnt/sdcard/Games"
 fi
