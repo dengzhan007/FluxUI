@@ -21,6 +21,7 @@ fn main() -> ExitCode {
     let mut list_platforms = false;
     let mut scan_only = false;
     let mut led_test = false;
+    let mut dump_frame_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -44,6 +45,15 @@ fn main() -> ExitCode {
             "--list-platforms" => list_platforms = true,
             "--scan" => scan_only = true,
             "--led-test" => led_test = true,
+            "--dump-frame" => {
+                if let Some(v) = args.get(i + 1) {
+                    dump_frame_dir = Some(PathBuf::from(v));
+                    i += 1;
+                } else {
+                    eprintln!("--dump-frame requires a directory argument");
+                    return ExitCode::from(2);
+                }
+            }
             "--help" | "-h" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -105,6 +115,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if let Some(dir) = dump_frame_dir {
+        match ui::dump_frames(catalog, &dir) {
+            Ok(files) => {
+                for f in files {
+                    println!("dumped {}", f.display());
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("FluxUI dump-frame error: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     if let Err(err) = ui::run_ui(catalog, games_dir) {
         eprintln!("FluxUI UI error: {err}");
         return ExitCode::from(1);
@@ -121,6 +146,7 @@ fn print_help() {
            --list-platforms     Print all configured platforms and exit\n\
            --scan               Scan ROM library and print active platforms\n\
            --led-test           Send a beat pulse to /run/baseos-led.sock\n\
+           --dump-frame <DIR>   Render headless 1024x768 PNG snapshots to DIR and exit\n\
            -V, --version        Print version"
     );
 }

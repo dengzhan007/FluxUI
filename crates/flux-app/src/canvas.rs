@@ -4,7 +4,8 @@
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 
 pub const SCREEN_W: usize = 1024;
 pub const SCREEN_H: usize = 768;
@@ -395,7 +396,87 @@ impl Canvas {
         text: &str,
     ) {
         let tw = self.measure_text(size, text).min(max_w);
-        self.draw_text(cx - tw / 2, y, size, color, max_w, text);
+        self.draw_text_ellipsis(cx - tw / 2, y, size, color, max_w, text);
+    }
+
+    pub fn draw_text_ellipsis(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: u16,
+        color: u32,
+        max_w: i32,
+        text: &str,
+    ) {
+        if max_w <= 0 {
+            return;
+        }
+        if self.measure_text(size, text) <= max_w {
+            self.draw_text(x, y, size, color, max_w, text);
+            return;
+        }
+        let Some(font) = self.font.as_ref() else {
+            return;
+        };
+        let ell = "…";
+        let ell_key = ('…', size);
+        if !self.glyph_cache.contains_key(&ell_key) {
+            let (m, b) = font.rasterize('…', size as f32);
+            self.glyph_cache.insert(ell_key, (m, b));
+        }
+        let ell_w = self.glyph_cache[&ell_key].0.advance_width;
+        let budget = (max_w as f32 - ell_w).max(0.0);
+
+        let mut acc = 0.0f32;
+        let mut end_byte = 0usize;
+        for (idx, ch) in text.char_indices() {
+            if ch == '\n' {
+                break;
+            }
+            let key = (ch, size);
+            if !self.glyph_cache.contains_key(&key) {
+                let (m, b) = font.rasterize(ch, size as f32);
+                self.glyph_cache.insert(key, (m, b));
+            }
+            let adv = self.glyph_cache[&key].0.advance_width;
+            if acc + adv > budget {
+                break;
+            }
+            acc += adv;
+            end_byte = idx + ch.len_utf8();
+        }
+        let truncated = format!("{}{}", &text[..end_byte], ell);
+        self.draw_text(x, y, size, color, max_w, &truncated);
+    }
+
+    pub fn save_png(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let file = fs::File::create(path)
+            .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        let w = BufWriter::new(file);
+        let mut encoder = png::Encoder::new(w, SCREEN_W as u32, SCREEN_H as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("png header failed: {e}"))?;
+
+        let mut rgba = Vec::with_capacity(SCREEN_W * SCREEN_H * 4);
+        for &px in &self.pixels {
+            let a = ((px >> 24) & 0xFF) as u8;
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| format!("png write failed: {e}"))
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, size: u16, color: u32, max_w: i32, text: &str) {
@@ -452,28 +533,80 @@ impl Canvas {
     }
 }
 
-fn load_system_font(custom: Option<&Path>) -> Option<Font> {
+pub fn resolve_font_candidates(custom: Option<&Path>, env_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Some(p) = custom {
-        if let Ok(bytes) = fs::read(p) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
-            }
+        if !p.as_os_str().is_empty() {
+            out.push(p.to_path_buf());
         }
     }
-    let candidates = [
+    if let Some(p) = env_path {
+        if !p.as_os_str().is_empty() {
+            out.push(p.to_path_buf());
+        }
+    }
+    let system_candidates = [
+        // Pocket AIS / BaseOS primary CJK font (must remain first system candidate)
         "/usr/share/baseos/boot-cjk.ttc",
         "/usr/share/baseos/boot.ttf",
+        // Desktop Linux CJK fallbacks
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        // Desktop Windows CJK fallbacks
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\segoeui.ttf",
     ];
-    for path in candidates {
-        if let Ok(bytes) = fs::read(path) {
+    for p in system_candidates {
+        out.push(PathBuf::from(p));
+    }
+    out
+}
+
+fn load_system_font(custom: Option<&Path>) -> Option<Font> {
+    let env_font = std::env::var_os("FLUXUI_FONT_PATH").map(PathBuf::from);
+    for path in resolve_font_candidates(custom, env_font.as_deref()) {
+        if let Ok(bytes) = fs::read(&path) {
             if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
                 return Some(font);
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_fallback_preserves_order_with_pocket_ais_first_system_candidate() {
+        let custom = Path::new("themes/custom/font.ttf");
+        let env_p = Path::new("/tmp/override.ttc");
+        let list = resolve_font_candidates(Some(custom), Some(env_p));
+        assert_eq!(list[0], custom);
+        assert_eq!(list[1], env_p);
+        assert_eq!(list[2], Path::new("/usr/share/baseos/boot-cjk.ttc"));
+        assert!(list.iter().any(|p| p == Path::new(r"C:\Windows\Fonts\msyh.ttc")));
+    }
+
+    #[test]
+    fn save_png_writes_valid_1024x768_image() {
+        let mut canvas = Canvas::new();
+        canvas.fill_rect(10, 10, 100, 50, 0xFF38_BDF8);
+        let dir = std::env::temp_dir().join("fluxui_canvas_test");
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join("test_frame.png");
+        canvas.save_png(&out).expect("save_png should succeed");
+        let decoded = load_png(&out).expect("load_png should decode written png");
+        assert_eq!(decoded.width, SCREEN_W);
+        assert_eq!(decoded.height, SCREEN_H);
+        assert_eq!(decoded.pixels[10 * SCREEN_W + 10], 0xFF38_BDF8);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
