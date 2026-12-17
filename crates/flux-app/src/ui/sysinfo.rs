@@ -121,7 +121,35 @@ fn read_wifi_up() -> bool {
     false
 }
 
-/// Read current RK817 DAC volume percentage from `/usr/sbin/baseos-rk817-audio vol`.
+/// Map perceptual UI volume (0..=100%) to RK817 linear DAC percentage (0..=100%).
+/// RK817 ALSA DAC is 0.375 dB/step (0..255), so raw < 45% is nearly inaudible (-52 dB).
+/// This curve maps UI 20% -> raw ~59% (clearly audible), UI 50% -> raw ~77% (normal), UI 100% -> 100%.
+pub fn ui_vol_to_rk817_raw(ui_pct: u8) -> u8 {
+    let p = ui_pct.min(100);
+    if p == 0 {
+        return 0;
+    }
+    let norm = p as f32 / 100.0;
+    (35.0 + 65.0 * norm.powf(0.62)).round().clamp(1.0, 100.0) as u8
+}
+
+/// Inverse of `ui_vol_to_rk817_raw` for converting persisted RK817 DAC percentage back to UI %.
+pub fn rk817_raw_to_ui_vol(raw_pct: u8) -> u8 {
+    let r = raw_pct.min(100);
+    if r == 0 {
+        return 0;
+    }
+    if r <= 35 {
+        return 1;
+    }
+    if r >= 100 {
+        return 100;
+    }
+    let norm = (r as f32 - 35.0) / 65.0;
+    (norm.powf(1.0 / 0.62) * 100.0).round().clamp(1.0, 100.0) as u8
+}
+
+/// Read current RK817 DAC volume and convert to perceptual UI volume percentage (0..=100%).
 pub fn read_rk817_volume() -> Option<u8> {
     if !Path::new(RK817_AUDIO_BIN).exists() {
         return None;
@@ -131,15 +159,20 @@ pub fn read_rk817_volume() -> Option<u8> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.trim().trim_end_matches('%').parse::<u8>().ok().map(|v| v.min(100))
+    text.trim()
+        .trim_end_matches('%')
+        .parse::<u8>()
+        .ok()
+        .map(rk817_raw_to_ui_vol)
 }
 
-/// Non-blocking call to `/usr/sbin/baseos-rk817-audio vol <pct>`.
-pub fn apply_rk817_volume_async(pct: u8) {
+/// Non-blocking call to `/usr/sbin/baseos-rk817-audio vol <raw_pct>` using perceptual curve.
+pub fn apply_rk817_volume_async(ui_pct: u8) {
     if !Path::new(RK817_AUDIO_BIN).exists() {
         return;
     }
-    let arg = pct.min(100).to_string();
+    let raw = ui_vol_to_rk817_raw(ui_pct);
+    let arg = raw.to_string();
     std::thread::spawn(move || {
         let _ = Command::new(RK817_AUDIO_BIN).args(["vol", &arg]).status();
     });
@@ -159,5 +192,28 @@ pub fn exec_power_command(primary: &str, fallback: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{bin} exited with {:?}", status.code()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rk817_perceptual_volume_curve_is_monotonic_and_audible_at_20_pct() {
+        assert_eq!(ui_vol_to_rk817_raw(0), 0);
+        assert_eq!(rk817_raw_to_ui_vol(0), 0);
+        assert_eq!(ui_vol_to_rk817_raw(100), 100);
+        assert_eq!(rk817_raw_to_ui_vol(100), 100);
+        let raw_20 = ui_vol_to_rk817_raw(20);
+        let raw_50 = ui_vol_to_rk817_raw(50);
+        assert!((55..=65).contains(&raw_20), "raw_20={raw_20}");
+        assert!((74..=82).contains(&raw_50), "raw_50={raw_50}");
+        let mut prev = 0u8;
+        for p in 1..=100 {
+            let cur = ui_vol_to_rk817_raw(p);
+            assert!(cur >= prev);
+            prev = cur;
+        }
     }
 }
