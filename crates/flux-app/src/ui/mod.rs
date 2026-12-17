@@ -106,12 +106,12 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Up if count > 0 => {
-                        state.grid_idx = state.grid_idx.saturating_sub(4);
+                        state.grid_idx = state.grid_idx.saturating_sub(3);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Down if count > 0 => {
-                        state.grid_idx = (state.grid_idx + 4).min(count - 1);
+                        state.grid_idx = (state.grid_idx + 3).min(count - 1);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
