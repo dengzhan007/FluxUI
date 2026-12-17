@@ -85,6 +85,11 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
     let mut led_state = LedPulseState::new(&led, state.active_platform_color().1);
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
+    let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
+    let mut bench_frames: u32 = 0;
+    let mut bench_render_us: u64 = 0;
+    let mut bench_present_us: u64 = 0;
+    let mut bench_window_start = Instant::now();
 
     loop {
         led_state.tick(&led);
@@ -141,8 +146,29 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
         }
 
         if dirty_frames > 0 || animating {
+            let t0 = if bench_fps { Some(Instant::now()) } else { None };
             render_frame(&mut canvas, &mut state, &sys);
+            let t1 = if bench_fps { Some(Instant::now()) } else { None };
             sdl.present(&canvas.pixels)?;
+            if let (Some(s0), Some(s1)) = (t0, t1) {
+                bench_render_us += s1.duration_since(s0).as_micros() as u64;
+                bench_present_us += s1.elapsed().as_micros() as u64;
+                bench_frames += 1;
+                if bench_frames >= 20 {
+                    let wall_ms = bench_window_start.elapsed().as_secs_f32() * 1000.0;
+                    let avg_render = bench_render_us as f32 / bench_frames as f32 / 1000.0;
+                    let avg_present = bench_present_us as f32 / bench_frames as f32 / 1000.0;
+                    let avg_frame = avg_render + avg_present;
+                    let fps = if avg_frame > 0.01 { 1000.0 / avg_frame } else { 0.0 };
+                    eprintln!(
+                        "FluxUI perf ({bench_frames}f): render={avg_render:.2}ms present={avg_present:.2}ms total={avg_frame:.2}ms (~{fps:.1} FPS, wall={wall_ms:.0}ms)"
+                    );
+                    bench_frames = 0;
+                    bench_render_us = 0;
+                    bench_present_us = 0;
+                    bench_window_start = Instant::now();
+                }
+            }
             if dirty_frames > 0 {
                 dirty_frames -= 1;
             }
