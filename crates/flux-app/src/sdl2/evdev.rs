@@ -359,3 +359,143 @@ impl EvdevDevice {
 
     pub fn poll(&mut self, _out: &mut Vec<InputAction>) {}
 }
+
+/// Background volume-key listener (`/dev/input/event*` `adc-keys`) active while an external
+/// emulator owns the display and joystick, so hardware Vol+/Vol- keep working in-game.
+pub struct InGameVolumeWatcher {
+    #[cfg(target_os = "linux")]
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    volume: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(target_os = "linux")]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InGameVolumeWatcher {
+    #[cfg(target_os = "linux")]
+    pub fn start(initial_ui_vol: u8) -> Self {
+        use std::ffi::CString;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::time::Duration;
+
+        const EV_KEY: u16 = 0x01;
+        const KEY_VOLUMEDOWN: u16 = 114;
+        const KEY_VOLUMEUP: u16 = 115;
+        const BTN_SOUTH: u16 = 0x130;
+        const EVIOCGBIT_KEY_96: libc::c_ulong = 0x8060_4521;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct LinuxInputEvent {
+            tv_sec: libc::c_long,
+            tv_usec: libc::c_long,
+            ev_type: u16,
+            code: u16,
+            value: i32,
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU8::new(initial_ui_vol.min(100)));
+        let stop_bg = Arc::clone(&stop);
+        let vol_bg = Arc::clone(&volume);
+
+        let handle = std::thread::spawn(move || {
+            let mut fds = Vec::new();
+            if let Ok(entries) = std::fs::read_dir("/dev/input") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else { continue };
+                    if !name_str.starts_with("event") {
+                        continue;
+                    }
+                    let Ok(c_path) = CString::new(format!("/dev/input/{name_str}")) else {
+                        continue;
+                    };
+                    let fd = unsafe {
+                        libc::open(
+                            c_path.as_ptr(),
+                            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        continue;
+                    }
+                    let mut keybits = [0u8; 96];
+                    let has_keys = unsafe {
+                        libc::ioctl(fd, EVIOCGBIT_KEY_96 as _, keybits.as_mut_ptr()) >= 0
+                    };
+                    let bit = |b: usize| (b / 8) < keybits.len() && (keybits[b / 8] & (1 << (b % 8))) != 0;
+                    let has_vol = has_keys && (bit(KEY_VOLUMEDOWN as usize) || bit(KEY_VOLUMEUP as usize));
+                    let is_gamepad = has_keys && bit(BTN_SOUTH as usize);
+                    if has_vol && !is_gamepad {
+                        fds.push(fd);
+                    } else {
+                        unsafe { libc::close(fd); }
+                    }
+                }
+            }
+
+            let sz = std::mem::size_of::<LinuxInputEvent>();
+            let mut ev = LinuxInputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                ev_type: 0,
+                code: 0,
+                value: 0,
+            };
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                for &fd in &fds {
+                    loop {
+                        let n = unsafe { libc::read(fd, &mut ev as *mut _ as *mut libc::c_void, sz) };
+                        if n != sz as isize {
+                            break;
+                        }
+                        if ev.ev_type == EV_KEY && (ev.value == 1 || ev.value == 2) {
+                            let delta: i16 = match ev.code {
+                                KEY_VOLUMEUP => 5,
+                                KEY_VOLUMEDOWN => -5,
+                                _ => 0,
+                            };
+                            if delta != 0 {
+                                let cur = vol_bg.load(Ordering::Relaxed) as i16;
+                                let next = (cur + delta).clamp(0, 100) as u8;
+                                vol_bg.store(next, Ordering::Relaxed);
+                                crate::ui::sysinfo::apply_rk817_volume_async(next);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            for fd in fds {
+                unsafe { libc::close(fd); }
+            }
+        });
+
+        Self {
+            stop,
+            volume,
+            handle: Some(handle),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn start(initial_ui_vol: u8) -> Self {
+        Self {
+            volume: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial_ui_vol.min(100))),
+        }
+    }
+
+    pub fn stop(mut self) -> u8 {
+        #[cfg(target_os = "linux")]
+        {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+        self.volume.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
