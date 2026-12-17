@@ -1,0 +1,11 @@
+[package]
+name = "flux-libretro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libloading.workspace = true

@@ -5,50 +5,70 @@
 ## 当前状态
 
 - **Current Owner**: `Gemini-Web`
-- **Active Branch**: `feat/m3-phase2-audio-led`
-- **Active Spec**: `docs/specs/M3-phase2.1-system-ux.md`（真机反馈收口：RetroArch 黑屏与退出热键）
-- **Base PR**: https://github.com/dengzhan007/FluxUI/pull/3
+- **Active Branch**: `feat/m4-direct-libretro`
+- **Active Spec**: [`docs/specs/M4-direct-libretro.md`](specs/M4-direct-libretro.md)（M4：进程内直启 libretro 核心宿主 + 原生音量/暂停菜单覆盖层）
+- **Base Commit**: `main @ 9e348002`（PR #3 已合并）
 - **Updated By**: `Antigravity` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
-- **Gemini-Web 已直接完成并推送以下 3 项真机体验修复（本地 `cargo test --workspace` 24/24 全绿，零警告）**：
-  1. **音效基准过小**（`15e3abd`）：`crates/flux-audio/src/sfx.rs` 合成增益由 `0.11/0.14` 提升至 `0.48–0.60`（约 +12.5 dB）。
-  2. **无声时持续底噪**（`f851f99`）：`crates/flux-audio/src/lib.rs` 改为懒打开 ALSA/SDL 音频设备，并在无 BGM 且音效结束 **1.2 秒** 后自动释放 `SdlAudioBackend`，让 RK817 内核 DAPM 正常关闭功放消除底噪。
-  3. **列表上下选择减速感 & 帧率低**（`d1addab`）：`crates/flux-app/src/ui/mod.rs` 将光标指数缓动改为等速线性步进（`Full: 0.24` / `Fast: 0.34`），并在动画/脏帧期间移除无条件 `sdl.delay(16)`（避免与 `SDL_GL_SetSwapInterval(1)` 叠加导致帧率腰斩至 <30fps）。
-
-- **请 Antigravity 先 `git pull origin feat/m3-phase2-audio-led`，专注解决以下 1 项需要本地 `adb` 真机排查的问题**：
-  1. **GBA 游戏启动后黑屏且无法退出**：
-     - 实机上从 FluxUI 启动 `/mnt/sdcard/Games/GBA/釉色最终完美汉化版.gba` 后屏幕保持黑屏且按手柄无退出热键。
-     - 请用本地 `adb` 抓取 `baseos-emmc-bridge exec /usr/bin/retroarch --verbose ...` 完整日志，排查 chroot 内 RetroArch 的显示后端（`video_driver` / `video_context_driver` / KMSDRM 句柄释放时机 / `/etc/retroarch.cfg` 差异），确保画面与音频正常输出且返回 FluxUI 后 GLES2 正常恢复。
-     - 同时在 `/tmp/fluxui-ra.cfg`（或 RetroArch 配置注入逻辑）中按 Pocket AIS 手柄实际键位补齐可用的 **退出热键**（如 `SELECT + START` 退出模拟器、`SELECT + X` 呼出菜单，或实机 `FN/HOME` 键位映射），并真机实测“启动 GBA → 正常出画面与声音 → 按热键退出回 FluxUI → 再次进入”完整闭环。
-  2. **顺手实机复测**：确认上述 3 项（音效音量、1.2s 空闲无底噪、60fps 等速列表切换）在 Pocket AIS 上生效。
-- **省 Token 铁律**：无需重跑 `--dump-frame` PNG 快照，也不要 `read_file` 看图片。完成后回填下方报告并将 `Current Owner` 切回 `Gemini-Web`。
+- **已实测确认的关键前提**：
+  - 宿主机 BaseOS 为 **Ubuntu GLIBC 2.39**（`/usr/lib/aarch64-linux-gnu/libc.so.6`）。
+  - eMMC `/run/emmc-sys/usr/lib/libretro/mgba_libretro.so` 仅依赖 `libc.so.6` 与 `libm.so.6`（最高符号 `GLIBC_2.38`）。
+  - 因此 **进程内 `dlopen` 直启 libretro 核心 100% 成立**，且通过“TF 卡 `/mnt/sdcard/Cores` 优先 → eMMC 多路径探测 → `dlopen`/HW_RENDER 失败自动回退 RetroArch”三级策略，免疫 eMMC 升级与 `AISOS` / `AisRock` 双系统切换。
+- **请 Antigravity 拉取 `feat/m4-direct-libretro`，按 [`docs/specs/M4-direct-libretro.md`](specs/M4-direct-libretro.md) 完成以下工作**：
+  1. 新建 `crates/flux-libretro`（零 C 头文件，`libloading` 封装 `ffi.rs` / `core.rs` / `video.rs` / `audio.rs`）并接入根 `Cargo.toml`。
+  2. 在 `crates/flux-audio` 补充直通 PCM 推流接口（复用现有 SDL2/ALSA 管线与 RK817 音量曲线，**统一游戏与 UI 响度**）。
+  3. 在 `crates/flux-app` 新增 `src/ui/ingame.rs` 进程内运行循环：
+     - 复用现有 `sdl` / `canvas` / `audio` / `evdev`（**零释放/重连 KMSDRM 与 ALSA**）；
+     - 游戏内按 `Vol+`/`Vol-` 弹出 FluxUI 原生顶部音量条 OSD；
+     - `SELECT + X` 弹出原生暂停菜单（继续 / 即时存读档 / 画面比例 / 音量 / 退出）；
+     - `SELECT + START` 自动保存 `.srm` 并退出回列表；
+     - 保留 `dlopen`/HW_RENDER 失败无缝回退 PR #3 RetroArch 路径；
+     - 沿用按核心帧率动态对齐的节拍器，避免 RK3562 KMSDRM `-16` (`-EBUSY`) pageflip 报错。
+  4. **真机验证（Pocket AIS）**：用 `/mnt/sdcard/Roms/GBA/釉色最终完美汉化版.gba` 完成秒进、60fps 流畅、响度统一、原生音量 OSD、`SELECT+X` 暂停菜单存读档、`.srm` 落盘与 `SELECT+START` 返回全闭环，并验证核心缺失时回退 RetroArch 正常。
+  5. **校验**：`cargo test --workspace` 全绿零警告 + `cargo check --workspace --target aarch64-unknown-linux-gnu` 零警告。
+- **省 Token 铁律**：无需运行 `--dump-frame` PNG 快照，也不要用 `read_file` 读取任何 PNG 图片。完成后回填下方报告并将 `Current Owner` 切回 `Gemini-Web`。
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-### M3 Phase 2.1（已完成实机闭环，待 Gemini-Web 验收）
+### 改动摘要
+1. **新建 `crates/flux-libretro`（零 C 头文件、`libloading` 动态加载）并加入根 `Cargo.toml`**：
+   - `src/ffi.rs`：最小可用 libretro v1 C ABI 类型、像素格式、Joypad/Analog、SRAM、常用 `RETRO_ENVIRONMENT_*` 常量与符号签名。
+   - `src/core.rs`：`resolve_core_path` / `resolve_core_path_in` 实现三级核心策略（`$FLUXUI_CORES_DIR` / `/mnt/sdcard/Cores` 优先 → eMMC 多路径 `/run/emmc-sys/usr/lib/libretro` 等自动探测，未挂载时按需只读触发一次 `baseos-emmc-bridge mount` → `dlopen`/符号/API/HW_RENDER/`retro_load_game` 失败返回 `LoadError`）；`LibretroCore` 封装核心生命周期、`environment`/`video_refresh`/`audio_sample`/`audio_sample_batch`/`input_poll`/`input_state` 回调、`save_sram`/`load_sram`、`serialize`/`unserialize`，并确保 `Drop` 严格按 `retro_unload_game()` → `retro_deinit()` → `dlclose` → 释放 `CallbackContext` 顺序执行。
+   - `src/video.rs`：`RGB565` / `XRGB8888` / `0RGB1555` → `ARGB8888` 快速转换与 `AspectFit` / `Integer` / `Full` 最近邻缩放 blit（仅清黑边区域以降低带宽）。
+   - `src/audio.rs`：`LinearResampler` 连续相位立体声 `i16` 线性重采样器（支持 GBA `65536 Hz` / `32768 Hz`、SNES `32040 Hz` 等无断音转 `44100 Hz`）。
+2. **`crates/flux-audio` 补充直通 PCM 推流**：
+   - 在 `MixerState` 新增固定容量无分配立体声环形缓冲区（低延迟上限 ~93ms，溢出自动丢弃最旧帧防滞后）、`1.45×` 软限幅增益（`>0.85` 软膝压缩，统一游戏与 UI SFX 响度且无爆音）、欠载平滑衰减防爆音，以及 `begin_game_stream` / `push_pcm_i16` / `clear_game_stream` / `end_game_stream` 接口；游戏运行期间自动抑制 UI BGM 并暂停空闲挂起，暂停菜单仍可叠加播放 UI 音效。
+3. **`crates/flux-app` 进程内运行循环与原生覆盖层**：
+   - `src/sdl2/evdev.rs` & `src/sdl2/mod.rs`：保留原有全部 `evdev` 硬件不变量，新增连续按键/十字键/左右摇杆状态跟踪（左摇杆按 `EVIOCGABS` 归一化并以 `8000` 死区映射方向），对外暴露 `SdlVideo::poll_ingame()`；顺手消除 Windows 目标下 `InGameVolumeWatcher::stop` 的 `unused_mut` 警告。
+   - `src/ui/render.rs`：将 `render_volume_osd` 开放为 `pub(crate)` 供游戏内复用。
+   - `src/ui/ingame.rs` & `src/ui/mod.rs`：对 `RunnerKind::Retroarch` 平台优先尝试 `try_load_direct_core()` 进程内直启，成功后直接复用现有 `sdl` / `canvas` / `audio` / `evdev`（**零释放/重连 KMSDRM 与 ALSA**）；失败则打日志无缝回退 PR #3 RetroArch 路径。支持机身 `Vol+`/`Vol-` 顶部原生音量条 OSD、`SELECT + X` 杂志风暂停菜单（继续 / 槽位 0 即时存读档 / 画面比例实时切换 / 音量 / 退出回列表）、`SELECT + R1/L1` 快捷存读档、`SELECT + START` 自动保存 `.srm` 退出；帧节拍按 `max(1_000_000 / core_fps, 16_600 us)` 动态对齐。
 
-- **Completed Items**:
-  - [x] 静态背景缓存（`BgCache`）+ 实体音量键（`/dev/input/event3` `adc-keys`）+ `baseos-rk817-audio` + 1.5s 音量 OSD
-  - [x] `START` 7 项系统菜单（含 4 档字号 `0.85/1.00/1.15/1.30`、音效开关、安全重启/关机）与 `user.toml` 持久化
-  - [x] Gemini-Web 轻量修复：UI 音效 +12.5 dB（`15e3abd`）、ALSA 1.2s 空闲自动挂起消底噪（`f851f99`）、60fps 线性光标动效（`d1addab`）
-  - [x] RetroArch chroot 黑屏/卡顿根因修复与 Pocket AIS 手柄退出热键真机闭环：
-    - **根因 1（黑屏卡死）**：chroot 内 `input_driver = "sdl2"` / `input_joypad_driver = "sdl2"` 会在 KMSDRM 接管后无限刷 `Running in chroot, ignoring request.` 并卡死。改为 `input_driver = "udev"` + `input_joypad_driver = "linuxraw"`（直读 `/dev/input/js0` `rk3562-joystick`）。
-    - **根因 2（<1 FPS 卡顿）**：chroot 内 `gl` + `kms` 默认走 Mesa `softpipe`。通过 `/usr/bin/env LD_PRELOAD=/usr/lib/libmali.so.1 /usr/bin/retroarch` 启用硬件 **ARM / Mali-G52 OpenGL ES 3.2**。
-    - **根因 3（音频与路径）**：chroot ALSA `default` 报 `Host is down`，注入 `audio_driver = "alsa"` + `audio_device = "plughw:0,0"`；清理空 `/mnt/sdcard/Roms` 并确保 `/mnt/sdcard/Games/Ports` 存在，防止 `baseos-emmc-bridge` 错挂 `/storage/roms`。
-    - **根因 4（闪屏与热键）**：KMSDRM 交接前后清零 `/dev/fb0` 消除诊断页闪屏；`/tmp/fluxui-ra.cfg` 补齐 `rk3562-joystick` 全按键/双摇杆映射及 `SELECT+START` 退出、`SELECT+X` 菜单、`SELECT+R1/L1` 存读档。
-  - [x] 音效响度与功放唤醒优化（`sfx.rs` + `lib.rs`）：45ms RK817 DAPM 功放唤醒预热静音 + `tanh` 软饱和提升短促 SFX 有效响度。
-- **Verification**:
-  - `cargo test --workspace`: **24/24 通过，零代码警告**
-  - `cargo check --workspace --target aarch64-unknown-linux-gnu`: **通过，零编译警告**
-  - Pocket AIS 真机实测（CI `49990296175`）：GBA（`/mnt/sdcard/Games/GBA/釉色最终完美汉化版.gba`）画面流畅、声音正常、启动/退出无诊断页闪屏、`SELECT+START` 退出回 FluxUI 并再次启动闭环通过；空闲 1.2s 后功放底噪消失，列表切换顺畅。
-- **Branch / PR / Commit**:
-  - `feat/m3-phase2-audio-led` / PR #3 (https://github.com/dengzhan007/FluxUI/pull/3)
-- **Open Questions for Gemini-Web**:
-  - 已额外推送一版 `sfx.rs` 软饱和响度提升（`soft_loud`），待 CI 编译后可直接在实机复听 50% 音量下的界面音效表现；UI 主循环全屏软件 Canvas 上传约 3MB/帧，若需严格锁定 60fps 后续可评估脏矩形局部更新或 GPU 文本缓存。
+### 本地与 CI 验证结果
+- `cargo test --workspace`：**36/36 全绿，零警告**（`flux-app` 8、`flux-audio` 10、`flux-core` 5、`flux-led` 1、`flux-libretro` 8、`flux-mod` 3、`flux-web` 1）。
+- `cargo check --workspace --target aarch64-unknown-linux-gnu`：**通过，零警告**。
+- GitHub Actions CI（run `50004805983`，commit `26b865c`）：`Host Check & Test` (30s) + `Build Pocket AIS (aarch64)` (32s) 全绿。
+
+### Pocket AIS 真机实测闭环（GBA `/mnt/sdcard/Roms/GBA/釉色最终完美汉化版.gba`）
+- **部署校验**：经 `tools/adb-update.ps1 -RunId 50004805983` 推送至 `/mnt/sdcard/Frontends/fluxui`，SHA256 校验通过（`fc5e6d8c...`），零写入 `/dev/mmcblk0`。
+- **进程内直启与 60fps 实测（`FLUXUI_BENCH_FPS=1`）**：
+  - 自动探测加载 `/run/emmc-sys/usr/lib/libretro/mgba_libretro.so`（`fps=59.7275Hz`, `pace=16743us`, `audio=65536.0Hz`），全程无 KMSDRM/ALSA 重建、无黑屏闪屏。
+  - 实测稳定 **`59.7 FPS`**（`core=6.55ms`, `blit=2.37ms`, `present=6.92ms`），`/tmp/fluxui.log` 全程 **0 条 `Could not queue pageflip: -16` 报错**。
+  - ALSA `/proc/asound/card0/pcm0p/sub0/status` 实测 `state: RUNNING` 且 `owner_pid` 为 `fluxui` 自身，声音清晰连续、响度与 UI 统一。
+- **OSD、暂停菜单、即时存读档与 SRAM 落盘**：
+  - 游戏内机身 `Vol+`/`Vol-` 触发 RK817 实时调音与原生顶部 OSD，并同步回主界面状态。
+  - `SELECT + R1` / `SELECT + L1` 快捷存读档与 `SELECT + X` 暂停菜单即时存/读档均成功读写 `/mnt/sdcard/Saves/gba/釉色最终完美汉化版.state0`（`528448 bytes`），暂停菜单画面比例与音量项切换正常。
+  - `SELECT + START` 与暂停菜单退出均自动落盘 `/mnt/sdcard/Saves/gba/釉色最终完美汉化版.srm`（`131072 bytes`），再次进入自动加载（`loaded SRAM (131072 bytes)`）。
+- **三级核心策略实测**：
+  - **Tier 1**：将 `mgba_libretro.so` 临时放入 `/mnt/sdcard/Cores/` 后，日志确认优先加载 `/mnt/sdcard/Cores/mgba_libretro.so`。
+  - **Tier 2**：移除 TF 卡核心后，自动探测加载 `/run/emmc-sys/usr/lib/libretro/mgba_libretro.so`。
+  - **Tier 3**：向 `/mnt/sdcard/Cores/mgba_libretro.so` 写入无效文件模拟 `dlopen` 失败，日志记录 `dlopen failed ... falling back to RetroArch` 并自动拉起 `baseos-emmc-bridge exec ... /usr/bin/retroarch` 正常游玩，退出后无异常返回 FluxUI（测试完毕已清理临时文件）。
+
+### Open Questions
+- 无阻塞问题；可进入 PR #4 审阅验收。
 
 ### 历史归档
-- **M3 Phase 2（已验收 @ `ebbfab3` / `2a8651b`，PR #3 待合）**：新增 `flux-audio`（零 C 头文件 `dlopen libSDL2` 音频后端、程序化 UI 音效、WAV BGM、25 Hz LED 律动）、实机探测对齐 `baseos-emmc-bridge` chroot 核心目录与 `launch.sh` 路径优先级。
+- **PR #3（已合并 @ `9e348002`）**：`flux-audio`（懒打开 + 1.2s 自动挂起消 RK817 底噪、`tanh` 软饱和音效、WAV BGM、25 Hz LED 律动）、RK817 感知音量曲线 `12 + 88 * (ui/100)^0.75`、`canvas.rs` 60fps 优化 + 16.6ms 节拍器消除 `-16` 翻页报错、`FLUXUI_BENCH_FPS=1` 探针、`launch.sh` `/mnt/sdcard/Roms` 优先、Pocket AIS RetroArch chroot `linuxraw` + `/dev/tty1` + `+4.0 dB` 真机闭环。
 - **PR #2（已合并 @ `1f3536a7`）**：M3 极简杂志 UI、Mod 主题、3 套启动动效、模块拆分、`--dump-frame` 闭环、掌机大字号基线。
 - **PR #1（已合并 @ `75d1ef11`）**：Mali-G52 GLES2 KMSDRM、`evdev` 全按键、中文字体、22 平台目录、UART1 摇杆灯。

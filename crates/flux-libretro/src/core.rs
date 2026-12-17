@@ -1,0 +1,1025 @@
+//! In-process libretro core host (`dlopen` via `libloading`, zero C headers).
+//!
+//! Implements the 3-tier core discovery strategy:
+//! 1. TF card user override (`/mnt/sdcard/Cores/<core>.so`, or `$FLUXUI_CORES_DIR`)
+//! 2. Multi-path eMMC probe (`/run/emmc-sys/usr/lib/libretro`, `/run/emmc-sys/usr/lib64/libretro`,
+//!    `/usr/lib/libretro`, `/usr/lib/aarch64-linux-gnu/libretro`), optionally triggering a
+//!    read-only `baseos-emmc-bridge mount` once if unmounted
+//! 3. Clean `LoadError` return so `flux-app` seamlessly falls back to RetroArch.
+
+#[cfg(unix)]
+use crate::audio::{LinearResampler, TARGET_AUDIO_RATE};
+use crate::ffi::*;
+use crate::video::AspectMode;
+#[cfg(unix)]
+use crate::video::{PixelFormat, blit_to_canvas, convert_raw_frame_to_argb8888};
+use libc::c_uint;
+#[cfg(unix)]
+use libc::{c_char, c_void};
+#[cfg(unix)]
+use libloading::Library;
+#[cfg(unix)]
+use std::cell::Cell;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+use std::fmt;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::io::Write;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::ptr;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const TF_CORES_DIR: &str = "/mnt/sdcard/Cores";
+pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
+
+pub const DEFAULT_CORE_SEARCH_DIRS: &[&str] = &[
+    TF_CORES_DIR,
+    "/run/emmc-sys/usr/lib/libretro",
+    "/run/emmc-sys/usr/lib64/libretro",
+    "/usr/lib/libretro",
+    "/usr/lib/aarch64-linux-gnu/libretro",
+];
+
+#[derive(Debug)]
+pub enum LoadError {
+    CoreNotFound(String),
+    CoreBusy,
+    Dlopen(String),
+    MissingSymbol(&'static str),
+    UnsupportedApiVersion(u32),
+    HwRenderUnsupported,
+    InvalidPath(String),
+    RomReadFailed(String),
+    LoadGameFailed,
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CoreNotFound(name) => write!(f, "libretro core not found: {name}"),
+            Self::CoreBusy => write!(f, "another libretro core instance is already active"),
+            Self::Dlopen(e) => write!(f, "dlopen failed: {e}"),
+            Self::MissingSymbol(sym) => write!(f, "missing required libretro symbol: {sym}"),
+            Self::UnsupportedApiVersion(v) => write!(f, "unsupported libretro API version: {v}"),
+            Self::HwRenderUnsupported => {
+                write!(f, "core requested HW_RENDER (3D context), deferring to RetroArch")
+            }
+            Self::InvalidPath(p) => write!(f, "invalid path for C ABI: {p}"),
+            Self::RomReadFailed(e) => write!(f, "failed to read ROM: {e}"),
+            Self::LoadGameFailed => write!(f, "retro_load_game returned false"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Continuous Joypad + optional analog stick state polled by libretro cores.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JoypadState {
+    pub b: bool,
+    pub y: bool,
+    pub select: bool,
+    pub start: bool,
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+    pub a: bool,
+    pub x: bool,
+    pub l: bool,
+    pub r: bool,
+    pub l2: bool,
+    pub r2: bool,
+    pub l3: bool,
+    pub r3: bool,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
+
+impl JoypadState {
+    #[inline]
+    pub fn button_state(&self, id: c_uint) -> i16 {
+        let pressed = match id {
+            RETRO_DEVICE_ID_JOYPAD_B => self.b,
+            RETRO_DEVICE_ID_JOYPAD_Y => self.y,
+            RETRO_DEVICE_ID_JOYPAD_SELECT => self.select,
+            RETRO_DEVICE_ID_JOYPAD_START => self.start,
+            RETRO_DEVICE_ID_JOYPAD_UP => self.up,
+            RETRO_DEVICE_ID_JOYPAD_DOWN => self.down,
+            RETRO_DEVICE_ID_JOYPAD_LEFT => self.left,
+            RETRO_DEVICE_ID_JOYPAD_RIGHT => self.right,
+            RETRO_DEVICE_ID_JOYPAD_A => self.a,
+            RETRO_DEVICE_ID_JOYPAD_X => self.x,
+            RETRO_DEVICE_ID_JOYPAD_L => self.l,
+            RETRO_DEVICE_ID_JOYPAD_R => self.r,
+            RETRO_DEVICE_ID_JOYPAD_L2 => self.l2,
+            RETRO_DEVICE_ID_JOYPAD_R2 => self.r2,
+            RETRO_DEVICE_ID_JOYPAD_L3 => self.l3,
+            RETRO_DEVICE_ID_JOYPAD_R3 => self.r3,
+            _ => false,
+        };
+        if pressed { 1 } else { 0 }
+    }
+
+    #[inline]
+    pub fn analog_state(&self, index: c_uint, id: c_uint) -> i16 {
+        match (index, id) {
+            (RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X) => self.lx,
+            (RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y) => self.ly,
+            (RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X) => self.rx,
+            (RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y) => self.ry,
+            _ => 0,
+        }
+    }
+}
+
+/// Resolve a libretro core `.so` across an ordered list of directories.
+/// Earlier directories take precedence (e.g. TF card `/mnt/sdcard/Cores` > eMMC paths).
+pub fn resolve_core_path_in(core_name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = core_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let raw_path = Path::new(trimmed);
+    let file_name = raw_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed);
+
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(file_name.to_string());
+    if !file_name.ends_with(".so") {
+        candidates.push(format!("{file_name}.so"));
+    }
+
+    for dir in search_dirs {
+        for cand in &candidates {
+            let p = dir.join(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    if raw_path.is_absolute() && raw_path.is_file() {
+        return Some(raw_path.to_path_buf());
+    }
+
+    None
+}
+
+/// Default 3-tier core resolver for Pocket AIS / BaseOS:
+/// 1. `$FLUXUI_CORES_DIR` (if set) and `/mnt/sdcard/Cores`
+/// 2. Multi-path eMMC libretro directories
+/// 3. If not found and `/usr/sbin/baseos-emmc-bridge` exists, triggers a single read-only
+///    `baseos-emmc-bridge mount` and probes once more.
+pub fn resolve_core_path(core_name: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::with_capacity(DEFAULT_CORE_SEARCH_DIRS.len() + 1);
+    if let Some(custom) = std::env::var_os("FLUXUI_CORES_DIR") {
+        if !custom.is_empty() {
+            dirs.push(PathBuf::from(custom));
+        }
+    }
+    for d in DEFAULT_CORE_SEARCH_DIRS {
+        let pb = PathBuf::from(d);
+        if !dirs.contains(&pb) {
+            dirs.push(pb);
+        }
+    }
+
+    if let Some(found) = resolve_core_path_in(core_name, &dirs) {
+        return Some(found);
+    }
+
+    #[cfg(unix)]
+    if Path::new(EMMC_BRIDGE_BIN).exists() {
+        let _ = std::process::Command::new(EMMC_BRIDGE_BIN)
+            .arg("mount")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        return resolve_core_path_in(core_name, &dirs);
+    }
+
+    None
+}
+
+#[cfg(unix)]
+mod unix_core {
+    use super::*;
+
+    static CORE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static ACTIVE_CTX: Cell<*mut CallbackContext> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    struct CallbackContext {
+    system_dir: CString,
+    save_dir: CString,
+    core_path: CString,
+    pixel_format: PixelFormat,
+    hw_render_requested: bool,
+    shutdown_requested: bool,
+    av_info: RetroSystemAvInfo,
+    av_info_dirty: bool,
+    input: JoypadState,
+    frame_pixels: Vec<u32>,
+    frame_width: usize,
+    frame_height: usize,
+    raw_audio_buf: Vec<i16>,
+    resampled_audio_buf: Vec<i16>,
+}
+
+impl CallbackContext {
+    fn new(system_dir: CString, save_dir: CString, core_path: CString) -> Self {
+        Self {
+            system_dir,
+            save_dir,
+            core_path,
+            pixel_format: PixelFormat::Xrgb1555,
+            hw_render_requested: false,
+            shutdown_requested: false,
+            av_info: RetroSystemAvInfo::default(),
+            av_info_dirty: false,
+            input: JoypadState::default(),
+            frame_pixels: Vec::new(),
+            frame_width: 0,
+            frame_height: 0,
+            raw_audio_buf: Vec::with_capacity(4096),
+            resampled_audio_buf: Vec::with_capacity(4096),
+        }
+    }
+}
+
+#[inline]
+unsafe fn with_active_ctx<R>(f: impl FnOnce(&mut CallbackContext) -> R, fallback: R) -> R {
+    ACTIVE_CTX.with(|cell| {
+        let ptr = cell.get();
+        if ptr.is_null() {
+            fallback
+        } else {
+            f(&mut *ptr)
+        }
+    })
+}
+
+unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
+    with_active_ctx(
+        |ctx| match cmd {
+            RETRO_ENVIRONMENT_SET_PIXEL_FORMAT => {
+                if data.is_null() {
+                    return false;
+                }
+                let raw = *(data as *const u32);
+                if let Some(fmt) = PixelFormat::from_retro(raw) {
+                    ctx.pixel_format = fmt;
+                    true
+                } else {
+                    false
+                }
+            }
+            RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY
+            | RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY => {
+                if data.is_null() {
+                    return false;
+                }
+                *(data as *mut *const c_char) = ctx.system_dir.as_ptr();
+                true
+            }
+            RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY => {
+                if data.is_null() {
+                    return false;
+                }
+                *(data as *mut *const c_char) = ctx.save_dir.as_ptr();
+                true
+            }
+            RETRO_ENVIRONMENT_GET_LIBRETRO_PATH => {
+                if data.is_null() {
+                    return false;
+                }
+                *(data as *mut *const c_char) = ctx.core_path.as_ptr();
+                true
+            }
+            RETRO_ENVIRONMENT_GET_CAN_DUPE => {
+                if !data.is_null() {
+                    *(data as *mut bool) = true;
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_GET_OVERSCAN => {
+                if !data.is_null() {
+                    *(data as *mut bool) = false;
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_SET_HW_RENDER => {
+                ctx.hw_render_requested = true;
+                false
+            }
+            RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER => false,
+            RETRO_ENVIRONMENT_GET_VARIABLE => {
+                if !data.is_null() {
+                    let var = &mut *(data as *mut RetroVariable);
+                    var.value = ptr::null();
+                }
+                false
+            }
+            RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE => {
+                if !data.is_null() {
+                    *(data as *mut bool) = false;
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION => {
+                if !data.is_null() {
+                    *(data as *mut c_uint) = 0;
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_SET_VARIABLES
+            | RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS
+            | RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL
+            | RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME
+            | RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS
+            | RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY => true,
+            RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES => {
+                if !data.is_null() {
+                    *(data as *mut u64) = 1u64 << RETRO_DEVICE_JOYPAD;
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_GET_LANGUAGE => {
+                if !data.is_null() {
+                    *(data as *mut c_uint) = RETRO_LANGUAGE_ENGLISH;
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO => {
+                if data.is_null() {
+                    return false;
+                }
+                ctx.av_info = *(data as *const RetroSystemAvInfo);
+                ctx.av_info_dirty = true;
+                true
+            }
+            RETRO_ENVIRONMENT_SET_GEOMETRY => {
+                if data.is_null() {
+                    return false;
+                }
+                ctx.av_info.geometry = *(data as *const RetroGameGeometry);
+                true
+            }
+            RETRO_ENVIRONMENT_SET_ROTATION => {
+                if data.is_null() {
+                    return false;
+                }
+                *(data as *const c_uint) == 0
+            }
+            RETRO_ENVIRONMENT_SHUTDOWN => {
+                ctx.shutdown_requested = true;
+                true
+            }
+            RETRO_ENVIRONMENT_GET_LOG_INTERFACE => false,
+            _ => false,
+        },
+        false,
+    )
+}
+
+unsafe extern "C" fn video_refresh_cb(
+    data: *const c_void,
+    width: c_uint,
+    height: c_uint,
+    pitch: usize,
+) {
+    // NULL means duplicate previous frame (`GET_CAN_DUPE = true`).
+    // `(void*)-1` (`usize::MAX`) means hardware frame buffer sentinel.
+    if data.is_null() || data as usize == usize::MAX || width == 0 || height == 0 {
+        return;
+    }
+    with_active_ctx(
+        |ctx| {
+            let w = width as usize;
+            let h = height as usize;
+            convert_raw_frame_to_argb8888(
+                data as *const u8,
+                w,
+                h,
+                pitch,
+                ctx.pixel_format,
+                &mut ctx.frame_pixels,
+            );
+            ctx.frame_width = w;
+            ctx.frame_height = h;
+        },
+        (),
+    );
+}
+
+unsafe extern "C" fn audio_sample_cb(left: i16, right: i16) {
+    with_active_ctx(
+        |ctx| {
+            ctx.raw_audio_buf.push(left);
+            ctx.raw_audio_buf.push(right);
+        },
+        (),
+    );
+}
+
+unsafe extern "C" fn audio_sample_batch_cb(data: *const i16, frames: usize) -> usize {
+    if data.is_null() || frames == 0 {
+        return frames;
+    }
+    with_active_ctx(
+        |ctx| {
+            let slice = std::slice::from_raw_parts(data, frames * 2);
+            ctx.raw_audio_buf.extend_from_slice(slice);
+        },
+        (),
+    );
+    frames
+}
+
+unsafe extern "C" fn input_poll_cb() {}
+
+unsafe extern "C" fn input_state_cb(
+    port: c_uint,
+    device: c_uint,
+    index: c_uint,
+    id: c_uint,
+) -> i16 {
+    if port != 0 {
+        return 0;
+    }
+    with_active_ctx(
+        |ctx| match device & RETRO_DEVICE_MASK {
+            RETRO_DEVICE_JOYPAD => ctx.input.button_state(id),
+            RETRO_DEVICE_ANALOG => ctx.input.analog_state(index, id),
+            _ => 0,
+        },
+        0,
+    )
+}
+
+fn path_to_cstring(path: &Path) -> Result<CString, LoadError> {
+    let s = path.to_string_lossy();
+    CString::new(s.as_bytes()).map_err(|_| LoadError::InvalidPath(s.into_owned()))
+}
+
+unsafe fn load_sym<T: Copy>(lib: &Library, name: &'static [u8], label: &'static str) -> Result<T, LoadError> {
+    lib.get::<T>(name)
+        .map(|s| *s)
+        .map_err(|_| LoadError::MissingSymbol(label))
+}
+
+/// Active in-process libretro core instance.
+///
+/// Field drop order is deliberate: `Drop::drop` runs `retro_unload_game()` -> `retro_deinit()`
+/// while both `_library` and `ctx` are alive, then `_library` unloads before `ctx` frees the
+/// C strings exposed via `GET_SYSTEM_DIRECTORY` / `GET_SAVE_DIRECTORY`.
+pub struct LibretroCore {
+    fn_deinit: RetroDeinitFn,
+    fn_run: RetroRunFn,
+    fn_reset: RetroResetFn,
+    fn_unload_game: RetroUnloadGameFn,
+    fn_serialize_size: RetroSerializeSizeFn,
+    fn_serialize: RetroSerializeFn,
+    fn_unserialize: RetroUnserializeFn,
+    fn_get_memory_data: RetroGetMemoryDataFn,
+    fn_get_memory_size: RetroGetMemorySizeFn,
+    game_loaded: bool,
+    core_path: PathBuf,
+    library_name: String,
+    resampler: LinearResampler,
+    // Drop `_library` before `ctx`!
+    _library: Library,
+    ctx: Box<CallbackContext>,
+}
+
+impl LibretroCore {
+    /// Load a libretro core shared library and mount `rom_path` in-process.
+    pub fn load(
+        core_path: &Path,
+        rom_path: &Path,
+        system_dir: &Path,
+        save_dir: &Path,
+    ) -> Result<Self, LoadError> {
+        if CORE_ACTIVE
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(LoadError::CoreBusy);
+        }
+
+        match Self::load_inner(core_path, rom_path, system_dir, save_dir) {
+            Ok(core) => Ok(core),
+            Err(err) => {
+                ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
+                CORE_ACTIVE.store(false, Ordering::SeqCst);
+                Err(err)
+            }
+        }
+    }
+
+    fn load_inner(
+        core_path: &Path,
+        rom_path: &Path,
+        system_dir: &Path,
+        save_dir: &Path,
+    ) -> Result<Self, LoadError> {
+        let _ = fs::create_dir_all(save_dir);
+
+        let c_sys = path_to_cstring(system_dir)?;
+        let c_save = path_to_cstring(save_dir)?;
+        let c_core = path_to_cstring(core_path)?;
+        let c_rom = path_to_cstring(rom_path)?;
+
+        let library = unsafe {
+            Library::new(core_path).map_err(|e| LoadError::Dlopen(format!("{}: {e}", core_path.display())))?
+        };
+
+        unsafe {
+            let fn_api_version: RetroApiVersionFn =
+                load_sym(&library, b"retro_api_version\0", "retro_api_version")?;
+            let api = fn_api_version();
+            if api != RETRO_API_VERSION {
+                return Err(LoadError::UnsupportedApiVersion(api));
+            }
+
+            let fn_init: RetroInitFn = load_sym(&library, b"retro_init\0", "retro_init")?;
+            let fn_deinit: RetroDeinitFn = load_sym(&library, b"retro_deinit\0", "retro_deinit")?;
+            let fn_get_sys_info: RetroGetSystemInfoFn =
+                load_sym(&library, b"retro_get_system_info\0", "retro_get_system_info")?;
+            let fn_get_av_info: RetroGetSystemAvInfoFn = load_sym(
+                &library,
+                b"retro_get_system_av_info\0",
+                "retro_get_system_av_info",
+            )?;
+            let fn_set_env: RetroSetEnvironmentFn =
+                load_sym(&library, b"retro_set_environment\0", "retro_set_environment")?;
+            let fn_set_video: RetroSetVideoRefreshFn =
+                load_sym(&library, b"retro_set_video_refresh\0", "retro_set_video_refresh")?;
+            let fn_set_audio: RetroSetAudioSampleFn =
+                load_sym(&library, b"retro_set_audio_sample\0", "retro_set_audio_sample")?;
+            let fn_set_audio_batch: RetroSetAudioSampleBatchFn = load_sym(
+                &library,
+                b"retro_set_audio_sample_batch\0",
+                "retro_set_audio_sample_batch",
+            )?;
+            let fn_set_input_poll: RetroSetInputPollFn =
+                load_sym(&library, b"retro_set_input_poll\0", "retro_set_input_poll")?;
+            let fn_set_input_state: RetroSetInputStateFn =
+                load_sym(&library, b"retro_set_input_state\0", "retro_set_input_state")?;
+            let fn_set_port_device: Option<RetroSetControllerPortDeviceFn> = library
+                .get::<RetroSetControllerPortDeviceFn>(b"retro_set_controller_port_device\0")
+                .ok()
+                .map(|s| *s);
+            let fn_reset: RetroResetFn = load_sym(&library, b"retro_reset\0", "retro_reset")?;
+            let fn_run: RetroRunFn = load_sym(&library, b"retro_run\0", "retro_run")?;
+            let fn_load_game: RetroLoadGameFn =
+                load_sym(&library, b"retro_load_game\0", "retro_load_game")?;
+            let fn_unload_game: RetroUnloadGameFn =
+                load_sym(&library, b"retro_unload_game\0", "retro_unload_game")?;
+            let fn_serialize_size: RetroSerializeSizeFn =
+                load_sym(&library, b"retro_serialize_size\0", "retro_serialize_size")?;
+            let fn_serialize: RetroSerializeFn =
+                load_sym(&library, b"retro_serialize\0", "retro_serialize")?;
+            let fn_unserialize: RetroUnserializeFn =
+                load_sym(&library, b"retro_unserialize\0", "retro_unserialize")?;
+            let fn_get_memory_data: RetroGetMemoryDataFn =
+                load_sym(&library, b"retro_get_memory_data\0", "retro_get_memory_data")?;
+            let fn_get_memory_size: RetroGetMemorySizeFn =
+                load_sym(&library, b"retro_get_memory_size\0", "retro_get_memory_size")?;
+
+            let mut sys_info = RetroSystemInfo::default();
+            fn_get_sys_info(&mut sys_info);
+            let library_name = if !sys_info.library_name.is_null() {
+                CStr::from_ptr(sys_info.library_name)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                core_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("libretro")
+                    .to_string()
+            };
+
+            let mut ctx = Box::new(CallbackContext::new(c_sys, c_save, c_core));
+            ACTIVE_CTX.with(|c| c.set(&mut *ctx as *mut CallbackContext));
+
+            fn_set_env(environment_cb);
+            fn_set_video(video_refresh_cb);
+            fn_set_audio(audio_sample_cb);
+            fn_set_audio_batch(audio_sample_batch_cb);
+            fn_set_input_poll(input_poll_cb);
+            fn_set_input_state(input_state_cb);
+            fn_init();
+
+            // Construct core immediately after `retro_init()` so any failure below triggers
+            // deterministic `retro_deinit()` cleanup via `Drop`.
+            let mut core = Self {
+                fn_deinit,
+                fn_run,
+                fn_reset,
+                fn_unload_game,
+                fn_serialize_size,
+                fn_serialize,
+                fn_unserialize,
+                fn_get_memory_data,
+                fn_get_memory_size,
+                game_loaded: false,
+                core_path: core_path.to_path_buf(),
+                library_name,
+                resampler: LinearResampler::new(TARGET_AUDIO_RATE as f64, TARGET_AUDIO_RATE),
+                _library: library,
+                ctx,
+            };
+
+            let rom_buf = if sys_info.need_fullpath {
+                None
+            } else {
+                Some(
+                    fs::read(rom_path)
+                        .map_err(|e| LoadError::RomReadFailed(format!("{}: {e}", rom_path.display())))?,
+                )
+            };
+
+            let game_info = match &rom_buf {
+                Some(bytes) => RetroGameInfo {
+                    path: c_rom.as_ptr(),
+                    data: bytes.as_ptr() as *const c_void,
+                    size: bytes.len(),
+                    meta: ptr::null(),
+                },
+                None => RetroGameInfo {
+                    path: c_rom.as_ptr(),
+                    data: ptr::null(),
+                    size: 0,
+                    meta: ptr::null(),
+                },
+            };
+
+            let ok = fn_load_game(&game_info);
+            drop(rom_buf);
+            if !ok {
+                return Err(LoadError::LoadGameFailed);
+            }
+            core.game_loaded = true;
+
+            if core.ctx.hw_render_requested {
+                return Err(LoadError::HwRenderUnsupported);
+            }
+
+            let mut av_info = RetroSystemAvInfo::default();
+            fn_get_av_info(&mut av_info);
+            core.ctx.av_info = av_info;
+            core.ctx.av_info_dirty = false;
+            core.resampler = LinearResampler::new(av_info.timing.sample_rate, TARGET_AUDIO_RATE);
+
+            if let Some(set_dev) = fn_set_port_device {
+                set_dev(0, RETRO_DEVICE_JOYPAD);
+            }
+
+            Ok(core)
+        }
+    }
+
+    pub fn library_name(&self) -> &str {
+        &self.library_name
+    }
+
+    pub fn core_path(&self) -> &Path {
+        &self.core_path
+    }
+
+    pub fn fps(&self) -> f64 {
+        let fps = self.ctx.av_info.timing.fps;
+        if fps.is_finite() && (20.0..=144.0).contains(&fps) {
+            fps
+        } else {
+            60.0
+        }
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        let rate = self.ctx.av_info.timing.sample_rate;
+        if rate.is_finite() && rate > 1000.0 {
+            rate
+        } else {
+            TARGET_AUDIO_RATE as f64
+        }
+    }
+
+    pub fn aspect_ratio(&self) -> f32 {
+        let ar = self.ctx.av_info.geometry.aspect_ratio;
+        if ar.is_finite() && ar > 0.05 {
+            ar
+        } else if self.ctx.frame_width > 0 && self.ctx.frame_height > 0 {
+            self.ctx.frame_width as f32 / self.ctx.frame_height as f32
+        } else {
+            4.0 / 3.0
+        }
+    }
+
+    pub fn frame_size(&self) -> (usize, usize) {
+        (self.ctx.frame_width, self.ctx.frame_height)
+    }
+
+    pub fn frame_pixels(&self) -> &[u32] {
+        &self.ctx.frame_pixels
+    }
+
+    /// Resampled 44.1 kHz stereo interleaved `i16` samples generated by the last `run_frame()`.
+    pub fn audio_samples_44100(&self) -> &[i16] {
+        &self.ctx.resampled_audio_buf
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        self.ctx.shutdown_requested
+    }
+
+    /// Advance the core by one frame using `input`.
+    pub fn run_frame(&mut self, input: &JoypadState) {
+        self.ctx.input = *input;
+        self.ctx.raw_audio_buf.clear();
+        self.ctx.resampled_audio_buf.clear();
+
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        unsafe {
+            (self.fn_run)();
+        }
+
+        if self.ctx.av_info_dirty {
+            self.resampler
+                .set_input_rate(self.ctx.av_info.timing.sample_rate);
+            self.ctx.av_info_dirty = false;
+        }
+        if !self.ctx.raw_audio_buf.is_empty() {
+            self.resampler
+                .process_interleaved(&self.ctx.raw_audio_buf, &mut self.ctx.resampled_audio_buf);
+        }
+    }
+
+    /// Blit the latest rendered core frame onto an `ARGB8888` canvas.
+    pub fn blit_to_canvas(&self, dst: &mut [u32], dst_w: usize, dst_h: usize, mode: AspectMode) {
+        if self.ctx.frame_width == 0 || self.ctx.frame_height == 0 {
+            return;
+        }
+        blit_to_canvas(
+            &self.ctx.frame_pixels,
+            self.ctx.frame_width,
+            self.ctx.frame_height,
+            self.aspect_ratio(),
+            dst,
+            dst_w,
+            dst_h,
+            mode,
+        );
+    }
+
+    pub fn reset(&mut self) {
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        unsafe {
+            (self.fn_reset)();
+        }
+        self.resampler.reset();
+    }
+
+    /// Persist battery-backed SRAM (`RETRO_MEMORY_SAVE_RAM`) to `path`.
+    /// Returns the number of bytes written (`0` if the core exposes no SRAM).
+    pub fn save_sram(&self, path: &Path) -> Result<usize, String> {
+        unsafe {
+            let size = (self.fn_get_memory_size)(RETRO_MEMORY_SAVE_RAM);
+            if size == 0 {
+                return Ok(0);
+            }
+            let ptr = (self.fn_get_memory_data)(RETRO_MEMORY_SAVE_RAM) as *const u8;
+            if ptr.is_null() {
+                return Ok(0);
+            }
+            let data = std::slice::from_raw_parts(ptr, size);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create save dir {}: {e}", parent.display()))?;
+            }
+            let mut file = fs::File::create(path)
+                .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+            file.write_all(data)
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            let _ = file.sync_all();
+            Ok(size)
+        }
+    }
+
+    /// Load battery-backed SRAM (`RETRO_MEMORY_SAVE_RAM`) from `path` if present.
+    /// Returns the number of bytes loaded (`0` if file missing or core has no SRAM).
+    pub fn load_sram(&mut self, path: &Path) -> Result<usize, String> {
+        if !path.is_file() {
+            return Ok(0);
+        }
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        unsafe {
+            let size = (self.fn_get_memory_size)(RETRO_MEMORY_SAVE_RAM);
+            let ptr = (self.fn_get_memory_data)(RETRO_MEMORY_SAVE_RAM) as *mut u8;
+            if size == 0 || ptr.is_null() {
+                return Ok(0);
+            }
+            let n = bytes.len().min(size);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, n);
+            Ok(n)
+        }
+    }
+
+    /// Capture an instant save state (`retro_serialize`).
+    pub fn serialize(&self) -> Option<Vec<u8>> {
+        unsafe {
+            let size = (self.fn_serialize_size)();
+            if size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; size];
+            if (self.fn_serialize)(buf.as_mut_ptr() as *mut c_void, size) {
+                Some(buf)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Restore an instant save state (`retro_unserialize`).
+    pub fn unserialize(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        unsafe { (self.fn_unserialize)(data.as_ptr() as *const c_void, data.len()) }
+    }
+}
+
+impl Drop for LibretroCore {
+    fn drop(&mut self) {
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        unsafe {
+            if self.game_loaded {
+                (self.fn_unload_game)();
+                self.game_loaded = false;
+            }
+            (self.fn_deinit)();
+        }
+        ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
+        CORE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+}
+
+#[cfg(unix)]
+pub use unix_core::LibretroCore;
+
+#[cfg(not(unix))]
+pub struct LibretroCore;
+
+#[cfg(not(unix))]
+impl LibretroCore {
+    pub fn load(
+        _core_path: &Path,
+        _rom_path: &Path,
+        _system_dir: &Path,
+        _save_dir: &Path,
+    ) -> Result<Self, LoadError> {
+        Err(LoadError::Dlopen(
+            "in-process libretro dlopen is only supported on Unix targets".into(),
+        ))
+    }
+
+    pub fn library_name(&self) -> &str {
+        ""
+    }
+
+    pub fn core_path(&self) -> &Path {
+        Path::new("")
+    }
+
+    pub fn fps(&self) -> f64 {
+        60.0
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        44_100.0
+    }
+
+    pub fn aspect_ratio(&self) -> f32 {
+        4.0 / 3.0
+    }
+
+    pub fn frame_size(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    pub fn frame_pixels(&self) -> &[u32] {
+        &[]
+    }
+
+    pub fn audio_samples_44100(&self) -> &[i16] {
+        &[]
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        true
+    }
+
+    pub fn run_frame(&mut self, _input: &JoypadState) {}
+
+    pub fn blit_to_canvas(&self, _dst: &mut [u32], _dst_w: usize, _dst_h: usize, _mode: AspectMode) {}
+
+    pub fn reset(&mut self) {}
+
+    pub fn save_sram(&self, _path: &Path) -> Result<usize, String> {
+        Ok(0)
+    }
+
+    pub fn load_sram(&mut self, _path: &Path) -> Result<usize, String> {
+        Ok(0)
+    }
+
+    pub fn serialize(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    pub fn unserialize(&mut self, _data: &[u8]) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("flux_libretro_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_core_path_with_tf_card_priority_over_emmc_and_none_when_missing() {
+        let root = make_temp_dir("resolve");
+        let tf_dir = root.join("sdcard_cores");
+        let emmc_dir = root.join("emmc_libretro");
+        let usr_dir = root.join("usr_libretro");
+        fs::create_dir_all(&tf_dir).unwrap();
+        fs::create_dir_all(&emmc_dir).unwrap();
+        fs::create_dir_all(&usr_dir).unwrap();
+
+        let tf_core = tf_dir.join("mgba_libretro.so");
+        let emmc_core = emmc_dir.join("mgba_libretro.so");
+        let emmc_only = emmc_dir.join("snes9x_libretro.so");
+        fs::write(&tf_core, b"tf").unwrap();
+        fs::write(&emmc_core, b"emmc").unwrap();
+        fs::write(&emmc_only, b"emmc-snes").unwrap();
+
+        let dirs = vec![tf_dir.clone(), emmc_dir.clone(), usr_dir.clone()];
+
+        // 1. TF card takes precedence over eMMC when both exist.
+        assert_eq!(
+            resolve_core_path_in("mgba_libretro.so", &dirs),
+            Some(tf_core.clone())
+        );
+        // Also matches without `.so` suffix.
+        assert_eq!(
+            resolve_core_path_in("mgba_libretro", &dirs),
+            Some(tf_core)
+        );
+        // 2. Falls through to eMMC when TF card does not contain the core.
+        assert_eq!(
+            resolve_core_path_in("snes9x_libretro.so", &dirs),
+            Some(emmc_only)
+        );
+        // 3. Returns None when missing everywhere (triggers RetroArch fallback).
+        assert_eq!(resolve_core_path_in("nonexistent_libretro.so", &dirs), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

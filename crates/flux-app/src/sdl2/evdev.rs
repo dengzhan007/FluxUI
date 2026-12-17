@@ -27,14 +27,20 @@ mod linux_impl {
     const BTN_WEST: u16 = 0x134;  // Y
     const BTN_TL: u16 = 0x136;    // L1
     const BTN_TR: u16 = 0x137;    // R1
+    const BTN_TL2: u16 = 0x138;   // L2
+    const BTN_TR2: u16 = 0x139;   // R2
     const BTN_SELECT: u16 = 0x13a;
     const BTN_START: u16 = 0x13b;
     const BTN_MODE: u16 = 0x13c;  // HOME
+    const BTN_THUMBL: u16 = 0x13d; // L3
+    const BTN_THUMBR: u16 = 0x13e; // R3
     const BTN_DPAD_UP: u16 = 0x220;
     const BTN_DPAD_DOWN: u16 = 0x221;
     const BTN_DPAD_LEFT: u16 = 0x222;
     const BTN_DPAD_RIGHT: u16 = 0x223;
     const BTN_TRIGGER_HAPPY1: u16 = 0x2c0; // Pocket AIS FN/BACK
+
+    const LEFT_STICK_DPAD_DEADZONE: i16 = 8000;
 
     const ABS_X: u16 = 0x00;
     const ABS_Y: u16 = 0x01;
@@ -69,6 +75,30 @@ mod linux_impl {
         resolution: i32,
     }
 
+    #[derive(Default, Clone, Copy)]
+    struct HeldButtons {
+        b: bool,
+        a: bool,
+        x: bool,
+        y: bool,
+        l: bool,
+        r: bool,
+        l2: bool,
+        r2: bool,
+        select: bool,
+        start: bool,
+        l3: bool,
+        r3: bool,
+        dpad_up: bool,
+        dpad_down: bool,
+        dpad_left: bool,
+        dpad_right: bool,
+        lx: i16,
+        ly: i16,
+        rx: i16,
+        ry: i16,
+    }
+
     pub struct EvdevDevice {
         fd: c_int,
         abs_lx: Option<InputAbsInfo>,
@@ -81,6 +111,7 @@ mod linux_impl {
         ry_dir: i8,
         hat_x: i8,
         hat_y: i8,
+        held: HeldButtons,
     }
 
     impl EvdevDevice {
@@ -189,6 +220,7 @@ mod linux_impl {
                     ry_dir: 0,
                     hat_x: 0,
                     hat_y: 0,
+                    held: HeldButtons::default(),
                 });
             }
             devs
@@ -209,26 +241,50 @@ mod linux_impl {
                     break;
                 }
                 match ev.ev_type {
-                    EV_KEY if ev.value == 1 || ev.value == 2 => match ev.code {
-                        KEY_UP | BTN_DPAD_UP => out.push(InputAction::Up),
-                        KEY_DOWN | BTN_DPAD_DOWN => out.push(InputAction::Down),
-                        KEY_LEFT | BTN_DPAD_LEFT => out.push(InputAction::Left),
-                        KEY_RIGHT | BTN_DPAD_RIGHT => out.push(InputAction::Right),
-                        BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
-                        BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
-                            out.push(InputAction::Back)
+                    EV_KEY => {
+                        let down = ev.value != 0;
+                        match ev.code {
+                            KEY_UP | BTN_DPAD_UP => self.held.dpad_up = down,
+                            KEY_DOWN | BTN_DPAD_DOWN => self.held.dpad_down = down,
+                            KEY_LEFT | BTN_DPAD_LEFT => self.held.dpad_left = down,
+                            KEY_RIGHT | BTN_DPAD_RIGHT => self.held.dpad_right = down,
+                            BTN_SOUTH => self.held.b = down,
+                            BTN_EAST => self.held.a = down,
+                            BTN_NORTH => self.held.x = down,
+                            BTN_WEST => self.held.y = down,
+                            BTN_TL => self.held.l = down,
+                            BTN_TR => self.held.r = down,
+                            BTN_TL2 => self.held.l2 = down,
+                            BTN_TR2 => self.held.r2 = down,
+                            BTN_SELECT => self.held.select = down,
+                            BTN_START => self.held.start = down,
+                            BTN_THUMBL => self.held.l3 = down,
+                            BTN_THUMBR => self.held.r3 = down,
+                            _ => {}
                         }
-                        BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
-                        BTN_WEST | BTN_SELECT if ev.value == 1 => {
-                            out.push(InputAction::PlatformMenu)
+                        if ev.value == 1 || ev.value == 2 {
+                            match ev.code {
+                                KEY_UP | BTN_DPAD_UP => out.push(InputAction::Up),
+                                KEY_DOWN | BTN_DPAD_DOWN => out.push(InputAction::Down),
+                                KEY_LEFT | BTN_DPAD_LEFT => out.push(InputAction::Left),
+                                KEY_RIGHT | BTN_DPAD_RIGHT => out.push(InputAction::Right),
+                                BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
+                                BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
+                                    out.push(InputAction::Back)
+                                }
+                                BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
+                                BTN_WEST | BTN_SELECT if ev.value == 1 => {
+                                    out.push(InputAction::PlatformMenu)
+                                }
+                                BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
+                                BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
+                                BTN_START if ev.value == 1 => out.push(InputAction::Exit),
+                                KEY_VOLUMEDOWN => out.push(InputAction::VolumeDown),
+                                KEY_VOLUMEUP => out.push(InputAction::VolumeUp),
+                                _ => {}
+                            }
                         }
-                        BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
-                        BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
-                        BTN_START if ev.value == 1 => out.push(InputAction::Exit),
-                        KEY_VOLUMEDOWN => out.push(InputAction::VolumeDown),
-                        KEY_VOLUMEUP => out.push(InputAction::VolumeUp),
-                        _ => {}
-                    },
+                    }
                     EV_ABS => match ev.code {
                         ABS_HAT0X => {
                             let dir = ev.value.signum() as i8;
@@ -254,6 +310,7 @@ mod linux_impl {
                         }
                         ABS_X => {
                             if let Some(info) = self.abs_lx {
+                                self.held.lx = axis_norm(ev.value, info);
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.lx_dir {
                                     out.push(if dir < 0 {
@@ -267,6 +324,7 @@ mod linux_impl {
                         }
                         ABS_Y => {
                             if let Some(info) = self.abs_ly {
+                                self.held.ly = axis_norm(ev.value, info);
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.ly_dir {
                                     out.push(if dir < 0 {
@@ -280,6 +338,7 @@ mod linux_impl {
                         }
                         ABS_RX => {
                             if let Some(info) = self.abs_rx {
+                                self.held.rx = axis_norm(ev.value, info);
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.rx_dir {
                                     out.push(if dir < 0 {
@@ -293,6 +352,7 @@ mod linux_impl {
                         }
                         ABS_RY => {
                             if let Some(info) = self.abs_ry {
+                                self.held.ry = axis_norm(ev.value, info);
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.ry_dir {
                                     out.push(if dir < 0 {
@@ -308,6 +368,41 @@ mod linux_impl {
                     },
                     _ => {}
                 }
+            }
+        }
+
+        /// Merge this evdev device's continuous held button & stick state into `out`.
+        pub fn merge_joypad_state(&self, out: &mut flux_libretro::JoypadState) {
+            out.b |= self.held.b;
+            out.a |= self.held.a;
+            out.x |= self.held.x;
+            out.y |= self.held.y;
+            out.l |= self.held.l;
+            out.r |= self.held.r;
+            out.l2 |= self.held.l2;
+            out.r2 |= self.held.r2;
+            out.select |= self.held.select;
+            out.start |= self.held.start;
+            out.l3 |= self.held.l3;
+            out.r3 |= self.held.r3;
+            out.up |= self.held.dpad_up || self.hat_y < 0 || self.held.ly < -LEFT_STICK_DPAD_DEADZONE;
+            out.down |=
+                self.held.dpad_down || self.hat_y > 0 || self.held.ly > LEFT_STICK_DPAD_DEADZONE;
+            out.left |=
+                self.held.dpad_left || self.hat_x < 0 || self.held.lx < -LEFT_STICK_DPAD_DEADZONE;
+            out.right |=
+                self.held.dpad_right || self.hat_x > 0 || self.held.lx > LEFT_STICK_DPAD_DEADZONE;
+            if self.held.lx.unsigned_abs() > out.lx.unsigned_abs() {
+                out.lx = self.held.lx;
+            }
+            if self.held.ly.unsigned_abs() > out.ly.unsigned_abs() {
+                out.ly = self.held.ly;
+            }
+            if self.held.rx.unsigned_abs() > out.rx.unsigned_abs() {
+                out.rx = self.held.rx;
+            }
+            if self.held.ry.unsigned_abs() > out.ry.unsigned_abs() {
+                out.ry = self.held.ry;
             }
         }
     }
@@ -326,6 +421,13 @@ mod linux_impl {
         let byte = idx / 8;
         let bit = idx % 8;
         byte < bits.len() && (bits[byte] & (1u8 << bit)) != 0
+    }
+
+    fn axis_norm(value: i32, info: InputAbsInfo) -> i16 {
+        let half = ((info.maximum as i64 - info.minimum as i64) / 2).max(1);
+        let center = (info.minimum as i64 + info.maximum as i64) / 2;
+        let scaled = ((value as i64 - center) * 32_767) / half;
+        scaled.clamp(-32_767, 32_767) as i16
     }
 
     fn axis_dir(value: i32, info: InputAbsInfo) -> i8 {
@@ -358,6 +460,8 @@ impl EvdevDevice {
     }
 
     pub fn poll(&mut self, _out: &mut Vec<InputAction>) {}
+
+    pub fn merge_joypad_state(&self, _out: &mut flux_libretro::JoypadState) {}
 }
 
 /// Background volume-key listener (`/dev/input/event*` `adc-keys`) active while an external
@@ -488,6 +592,7 @@ impl InGameVolumeWatcher {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     pub fn stop(mut self) -> u8 {
         #[cfg(target_os = "linux")]
         {

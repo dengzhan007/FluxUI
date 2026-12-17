@@ -684,7 +684,7 @@ fn render_system_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_volume_osd(
+pub(crate) fn render_volume_osd(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
     vol: u8,

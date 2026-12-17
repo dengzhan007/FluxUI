@@ -376,6 +376,15 @@ impl SdlVideo {
         actions
     }
 
+    pub fn poll_ingame(&mut self, axis_state: &mut (i8, i8)) -> (flux_libretro::JoypadState, Vec<InputAction>) {
+        let actions = self.poll_actions(axis_state);
+        let mut joy = flux_libretro::JoypadState::default();
+        for dev in &self.evdevs {
+            dev.merge_joypad_state(&mut joy);
+        }
+        (joy, actions)
+    }
+
     pub fn delay(&self, ms: u32) {
         unsafe {
             type DelayFn = unsafe extern "C" fn(u32);
@@ -431,6 +440,10 @@ impl SdlVideo {
 
     pub fn poll_actions(&mut self, _axis_state: &mut (i8, i8)) -> Vec<InputAction> {
         Vec::new()
+    }
+
+    pub fn poll_ingame(&mut self, _axis_state: &mut (i8, i8)) -> (flux_libretro::JoypadState, Vec<InputAction>) {
+        (flux_libretro::JoypadState::default(), Vec::new())
     }
 
     pub fn delay(&self, ms: u32) {
