@@ -130,6 +130,7 @@ pub fn build_launch_plan_with_bridge(
 /// - `linuxraw` input + `linuxraw` joypad (`/dev/input/js0` `rk3562-joystick`), paired with
 ///   `/dev/tty1` stdin so headless `launch.sh` sessions never hit `udev` missing `/run/udev/`
 /// - `gl` + `kms` video and `alsa` on `plughw:0,0` (chroot ALSA `default` fails with `Host is down`)
+/// - `+4.0 dB` audio gain to match FluxUI UI SFX perceived loudness
 /// - Full `rk3562-joystick` button/axis map + hotkeys (`SELECT+START` exit, `SELECT+X` menu)
 pub const CHROOT_RETROARCH_CFG_CONTENT: &str = "\
 video_driver = \"gl\"
@@ -138,6 +139,7 @@ input_driver = \"linuxraw\"
 input_joypad_driver = \"linuxraw\"
 audio_driver = \"alsa\"
 audio_device = \"plughw:0,0\"
+audio_volume = \"4.0\"
 quit_press_twice = \"false\"
 input_autodetect_enable = \"false\"
 notification_show_autoconfig = \"false\"
