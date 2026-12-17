@@ -116,8 +116,8 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
         let target_row = visible_selected_row(&state) as f32;
         let linear_step = match state.theme().anim_speed {
             AnimationSpeed::Off => 100.0,
-            AnimationSpeed::Fast => 0.34,
-            AnimationSpeed::Full => 0.24,
+            AnimationSpeed::Fast => 0.22,
+            AnimationSpeed::Full => 0.14,
         };
         let mut animating = false;
         let dy = target_row - state.cursor_y_anim;
@@ -501,7 +501,10 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                                 plan.command.program.display(),
                                 plan.command.args.join(" ")
                             );
+                            let vol_watcher =
+                                crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
                             let res = execute_launch_plan(&plan, &NoopLaunchHook);
+                            state.system_volume = vol_watcher.stop();
                             clear_linux_fb0();
                             sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
                             audio.resume();
