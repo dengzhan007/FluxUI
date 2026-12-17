@@ -26,4 +26,4 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-"$BIN" --platforms "$PLATFORMS" --games "$FLUXUI_GAMES_DIR"
+"$BIN" --platforms "$PLATFORMS" --games "$FLUXUI_GAMES_DIR" >/tmp/fluxui.log 2>&1
