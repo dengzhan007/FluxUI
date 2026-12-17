@@ -69,7 +69,7 @@ name = "Game Gear"
 category = "handheld"
 media_type = "cart"
 theme_color = "#3B82F6"
-led_color = "blue"
+led_color = "cyan"
 rom_dir = "GG"
 extensions = ["gg", "zip", "7z"]
 runner = "retroarch"
@@ -124,6 +124,18 @@ runner = "retroarch"
 core = "genesis_plus_gx_libretro.so"
 
 [[platforms]]
+id = "pce"
+name = "PC Engine"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#FF6B6B"
+led_color = "white"
+rom_dir = "PCE"
+extensions = ["pce", "zip", "7z"]
+runner = "retroarch"
+core = "mednafen_pce_fast_libretro.so"
+
+[[platforms]]
 id = "n64"
 name = "Nintendo 64"
 category = "cart_console"
@@ -136,24 +148,12 @@ runner = "emmc_bridge"
 core = "mupen64plus"
 
 [[platforms]]
-id = "pce"
-name = "PC Engine"
-category = "cart_console"
-media_type = "cart"
-theme_color = "#FF6B6B"
-led_color = "red"
-rom_dir = "PCE"
-extensions = ["pce", "zip", "7z"]
-runner = "retroarch"
-core = "mednafen_pce_fast_libretro.so"
-
-[[platforms]]
 id = "ps1"
 name = "PlayStation"
 category = "disc_console"
 media_type = "disc"
 theme_color = "#0984E3"
-led_color = "cyan"
+led_color = "white"
 rom_dir = "PS"
 extensions = ["chd", "m3u", "cue", "pbp", "iso", "bin"]
 runner = "emmc_bridge"
@@ -249,7 +249,7 @@ name = "PortMaster"
 category = "arcade_ports"
 media_type = "arcade"
 theme_color = "#00D2D3"
-led_color = "cyan"
+led_color = "rainbow"
 rom_dir = "Ports"
 extensions = ["sh"]
 runner = "emmc_bridge"
