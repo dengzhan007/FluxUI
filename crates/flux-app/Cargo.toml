@@ -12,6 +12,7 @@ path = "src/main.rs"
 flux-audio = { path = "../flux-audio" }
 flux-core = { path = "../flux-core" }
 flux-led = { path = "../flux-led" }
+flux-libretro = { path = "../flux-libretro" }
 flux-mod = { path = "../flux-mod" }
 flux-web = { path = "../flux-web" }
 fontdue.workspace = true

@@ -28,6 +28,13 @@ const IDLE_SUSPEND_DELAY: Duration = Duration::from_millis(1200);
 /// Warm-up silence (~45ms) after waking ALSA so RK817 DAPM speaker amp unmutes before SFX starts.
 #[cfg_attr(not(unix), allow(dead_code))]
 const AMP_WAKE_SILENCE_SAMPLES: usize = (SAMPLE_RATE as usize) * 45 / 1000;
+/// Fixed stereo ring buffer capacity (~185ms at 44.1 kHz, zero allocation in audio callback).
+const PCM_RING_CAP: usize = 16_384;
+/// Low-latency ceiling for queued in-game PCM (~93ms = 4096 stereo frames).
+const MAX_GAME_PCM_LATENCY_SAMPLES: usize = 8_192;
+/// Gentle gain boost (~+3.2 dB) with soft knee so libretro core PCM matches UI SFX loudness.
+#[cfg_attr(not(unix), allow(dead_code))]
+const GAME_PCM_GAIN: f32 = 1.45;
 
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -47,6 +54,15 @@ pub(crate) struct MixerState {
     muted: bool,
     warmup_samples: usize,
     spectrum: SpectrumAnalyzer,
+    pcm_ring: Vec<i16>,
+    pcm_read: usize,
+    pcm_write: usize,
+    pcm_len: usize,
+    pcm_active: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pcm_last_l: f32,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pcm_last_r: f32,
 }
 
 impl MixerState {
@@ -61,7 +77,59 @@ impl MixerState {
             muted: false,
             warmup_samples: 0,
             spectrum: SpectrumAnalyzer::new(SAMPLE_RATE),
+            pcm_ring: vec![0i16; PCM_RING_CAP],
+            pcm_read: 0,
+            pcm_write: 0,
+            pcm_len: 0,
+            pcm_active: false,
+            pcm_last_l: 0.0,
+            pcm_last_r: 0.0,
         }
+    }
+
+    fn clear_pcm(&mut self) {
+        self.pcm_read = 0;
+        self.pcm_write = 0;
+        self.pcm_len = 0;
+        self.pcm_last_l = 0.0;
+        self.pcm_last_r = 0.0;
+    }
+
+    fn push_pcm_i16(&mut self, samples: &[i16]) {
+        let valid = samples.len() & !1; // enforce stereo pairs
+        if valid == 0 {
+            return;
+        }
+        let slice = if valid > MAX_GAME_PCM_LATENCY_SAMPLES {
+            &samples[valid - MAX_GAME_PCM_LATENCY_SAMPLES..valid]
+        } else {
+            &samples[..valid]
+        };
+        let overflow = (self.pcm_len + slice.len()).saturating_sub(MAX_GAME_PCM_LATENCY_SAMPLES);
+        if overflow > 0 {
+            let drop_n = ((overflow + 1) & !1).min(self.pcm_len);
+            self.pcm_read = (self.pcm_read + drop_n) % PCM_RING_CAP;
+            self.pcm_len -= drop_n;
+        }
+        for &s in slice {
+            self.pcm_ring[self.pcm_write] = s;
+            self.pcm_write = (self.pcm_write + 1) % PCM_RING_CAP;
+        }
+        self.pcm_len += slice.len();
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    #[inline]
+    fn pop_pcm_frame(&mut self) -> Option<(i16, i16)> {
+        if self.pcm_len < 2 {
+            return None;
+        }
+        let l = self.pcm_ring[self.pcm_read];
+        self.pcm_read = (self.pcm_read + 1) % PCM_RING_CAP;
+        let r = self.pcm_ring[self.pcm_read];
+        self.pcm_read = (self.pcm_read + 1) % PCM_RING_CAP;
+        self.pcm_len -= 2;
+        Some((l, r))
     }
 
     fn trigger_sfx(&mut self, kind: SfxKind) {
@@ -127,7 +195,25 @@ impl MixerState {
                 let mut r = 0.0f32;
                 let mut bgm_mono = 0.0f32;
 
-                if let Some(bgm) = &self.bgm {
+                if self.pcm_active {
+                    if let Some((pl, pr)) = self.pop_pcm_frame() {
+                        l = soft_limit_game(pl as f32 / 32768.0);
+                        r = soft_limit_game(pr as f32 / 32768.0);
+                        self.pcm_last_l = l;
+                        self.pcm_last_r = r;
+                    } else {
+                        self.pcm_last_l *= 0.92;
+                        self.pcm_last_r *= 0.92;
+                        if self.pcm_last_l.abs() < 1e-4 {
+                            self.pcm_last_l = 0.0;
+                        }
+                        if self.pcm_last_r.abs() < 1e-4 {
+                            self.pcm_last_r = 0.0;
+                        }
+                        l = self.pcm_last_l;
+                        r = self.pcm_last_r;
+                    }
+                } else if let Some(bgm) = &self.bgm {
                     if !bgm.frames.is_empty() {
                         has_bgm_chunk = true;
                         let f = bgm.frames[self.bgm_pos % bgm.frames.len()];
@@ -287,8 +373,9 @@ impl AudioEngine {
         }
     }
 
-    /// Close the ALSA/SDL audio stream when idle (no BGM and no active SFX for `IDLE_SUSPEND_DELAY`)
-    /// so hardware codecs like RK817 power down the speaker amp instead of outputting hiss.
+    /// Close the ALSA/SDL audio stream when idle (no BGM, no active game stream, and no active SFX
+    /// for `IDLE_SUSPEND_DELAY`) so hardware codecs like RK817 power down the speaker amp instead
+    /// of outputting hiss.
     pub fn tick_idle(&mut self) {
         if self.backend.is_none() {
             return;
@@ -296,7 +383,12 @@ impl AudioEngine {
         let is_silent = self
             .mixer
             .lock()
-            .map(|g| g.muted || (g.bgm.is_none() && g.voices.iter().all(|v| v.is_none())))
+            .map(|g| {
+                g.muted
+                    || (!g.pcm_active
+                        && g.bgm.is_none()
+                        && g.voices.iter().all(|v| v.is_none()))
+            })
             .unwrap_or(true);
         if is_silent {
             let expired = self
@@ -308,6 +400,57 @@ impl AudioEngine {
                 self.last_activity = None;
             }
         }
+    }
+
+    /// Enter in-process game audio passthrough mode (suppresses UI BGM while reusing the same
+    /// SDL2/ALSA audio stream and RK817 volume curve).
+    pub fn begin_game_stream(&mut self) {
+        if let Ok(mut guard) = self.mixer.lock() {
+            guard.pcm_active = true;
+            guard.clear_pcm();
+        }
+        if self.enabled && !self.is_muted() {
+            let just_opened = self.ensure_backend();
+            if just_opened {
+                if let Ok(mut guard) = self.mixer.lock() {
+                    guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
+                }
+            }
+            self.last_activity = Some(Instant::now());
+        }
+    }
+
+    /// Push interleaved 44.1 kHz stereo `i16` PCM samples from an in-process libretro core.
+    pub fn push_pcm_i16(&mut self, samples: &[i16]) {
+        if !self.enabled || self.is_muted() || samples.len() < 2 {
+            return;
+        }
+        let just_opened = self.ensure_backend();
+        if let Ok(mut guard) = self.mixer.lock() {
+            if just_opened {
+                guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
+            }
+            guard.pcm_active = true;
+            guard.push_pcm_i16(samples);
+            self.last_activity = Some(Instant::now());
+        }
+    }
+
+    /// Flush queued game PCM samples immediately (e.g. upon opening the in-game pause menu).
+    pub fn clear_game_stream(&mut self) {
+        if let Ok(mut guard) = self.mixer.lock() {
+            guard.clear_pcm();
+        }
+    }
+
+    /// Leave in-process game audio passthrough mode and resume UI BGM fade-in if configured.
+    pub fn end_game_stream(&mut self) {
+        if let Ok(mut guard) = self.mixer.lock() {
+            guard.pcm_active = false;
+            guard.clear_pcm();
+            guard.reset_fade_and_spectrum();
+        }
+        self.last_activity = Some(Instant::now());
     }
 
     /// Release ALSA / SDL audio device before handing off to an external emulator.
@@ -336,6 +479,18 @@ impl AudioEngine {
             return None;
         }
         Some(guard.spectrum.latest())
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[inline]
+fn soft_limit_game(x: f32) -> f32 {
+    let y = x * GAME_PCM_GAIN;
+    let ay = y.abs();
+    if ay <= 0.85 {
+        y
+    } else {
+        y.signum() * (0.85 + 0.14 * ((ay - 0.85) / 0.14).tanh())
     }
 }
 
@@ -376,5 +531,34 @@ mod tests {
         mixer.render_interleaved_s16(&mut out);
         assert!(out.iter().any(|&s| s != 0));
         assert!(mixer.spectrum.latest().level > 0);
+    }
+
+    #[test]
+    fn game_pcm_passthrough_streams_caps_latency_and_suppresses_bgm() {
+        let mut mixer = MixerState::new();
+        let bgm_frames = vec![[0.8f32, 0.8f32]; 1024];
+        mixer.set_bgm(PathBuf::from("bgm.wav"), BgmTrack { frames: bgm_frames });
+        mixer.pcm_active = true;
+
+        // Push stereo PCM samples exceeding latency cap to ensure oldest frames drop cleanly.
+        let mut big = Vec::with_capacity(MAX_GAME_PCM_LATENCY_SAMPLES + 2048);
+        for i in 0..((MAX_GAME_PCM_LATENCY_SAMPLES + 2048) / 2) {
+            let v = if i < 1024 { 500i16 } else { 10_000i16 };
+            big.push(v);
+            big.push(-v);
+        }
+        mixer.push_pcm_i16(&big);
+        assert_eq!(mixer.pcm_len, MAX_GAME_PCM_LATENCY_SAMPLES);
+
+        let mut out = vec![0i16; 512];
+        mixer.render_interleaved_s16(&mut out);
+        // Should render the boosted +10000 / -10000 stereo signal (not the dropped 500 or BGM).
+        assert!(out[0] > 12_000 && out[1] < -12_000, "out=({}, {})", out[0], out[1]);
+
+        // Clearing game stream decays to silence instead of leaking BGM while pcm_active is true.
+        mixer.clear_pcm();
+        let mut silence = vec![0i16; 512];
+        mixer.render_interleaved_s16(&mut silence);
+        assert!(silence.iter().all(|&s| s == 0));
     }
 }

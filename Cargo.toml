@@ -4,6 +4,7 @@ members = [
   "crates/flux-core",
   "crates/flux-audio",
   "crates/flux-led",
+  "crates/flux-libretro",
   "crates/flux-mod",
   "crates/flux-web",
   "crates/flux-app",

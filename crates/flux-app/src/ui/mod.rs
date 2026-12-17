@@ -1,6 +1,7 @@
 //! FluxUI event loop, double-buffered KMSDRM scheduling, emulator handoff,
 //! and headless `--dump-frame` PNG snapshot exporter.
 
+pub mod ingame;
 pub mod launch_fx;
 pub mod render;
 pub mod silhouettes;
@@ -10,9 +11,10 @@ pub mod sysinfo;
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
-use flux_core::{NoopLaunchHook, PlatformCatalog, build_launch_plan, execute_launch_plan};
+use flux_core::{NoopLaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, execute_launch_plan};
 use flux_led::LedClient;
 use flux_mod::AnimationSpeed;
+use ingame::{run_ingame_loop, try_load_direct_core};
 use launch_fx::{launch_duration_ms, render_launch_fx};
 use render::render_frame;
 use state::{AppState, CategoryTab, LedPulseState, visible_selected_row};
@@ -518,6 +520,42 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                                 }
                             } else {
                                 led.beat(4, &plan.led_color);
+                            }
+
+                            // M4: Attempt in-process libretro direct launch for RetroArch platforms
+                            // (zero KMSDRM / ALSA teardown). Falls back seamlessly to RetroArch
+                            // if the core is missing, fails dlopen, or requests HW_RENDER.
+                            if lib.platform.runner == RunnerKind::Retroarch {
+                                match try_load_direct_core(&lib.platform, &game) {
+                                    Ok(mut core) => {
+                                        let run_res = run_ingame_loop(
+                                            &mut sdl,
+                                            &mut canvas,
+                                            &mut audio,
+                                            &mut state,
+                                            &lib.platform,
+                                            &game,
+                                            &mut core,
+                                        );
+                                        drop(core);
+                                        let _ = sdl.poll_actions(&mut axis_state);
+                                        led_throttler.reset();
+                                        dirty_frames = 2;
+                                        let lcol = state.active_platform_color().1.to_string();
+                                        led_state.set_color(&led, &lcol);
+                                        if let Err(err) = run_res {
+                                            eprintln!("FluxUI direct libretro runtime error: {err}");
+                                            state.set_toast(format!("运行异常: {err}"));
+                                        }
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "FluxUI direct libretro unavailable [{} / {}]: {err}; falling back to RetroArch",
+                                            lib.platform.id, lib.platform.core
+                                        );
+                                    }
+                                }
                             }
 
                             // Release audio device (ALSA card0) and SDL/GLES/KMSDRM before handing off to external emulator
