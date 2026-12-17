@@ -2,7 +2,15 @@
 
 FluxUI 采用 **Gemini-Web（上游架构/验收）+ Antigravity（本地主程/验证）** 双 Agent 异步协作模式，所有需求、硬件约束、执行记录与验收结论均通过本仓库内的文档串行交接。
 
-## 1. 角色分工与边界
+## 1. 角色分工与边界（70/30 协作策略）
+
+为最大化利用宽裕配额与 GitHub Actions CI 兜底，采用 **Gemini-Web 负责 70%（架构 + 轻量改动）、Antigravity 仅在 30% 重活出手** 的分工：
+- **Gemini-Web（日常主推）**：架构/Spec/文档；小范围代码修改（调字号、调配色、改 `platforms.toml`、修单文件小 bug），提交后由 GitHub Actions 跑 `cargo test` 与 `aarch64` 打包验证。
+- **Antigravity（“特种兵”）**：仅在以下 3 类重活介入：
+  1. 跨多文件的大重构（如拆 2000 行的 `sdl2.rs`/`ui.rs`、接新的复杂 crate 如 `cpal` / `axum` / `mlua`）；
+  2. GitHub CI 编不过、需要本地高频 `cargo test` 排查的复杂 Rust 借用/类型报错；
+  3. 需要本地跑 `--dump-frame` 出视觉快照，或后续 M4 `flux-web` 本地启服务浏览器联调。
+  - **省 Token 铁律**：每次派 Antigravity 出快照时，指令必须附带：“跑完 `--dump-frame` 确认 6 个文件生成后直接提交推送，不要 `read_file` 看图片，留给网页版验收”。
 
 ### Gemini-Web（上游架构师 / 产品与视觉顾问 / 硬件契约守护者 / PR 验收官）
 - 负责维护 `docs/HARDWARE_QUIRKS.md` 中的 Pocket AIS & BaseOS 真机契约与红线。
