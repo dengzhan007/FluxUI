@@ -124,21 +124,66 @@ pub fn build_launch_plan_with_bridge(
     }
 }
 
+/// RetroArch appendconfig injected for `baseos-emmc-bridge` chroot on Pocket AIS:
+/// - `udev` input + `linuxraw` joypad (`/dev/input/js0` `rk3562-joystick`), because `sdl2`
+///   input/joypad inside chroot hangs spamming `Running in chroot, ignoring request.`
+/// - `gl` + `kms` video and `alsa` on `plughw:0,0` (chroot ALSA `default` fails with `Host is down`)
+/// - Full `rk3562-joystick` button/axis map + hotkeys (`SELECT+START` exit, `SELECT+X` menu)
+pub const CHROOT_RETROARCH_CFG_CONTENT: &str = "\
+video_driver = \"gl\"
+video_context_driver = \"kms\"
+input_driver = \"udev\"
+input_joypad_driver = \"linuxraw\"
+audio_driver = \"alsa\"
+audio_device = \"plughw:0,0\"
+quit_press_twice = \"false\"
+input_player1_joypad_index = \"0\"
+input_player1_b_btn = \"0\"
+input_player1_a_btn = \"1\"
+input_player1_x_btn = \"2\"
+input_player1_y_btn = \"3\"
+input_player1_l_btn = \"4\"
+input_player1_r_btn = \"5\"
+input_player1_l2_btn = \"6\"
+input_player1_r2_btn = \"7\"
+input_player1_select_btn = \"8\"
+input_player1_start_btn = \"9\"
+input_player1_l3_btn = \"11\"
+input_player1_r3_btn = \"12\"
+input_player1_up_btn = \"13\"
+input_player1_down_btn = \"14\"
+input_player1_left_btn = \"15\"
+input_player1_right_btn = \"16\"
+input_player1_l_x_minus_axis = \"-0\"
+input_player1_l_x_plus_axis = \"+0\"
+input_player1_l_y_minus_axis = \"-1\"
+input_player1_l_y_plus_axis = \"+1\"
+input_player1_r_x_minus_axis = \"-3\"
+input_player1_r_x_plus_axis = \"+3\"
+input_player1_r_y_minus_axis = \"-4\"
+input_player1_r_y_plus_axis = \"+4\"
+input_enable_hotkey_btn = \"8\"
+input_exit_emulator_btn = \"9\"
+input_menu_toggle_btn = \"2\"
+input_save_state_btn = \"5\"
+input_load_state_btn = \"4\"
+";
+
 pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i32, String> {
     hook.pre_launch(plan)?;
-    if plan.command.program == Path::new(EMMC_BRIDGE_BIN)
-        && plan
+    if plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
+        // Prevent baseos-emmc-bridge from creating /mnt/sdcard/Roms/PORTS when Games/Ports is absent.
+        if Path::new("/mnt/sdcard/Games").is_dir() && !Path::new("/mnt/sdcard/Games/Ports").exists() {
+            let _ = std::fs::create_dir_all("/mnt/sdcard/Games/Ports");
+        }
+        if plan
             .command
             .args
             .iter()
             .any(|a| a == CHROOT_RETROARCH_APPEND_CFG)
-    {
-        // BaseOS uses BusyBox mdev (no udevd /run/udev), so RetroArch's default udev
-        // input driver fails inside chroot; force sdl2 input + joypad via /tmp bind.
-        let _ = std::fs::write(
-            CHROOT_RETROARCH_APPEND_CFG,
-            "input_driver = \"sdl2\"\ninput_joypad_driver = \"sdl2\"\n",
-        );
+        {
+            let _ = std::fs::write(CHROOT_RETROARCH_APPEND_CFG, CHROOT_RETROARCH_CFG_CONTENT);
+        }
     }
     let status = Command::new(&plan.command.program)
         .args(&plan.command.args)
