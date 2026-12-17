@@ -47,59 +47,60 @@ impl Default for SfxBank {
 }
 
 fn synth_tick() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.024) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.048) as usize;
     let mut out = Vec::with_capacity(len);
     let mut phase = 0.0f32;
     for i in 0..len {
         let t = i as f32 / len as f32;
-        let freq = 660.0 - 240.0 * t;
+        let freq = 720.0 - 260.0 * t;
         phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-        let env = (1.0 - t).powf(2.4) * (i as f32 / 36.0).min(1.0);
-        out.push(phase.sin() * env * 0.48);
+        let env = (1.0 - t).powf(1.5) * (i as f32 / 24.0).min(1.0);
+        let tone = phase.sin() * 0.78 + (phase * 2.0).sin() * 0.22;
+        out.push(tone * env * 0.88);
     }
     out
 }
 
 fn synth_confirm() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.115) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.125) as usize;
     let mut out = Vec::with_capacity(len);
     let mut p1 = 0.0f32;
     let mut p2 = 0.0f32;
     let split = len * 42 / 100;
     for i in 0..len {
         let t = i as f32 / len as f32;
-        let attack = (i as f32 / 110.0).min(1.0);
-        let env = attack * (1.0 - t).powf(1.8);
+        let attack = (i as f32 / 80.0).min(1.0);
+        let env = attack * (1.0 - t).powf(1.6);
         p1 += 2.0 * PI * 523.25 / SAMPLE_RATE as f32; // C5
         p2 += 2.0 * PI * 659.25 / SAMPLE_RATE as f32; // E5
         let mix = if i < split {
-            p1.sin() * 0.85
+            p1.sin() * 0.88
         } else {
-            let blend = ((i - split) as f32 / 240.0).min(1.0);
+            let blend = ((i - split) as f32 / 220.0).min(1.0);
             p1.sin() * (1.0 - blend) * 0.45 + p2.sin() * blend
         };
-        out.push(mix * env * 0.60);
+        out.push(mix * env * 0.92);
     }
     out
 }
 
 fn synth_back() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.085) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.095) as usize;
     let mut out = Vec::with_capacity(len);
     let mut phase = 0.0f32;
     for i in 0..len {
         let t = i as f32 / len as f32;
         let freq = 440.0 - 110.0 * t;
         phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-        let attack = (i as f32 / 90.0).min(1.0);
-        let env = attack * (1.0 - t).powf(2.0);
-        out.push(phase.sin() * env * 0.50);
+        let attack = (i as f32 / 70.0).min(1.0);
+        let env = attack * (1.0 - t).powf(1.7);
+        out.push(phase.sin() * env * 0.88);
     }
     out
 }
 
 fn synth_toggle() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.075) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.085) as usize;
     let mut out = Vec::with_capacity(len);
     let mut p1 = 0.0f32;
     let mut p2 = 0.0f32;
@@ -107,9 +108,9 @@ fn synth_toggle() -> Vec<f32> {
         let t = i as f32 / len as f32;
         p1 += 2.0 * PI * 587.33 / SAMPLE_RATE as f32; // D5
         p2 += 2.0 * PI * 1174.66 / SAMPLE_RATE as f32;
-        let attack = (i as f32 / 80.0).min(1.0);
-        let env = attack * (1.0 - t).powf(2.2);
-        out.push((p1.sin() * 0.8 + p2.sin() * 0.2) * env * 0.50);
+        let attack = (i as f32 / 65.0).min(1.0);
+        let env = attack * (1.0 - t).powf(1.8);
+        out.push((p1.sin() * 0.8 + p2.sin() * 0.2) * env * 0.88);
     }
     out
 }
@@ -124,7 +125,7 @@ mod tests {
         for kind in [SfxKind::Tick, SfxKind::Confirm, SfxKind::Back, SfxKind::Toggle] {
             let s = bank.samples(kind);
             assert!(!s.is_empty());
-            assert!(s.iter().all(|v| v.is_finite() && v.abs() <= 0.8));
+            assert!(s.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
         }
     }
 }

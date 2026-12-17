@@ -87,6 +87,8 @@ pub fn build_launch_plan_with_bridge(
                     program: PathBuf::from(EMMC_BRIDGE_BIN),
                     args: vec![
                         "exec".into(),
+                        "/usr/bin/env".into(),
+                        "LD_PRELOAD=/usr/lib/libmali.so.1".into(),
                         CHROOT_RETROARCH_BIN.into(),
                         "--appendconfig".into(),
                         CHROOT_RETROARCH_APPEND_CFG.into(),
@@ -254,6 +256,8 @@ mod tests {
             plan.command.args,
             vec![
                 "exec",
+                "/usr/bin/env",
+                "LD_PRELOAD=/usr/lib/libmali.so.1",
                 "/usr/bin/retroarch",
                 "--appendconfig",
                 "/tmp/fluxui-ra.cfg",

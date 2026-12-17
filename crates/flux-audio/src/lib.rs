@@ -25,6 +25,9 @@ const BGM_TARGET_GAIN: f32 = 0.45;
 const BGM_FADE_SAMPLES: u32 = SAMPLE_RATE * 12 / 10; // 1.2s fade-in
 /// Auto-close ALSA/SDL audio stream after 1.2s of silence so RK817 speaker amp powers down cleanly.
 const IDLE_SUSPEND_DELAY: Duration = Duration::from_millis(1200);
+/// Warm-up silence (~45ms) after waking ALSA so RK817 DAPM speaker amp unmutes before SFX starts.
+#[cfg_attr(not(unix), allow(dead_code))]
+const AMP_WAKE_SILENCE_SAMPLES: usize = (SAMPLE_RATE as usize) * 45 / 1000;
 
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -42,6 +45,7 @@ pub(crate) struct MixerState {
     bgm_pos: usize,
     bgm_fade_pos: u32,
     muted: bool,
+    warmup_samples: usize,
     spectrum: SpectrumAnalyzer,
 }
 
@@ -55,6 +59,7 @@ impl MixerState {
             bgm_pos: 0,
             bgm_fade_pos: 0,
             muted: false,
+            warmup_samples: 0,
             spectrum: SpectrumAnalyzer::new(SAMPLE_RATE),
         }
     }
@@ -105,6 +110,15 @@ impl MixerState {
         let mut frame_idx = 0usize;
 
         while frame_idx < frames {
+            if self.warmup_samples > 0 {
+                let skip = (frames - frame_idx).min(self.warmup_samples);
+                let start = frame_idx * 2;
+                let end = (frame_idx + skip) * 2;
+                out[start..end].fill(0);
+                self.warmup_samples -= skip;
+                frame_idx += skip;
+                continue;
+            }
             let chunk = (frames - frame_idx).min(mono_buf.len());
             let mut has_bgm_chunk = false;
 
@@ -179,10 +193,12 @@ impl AudioEngine {
         }
     }
 
-    fn ensure_backend(&mut self) {
+    fn ensure_backend(&mut self) -> bool {
         if self.enabled && self.backend.is_none() {
             self.backend = SdlAudioBackend::open(Arc::clone(&self.mixer));
+            return self.backend.is_some();
         }
+        false
     }
 
     pub fn is_active(&self) -> bool {
@@ -193,11 +209,14 @@ impl AudioEngine {
         if !self.enabled || self.is_muted() {
             return;
         }
-        self.ensure_backend();
+        let just_opened = self.ensure_backend();
         if self.backend.is_none() {
             return;
         }
         if let Ok(mut guard) = self.mixer.lock() {
+            if just_opened {
+                guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
+            }
             guard.trigger_sfx(kind);
             self.last_activity = Some(Instant::now());
         }

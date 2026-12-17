@@ -50,7 +50,28 @@ fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
     audio.stop_bgm();
 }
 
+/// Zero `/dev/fb0` on Linux KMSDRM handoff so `drm_fb_helper` never flashes stale diagnostics/boot pixels.
+fn clear_linux_fb0() {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/fb0") {
+            let zeros = [0u8; 64 * 1024];
+            let total = SCREEN_W * SCREEN_H * 4;
+            let mut written = 0;
+            while written < total {
+                let chunk = (total - written).min(zeros.len());
+                if f.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                written += chunk;
+            }
+        }
+    }
+}
+
 pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool) -> Result<(), String> {
+    clear_linux_fb0();
     let mut sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
     let mut canvas = Canvas::new();
     let led = LedClient::from_env();
@@ -472,6 +493,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
 
                             // Release audio device (ALSA card0) and SDL/GLES/KMSDRM before handing off to external emulator
                             audio.pause_and_release();
+                            clear_linux_fb0();
                             drop(sdl);
                             eprintln!(
                                 "FluxUI launch [{}]: {} {}",
@@ -480,6 +502,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                                 plan.command.args.join(" ")
                             );
                             let res = execute_launch_plan(&plan, &NoopLaunchHook);
+                            clear_linux_fb0();
                             sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
                             audio.resume();
                             led_throttler.reset();
