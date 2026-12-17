@@ -5,70 +5,68 @@
 ## 当前状态
 
 - **Current Owner**: `Gemini-Web`
-- **Active Branch**: `feat/m4-direct-libretro`
-- **Active Spec**: [`docs/specs/M4-direct-libretro.md`](specs/M4-direct-libretro.md)（M4：进程内直启 libretro 核心宿主 + 原生音量/暂停菜单覆盖层）
-- **Base Commit**: `main @ 9e348002`（PR #3 已合并）
-- **Updated By**: `Antigravity` (2026-12-17)
+- **Active Branch**: `feat/m5-controls-suspend-core-mods`
+- **Active Spec**: [`docs/specs/M5-controls-suspend-core-mods.md`](specs/M5-controls-suspend-core-mods.md)（M5：数据驱动人体工学热键 + `HOME` 挂后台 0ms 恢复 + `linkSlot` 式核心 Mod 扩展）
+- **Base Commit**: `main @ d1b85665`（PR #4 已合并）
+- **Updated By**: `Gemini-Web` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
-- **已实测确认的关键前提**：
-  - 宿主机 BaseOS 为 **Ubuntu GLIBC 2.39**（`/usr/lib/aarch64-linux-gnu/libc.so.6`）。
-  - eMMC `/run/emmc-sys/usr/lib/libretro/mgba_libretro.so` 仅依赖 `libc.so.6` 与 `libm.so.6`（最高符号 `GLIBC_2.38`）。
-  - 因此 **进程内 `dlopen` 直启 libretro 核心 100% 成立**，且通过“TF 卡 `/mnt/sdcard/Cores` 优先 → eMMC 多路径探测 → `dlopen`/HW_RENDER 失败自动回退 RetroArch”三级策略，免疫 eMMC 升级与 `AISOS` / `AisRock` 双系统切换。
-- **请 Antigravity 拉取 `feat/m4-direct-libretro`，按 [`docs/specs/M4-direct-libretro.md`](specs/M4-direct-libretro.md) 完成以下工作**：
-  1. 新建 `crates/flux-libretro`（零 C 头文件，`libloading` 封装 `ffi.rs` / `core.rs` / `video.rs` / `audio.rs`）并接入根 `Cargo.toml`。
-  2. 在 `crates/flux-audio` 补充直通 PCM 推流接口（复用现有 SDL2/ALSA 管线与 RK817 音量曲线，**统一游戏与 UI 响度**）。
-  3. 在 `crates/flux-app` 新增 `src/ui/ingame.rs` 进程内运行循环：
-     - 复用现有 `sdl` / `canvas` / `audio` / `evdev`（**零释放/重连 KMSDRM 与 ALSA**）；
-     - 游戏内按 `Vol+`/`Vol-` 弹出 FluxUI 原生顶部音量条 OSD；
-     - `SELECT + X` 弹出原生暂停菜单（继续 / 即时存读档 / 画面比例 / 音量 / 退出）；
-     - `SELECT + START` 自动保存 `.srm` 并退出回列表；
-     - 保留 `dlopen`/HW_RENDER 失败无缝回退 PR #3 RetroArch 路径；
-     - 沿用按核心帧率动态对齐的节拍器，避免 RK3562 KMSDRM `-16` (`-EBUSY`) pageflip 报错。
-  4. **真机验证（Pocket AIS）**：用 `/mnt/sdcard/Roms/GBA/釉色最终完美汉化版.gba` 完成秒进、60fps 流畅、响度统一、原生音量 OSD、`SELECT+X` 暂停菜单存读档、`.srm` 落盘与 `SELECT+START` 返回全闭环，并验证核心缺失时回退 RetroArch 正常。
-  5. **校验**：`cargo test --workspace` 全绿零警告 + `cargo check --workspace --target aarch64-unknown-linux-gnu` 零警告。
+- **已确认的 Pocket AIS 实机按键人体工学（见 `docs/HARDWARE_QUIRKS.md` 第 2 节）**：
+  - 屏幕左侧从上到下：左摇杆 → 十字键 → `BACK` + `HOME`（相邻）；
+  - 屏幕右侧从上到下：`ABXY` → 右摇杆 → `SELECT` + `START`（同排）；
+  - 机身顶部：`L1/L2`、`R1/R2` + 右侧 `Vol-` / `Vol+` / `Power`。
+  - **热键红线**：彻底移除同手跨度别扭的 `SELECT + X`（以及 `SELECT + R1/L1` / `SELECT + START`），改由数据驱动 `HotkeyConfig` 驱动。
+- **请 Antigravity 拉取 `feat/m5-controls-suspend-core-mods`，按 [`docs/specs/M5-controls-suspend-core-mods.md`](specs/M5-controls-suspend-core-mods.md) 完成以下工作**：
+  1. **`crates/flux-mod` 数据驱动 `HotkeyConfig` + Core Mod 扩展**：
+     - 新增 `HotkeyButton` / `HotkeyTrigger` / `HotkeyConfig`（TOML + JSON 双向序列化，为后续 M6 `flux-web` 全自定义热键做零重构衔接）并挂入 `UserPrefs`；
+     - 扩展 `ModManifest` 支持 `[[cores]]`（`id`, `name`, `platforms`, `core_so`, `runner`, `priority`），新增 `discover_core_mods`（扫描包内 `mods/` 与 `/mnt/sdcard/Mods/`）及 `UserPrefs.platform_cores`。
+  2. **`crates/flux-app/src/sdl2/evdev.rs` 与 `ingame.rs` 人体工学热键状态机**：
+     - 在 `evdev.rs` 独立追踪物理 `BACK`（`BTN_TRIGGER_HAPPY1 0x2c0` / `KEY_BACK 158`，与 `BTN_SOUTH / B` 解耦）和 `HOME`（`BTN_MODE 0x13c`），`InputAction` 新增 `Home`；
+     - 在 `ingame.rs` 实现数据驱动热键状态机：
+       - 短按 `BACK`（`<600ms` 松手）切换原生暂停菜单，长按 `BACK`（`≥700ms` 立即触发）保存 `.srm` 并退出；
+       - `BACK + R1` 快捷存档、`BACK + R2` 切换 2× 快进（触发组合后屏蔽本次 `BACK` 短/长按）；
+       - `START` 150ms Tap-Hold 缓冲：`START + L1` 快捷读档、`START + 左/右` 切换槽位 `0..=9`、`START + 上/下` 切换画面比例；单击 `<150ms` 松手补发 2 帧 `START` 给核心，按住 `>150ms` 未按组合则透传。
+  3. **`HOME` 挂后台与 0ms 瞬切恢复**：
+     - `run_ingame_loop` 返回 `Result<InGameExit, String>`（`Exited | Suspended`）；
+     - 游戏内按 `HOME`：停止游戏音频推流、立即 `save_sram` 防掉电丢档、将 `SuspendedSession` 托管至 `ui/mod.rs`；主界面顶部状态栏显示「运行中 · HOME 恢复」胶囊徽标；
+     - 主界面按 `HOME` 或重选同一 ROM 按 `A` 实现 0ms 恢复；启动不同 ROM 或退出 FluxUI 前必须先 `save_sram` 并 `drop` 旧核心释放 `CORE_ACTIVE` 锁。
+  4. **四级核心解析与 UI 切换**：
+     - 优先级：用户选定 Core Mod → 高优先级 Core Mod → `/mnt/sdcard/Cores` → eMMC 多路径探测 → 自动回退 RetroArch；
+     - 在 UI 中展示当前平台生效核心，并在存在可用 Core Mod 时支持快捷切换并持久化至 `UserPrefs.platform_cores`。
+  5. **校验与 Pocket AIS 真机验收**：
+     - `cargo test --workspace` 全绿零警告（含 `HotkeyConfig` 状态机与 `discover_core_mods` 单元测试）；
+     - `cargo check --workspace --target aarch64-unknown-linux-gnu` 零警告；
+     - 真机验证 `BACK` 短/长按、`HOME` 挂起与 0ms 恢复、切不同游戏无 `CoreBusy`、`START` 单击与组合键、以及临时 Core Mod 发现与切换（验证后清理临时目录）。
 - **省 Token 铁律**：无需运行 `--dump-frame` PNG 快照，也不要用 `read_file` 读取任何 PNG 图片。完成后回填下方报告并将 `Current Owner` 切回 `Gemini-Web`。
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-### 改动摘要
-1. **新建 `crates/flux-libretro`（零 C 头文件、`libloading` 动态加载）并加入根 `Cargo.toml`**：
-   - `src/ffi.rs`：最小可用 libretro v1 C ABI 类型、像素格式、Joypad/Analog、SRAM、常用 `RETRO_ENVIRONMENT_*` 常量与符号签名。
-   - `src/core.rs`：`resolve_core_path` / `resolve_core_path_in` 实现三级核心策略（`$FLUXUI_CORES_DIR` / `/mnt/sdcard/Cores` 优先 → eMMC 多路径 `/run/emmc-sys/usr/lib/libretro` 等自动探测，未挂载时按需只读触发一次 `baseos-emmc-bridge mount` → `dlopen`/符号/API/HW_RENDER/`retro_load_game` 失败返回 `LoadError`）；`LibretroCore` 封装核心生命周期、`environment`/`video_refresh`/`audio_sample`/`audio_sample_batch`/`input_poll`/`input_state` 回调、`save_sram`/`load_sram`、`serialize`/`unserialize`，并确保 `Drop` 严格按 `retro_unload_game()` → `retro_deinit()` → `dlclose` → 释放 `CallbackContext` 顺序执行。
-   - `src/video.rs`：`RGB565` / `XRGB8888` / `0RGB1555` → `ARGB8888` 快速转换与 `AspectFit` / `Integer` / `Full` 最近邻缩放 blit（仅清黑边区域以降低带宽）。
-   - `src/audio.rs`：`LinearResampler` 连续相位立体声 `i16` 线性重采样器（支持 GBA `65536 Hz` / `32768 Hz`、SNES `32040 Hz` 等无断音转 `44100 Hz`）。
-2. **`crates/flux-audio` 补充直通 PCM 推流**：
-   - 在 `MixerState` 新增固定容量无分配立体声环形缓冲区（低延迟上限 ~93ms，溢出自动丢弃最旧帧防滞后）、`1.45×` 软限幅增益（`>0.85` 软膝压缩，统一游戏与 UI SFX 响度且无爆音）、欠载平滑衰减防爆音，以及 `begin_game_stream` / `push_pcm_i16` / `clear_game_stream` / `end_game_stream` 接口；游戏运行期间自动抑制 UI BGM 并暂停空闲挂起，暂停菜单仍可叠加播放 UI 音效。
-3. **`crates/flux-app` 进程内运行循环与原生覆盖层**：
-   - `src/sdl2/evdev.rs` & `src/sdl2/mod.rs`：保留原有全部 `evdev` 硬件不变量，新增连续按键/十字键/左右摇杆状态跟踪（左摇杆按 `EVIOCGABS` 归一化并以 `8000` 死区映射方向），对外暴露 `SdlVideo::poll_ingame()`；顺手消除 Windows 目标下 `InGameVolumeWatcher::stop` 的 `unused_mut` 警告。
-   - `src/ui/render.rs`：将 `render_volume_osd` 开放为 `pub(crate)` 供游戏内复用。
-   - `src/ui/ingame.rs` & `src/ui/mod.rs`：对 `RunnerKind::Retroarch` 平台优先尝试 `try_load_direct_core()` 进程内直启，成功后直接复用现有 `sdl` / `canvas` / `audio` / `evdev`（**零释放/重连 KMSDRM 与 ALSA**）；失败则打日志无缝回退 PR #3 RetroArch 路径。支持机身 `Vol+`/`Vol-` 顶部原生音量条 OSD、`SELECT + X` 杂志风暂停菜单（继续 / 槽位 0 即时存读档 / 画面比例实时切换 / 音量 / 退出回列表）、`SELECT + R1/L1` 快捷存读档、`SELECT + START` 自动保存 `.srm` 退出；帧节拍按 `max(1_000_000 / core_fps, 16_600 us)` 动态对齐。
-
-### 本地与 CI 验证结果
-- `cargo test --workspace`：**36/36 全绿，零警告**（`flux-app` 8、`flux-audio` 10、`flux-core` 5、`flux-led` 1、`flux-libretro` 8、`flux-mod` 3、`flux-web` 1）。
-- `cargo check --workspace --target aarch64-unknown-linux-gnu`：**通过，零警告**。
-- GitHub Actions CI（run `50004805983`，commit `26b865c`）：`Host Check & Test` (30s) + `Build Pocket AIS (aarch64)` (32s) 全绿。
-
-### Pocket AIS 真机实测闭环（GBA `/mnt/sdcard/Roms/GBA/釉色最终完美汉化版.gba`）
-- **部署校验**：经 `tools/adb-update.ps1 -RunId 50004805983` 推送至 `/mnt/sdcard/Frontends/fluxui`，SHA256 校验通过（`fc5e6d8c...`），零写入 `/dev/mmcblk0`。
-- **进程内直启与 60fps 实测（`FLUXUI_BENCH_FPS=1`）**：
-  - 自动探测加载 `/run/emmc-sys/usr/lib/libretro/mgba_libretro.so`（`fps=59.7275Hz`, `pace=16743us`, `audio=65536.0Hz`），全程无 KMSDRM/ALSA 重建、无黑屏闪屏。
-  - 实测稳定 **`59.7 FPS`**（`core=6.55ms`, `blit=2.37ms`, `present=6.92ms`），`/tmp/fluxui.log` 全程 **0 条 `Could not queue pageflip: -16` 报错**。
-  - ALSA `/proc/asound/card0/pcm0p/sub0/status` 实测 `state: RUNNING` 且 `owner_pid` 为 `fluxui` 自身，声音清晰连续、响度与 UI 统一。
-- **OSD、暂停菜单、即时存读档与 SRAM 落盘**：
-  - 游戏内机身 `Vol+`/`Vol-` 触发 RK817 实时调音与原生顶部 OSD，并同步回主界面状态。
-  - `SELECT + R1` / `SELECT + L1` 快捷存读档与 `SELECT + X` 暂停菜单即时存/读档均成功读写 `/mnt/sdcard/Saves/gba/釉色最终完美汉化版.state0`（`528448 bytes`），暂停菜单画面比例与音量项切换正常。
-  - `SELECT + START` 与暂停菜单退出均自动落盘 `/mnt/sdcard/Saves/gba/釉色最终完美汉化版.srm`（`131072 bytes`），再次进入自动加载（`loaded SRAM (131072 bytes)`）。
-- **三级核心策略实测**：
-  - **Tier 1**：将 `mgba_libretro.so` 临时放入 `/mnt/sdcard/Cores/` 后，日志确认优先加载 `/mnt/sdcard/Cores/mgba_libretro.so`。
-  - **Tier 2**：移除 TF 卡核心后，自动探测加载 `/run/emmc-sys/usr/lib/libretro/mgba_libretro.so`。
-  - **Tier 3**：向 `/mnt/sdcard/Cores/mgba_libretro.so` 写入无效文件模拟 `dlopen` 失败，日志记录 `dlopen failed ... falling back to RetroArch` 并自动拉起 `baseos-emmc-bridge exec ... /usr/bin/retroarch` 正常游玩，退出后无异常返回 FluxUI（测试完毕已清理临时文件）。
-
-### Open Questions
-- 无阻塞问题；可进入 PR #4 审阅验收。
+- **完成日期**: 2026-12-17（分支 `feat/m5-controls-suspend-core-mods` @ `5b4a265` + 本次报告提交）
+- **改动摘要**:
+  1. **`crates/flux-mod` 数据驱动热键与 Core Mod 扩展**（[`crates/flux-mod/src/lib.rs`](../crates/flux-mod/src/lib.rs)）：
+     - 新增 `HotkeyButton`、`HotkeyTrigger`（`ShortPress` / `LongPress` / `Combo` / `Disabled`）与 `HotkeyConfig`（默认 `back_short_max_ms = 600`、`start_tap_hold_ms = 150` 及 Pocket AIS 人体工学映射，支持 TOML + JSON 双向序列化），并挂入 `UserPrefs.hotkeys`。
+     - 扩展 `ModManifest` 支持 `[[cores]]`（`CoreModEntry`、`CoreRunnerPreference`、`DiscoveredCoreMod`），新增 `default_mods_roots`（`$FLUXUI_MODS_DIR` / 包内 `mods/` 与 `/mnt/sdcard/Mods/`）与 `discover_core_mods`（按 `priority` 降序 + `id` 升序排列），并在 `UserPrefs` 新增 `platform_cores: BTreeMap<String, String>`。
+  2. **`evdev.rs` 与 `SdlVideo` 实体按键解耦**（[`crates/flux-app/src/sdl2/evdev.rs`](../crates/flux-app/src/sdl2/evdev.rs)、[`crates/flux-app/src/sdl2/mod.rs`](../crates/flux-app/src/sdl2/mod.rs)）：
+     - 保留 64 位 `ioctl` 与 `EVIOCGABS` 摇杆归一化不变量，独立追踪物理 `BACK`（`BTN_TRIGGER_HAPPY1 0x2c0 | KEY_BACK 158`）与 `HOME`（`BTN_MODE 0x13c`），新增 `InputAction::Home` 与 `SystemButtons`，`poll_ingame` 同步返回物理系统键实时按住状态。
+  3. **数据驱动热键状态机、`HOME` 挂起 / 0ms 恢复与四级核心切换**（[`crates/flux-app/src/ui/hotkeys.rs`](../crates/flux-app/src/ui/hotkeys.rs)、[`crates/flux-app/src/ui/ingame.rs`](../crates/flux-app/src/ui/ingame.rs)、[`crates/flux-app/src/ui/mod.rs`](../crates/flux-app/src/ui/mod.rs)、[`crates/flux-app/src/ui/state.rs`](../crates/flux-app/src/ui/state.rs)、[`crates/flux-app/src/ui/render.rs`](../crates/flux-app/src/ui/render.rs)）：
+     - 实现 `HotkeyStateMachine`：`BACK` 短按切暂停菜单 / 长按 `≥700ms` 立即存 `.srm` 退出、`BACK + R1` 快捷存档、`BACK + R2` 切换 2× 快进（触发组合后屏蔽本次短/长按）；`START` 150ms Tap-Hold 缓冲（`<150ms` 松手补发 2 帧 `START`、`>150ms` 透传、`START + L1` 读档、`START + Left/Right` 切槽位 `0..=9`、`START + Up` 切画面比例）。
+     - 实现 `InGameExit::{Exited, Suspended}` 与 `SuspendedSession` 托管：按 `HOME` 立即停流并 `save_sram` 返回主界面，顶部状态栏显示「运行中: ... · HOME」胶囊徽标；主界面按 `HOME` 或重选同一 ROM 按 `A` 0ms 恢复；切不同 ROM 或退出/重启/关机前先 `save_sram` 并 `drop` 旧核心释放 `CORE_ACTIVE`。
+     - 实现四级核心解析与 UI 切换：游戏列表副标题显示当前生效核心，系统菜单新增「当前平台核心」支持在默认核心与各 Core Mod 间切换并持久化至 `UserPrefs.platform_cores`。
+- **本地与 CI 验证结果**:
+  - `cargo test --workspace`：全量 43 项单元测试通过，**零警告**（含 `HotkeyConfig` TOML/JSON 往返、`discover_core_mods` 优先级排序、`HotkeyStateMachine` 5 项状态机单测）。
+  - `cargo check --workspace --target aarch64-unknown-linux-gnu`：**零警告**。
+  - GitHub Actions CI Run `#50011456290`（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿通过，已通过 `tools/adb-update.ps1` 部署至真机（SHA256 `65f7814b...`）。
+- **Pocket AIS 真机闭环验收结果**:
+  - 通过 `/dev/input/event4` 实机按键注入验证 GBA（`釉色最终完美汉化版.gba` & `重装骑士.gba`）：
+    - `BACK + R1` 快捷存档（`state0` 528448 bytes）、`START + Right` 切槽位 1 后 `BACK + R1` 存 `state1`、`START + L1` 读 `state1` 均生效；
+    - `HOME` 挂起回主界面（`saved SRAM on suspend` 131072 bytes），主界面按 `HOME` 0ms 恢复同一核心实例；
+    - 挂起状态下切不同游戏 `重装骑士.gba`：自动落盘旧游戏 `.srm` 并释放核心，无 `CoreBusy` 报错，长按 `BACK` 自动保存 `.srm` 并退出；
+    - 临时构造 `/mnt/sdcard/Mods/test-gba-mod/mod.toml`（`priority = 100`）验证可被发现并优先加载 `test_armgba_libretro.so`，验收后已清理临时目录与测试存档。
+- **遗留问题**: 无阻塞项，请 `Gemini-Web` 验收并合并。
 
 ### 历史归档
-- **PR #3（已合并 @ `9e348002`）**：`flux-audio`（懒打开 + 1.2s 自动挂起消 RK817 底噪、`tanh` 软饱和音效、WAV BGM、25 Hz LED 律动）、RK817 感知音量曲线 `12 + 88 * (ui/100)^0.75`、`canvas.rs` 60fps 优化 + 16.6ms 节拍器消除 `-16` 翻页报错、`FLUXUI_BENCH_FPS=1` 探针、`launch.sh` `/mnt/sdcard/Roms` 优先、Pocket AIS RetroArch chroot `linuxraw` + `/dev/tty1` + `+4.0 dB` 真机闭环。
+- **PR #4（已合并 @ `d1b85665`）**：M4 进程内直启 libretro 核心宿主（`crates/flux-libretro`、`flux-audio` 低延迟 PCM 环形缓冲与 1.45× 软限幅响度统一、`ingame.rs` 零重连循环、原生音量 OSD 与暂停菜单、三级核心策略），Pocket AIS GBA 实测稳定 59.7 FPS、0 条 `pageflip: -16`。
+- **PR #3（已合并 @ `9e348002`）**：`flux-audio`（懒打开 + 1.2s 自动挂起消 RK817 底噪、`tanh` 软饱和音效、WAV BGM、25 Hz LED 律动）、RK817 感知音量曲线、`canvas.rs` 60fps 优化 + 16.6ms 节拍器、RetroArch chroot `linuxraw` + `/dev/tty1` 真机闭环。
 - **PR #2（已合并 @ `1f3536a7`）**：M3 极简杂志 UI、Mod 主题、3 套启动动效、模块拆分、`--dump-frame` 闭环、掌机大字号基线。
 - **PR #1（已合并 @ `75d1ef11`）**：Mali-G52 GLES2 KMSDRM、`evdev` 全按键、中文字体、22 平台目录、UART1 摇杆灯。

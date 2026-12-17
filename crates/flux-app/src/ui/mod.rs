@@ -1,6 +1,7 @@
 //! FluxUI event loop, double-buffered KMSDRM scheduling, emulator handoff,
 //! and headless `--dump-frame` PNG snapshot exporter.
 
+pub mod hotkeys;
 pub mod ingame;
 pub mod launch_fx;
 pub mod render;
@@ -13,11 +14,14 @@ use crate::sdl2::{InputAction, SdlVideo};
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
 use flux_core::{NoopLaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, execute_launch_plan};
 use flux_led::LedClient;
-use flux_mod::AnimationSpeed;
-use ingame::{run_ingame_loop, try_load_direct_core};
+use flux_mod::{AnimationSpeed, CoreRunnerPreference};
+use ingame::{
+    InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
+    try_load_direct_core,
+};
 use launch_fx::{launch_duration_ms, render_launch_fx};
 use render::render_frame;
-use state::{AppState, CategoryTab, LedPulseState, visible_selected_row};
+use state::{AppState, CategoryTab, LedPulseState, SuspendedGameBadge, visible_selected_row};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
@@ -87,6 +91,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
     let mut led_state = LedPulseState::new(&led, state.active_platform_color().1);
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
+    let mut suspended_session: Option<SuspendedSession> = None;
     let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
     let mut bench_frames: u32 = 0;
     let mut bench_render_us: u64 = 0;
@@ -204,14 +209,14 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                     InputAction::Up => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.sys_menu_idx = if state.sys_menu_idx == 0 {
-                            6
+                            7
                         } else {
                             state.sys_menu_idx - 1
                         };
                     }
                     InputAction::Down => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.sys_menu_idx = (state.sys_menu_idx + 1) % 7;
+                        state.sys_menu_idx = (state.sys_menu_idx + 1) % 8;
                     }
                     InputAction::Left => match state.sys_menu_idx {
                         0 => {
@@ -236,6 +241,15 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             sync_theme_bgm(&state, &mut audio);
                             trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                         }
+                        4 => {
+                            if let Some(lib) = state.active_library() {
+                                let pid = lib.platform.id.clone();
+                                if let Some(lbl) = state.cycle_platform_core(&pid, -1) {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                                }
+                            }
+                        }
                         _ => {}
                     },
                     InputAction::Right => match state.sys_menu_idx {
@@ -256,6 +270,15 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             state.set_theme_idx(next, &mut canvas);
                             sync_theme_bgm(&state, &mut audio);
                             trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        }
+                        4 => {
+                            if let Some(lib) = state.active_library() {
+                                let pid = lib.platform.id.clone();
+                                if let Some(lbl) = state.cycle_platform_core(&pid, 1) {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                                }
+                            }
                         }
                         _ => {}
                     },
@@ -279,12 +302,31 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                         }
                         4 => {
-                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                            led.restore();
-                            return Ok(());
+                            if let Some(lib) = state.active_library() {
+                                let pid = lib.platform.id.clone();
+                                if let Some(lbl) = state.cycle_platform_core(&pid, 1) {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                                }
+                            }
                         }
                         5 => {
                             trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                            if let Some(old) = suspended_session.take() {
+                                persist_sram_for_suspended(&old);
+                                drop(old);
+                                state.suspended_game = None;
+                            }
+                            led.restore();
+                            return Ok(());
+                        }
+                        6 => {
+                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                            if let Some(old) = suspended_session.take() {
+                                persist_sram_for_suspended(&old);
+                                drop(old);
+                                state.suspended_game = None;
+                            }
                             led.restore();
                             audio.pause_and_release();
                             drop(sdl);
@@ -293,8 +335,13 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             }
                             return Ok(());
                         }
-                        6 => {
+                        7 => {
                             trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                            if let Some(old) = suspended_session.take() {
+                                persist_sram_for_suspended(&old);
+                                drop(old);
+                                state.suspended_game = None;
+                            }
                             led.restore();
                             audio.pause_and_release();
                             drop(sdl);
@@ -482,11 +529,85 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                         }
                     }
                 }
+                InputAction::Home => {
+                    if let Some(mut sess) = suspended_session.take() {
+                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                        led.mode(&sess.platform.led_color);
+                        let run_res = run_ingame_loop(
+                            &mut sdl,
+                            &mut canvas,
+                            &mut audio,
+                            &mut state,
+                            &sess.platform,
+                            &sess.game,
+                            &mut sess.core,
+                            &mut sess.session,
+                        );
+                        finish_ingame_return(
+                            run_res,
+                            sess,
+                            &mut suspended_session,
+                            &mut state,
+                            &mut sdl,
+                            &mut axis_state,
+                            &mut led_throttler,
+                            &mut led_state,
+                            &led,
+                            &mut dirty_frames,
+                        );
+                    }
+                }
                 InputAction::Confirm => {
                     if let Some(lib) = state.active_library().cloned() {
                         if let Some(game) = lib.games.get(state.game_idx).cloned() {
+                            if suspended_session
+                                .as_ref()
+                                .is_some_and(|s| s.game.rom_path == game.rom_path)
+                            {
+                                if let Some(mut sess) = suspended_session.take() {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    led.mode(&sess.platform.led_color);
+                                    let run_res = run_ingame_loop(
+                                        &mut sdl,
+                                        &mut canvas,
+                                        &mut audio,
+                                        &mut state,
+                                        &sess.platform,
+                                        &sess.game,
+                                        &mut sess.core,
+                                        &mut sess.session,
+                                    );
+                                    finish_ingame_return(
+                                        run_res,
+                                        sess,
+                                        &mut suspended_session,
+                                        &mut state,
+                                        &mut sdl,
+                                        &mut axis_state,
+                                        &mut led_throttler,
+                                        &mut led_state,
+                                        &led,
+                                        &mut dirty_frames,
+                                    );
+                                    continue;
+                                }
+                            }
+
+                            if let Some(old) = suspended_session.take() {
+                                persist_sram_for_suspended(&old);
+                                drop(old);
+                                state.suspended_game = None;
+                            }
+
                             trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                            let plan = build_launch_plan(&lib.platform, &game);
+                            let core_mod = state.resolved_core_mod(&lib.platform.id).cloned();
+                            let mut launch_platform = lib.platform.clone();
+                            if let Some(ref m) = core_mod {
+                                if m.entry.runner == CoreRunnerPreference::Retroarch {
+                                    launch_platform.core = m.so_path.to_string_lossy().into_owned();
+                                }
+                            }
+                            let plan = build_launch_plan(&launch_platform, &game);
                             let total_ms = launch_duration_ms(state.theme().anim_speed);
                             if total_ms > 0 {
                                 let theme_snapshot = state.effective_theme();
@@ -522,31 +643,40 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                                 led.beat(4, &plan.led_color);
                             }
 
-                            // M4: Attempt in-process libretro direct launch for RetroArch platforms
+                            // M4/M5: Attempt in-process libretro direct launch for RetroArch platforms
                             // (zero KMSDRM / ALSA teardown). Falls back seamlessly to RetroArch
-                            // if the core is missing, fails dlopen, or requests HW_RENDER.
+                            // if the core is missing, fails dlopen, requests HW_RENDER, or prefers RetroArch.
                             if lib.platform.runner == RunnerKind::Retroarch {
-                                match try_load_direct_core(&lib.platform, &game) {
-                                    Ok(mut core) => {
+                                match try_load_direct_core(&lib.platform, &game, core_mod.as_ref()) {
+                                    Ok(core) => {
+                                        let mut sess = SuspendedSession {
+                                            platform: lib.platform.clone(),
+                                            game: game.clone(),
+                                            core,
+                                            session: InGameSessionState::default(),
+                                        };
                                         let run_res = run_ingame_loop(
                                             &mut sdl,
                                             &mut canvas,
                                             &mut audio,
                                             &mut state,
-                                            &lib.platform,
-                                            &game,
-                                            &mut core,
+                                            &sess.platform,
+                                            &sess.game,
+                                            &mut sess.core,
+                                            &mut sess.session,
                                         );
-                                        drop(core);
-                                        let _ = sdl.poll_actions(&mut axis_state);
-                                        led_throttler.reset();
-                                        dirty_frames = 2;
-                                        let lcol = state.active_platform_color().1.to_string();
-                                        led_state.set_color(&led, &lcol);
-                                        if let Err(err) = run_res {
-                                            eprintln!("FluxUI direct libretro runtime error: {err}");
-                                            state.set_toast(format!("运行异常: {err}"));
-                                        }
+                                        finish_ingame_return(
+                                            run_res,
+                                            sess,
+                                            &mut suspended_session,
+                                            &mut state,
+                                            &mut sdl,
+                                            &mut axis_state,
+                                            &mut led_throttler,
+                                            &mut led_state,
+                                            &led,
+                                            &mut dirty_frames,
+                                        );
                                         continue;
                                     }
                                     Err(err) => {
@@ -612,6 +742,48 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
             }
         } else if !animating && dirty_frames == 0 {
             sdl.delay(16);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ingame_return(
+    run_res: Result<InGameExit, String>,
+    sess: SuspendedSession,
+    suspended_slot: &mut Option<SuspendedSession>,
+    state: &mut AppState,
+    sdl: &mut SdlVideo,
+    axis_state: &mut (i8, i8),
+    led_throttler: &mut LedAudioThrottler,
+    led_state: &mut LedPulseState,
+    led: &LedClient,
+    dirty_frames: &mut u8,
+) {
+    let _ = sdl.poll_actions(axis_state);
+    led_throttler.reset();
+    *dirty_frames = 2;
+    let lcol = state.active_platform_color().1.to_string();
+    led_state.set_color(led, &lcol);
+    match run_res {
+        Ok(InGameExit::Suspended) => {
+            state.suspended_game = Some(SuspendedGameBadge {
+                platform_id: sess.platform.id.clone(),
+                game_title: sess.game.title.clone(),
+                rom_path: sess.game.rom_path.clone(),
+            });
+            *suspended_slot = Some(sess);
+        }
+        Ok(InGameExit::Exited) => {
+            drop(sess);
+            *suspended_slot = None;
+            state.suspended_game = None;
+        }
+        Err(err) => {
+            drop(sess);
+            *suspended_slot = None;
+            state.suspended_game = None;
+            eprintln!("FluxUI direct libretro runtime error: {err}");
+            state.set_toast(format!("运行异常: {err}"));
         }
     }
 }

@@ -2,11 +2,11 @@
 //! Preserves 64-bit Linux `ioctl` constants, `EVIOCGABS` dynamic stick calibration,
 //! and verified Pocket AIS D-pad / dual-stick / face-button / FN mappings.
 
-use super::InputAction;
+use super::{InputAction, SystemButtons};
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use super::InputAction;
+    use super::{InputAction, SystemButtons};
     use libc::{c_int, c_long, c_void};
     use std::ffi::CString;
 
@@ -89,6 +89,8 @@ mod linux_impl {
         start: bool,
         l3: bool,
         r3: bool,
+        back: bool,
+        home: bool,
         dpad_up: bool,
         dpad_down: bool,
         dpad_left: bool,
@@ -167,6 +169,7 @@ mod linux_impl {
                         BTN_DPAD_LEFT,
                         BTN_DPAD_RIGHT,
                         BTN_TRIGGER_HAPPY1,
+                        KEY_BACK,
                         KEY_UP,
                         KEY_DOWN,
                         KEY_LEFT,
@@ -258,6 +261,8 @@ mod linux_impl {
                             BTN_TR2 => self.held.r2 = down,
                             BTN_SELECT => self.held.select = down,
                             BTN_START => self.held.start = down,
+                            BTN_MODE => self.held.home = down,
+                            BTN_TRIGGER_HAPPY1 | KEY_BACK => self.held.back = down,
                             BTN_THUMBL => self.held.l3 = down,
                             BTN_THUMBR => self.held.r3 = down,
                             _ => {}
@@ -272,6 +277,7 @@ mod linux_impl {
                                 BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
                                     out.push(InputAction::Back)
                                 }
+                                BTN_MODE if ev.value == 1 => out.push(InputAction::Home),
                                 BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
                                 BTN_WEST | BTN_SELECT if ev.value == 1 => {
                                     out.push(InputAction::PlatformMenu)
@@ -405,6 +411,11 @@ mod linux_impl {
                 out.ry = self.held.ry;
             }
         }
+
+        pub fn merge_system_buttons(&self, out: &mut SystemButtons) {
+            out.back |= self.held.back;
+            out.home |= self.held.home;
+        }
     }
 
     impl Drop for EvdevDevice {
@@ -462,6 +473,8 @@ impl EvdevDevice {
     pub fn poll(&mut self, _out: &mut Vec<InputAction>) {}
 
     pub fn merge_joypad_state(&self, _out: &mut flux_libretro::JoypadState) {}
+
+    pub fn merge_system_buttons(&self, _out: &mut SystemButtons) {}
 }
 
 /// Background volume-key listener (`/dev/input/event*` `adc-keys`) active while an external
