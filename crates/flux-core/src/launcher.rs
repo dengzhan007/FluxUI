@@ -127,14 +127,14 @@ pub fn build_launch_plan_with_bridge(
 }
 
 /// RetroArch appendconfig injected for `baseos-emmc-bridge` chroot on Pocket AIS:
-/// - `udev` input + `linuxraw` joypad (`/dev/input/js0` `rk3562-joystick`), because `sdl2`
-///   input/joypad inside chroot hangs spamming `Running in chroot, ignoring request.`
+/// - `linuxraw` input + `linuxraw` joypad (`/dev/input/js0` `rk3562-joystick`), paired with
+///   `/dev/tty1` stdin so headless `launch.sh` sessions never hit `udev` missing `/run/udev/`
 /// - `gl` + `kms` video and `alsa` on `plughw:0,0` (chroot ALSA `default` fails with `Host is down`)
 /// - Full `rk3562-joystick` button/axis map + hotkeys (`SELECT+START` exit, `SELECT+X` menu)
 pub const CHROOT_RETROARCH_CFG_CONTENT: &str = "\
 video_driver = \"gl\"
 video_context_driver = \"kms\"
-input_driver = \"udev\"
+input_driver = \"linuxraw\"
 input_joypad_driver = \"linuxraw\"
 audio_driver = \"alsa\"
 audio_device = \"plughw:0,0\"
@@ -189,8 +189,17 @@ pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i
             let _ = std::fs::write(CHROOT_RETROARCH_APPEND_CFG, CHROOT_RETROARCH_CFG_CONTENT);
         }
     }
-    let status = Command::new(&plan.command.program)
-        .args(&plan.command.args)
+    let mut cmd = Command::new(&plan.command.program);
+    cmd.args(&plan.command.args);
+    #[cfg(unix)]
+    if plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
+        if let Ok(tty) = std::fs::File::open("/dev/tty1")
+            .or_else(|_| std::fs::File::open("/dev/tty0"))
+        {
+            cmd.stdin(std::process::Stdio::from(tty));
+        }
+    }
+    let status = cmd
         .status()
         .map_err(|e| format!("failed to spawn {}: {e}", plan.command.program.display()))?;
     let code = status.code().unwrap_or(-1);
