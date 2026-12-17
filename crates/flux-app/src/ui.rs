@@ -8,6 +8,7 @@ use flux_led::LedClient;
 use flux_mod::ThemeScheme;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CategoryTab {
@@ -126,13 +127,35 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
     let led = LedClient::from_env();
     let mut state = AppState::new(catalog, games_dir);
 
-    let (_, init_led) = state.active_platform_color();
-    led.mode(init_led);
+    let mut last_led = state.active_platform_color().1.to_string();
+    let mut led_pulse_until: Option<Instant> = None;
+    led.mode(&last_led);
+
+    let set_led = |color: &str, last: &mut String, pulse: &mut Option<Instant>| {
+        if color == last.as_str() {
+            led.brightness(1);
+            *pulse = Some(Instant::now() + Duration::from_millis(70));
+        } else {
+            if pulse.take().is_some() {
+                led.brightness(4);
+            }
+            led.mode(color);
+            last.clear();
+            last.push_str(color);
+        }
+    };
 
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
 
     loop {
+        if let Some(deadline) = led_pulse_until {
+            if Instant::now() >= deadline {
+                led.brightness(4);
+                led_pulse_until = None;
+            }
+        }
+
         if dirty_frames > 0 {
             render_frame(&mut canvas, &mut state, &theme, 0.0);
             sdl.present(&canvas.pixels)?;
@@ -159,19 +182,23 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                         } else {
                             state.grid_idx - 1
                         };
-                        led.mode(&state.grid_platforms()[state.grid_idx].led_color);
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        set_led(&c, &mut last_led, &mut led_pulse_until);
                     }
                     InputAction::Right if count > 0 => {
                         state.grid_idx = (state.grid_idx + 1) % count;
-                        led.mode(&state.grid_platforms()[state.grid_idx].led_color);
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        set_led(&c, &mut last_led, &mut led_pulse_until);
                     }
                     InputAction::Up if count > 0 => {
                         state.grid_idx = state.grid_idx.saturating_sub(4);
-                        led.mode(&state.grid_platforms()[state.grid_idx].led_color);
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        set_led(&c, &mut last_led, &mut led_pulse_until);
                     }
                     InputAction::Down if count > 0 => {
                         state.grid_idx = (state.grid_idx + 4).min(count - 1);
-                        led.mode(&state.grid_platforms()[state.grid_idx].led_color);
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        set_led(&c, &mut last_led, &mut led_pulse_until);
                     }
                     InputAction::Confirm if count > 0 => {
                         let chosen_id = state.grid_platforms()[state.grid_idx].id.clone();
@@ -187,6 +214,8 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                             state.status_msg = Some(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
                         }
                         state.show_grid = false;
+                        let lcol = state.active_platform_color().1.to_string();
+                        set_led(&lcol, &mut last_led, &mut led_pulse_until);
                     }
                     _ => {}
                 }
@@ -210,15 +239,15 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     };
                     state.platform_idx = 0;
                     state.game_idx = 0;
-                    let (_, lcol) = state.active_platform_color();
-                    led.mode(lcol);
+                    let lcol = state.active_platform_color().1.to_string();
+                    set_led(&lcol, &mut last_led, &mut led_pulse_until);
                 }
                 InputAction::NextCat => {
                     state.cat_idx = (state.cat_idx + 1) % CategoryTab::ALL.len();
                     state.platform_idx = 0;
                     state.game_idx = 0;
-                    let (_, lcol) = state.active_platform_color();
-                    led.mode(lcol);
+                    let lcol = state.active_platform_color().1.to_string();
+                    set_led(&lcol, &mut last_led, &mut led_pulse_until);
                 }
                 InputAction::Left => {
                     let count = state.filtered_libraries().len();
@@ -229,8 +258,8 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                             state.platform_idx - 1
                         };
                         state.game_idx = 0;
-                        let (_, lcol) = state.active_platform_color();
-                        led.mode(lcol);
+                        let lcol = state.active_platform_color().1.to_string();
+                        set_led(&lcol, &mut last_led, &mut led_pulse_until);
                     }
                 }
                 InputAction::Right => {
@@ -238,8 +267,8 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     if count > 0 {
                         state.platform_idx = (state.platform_idx + 1) % count;
                         state.game_idx = 0;
-                        let (_, lcol) = state.active_platform_color();
-                        led.mode(lcol);
+                        let lcol = state.active_platform_color().1.to_string();
+                        set_led(&lcol, &mut last_led, &mut led_pulse_until);
                     }
                 }
                 InputAction::Up => {
@@ -275,8 +304,8 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                             drop(sdl);
                             let res = execute_launch_plan(&plan, &NoopLaunchHook);
                             sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
-                            let (_, lcol) = state.active_platform_color();
-                            led.mode(lcol);
+                            let lcol = state.active_platform_color().1.to_string();
+                            set_led(&lcol, &mut last_led, &mut led_pulse_until);
                             if let Err(err) = res {
                                 state.status_msg = Some(format!("启动失败: {err}"));
                             }
@@ -313,19 +342,19 @@ fn render_frame(canvas: &mut Canvas, state: &mut AppState, theme: &ThemeScheme, 
     let mut tab_x = 152;
     for (idx, tab) in CategoryTab::ALL.iter().enumerate() {
         let active = idx == state.cat_idx;
-        let tw = 112;
+        let tw = 128;
         if active {
             canvas.fill_round_rect(tab_x, 16, tw, 34, 8, 0x44FF_FFFF);
         }
         canvas.draw_text(
-            tab_x + 14,
+            tab_x + 12,
             22,
             19,
             if active { txt_main } else { txt_muted },
-            tw - 20,
+            tw - 16,
             tab.label(),
         );
-        tab_x += tw + 10;
+        tab_x += tw + 8;
     }
 
     let summary = format!("{} 平台", state.libraries.len());
