@@ -2,12 +2,13 @@
 
 - **Branch**: `feat/ui-polish-m3`
 - **Owner**: `Antigravity`
+- **Snapshots Path**: `docs/snapshots/m3-phase1/`
 - **Constraints**: 严格遵守 [`docs/HARDWARE_QUIRKS.md`](../HARDWARE_QUIRKS.md) 全部真机契约；`cargo test --workspace` 零警告；不破坏 `.github/workflows/ci.yml` 的 `aarch64-unknown-linux-gnu` 构建与 `fluxui-pocket-ais.zip` 结构。
 
 ## 1. 目标
 
 在现有 M3「极简杂志 × `linkSlot`」UI 基础上，完成三件高杠杆工作：
-1. 建立**桌面端零刷卡视觉验收闭环**（跨平台字体回退 + `--dump-frame <dir>` 导出 1024×768 PNG）。
+1. 建立**桌面端零刷卡视觉验收闭环**（跨平台字体回退 + `--dump-frame <dir>` 导出 1024×768 PNG 并提交至 `docs/snapshots/m3-phase1/`）。
 2. 将日益膨胀的 `sdl2.rs`（1011 行）与 `ui.rs`（1104 行）拆分为清晰、易维护的子模块，为后续 M3/M4 迭代减负。
 3. 落地**首轮视觉精修**与**3 套参数化启动动效（`cart` / `disc` / `arcade`）**原型，使其可通过 `--dump-frame` 输出关键帧供 `Gemini-Web` 评审。
 
@@ -19,7 +20,7 @@
   - 优先顺序：`ThemeScheme.font_file`（若配置） → 环境变量 `FLUXUI_FONT_PATH` → `/usr/share/baseos/boot-cjk.ttc`（Pocket AIS 真机首项，**严禁移除**） → 桌面常见 CJK 字体回退（如 Windows `msyh.ttc` / `simhei.ttf`，Linux `NotoSansCJK` / `WenQuanYi`）。
 - **无头渲染快照参数（`main.rs`）**：
   - 新增 `--dump-frame <dir>` CLI 选项：无需创建 SDL 窗口或打开 `/dev/input/event*`，直接在内存 `Canvas`（1024×768）中渲染并写出 PNG（优先使用轻量纯 Rust 编码或已有最小依赖，避免引入重型 C 库影响 `aarch64` 交叉编译）。
-  - 建议导出以下代表性快照：
+  - 导出以下 6 张代表性快照并**直接提交到 `docs/snapshots/m3-phase1/`**：
     - `01-dark-main.png`（`Editorial Dark` 主界面）
     - `02-paper-main.png`（`Editorial Paper` 主界面）
     - `03-platform-grid.png`（按 `Y`/`SELECT` 展开的平台网格视图）
@@ -66,5 +67,5 @@
 - [ ] `cargo test --workspace` 全量通过且零警告。
 - [ ] GitHub Actions `Build Pocket AIS (aarch64)` 交叉编译通过且 zip 结构未变。
 - [ ] `sdl2.rs` 与 `ui.rs` 完成清晰拆分，且 `HARDWARE_QUIRKS.md` 中列出的每一项真机不变量均原样保留。
-- [ ] `--dump-frame <dir>` 可在无掌机硬件的桌面环境下一次生成 6 张 1024×768 PNG 快照。
+- [ ] `--dump-frame <dir>` 可在无掌机硬件的桌面环境下生成 6 张 1024×768 PNG 快照并提交至 `docs/snapshots/m3-phase1/`。
 - [ ] 在 `docs/HANDOFF.md` 完成回填并将 `Current Owner` 切回 `Gemini-Web`。
