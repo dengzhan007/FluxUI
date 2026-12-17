@@ -9,6 +9,7 @@ pub mod sysinfo;
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
+use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
 use flux_core::{NoopLaunchHook, PlatformCatalog, build_launch_plan, execute_launch_plan};
 use flux_led::LedClient;
 use flux_mod::AnimationSpeed;
@@ -19,12 +20,45 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use sysinfo::SystemStatus;
 
-pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String> {
+fn trigger_sfx(state: &AppState, audio: &AudioEngine, kind: SfxKind) {
+    if state.theme().ui_sfx {
+        audio.play_sfx(kind);
+    }
+}
+
+fn sync_theme_bgm(state: &AppState, audio: &AudioEngine) {
+    if let Some(theme) = state.themes.get(state.theme_idx) {
+        if let Some(rel) = &theme.scheme.bgm_file {
+            let base = theme.root_dir.as_deref().unwrap_or_else(|| Path::new("."));
+            let candidate = base.join(rel);
+            if audio.start_bgm(&candidate) {
+                return;
+            }
+        }
+    }
+    let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let pkg_bgm = pkg_dir.join("assets").join("bgm.wav");
+    if pkg_bgm.is_file() && audio.start_bgm(&pkg_bgm) {
+        return;
+    }
+    let local_bgm = Path::new("assets/bgm.wav");
+    if local_bgm.is_file() && audio.start_bgm(local_bgm) {
+        return;
+    }
+    audio.stop_bgm();
+}
+
+pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool) -> Result<(), String> {
     let mut sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
     let mut canvas = Canvas::new();
     let led = LedClient::from_env();
     let mut state = AppState::new(catalog, games_dir);
     state.apply_theme_assets(&mut canvas);
+    let mut audio = AudioEngine::open_best_effort(audio_enabled);
+    sync_theme_bgm(&state, &audio);
+    let mut led_throttler = LedAudioThrottler::default_25hz();
     let mut sys = SystemStatus::new();
 
     let mut led_state = LedPulseState::new(&led, state.active_platform_color().1);
@@ -33,6 +67,11 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
 
     loop {
         led_state.tick(&led);
+        if let Some(spec) = audio.latest_spectrum() {
+            if led_throttler.should_send(Instant::now()) {
+                led.audio(spec.level, spec.bass, spec.mid, spec.treble);
+            }
+        }
 
         if let Some((_, until)) = &state.status_msg {
             if Instant::now() >= *until {
@@ -80,18 +119,24 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                 let grid_items = state.grid_platforms();
                 let count = grid_items.len();
                 match action {
-                    InputAction::Back | InputAction::PlatformMenu => state.show_grid = false,
+                    InputAction::Back | InputAction::PlatformMenu => {
+                        trigger_sfx(&state, &audio, SfxKind::Back);
+                        state.show_grid = false;
+                    }
                     InputAction::Exit => {
                         led.restore();
                         return Ok(());
                     }
                     InputAction::ToggleTheme => {
+                        trigger_sfx(&state, &audio, SfxKind::Toggle);
                         state.theme_idx = (state.theme_idx + 1) % state.themes.len();
                         state.apply_theme_assets(&mut canvas);
+                        sync_theme_bgm(&state, &audio);
                         let name = state.theme().name.clone();
                         state.set_toast(format!("主题: {name}"));
                     }
                     InputAction::Left if count > 0 => {
+                        trigger_sfx(&state, &audio, SfxKind::Tick);
                         state.grid_idx = if state.grid_idx == 0 {
                             count - 1
                         } else {
@@ -101,21 +146,25 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Right if count > 0 => {
+                        trigger_sfx(&state, &audio, SfxKind::Tick);
                         state.grid_idx = (state.grid_idx + 1) % count;
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Up if count > 0 => {
+                        trigger_sfx(&state, &audio, SfxKind::Tick);
                         state.grid_idx = state.grid_idx.saturating_sub(3);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Down if count > 0 => {
+                        trigger_sfx(&state, &audio, SfxKind::Tick);
                         state.grid_idx = (state.grid_idx + 3).min(count - 1);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Confirm if count > 0 => {
+                        trigger_sfx(&state, &audio, SfxKind::Confirm);
                         let chosen_id = state.grid_platforms()[state.grid_idx].id.clone();
                         state.cat_idx = 0;
                         if let Some(pos) = state
@@ -145,18 +194,22 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     return Ok(());
                 }
                 InputAction::ToggleTheme => {
+                    trigger_sfx(&state, &audio, SfxKind::Toggle);
                     state.theme_idx = (state.theme_idx + 1) % state.themes.len();
                     state.apply_theme_assets(&mut canvas);
+                    sync_theme_bgm(&state, &audio);
                     let name = state.theme().name.clone();
                     state.set_toast(format!("主题: {name}"));
                 }
                 InputAction::PlatformMenu => {
+                    trigger_sfx(&state, &audio, SfxKind::Toggle);
                     state.show_grid = true;
                     state.grid_idx = state
                         .platform_idx
                         .min(state.grid_platforms().len().saturating_sub(1));
                 }
                 InputAction::PrevCat => {
+                    trigger_sfx(&state, &audio, SfxKind::Tick);
                     state.cat_idx = if state.cat_idx == 0 {
                         CategoryTab::ALL.len() - 1
                     } else {
@@ -170,6 +223,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     led_state.set_color(&led, &lcol);
                 }
                 InputAction::NextCat => {
+                    trigger_sfx(&state, &audio, SfxKind::Tick);
                     state.cat_idx = (state.cat_idx + 1) % CategoryTab::ALL.len();
                     state.platform_idx = 0;
                     state.game_idx = 0;
@@ -181,6 +235,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                 InputAction::Left => {
                     let count = state.filtered_libraries().len();
                     if count > 0 {
+                        trigger_sfx(&state, &audio, SfxKind::Tick);
                         state.platform_idx = if state.platform_idx == 0 {
                             count - 1
                         } else {
@@ -196,6 +251,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                 InputAction::Right => {
                     let count = state.filtered_libraries().len();
                     if count > 0 {
+                        trigger_sfx(&state, &audio, SfxKind::Tick);
                         state.platform_idx = (state.platform_idx + 1) % count;
                         state.game_idx = 0;
                         state.cursor_y_anim = 0.0;
@@ -208,6 +264,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     if let Some(lib) = state.active_library() {
                         let count = lib.games.len();
                         if count > 0 {
+                            trigger_sfx(&state, &audio, SfxKind::Tick);
                             state.game_idx = if state.game_idx == 0 {
                                 count - 1
                             } else {
@@ -221,6 +278,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     if let Some(lib) = state.active_library() {
                         let count = lib.games.len();
                         if count > 0 {
+                            trigger_sfx(&state, &audio, SfxKind::Tick);
                             state.game_idx = (state.game_idx + 1) % count;
                             state.cover_fade = 0.35;
                         }
@@ -229,6 +287,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                 InputAction::Confirm => {
                     if let Some(lib) = state.active_library().cloned() {
                         if let Some(game) = lib.games.get(state.game_idx).cloned() {
+                            trigger_sfx(&state, &audio, SfxKind::Confirm);
                             let plan = build_launch_plan(&lib.platform, &game);
                             let total_ms = launch_duration_ms(state.theme().anim_speed);
                             if total_ms > 0 {
@@ -265,10 +324,13 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                                 led.beat(4, &plan.led_color);
                             }
 
-                            // Release SDL/GLES/KMSDRM before handing off display to external emulator
+                            // Release audio device (ALSA card0) and SDL/GLES/KMSDRM before handing off to external emulator
+                            audio.pause_and_release();
                             drop(sdl);
                             let res = execute_launch_plan(&plan, &NoopLaunchHook);
                             sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
+                            audio.resume();
+                            led_throttler.reset();
                             dirty_frames = 2;
                             let lcol = state.active_platform_color().1.to_string();
                             led_state.set_color(&led, &lcol);
@@ -277,10 +339,13 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                             }
                         }
                     } else {
+                        trigger_sfx(&state, &audio, SfxKind::Toggle);
                         state.show_grid = true;
                     }
                 }
-                InputAction::Back => {}
+                InputAction::Back => {
+                    trigger_sfx(&state, &audio, SfxKind::Back);
+                }
             }
         }
 

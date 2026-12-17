@@ -78,6 +78,8 @@ pub struct ThemeScheme {
     // Optional Mod assets (relative to theme/mod directory)
     pub font_file: Option<String>,
     pub background_image: Option<String>,
+    pub bgm_file: Option<String>,
+    pub ui_sfx: bool,
 }
 
 impl ThemeScheme {
@@ -114,6 +116,8 @@ impl ThemeScheme {
             anim_speed: AnimationSpeed::Full,
             font_file: None,
             background_image: None,
+            bgm_file: None,
+            ui_sfx: true,
         }
     }
 
@@ -150,6 +154,8 @@ impl ThemeScheme {
             anim_speed: AnimationSpeed::Full,
             font_file: None,
             background_image: None,
+            bgm_file: None,
+            ui_sfx: true,
         }
     }
 
@@ -326,6 +332,8 @@ list_ratio = 0.44
         assert_eq!(scheme.visible_rows, 6);
         assert!((scheme.font_scale - 1.0).abs() < f32::EPSILON);
         assert!(scheme.show_status_bar);
+        assert!(scheme.ui_sfx);
+        assert!(scheme.bgm_file.is_none());
     }
 
     #[test]

@@ -9,6 +9,7 @@ name = "fluxui"
 path = "src/main.rs"
 
 [dependencies]
+flux-audio = { path = "../flux-audio" }
 flux-core = { path = "../flux-core" }
 flux-led = { path = "../flux-led" }
 flux-mod = { path = "../flux-mod" }

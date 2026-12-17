@@ -4,11 +4,11 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/m3-phase2-audio-led`
 - **Active Spec**: `docs/specs/M3-phase2-audio-led.md`
 - **Base Commit**: `main` @ `1f3536a78add6fc8225fe5fdc8d5b6e46c6f1379`（PR #2 已合并）
-- **Updated By**: `Gemini-Web` (2026-12-16)
+- **Updated By**: `Antigravity` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
@@ -22,20 +22,21 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-### M3 Phase 2（待回填）
+### M3 Phase 2（已完成待验收）
 
 - **Completed Items**:
-  - [ ] 新增 `crates/flux-audio`（UI SFX、可选 BGM、纯 Rust `SpectrumAnalyzer`、优雅降级）
-  - [ ] `ui/mod.rs` 接入 SFX、20–30 Hz `LedClient::audio(...)` 节流联动、以及模拟器启动前音频释放/返回恢复
-  - [ ] `main.rs` 支持 `--no-audio`
-  - [ ] 确保 `aarch64` CI 交叉编译通过
+  - [x] 新增 `crates/flux-audio`（程序化 UI SFX：`Tick`/`Confirm`/`Back`/`Toggle`；纯 Rust RIFF/WAVE PCM 解码与 44.1 kHz 重采样循环 BGM 淡入；纯 Rust 3 频段一阶 IIR + RMS `SpectrumAnalyzer` 与 25 Hz `LedAudioThrottler`；Unix 运行时 `dlopen` `libSDL2-2.0.so.0` 零 C 头文件依赖，无设备/Windows 优雅降级）
+  - [x] `crates/flux-mod` `ThemeScheme` 新增可选 `bgm_file: Option<String>` 与 `ui_sfx: bool`（默认 `true`，向后兼容旧 `scheme.toml`）
+  - [x] `ui/mod.rs` 接入导航/确认/返回/切主题 SFX、25 Hz（40ms 节流，位于 20–30 Hz 区间）`LedClient::audio(...)` 律动联动（无 BGM 时绝不覆盖静态平台灯色），以及启动外部模拟器前释放 `AudioEngine` 与 `SdlVideo`、返回后恢复
+  - [x] `main.rs` 支持 `--no-audio`
+  - [x] 保持零外部 C 头文件依赖，兼容 `aarch64` CI 交叉编译与 `dist/fluxui-pocket-ais.zip` 打包结构
 - **Verification**:
-  - `cargo test --workspace`: （填写结果与警告数）
-  - `aarch64` CI: （填写状态）
+  - `cargo test --workspace --offline`: **20/20 通过，零编译警告**（`flux-app` 5、`flux-audio` 9、`flux-core` 2、`flux-led` 1、`flux-mod` 2、`flux-web` 1）
+  - `cargo check --workspace --target aarch64-unknown-linux-gnu --offline`: **通过，零编译警告**
 - **Branch / PR / Commit**:
-  - （填写最新 commit SHA / PR 链接）
+  - Branch: `feat/m3-phase2-audio-led` -> `main`（已提交推送并开启 PR）
 - **Open Questions for Gemini-Web**:
-  - （填写待拍板问题，无则写“无”）
+  - 无
 
 ### 历史归档
 - **PR #2（已合并 @ `1f3536a7`）**：M3 极简杂志 UI、`Editorial Dark` / `Editorial Paper`、`ThemeScheme` Mod 主题、3 套启动动效、`sdl2/*` 与 `ui/*` 拆分、`--dump-frame` 闭环、掌机大字号基线（`list_ratio = 0.55`、`visible_rows = 6`、3×4 大卡网格）。
