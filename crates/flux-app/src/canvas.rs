@@ -586,6 +586,116 @@ impl Canvas {
         self.draw_text(x, y, size, color, max_w, &truncated);
     }
 
+    pub fn draw_text_marquee(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: u16,
+        color: u32,
+        max_w: i32,
+        text: &str,
+        elapsed_secs: f32,
+    ) -> bool {
+        if max_w <= 0 {
+            return false;
+        }
+        let tw = self.measure_text(size, text);
+        if tw <= max_w {
+            self.draw_text(x, y, size, color, max_w, text);
+            return false;
+        }
+        const PAUSE_SECS: f32 = 1.2;
+        const SPEED_PX_PER_SEC: f32 = 44.0;
+        const GAP_PX: f32 = 48.0;
+        let cycle_w = tw as f32 + GAP_PX;
+        let scroll_px = if elapsed_secs <= PAUSE_SECS {
+            0.0
+        } else {
+            ((elapsed_secs - PAUSE_SECS) * SPEED_PX_PER_SEC) % cycle_w
+        };
+        let start_x = x as f32 - scroll_px;
+        let clip_max_x = x + max_w;
+        self.draw_text_clipped(start_x, y, size, color, x, clip_max_x, text);
+        if start_x + cycle_w < clip_max_x as f32 {
+            self.draw_text_clipped(start_x + cycle_w, y, size, color, x, clip_max_x, text);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_clipped(
+        &mut self,
+        start_x: f32,
+        y: i32,
+        size: u16,
+        color: u32,
+        clip_min_x: i32,
+        clip_max_x: i32,
+        text: &str,
+    ) {
+        let Some(font) = self.font.as_ref() else {
+            return;
+        };
+        let vis_min_x = clip_min_x.max(0);
+        let vis_max_x = clip_max_x.min(SCREEN_W as i32);
+        if vis_min_x >= vis_max_x {
+            return;
+        }
+        let mut cursor_x = start_x;
+        let baseline = y as f32 + size as f32 * 0.85;
+        let cr = (color >> 16) & 0xFF;
+        let cg = (color >> 8) & 0xFF;
+        let cb = color & 0xFF;
+        let base_a = (color >> 24) & 0xFF;
+        let opaque_color = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+
+        for ch in text.chars() {
+            if ch == '\n' {
+                break;
+            }
+            let key = (ch, size);
+            if !self.glyph_cache.contains_key(&key) {
+                let (metrics, bitmap) = font.rasterize(ch, size as f32);
+                self.glyph_cache.insert(key, (metrics, bitmap));
+            }
+            let (metrics, bitmap) = &self.glyph_cache[&key];
+            let gx = cursor_x.round() as i32 + metrics.xmin;
+            if gx >= vis_max_x {
+                break;
+            }
+            if gx + metrics.width as i32 > vis_min_x {
+                let gy = baseline.round() as i32 - metrics.height as i32 - metrics.ymin;
+                let row_start = (-gy).max(0) as usize;
+                let row_end = metrics.height.min((SCREEN_H as i32 - gy).max(0) as usize);
+                let col_start = (vis_min_x - gx).max(0) as usize;
+                let col_end = metrics.width.min((vis_max_x - gx).max(0) as usize);
+                for row_i in row_start..row_end {
+                    let row_off = (gy + row_i as i32) as usize * SCREEN_W;
+                    let bmp_off = row_i * metrics.width;
+                    for col_i in col_start..col_end {
+                        let cov = bitmap[bmp_off + col_i] as u32;
+                        if cov == 0 {
+                            continue;
+                        }
+                        let a = if base_a == 255 { cov } else { div255(cov * base_a) };
+                        let dst_idx = row_off + (gx + col_i as i32) as usize;
+                        if a == 255 {
+                            self.pixels[dst_idx] = opaque_color;
+                        } else if a > 0 {
+                            let d = self.pixels[dst_idx];
+                            let inv = 255 - a;
+                            let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
+                            let g = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                            let b = div255(cb * a + (d & 0xFF) * inv);
+                            self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                        }
+                    }
+                }
+            }
+            cursor_x += metrics.advance_width;
+        }
+    }
+
     pub fn save_png(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -762,5 +872,25 @@ mod tests {
         let lines_cn = canvas.wrap_text_lines(22, 200, 2, "恶魔城：晓月圆舞曲（中文典藏版）");
         assert_eq!(lines_cn.len(), 2);
         assert!(!lines_cn[0].ends_with('(') && !lines_cn[0].ends_with('（'));
+    }
+
+    #[test]
+    fn draw_text_marquee_clips_overflow_and_reports_active() {
+        let mut canvas = Canvas::new();
+        canvas.pixels.fill(0xFF00_0000);
+        assert!(!canvas.draw_text_marquee(100, 100, 20, 0xFFFF_FFFF, 240, "GBA", 2.0));
+
+        let long = "Castlevania - Aria of Sorrow (Ultimate Chinese Collector Edition 2026).gba";
+        let active = canvas.draw_text_marquee(100, 140, 22, 0xFFFF_FFFF, 160, long, 2.5);
+        assert!(active);
+        // Verify strict horizontal clipping: pixels left of x=100 and right of x=260 stay untouched
+        for y in 135..175 {
+            for x in 80..100 {
+                assert_eq!(canvas.pixels[y * SCREEN_W + x], 0xFF00_0000);
+            }
+            for x in 260..290 {
+                assert_eq!(canvas.pixels[y * SCREEN_W + x], 0xFF00_0000);
+            }
+        }
     }
 }
