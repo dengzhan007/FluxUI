@@ -1,5 +1,10 @@
 //! Theme `scheme.toml` and Mod manifest (`mod.toml`) loader.
-//! Ready to host the `mlua` scripting sandbox in Phase 4.
+//!
+//! Designed for zero-overhead extensibility:
+//! - Default built-in presets (`Editorial Dark` / `Editorial Paper`) run with zero extra assets.
+//! - Mod authors can ship a lightweight folder (`mod.toml` + `scheme.toml` + optional font/bg PNG)
+//!   to customize palette, surface translucency, typography, layout geometry, and media styling
+//!   without bloating the core runtime.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -19,29 +24,168 @@ impl Default for AnimationSpeed {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeVariant {
+    Dark,
+    Light,
+}
+
+impl Default for ThemeVariant {
+    fn default() -> Self {
+        Self::Dark
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeScheme {
+    pub id: String,
     pub name: String,
+    pub author: String,
+    pub variant: ThemeVariant,
+
+    // Palette
     pub bg_color: String,
+    pub bg_bottom: String,
     pub panel_color: String,
+    pub surface_color: String,
+    pub card_color: String,
     pub text_primary: String,
     pub text_muted: String,
     pub accent_color: String,
-    #[serde(default)]
+    pub badge_bg: String,
+    pub badge_text: String,
+    pub divider_color: String,
+
+    // Material & atmosphere (0.0..=1.0)
+    pub ambient_glow: f32,
+    pub shadow_strength: f32,
+    pub hairline_alpha: f32,
+    pub card_radius: i32,
+    pub item_radius: i32,
+
+    // Layout geometry (Mod-customizable)
+    pub list_ratio: f32,
+    pub visible_rows: usize,
+    pub show_status_bar: bool,
+    pub show_category_bar: bool,
+    pub show_key_hints: bool,
+    pub show_media_stage: bool,
     pub anim_speed: AnimationSpeed,
+
+    // Optional Mod assets (relative to theme/mod directory)
+    pub font_file: Option<String>,
+    pub background_image: Option<String>,
+}
+
+impl ThemeScheme {
+    /// Default sleek dark editorial theme (inspired by linkSlot tactile feel + magazine typography).
+    pub fn editorial_dark() -> Self {
+        Self {
+            id: "editorial-dark".into(),
+            name: "Editorial Dark".into(),
+            author: "FluxUI".into(),
+            variant: ThemeVariant::Dark,
+            bg_color: "#0D1016".into(),
+            bg_bottom: "#080A0E".into(),
+            panel_color: "#151922".into(),
+            surface_color: "#1B212E".into(),
+            card_color: "#131720".into(),
+            text_primary: "#F4F6FA".into(),
+            text_muted: "#8B96AC".into(),
+            accent_color: "#38BDF8".into(),
+            badge_bg: "#232A39".into(),
+            badge_text: "#DCE4F2".into(),
+            divider_color: "#262E3F".into(),
+            ambient_glow: 0.22,
+            shadow_strength: 0.45,
+            hairline_alpha: 0.14,
+            card_radius: 18,
+            item_radius: 11,
+            list_ratio: 0.46,
+            visible_rows: 9,
+            show_status_bar: true,
+            show_category_bar: true,
+            show_key_hints: true,
+            show_media_stage: true,
+            anim_speed: AnimationSpeed::Full,
+            font_file: None,
+            background_image: None,
+        }
+    }
+
+    /// Warm-paper minimalist magazine light theme.
+    pub fn editorial_paper() -> Self {
+        Self {
+            id: "editorial-paper".into(),
+            name: "Editorial Paper".into(),
+            author: "FluxUI".into(),
+            variant: ThemeVariant::Light,
+            bg_color: "#F6F4EF".into(),
+            bg_bottom: "#ECE8DF".into(),
+            panel_color: "#FFFFFF".into(),
+            surface_color: "#EFECE4".into(),
+            card_color: "#FFFFFF".into(),
+            text_primary: "#171A21".into(),
+            text_muted: "#6C7280".into(),
+            accent_color: "#0284C7".into(),
+            badge_bg: "#E6E1D6".into(),
+            badge_text: "#2A303D".into(),
+            divider_color: "#DBD5C9".into(),
+            ambient_glow: 0.14,
+            shadow_strength: 0.16,
+            hairline_alpha: 0.12,
+            card_radius: 18,
+            item_radius: 11,
+            list_ratio: 0.46,
+            visible_rows: 9,
+            show_status_bar: true,
+            show_category_bar: true,
+            show_key_hints: true,
+            show_media_stage: true,
+            anim_speed: AnimationSpeed::Full,
+            font_file: None,
+            background_image: None,
+        }
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read theme {}: {e}", path.display()))?;
+        toml::from_str::<Self>(&raw)
+            .map_err(|e| format!("failed to parse theme {}: {e}", path.display()))
+    }
 }
 
 impl Default for ThemeScheme {
     fn default() -> Self {
+        Self::editorial_dark()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedTheme {
+    pub scheme: ThemeScheme,
+    pub root_dir: Option<PathBuf>,
+}
+
+impl LoadedTheme {
+    pub fn builtin(scheme: ThemeScheme) -> Self {
         Self {
-            name: "Flux Dark".into(),
-            bg_color: "#0F1117".into(),
-            panel_color: "#181C26".into(),
-            text_primary: "#F3F5F9".into(),
-            text_muted: "#95A0B5".into(),
-            accent_color: "#38BDF8".into(),
-            anim_speed: AnimationSpeed::Full,
+            scheme,
+            root_dir: None,
         }
+    }
+
+    pub fn resolved_font_path(&self) -> Option<PathBuf> {
+        let rel = self.scheme.font_file.as_deref()?;
+        self.root_dir.as_ref().map(|d| d.join(rel))
+    }
+
+    pub fn resolved_background_path(&self) -> Option<PathBuf> {
+        let rel = self.scheme.background_image.as_deref()?;
+        self.root_dir.as_ref().map(|d| d.join(rel))
     }
 }
 
@@ -91,4 +235,84 @@ pub fn discover_mods(mods_root: &Path) -> Vec<DiscoveredMod> {
     }
     mods.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
     mods
+}
+
+/// Discover all available themes: built-in presets + standalone `themes/<dir>/scheme.toml`
+/// + enabled Mod theme packs (`mods/<dir>/mod.toml` referencing `scheme_file`).
+pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme> {
+    let mut out = vec![
+        LoadedTheme::builtin(ThemeScheme::editorial_dark()),
+        LoadedTheme::builtin(ThemeScheme::editorial_paper()),
+    ];
+
+    if let Ok(entries) = fs::read_dir(themes_root) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let scheme_path = dir.join("scheme.toml");
+            if let Ok(scheme) = ThemeScheme::load_file(&scheme_path) {
+                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == scheme.id) {
+                    *existing = LoadedTheme {
+                        scheme,
+                        root_dir: Some(dir),
+                    };
+                } else {
+                    out.push(LoadedTheme {
+                        scheme,
+                        root_dir: Some(dir),
+                    });
+                }
+            }
+        }
+    }
+
+    for m in discover_mods(mods_root) {
+        if !m.manifest.enabled {
+            continue;
+        }
+        if let Some(scheme_rel) = &m.manifest.scheme_file {
+            let scheme_path = m.root.join(scheme_rel);
+            if let Ok(scheme) = ThemeScheme::load_file(&scheme_path) {
+                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == scheme.id) {
+                    *existing = LoadedTheme {
+                        scheme,
+                        root_dir: Some(m.root),
+                    };
+                } else {
+                    out.push(LoadedTheme {
+                        scheme,
+                        root_dir: Some(m.root),
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_partial_mod_scheme_with_defaults() {
+        let raw = r##"
+id = "custom-mint"
+name = "Mint Pocket"
+variant = "light"
+bg_color = "#F1F7F4"
+accent_color = "#10B981"
+list_ratio = 0.44
+"##;
+        let scheme: ThemeScheme = toml::from_str(raw).expect("scheme should parse");
+        assert_eq!(scheme.id, "custom-mint");
+        assert_eq!(scheme.variant, ThemeVariant::Light);
+        assert_eq!(scheme.visible_rows, 9);
+        assert!(scheme.show_status_bar);
+    }
 }
