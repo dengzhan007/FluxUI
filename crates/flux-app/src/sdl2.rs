@@ -1,8 +1,9 @@
-//! Hardware-verified SDL2 KMSDRM + Mali-G52 GLES2 video & joystick backend.
-//! Mirrors `baseos-hwtest.c` using `libSDL2-2.0.so.0` + `libGLESv2.so.2` via libloading
-//! so it compiles without target sysroot `-dev` headers and flips cleanly on RK3562 KMSDRM.
+//! Hardware-verified SDL2 KMSDRM + Mali-G52 GLES2 video & Linux evdev input backend.
+//! Mirrors `baseos-hwtest.c` (GLES2) and `baseos-control-center-input.h` (evdev)
+//! so it compiles without target sysroot `-dev` headers, flips cleanly on RK3562 KMSDRM,
+//! and reads D-pad, both analog sticks, SELECT, START, and face buttons accurately.
 
-use libc::{c_char, c_int, c_uint, c_void};
+use libc::{c_char, c_int, c_long, c_uint, c_void};
 use libloading::{Library, Symbol};
 use std::ffi::{CStr, CString};
 use std::ptr;
@@ -44,6 +45,42 @@ pub const SDL_HAT_RIGHT: u8 = 0x02;
 pub const SDL_HAT_DOWN: u8 = 0x04;
 pub const SDL_HAT_LEFT: u8 = 0x08;
 
+// Linux evdev constants (verified on 64-bit Linux / RK3562 Pocket AIS)
+const EV_KEY: u16 = 0x01;
+const EV_ABS: u16 = 0x03;
+
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_DOWN: u16 = 108;
+const KEY_BACK: u16 = 158;
+
+const BTN_SOUTH: u16 = 0x130; // B
+const BTN_EAST: u16 = 0x131;  // A
+const BTN_NORTH: u16 = 0x133; // X
+const BTN_WEST: u16 = 0x134;  // Y
+const BTN_TL: u16 = 0x136;    // L1
+const BTN_TR: u16 = 0x137;    // R1
+const BTN_SELECT: u16 = 0x13a;
+const BTN_START: u16 = 0x13b;
+const BTN_MODE: u16 = 0x13c;  // HOME
+const BTN_DPAD_UP: u16 = 0x220;
+const BTN_DPAD_DOWN: u16 = 0x221;
+const BTN_DPAD_LEFT: u16 = 0x222;
+const BTN_DPAD_RIGHT: u16 = 0x223;
+const BTN_TRIGGER_HAPPY1: u16 = 0x2c0; // Pocket AIS FN/BACK
+
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+const ABS_RX: u16 = 0x03;
+const ABS_RY: u16 = 0x04;
+const ABS_HAT0X: u16 = 0x10;
+const ABS_HAT0Y: u16 = 0x11;
+
+const EVIOCGBIT_KEY_96: libc::c_ulong = 0x8060_4521;
+const EVIOCGBIT_ABS_16: libc::c_ulong = 0x8010_4523;
+const EVIOCGABS_BASE: libc::c_ulong = 0x8018_4540;
+
 // GLES2 constants
 const GL_VENDOR: c_uint = 0x1F00;
 const GL_RENDERER: c_uint = 0x1F01;
@@ -72,11 +109,298 @@ pub enum InputAction {
     Left,
     Right,
     Confirm,      // A
-    Back,         // B
+    Back,         // B / FN
     PlatformMenu, // Y / Select
     PrevCat,      // L1
     NextCat,      // R1
     Exit,         // Start / Esc
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxInputEvent {
+    tv_sec: c_long,
+    tv_usec: c_long,
+    ev_type: u16,
+    code: u16,
+    value: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct InputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+struct EvdevDevice {
+    fd: c_int,
+    abs_lx: Option<InputAbsInfo>,
+    abs_ly: Option<InputAbsInfo>,
+    abs_rx: Option<InputAbsInfo>,
+    abs_ry: Option<InputAbsInfo>,
+    lx_dir: i8,
+    ly_dir: i8,
+    rx_dir: i8,
+    ry_dir: i8,
+    hat_x: i8,
+    hat_y: i8,
+}
+
+impl EvdevDevice {
+    fn open_all() -> Vec<Self> {
+        let mut devs = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/dev/input") else {
+            return devs;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("event") {
+                continue;
+            }
+            let path = format!("/dev/input/{name_str}");
+            let Ok(c_path) = CString::new(path) else {
+                continue;
+            };
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                continue;
+            }
+
+            let mut keybits = [0u8; 96];
+            let mut absbits = [0u8; 16];
+            let has_keys = unsafe {
+                libc::ioctl(fd, EVIOCGBIT_KEY_96 as _, keybits.as_mut_ptr()) >= 0
+            };
+            let has_abs = unsafe {
+                libc::ioctl(fd, EVIOCGBIT_ABS_16 as _, absbits.as_mut_ptr()) >= 0
+            };
+
+            let interested_key = has_keys
+                && [
+                    BTN_SOUTH,
+                    BTN_EAST,
+                    BTN_NORTH,
+                    BTN_WEST,
+                    BTN_TL,
+                    BTN_TR,
+                    BTN_SELECT,
+                    BTN_START,
+                    BTN_MODE,
+                    BTN_DPAD_UP,
+                    BTN_DPAD_DOWN,
+                    BTN_DPAD_LEFT,
+                    BTN_DPAD_RIGHT,
+                    BTN_TRIGGER_HAPPY1,
+                    KEY_UP,
+                    KEY_DOWN,
+                    KEY_LEFT,
+                    KEY_RIGHT,
+                ]
+                .iter()
+                .any(|&k| bit_is_set(&keybits, k as usize));
+
+            let interested_abs = has_abs
+                && [ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_HAT0X, ABS_HAT0Y]
+                    .iter()
+                    .any(|&a| bit_is_set(&absbits, a as usize));
+
+            if !interested_key && !interested_abs {
+                unsafe {
+                    libc::close(fd);
+                }
+                continue;
+            }
+
+            let get_abs = |code: u16| -> Option<InputAbsInfo> {
+                if !has_abs || !bit_is_set(&absbits, code as usize) {
+                    return None;
+                }
+                let mut info = InputAbsInfo::default();
+                let rc = unsafe {
+                    libc::ioctl(
+                        fd,
+                        (EVIOCGABS_BASE + code as libc::c_ulong) as _,
+                        &mut info as *mut InputAbsInfo,
+                    )
+                };
+                if rc == 0 {
+                    Some(info)
+                } else {
+                    None
+                }
+            };
+
+            devs.push(Self {
+                fd,
+                abs_lx: get_abs(ABS_X),
+                abs_ly: get_abs(ABS_Y),
+                abs_rx: get_abs(ABS_RX),
+                abs_ry: get_abs(ABS_RY),
+                lx_dir: 0,
+                ly_dir: 0,
+                rx_dir: 0,
+                ry_dir: 0,
+                hat_x: 0,
+                hat_y: 0,
+            });
+        }
+        devs
+    }
+
+    fn poll(&mut self, out: &mut Vec<InputAction>) {
+        let mut ev = LinuxInputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            ev_type: 0,
+            code: 0,
+            value: 0,
+        };
+        let sz = std::mem::size_of::<LinuxInputEvent>();
+        loop {
+            let n = unsafe { libc::read(self.fd, &mut ev as *mut _ as *mut c_void, sz) };
+            if n != sz as isize {
+                break;
+            }
+            match ev.ev_type {
+                EV_KEY if ev.value == 1 || ev.value == 2 => match ev.code {
+                    KEY_UP | BTN_DPAD_UP => out.push(InputAction::Up),
+                    KEY_DOWN | BTN_DPAD_DOWN => out.push(InputAction::Down),
+                    KEY_LEFT | BTN_DPAD_LEFT => out.push(InputAction::Left),
+                    KEY_RIGHT | BTN_DPAD_RIGHT => out.push(InputAction::Right),
+                    BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
+                    BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
+                        out.push(InputAction::Back)
+                    }
+                    BTN_WEST | BTN_SELECT if ev.value == 1 => out.push(InputAction::PlatformMenu),
+                    BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
+                    BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
+                    BTN_START if ev.value == 1 => out.push(InputAction::Exit),
+                    _ => {}
+                },
+                EV_ABS => match ev.code {
+                    ABS_HAT0X => {
+                        let dir = ev.value.signum() as i8;
+                        if dir != 0 && dir != self.hat_x {
+                            out.push(if dir < 0 {
+                                InputAction::Left
+                            } else {
+                                InputAction::Right
+                            });
+                        }
+                        self.hat_x = dir;
+                    }
+                    ABS_HAT0Y => {
+                        let dir = ev.value.signum() as i8;
+                        if dir != 0 && dir != self.hat_y {
+                            out.push(if dir < 0 {
+                                InputAction::Up
+                            } else {
+                                InputAction::Down
+                            });
+                        }
+                        self.hat_y = dir;
+                    }
+                    ABS_X => {
+                        if let Some(info) = self.abs_lx {
+                            let dir = axis_dir(ev.value, info);
+                            if dir != 0 && dir != self.lx_dir {
+                                out.push(if dir < 0 {
+                                    InputAction::Left
+                                } else {
+                                    InputAction::Right
+                                });
+                            }
+                            self.lx_dir = dir;
+                        }
+                    }
+                    ABS_Y => {
+                        if let Some(info) = self.abs_ly {
+                            let dir = axis_dir(ev.value, info);
+                            if dir != 0 && dir != self.ly_dir {
+                                out.push(if dir < 0 {
+                                    InputAction::Up
+                                } else {
+                                    InputAction::Down
+                                });
+                            }
+                            self.ly_dir = dir;
+                        }
+                    }
+                    ABS_RX => {
+                        if let Some(info) = self.abs_rx {
+                            let dir = axis_dir(ev.value, info);
+                            if dir != 0 && dir != self.rx_dir {
+                                out.push(if dir < 0 {
+                                    InputAction::Left
+                                } else {
+                                    InputAction::Right
+                                });
+                            }
+                            self.rx_dir = dir;
+                        }
+                    }
+                    ABS_RY => {
+                        if let Some(info) = self.abs_ry {
+                            let dir = axis_dir(ev.value, info);
+                            if dir != 0 && dir != self.ry_dir {
+                                out.push(if dir < 0 {
+                                    InputAction::Up
+                                } else {
+                                    InputAction::Down
+                                });
+                            }
+                            self.ry_dir = dir;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for EvdevDevice {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+}
+
+fn bit_is_set(bits: &[u8], idx: usize) -> bool {
+    let byte = idx / 8;
+    let bit = idx % 8;
+    byte < bits.len() && (bits[byte] & (1u8 << bit)) != 0
+}
+
+fn axis_dir(value: i32, info: InputAbsInfo) -> i8 {
+    let span = (info.maximum as i64 - info.minimum as i64).max(2);
+    let center = (info.minimum as i64 + info.maximum as i64) / 2;
+    let deadzone = (span * 22) / 100; // ~44% of half-range deflection
+    let delta = value as i64 - center;
+    if delta < -deadzone {
+        -1
+    } else if delta > deadzone {
+        1
+    } else {
+        0
+    }
 }
 
 #[repr(C)]
@@ -118,6 +442,7 @@ pub struct SdlVideo {
     window: *mut c_void,
     gl_ctx: *mut c_void,
     joysticks: Vec<*mut c_void>,
+    evdevs: Vec<EvdevDevice>,
     tex_id: c_uint,
     program: c_uint,
     loc_pos: c_int,
@@ -235,26 +560,30 @@ impl SdlVideo {
             let (program, loc_pos, loc_uv, loc_tex, tex_id) =
                 Self::init_gles(&gles, width, height, win_w, win_h)?;
 
+            let evdevs = EvdevDevice::open_all();
             let mut joysticks = Vec::new();
-            if let (Ok(num_joy), Ok(open_joy)) = (
-                sdl.get::<NumJoysticksFn>(b"SDL_NumJoysticks\0"),
-                sdl.get::<JoystickOpenFn>(b"SDL_JoystickOpen\0"),
-            ) {
-                let count = num_joy();
-                for idx in 0..count {
-                    let j = open_joy(idx);
-                    if !j.is_null() {
-                        joysticks.push(j);
+            if evdevs.is_empty() {
+                if let (Ok(num_joy), Ok(open_joy)) = (
+                    sdl.get::<NumJoysticksFn>(b"SDL_NumJoysticks\0"),
+                    sdl.get::<JoystickOpenFn>(b"SDL_JoystickOpen\0"),
+                ) {
+                    let count = num_joy();
+                    for idx in 0..count {
+                        let j = open_joy(idx);
+                        if !j.is_null() {
+                            joysticks.push(j);
+                        }
                     }
                 }
             }
 
             eprintln!(
-                "FluxUI GLES2 ready: {}x{} (canvas {}x{}), joysticks={}",
+                "FluxUI GLES2 ready: {}x{} (canvas {}x{}), evdev={}, sdl_joy={}",
                 win_w,
                 win_h,
                 width,
                 height,
+                evdevs.len(),
                 joysticks.len()
             );
 
@@ -264,6 +593,7 @@ impl SdlVideo {
                 window,
                 gl_ctx,
                 joysticks,
+                evdevs,
                 tex_id,
                 program,
                 loc_pos,
@@ -548,8 +878,13 @@ impl SdlVideo {
         Ok(())
     }
 
-    pub fn poll_actions(&self, axis_state: &mut (i8, i8)) -> Vec<InputAction> {
+    pub fn poll_actions(&mut self, axis_state: &mut (i8, i8)) -> Vec<InputAction> {
         let mut actions = Vec::new();
+        let use_evdev = !self.evdevs.is_empty();
+        for dev in &mut self.evdevs {
+            dev.poll(&mut actions);
+        }
+
         let mut ev = SdlEventRaw::zeroed();
         unsafe {
             type PollEventFn = unsafe extern "C" fn(*mut SdlEventRaw) -> c_int;
@@ -570,7 +905,7 @@ impl SdlVideo {
                         SDLK_ESCAPE | SDLK_Q => actions.push(InputAction::Exit),
                         _ => {}
                     },
-                    SDL_JOYHATMOTION => {
+                    SDL_JOYHATMOTION if !use_evdev => {
                         let v = ev.joy_hat_value();
                         if v & SDL_HAT_UP != 0 {
                             actions.push(InputAction::Up);
@@ -582,7 +917,7 @@ impl SdlVideo {
                             actions.push(InputAction::Right);
                         }
                     }
-                    SDL_JOYAXISMOTION => {
+                    SDL_JOYAXISMOTION if !use_evdev => {
                         let (axis, val) = ev.joy_axis();
                         if axis == 0 {
                             let dir = if val < -16000 {
@@ -618,7 +953,7 @@ impl SdlVideo {
                             axis_state.1 = dir;
                         }
                     }
-                    SDL_JOYBUTTONDOWN => match ev.joy_button() {
+                    SDL_JOYBUTTONDOWN if !use_evdev => match ev.joy_button() {
                         0 => actions.push(InputAction::Back),
                         1 => actions.push(InputAction::Confirm),
                         2 | 3 | 6 => actions.push(InputAction::PlatformMenu),
@@ -646,6 +981,7 @@ impl SdlVideo {
 
 impl Drop for SdlVideo {
     fn drop(&mut self) {
+        self.evdevs.clear();
         unsafe {
             type JoystickCloseFn = unsafe extern "C" fn(*mut c_void);
             type DestroyFn = unsafe extern "C" fn(*mut c_void);
