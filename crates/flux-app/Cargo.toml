@@ -1,0 +1,19 @@
+[package]
+name = "flux-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fluxui"
+path = "src/main.rs"
+
+[dependencies]
+flux-core = { path = "../flux-core" }
+flux-led = { path = "../flux-led" }
+flux-mod = { path = "../flux-mod" }
+flux-web = { path = "../flux-web" }
+fontdue.workspace = true
+libc.workspace = true
+libloading.workspace = true
+png.workspace = true

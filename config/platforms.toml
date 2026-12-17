@@ -1,0 +1,268 @@
+# FluxUI default platform catalog (Pocket AIS / BaseOS-MultiFrontend)
+# Categories: handheld | cart_console | disc_console | arcade_ports
+# Media types: cart | disc | arcade
+# Runners: retroarch | emmc_bridge | direct
+
+[[platforms]]
+id = "gb"
+name = "Game Boy"
+category = "handheld"
+media_type = "cart"
+theme_color = "#789858"
+led_color = "green"
+rom_dir = "GB"
+extensions = ["gb", "zip", "7z"]
+runner = "retroarch"
+core = "gambatte_libretro.so"
+
+[[platforms]]
+id = "gbc"
+name = "Game Boy Color"
+category = "handheld"
+media_type = "cart"
+theme_color = "#6E56CF"
+led_color = "magenta"
+rom_dir = "GBC"
+extensions = ["gbc", "zip", "7z"]
+runner = "retroarch"
+core = "gambatte_libretro.so"
+
+[[platforms]]
+id = "gba"
+name = "Game Boy Advance"
+category = "handheld"
+media_type = "cart"
+theme_color = "#4B5EAA"
+led_color = "blue"
+rom_dir = "GBA"
+extensions = ["gba", "zip", "7z"]
+runner = "retroarch"
+core = "mgba_libretro.so"
+
+[[platforms]]
+id = "nds"
+name = "Nintendo DS"
+category = "handheld"
+media_type = "cart"
+theme_color = "#54A0FF"
+led_color = "cyan"
+rom_dir = "NDS"
+extensions = ["nds", "zip", "7z"]
+runner = "emmc_bridge"
+core = "drastic"
+
+[[platforms]]
+id = "psp"
+name = "PlayStation Portable"
+category = "handheld"
+media_type = "disc"
+theme_color = "#2E86DE"
+led_color = "blue"
+rom_dir = "PSP"
+extensions = ["iso", "cso", "chd", "pbp"]
+runner = "emmc_bridge"
+core = "ppsspp"
+
+[[platforms]]
+id = "gg"
+name = "Game Gear"
+category = "handheld"
+media_type = "cart"
+theme_color = "#3B82F6"
+led_color = "cyan"
+rom_dir = "GG"
+extensions = ["gg", "zip", "7z"]
+runner = "retroarch"
+core = "genesis_plus_gx_libretro.so"
+
+[[platforms]]
+id = "ngp"
+name = "Neo Geo Pocket"
+category = "handheld"
+media_type = "cart"
+theme_color = "#F59E0B"
+led_color = "yellow"
+rom_dir = "NGP"
+extensions = ["ngp", "ngc", "zip", "7z"]
+runner = "retroarch"
+core = "mednafen_ngp_libretro.so"
+
+[[platforms]]
+id = "fc"
+name = "Famicom / NES"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#D63031"
+led_color = "red"
+rom_dir = "FC"
+extensions = ["nes", "fds", "unf", "zip", "7z"]
+runner = "retroarch"
+core = "fceumm_libretro.so"
+
+[[platforms]]
+id = "sfc"
+name = "Super Famicom / SNES"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#8E44AD"
+led_color = "magenta"
+rom_dir = "SFC"
+extensions = ["sfc", "smc", "zip", "7z"]
+runner = "retroarch"
+core = "snes9x_libretro.so"
+
+[[platforms]]
+id = "md"
+name = "Mega Drive / Genesis"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#2D3436"
+led_color = "blue"
+rom_dir = "MD"
+extensions = ["md", "gen", "smd", "bin", "zip", "7z"]
+runner = "retroarch"
+core = "genesis_plus_gx_libretro.so"
+
+[[platforms]]
+id = "pce"
+name = "PC Engine"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#FF6B6B"
+led_color = "white"
+rom_dir = "PCE"
+extensions = ["pce", "zip", "7z"]
+runner = "retroarch"
+core = "mednafen_pce_fast_libretro.so"
+
+[[platforms]]
+id = "n64"
+name = "Nintendo 64"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#10AC84"
+led_color = "green"
+rom_dir = "N64"
+extensions = ["z64", "n64", "v64", "zip"]
+runner = "emmc_bridge"
+core = "mupen64plus"
+
+[[platforms]]
+id = "ps1"
+name = "PlayStation"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#0984E3"
+led_color = "white"
+rom_dir = "PS"
+extensions = ["chd", "m3u", "cue", "pbp", "iso", "bin"]
+runner = "emmc_bridge"
+core = "duckstation"
+
+[[platforms]]
+id = "ss"
+name = "Sega Saturn"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#1E3799"
+led_color = "blue"
+rom_dir = "SATURN"
+extensions = ["chd", "m3u", "cue", "iso", "bin"]
+runner = "emmc_bridge"
+core = "yabasanshiro"
+
+[[platforms]]
+id = "dc"
+name = "Dreamcast"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#E67E22"
+led_color = "yellow"
+rom_dir = "DC"
+extensions = ["chd", "cdi", "gdi", "m3u"]
+runner = "emmc_bridge"
+core = "flycast"
+
+[[platforms]]
+id = "pcecd"
+name = "PC Engine CD"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#EE5253"
+led_color = "red"
+rom_dir = "PCECD"
+extensions = ["chd", "m3u", "cue"]
+runner = "retroarch"
+core = "mednafen_pce_fast_libretro.so"
+
+[[platforms]]
+id = "segacd"
+name = "Sega CD"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#341F97"
+led_color = "blue"
+rom_dir = "SEGACD"
+extensions = ["chd", "m3u", "cue"]
+runner = "retroarch"
+core = "genesis_plus_gx_libretro.so"
+
+[[platforms]]
+id = "fbneo"
+name = "FinalBurn Neo"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#F39C12"
+led_color = "yellow"
+rom_dir = "FBNEO"
+extensions = ["zip", "7z"]
+runner = "retroarch"
+core = "fbneo_libretro.so"
+
+[[platforms]]
+id = "mame"
+name = "MAME"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#D35400"
+led_color = "red"
+rom_dir = "MAME"
+extensions = ["zip", "7z"]
+runner = "retroarch"
+core = "mame2003_plus_libretro.so"
+
+[[platforms]]
+id = "neogeo"
+name = "Neo Geo"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#F1C40F"
+led_color = "yellow"
+rom_dir = "NEOGEO"
+extensions = ["zip", "7z"]
+runner = "retroarch"
+core = "fbneo_libretro.so"
+
+[[platforms]]
+id = "ports"
+name = "PortMaster"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#00D2D3"
+led_color = "rainbow"
+rom_dir = "Ports"
+extensions = ["sh"]
+runner = "emmc_bridge"
+core = "portmaster"
+
+[[platforms]]
+id = "flash"
+name = "Flash (Ruffle)"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#E84393"
+led_color = "magenta"
+rom_dir = "flash"
+extensions = ["swf"]
+runner = "direct"
+core = "ruffle-leafos"

@@ -1,0 +1,126 @@
+mod canvas;
+mod sdl2;
+mod ui;
+
+use flux_core::{PlatformCatalog, scan_library};
+use flux_led::LedClient;
+use flux_mod::ThemeScheme;
+use flux_web::WebConfig;
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut platforms_path = PathBuf::from("config/platforms.toml");
+    let mut games_dir = PathBuf::from(
+        env::var("FLUXUI_GAMES_DIR").unwrap_or_else(|_| "/mnt/sdcard/Games".to_string()),
+    );
+    let mut list_platforms = false;
+    let mut scan_only = false;
+    let mut led_test = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" | "-V" => {
+                println!("FluxUI {VERSION}");
+                return ExitCode::SUCCESS;
+            }
+            "--platforms" => {
+                if let Some(v) = args.get(i + 1) {
+                    platforms_path = PathBuf::from(v);
+                    i += 1;
+                }
+            }
+            "--games" => {
+                if let Some(v) = args.get(i + 1) {
+                    games_dir = PathBuf::from(v);
+                    i += 1;
+                }
+            }
+            "--list-platforms" => list_platforms = true,
+            "--scan" => scan_only = true,
+            "--led-test" => led_test = true,
+            "--help" | "-h" => {
+                print_help();
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                print_help();
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let catalog = match PlatformCatalog::load_file(&platforms_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("FluxUI error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if list_platforms {
+        for p in &catalog.platforms {
+            println!(
+                "{:<8} {:<22} {:?} {:?} {:?} ({})",
+                p.id, p.name, p.category, p.media_type, p.runner, p.rom_dir
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if led_test {
+        let led = LedClient::from_env();
+        led.beat(4, "cyan");
+        println!("sent LED beat test to baseos-ledd");
+        return ExitCode::SUCCESS;
+    }
+
+    if scan_only {
+        let libraries = scan_library(&catalog, &games_dir);
+        let theme = ThemeScheme::default();
+        let web = WebConfig::default();
+        println!(
+            "FluxUI {VERSION} ready | theme={} | web={}:{} | active_platforms={}/{}",
+            theme.name,
+            web.bind_addr,
+            web.port,
+            libraries.len(),
+            catalog.platforms.len()
+        );
+        for lib in &libraries {
+            println!(
+                "  - {} [{}]: {} game(s)",
+                lib.platform.name,
+                lib.platform.id,
+                lib.games.len()
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(err) = ui::run_ui(catalog, games_dir) {
+        eprintln!("FluxUI UI error: {err}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_help() {
+    println!(
+        "FluxUI {VERSION}\n\
+         Usage: fluxui [OPTIONS]\n\
+           --platforms <PATH>   Path to platforms.toml (default: config/platforms.toml)\n\
+           --games <DIR>        Root Games directory (default: $FLUXUI_GAMES_DIR or /mnt/sdcard/Games)\n\
+           --list-platforms     Print all configured platforms and exit\n\
+           --scan               Scan ROM library and print active platforms\n\
+           --led-test           Send a beat pulse to /run/baseos-led.sock\n\
+           -V, --version        Print version"
+    );
+}
