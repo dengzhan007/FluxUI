@@ -1,5 +1,9 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
+use flux_cloud::{
+    CloudSyncConfig as RealCloudSyncConfig, CloudSyncConfigUpdate, CloudSyncConfigView,
+    sync_all_platforms, sync_platform, test_webdav_connection, SyncDirection,
+};
 use flux_core::{
     PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, scan_library, scan_platform,
 };
@@ -76,6 +80,10 @@ pub struct WebServerContext {
     pub themes_root: PathBuf,
     pub mods_roots: Vec<PathBuf>,
     pub games_dir: PathBuf,
+    pub cloud_config_path: PathBuf,
+    pub saves_dir: PathBuf,
+    pub bezels_dir: PathBuf,
+    pub cheats_dir: PathBuf,
     pub suspended_game: Arc<Mutex<Option<String>>>,
 }
 
@@ -983,6 +991,134 @@ fn handle_request(
                 Err(e) => err_response(400, e),
             }
         }
+        (Method::Get, "/api/cloud/config") => {
+            let cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+            let view = CloudSyncConfigView::from(&cfg);
+            json_response(200, serde_json::to_value(view).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Post, "/api/cloud/config") => match read_body_limited(&mut req, 128 * 1024) {
+            Ok(body) => match serde_json::from_slice::<CloudSyncConfigUpdate>(&body) {
+                Ok(upd) => {
+                    let mut cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+                    cfg.apply_update(upd);
+                    if let Err(e) = cfg.save(&ctx.cloud_config_path) {
+                        err_response(500, &e)
+                    } else {
+                        let view = CloudSyncConfigView::from(&cfg);
+                        json_response(200, json!({ "ok": true, "config": view }))
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid cloud config json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/cloud/test") => {
+            let mut cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+            if let Ok(body) = read_body_limited(&mut req, 128 * 1024) {
+                if !body.is_empty() {
+                    if let Ok(upd) = serde_json::from_slice::<CloudSyncConfigUpdate>(&body) {
+                        cfg.apply_update(upd);
+                    }
+                }
+            }
+            match test_webdav_connection(&cfg) {
+                Ok(entries) => json_response(200, json!({ "ok": true, "entries": entries })),
+                Err(e) => err_response(502, &e),
+            }
+        }
+        (Method::Post, "/api/cloud/sync") => {
+            let cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let plat_filter = query_param(&raw_url, "platform").unwrap_or_default();
+            let res = if !plat_filter.is_empty() {
+                if let Some(plat) = find_platform(&catalog, &plat_filter) {
+                    sync_platform(&cfg, &ctx.saves_dir, plat, SyncDirection::Both)
+                } else {
+                    Err(format!("platform '{plat_filter}' not found"))
+                }
+            } else {
+                sync_all_platforms(&cfg, &ctx.saves_dir, &catalog)
+            };
+            match res {
+                Ok(summary) => json_response(200, serde_json::to_value(summary).unwrap_or_else(|_| json!({}))),
+                Err(e) => err_response(400, &e),
+            }
+        }
+        (Method::Post, "/api/bezels/upload") => {
+            let plat_id = query_param(&raw_url, "platform").unwrap_or_else(|| "default".into());
+            let raw_stem = query_param(&raw_url, "stem").unwrap_or_default();
+            match read_body_limited(&mut req, MAX_UPLOAD_BYTES) {
+                Ok(body) => {
+                    let is_png = body.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                    if !is_png || decode_image_rgb_argb(&body).is_none() {
+                        err_response(400, "bezel must be a valid PNG image (<=15MB)")
+                    } else {
+                        let dest = if plat_id == "default" {
+                            ctx.bezels_dir.join("default.png")
+                        } else if let Some(safe_plat) = sanitize_plain_filename(&plat_id) {
+                            if !raw_stem.is_empty() {
+                                match sanitize_plain_filename(&raw_stem) {
+                                    Some(safe_stem) => ctx.bezels_dir.join(safe_plat).join(format!("{safe_stem}.png")),
+                                    None => {
+                                        let _ = req.respond(err_response(400, "invalid stem"));
+                                        return;
+                                    }
+                                }
+                            } else {
+                                ctx.bezels_dir.join(format!("{safe_plat}.png"))
+                            }
+                        } else {
+                            let _ = req.respond(err_response(400, "invalid platform"));
+                            return;
+                        };
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Err(e) = fs::write(&dest, &body) {
+                            err_response(500, &format!("write bezel failed: {e}"))
+                        } else {
+                            json_response(200, json!({ "ok": true, "path": dest.to_string_lossy() }))
+                        }
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+        (Method::Post, "/api/cheats/upload") => {
+            let plat_id = query_param(&raw_url, "platform").unwrap_or_default();
+            let raw_name = query_param(&raw_url, "filename")
+                .or_else(|| query_param(&raw_url, "stem").map(|s| format!("{s}.cht")))
+                .unwrap_or_default();
+            let Some(safe_plat) = sanitize_plain_filename(&plat_id) else {
+                let _ = req.respond(err_response(400, "invalid platform"));
+                return;
+            };
+            let Some(safe_name) = sanitize_plain_filename(&raw_name) else {
+                let _ = req.respond(err_response(400, "invalid filename"));
+                return;
+            };
+            if !safe_name.to_ascii_lowercase().ends_with(".cht") {
+                let _ = req.respond(err_response(400, "cheat file must have .cht extension"));
+                return;
+            }
+            match read_body_limited(&mut req, 2 * 1024 * 1024) {
+                Ok(body) => {
+                    if std::str::from_utf8(&body).is_err() {
+                        err_response(400, "cheat file must be valid UTF-8 text")
+                    } else {
+                        let dir = ctx.cheats_dir.join(&safe_plat);
+                        let _ = fs::create_dir_all(&dir);
+                        let dest = dir.join(&safe_name);
+                        if let Err(e) = fs::write(&dest, &body) {
+                            err_response(500, &format!("write cheat failed: {e}"))
+                        } else {
+                            json_response(200, json!({ "ok": true, "filename": safe_name }))
+                        }
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
         (Method::Get, "/api/covers/file") => {
             let plat_id = query_param(&raw_url, "platform").unwrap_or_default();
             let raw_stem = query_param(&raw_url, "stem").unwrap_or_default();
@@ -1150,6 +1286,10 @@ mod tests {
             themes_root: root.join("themes"),
             mods_roots: vec![root.join("Mods")],
             games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
         };
 

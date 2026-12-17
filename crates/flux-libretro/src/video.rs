@@ -4,6 +4,39 @@
 use crate::ffi::{
     RETRO_PIXEL_FORMAT_0RGB1555, RETRO_PIXEL_FORMAT_RGB565, RETRO_PIXEL_FORMAT_XRGB8888,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoFilter {
+    #[default]
+    None,
+    Scanline,
+    LcdGrid,
+    SharpBilinear,
+}
+
+impl VideoFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "无滤镜",
+            Self::Scanline => "扫描线",
+            Self::LcdGrid => "LCD 点阵",
+            Self::SharpBilinear => "锐利柔化",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let all = [Self::None, Self::Scanline, Self::LcdGrid, Self::SharpBilinear];
+        let idx = all.iter().position(|&f| f == self).unwrap_or(0);
+        let next = if dir < 0 {
+            if idx == 0 { all.len() - 1 } else { idx - 1 }
+        } else {
+            (idx + 1) % all.len()
+        };
+        all[next]
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PixelFormat {
@@ -211,6 +244,29 @@ pub fn compute_dest_rect(
     }
 }
 
+#[inline(always)]
+fn scale_rgb_256(px: u32, factor_256: u32) -> u32 {
+    let r = (((px >> 16) & 0xFF) * factor_256) >> 8;
+    let g = (((px >> 8) & 0xFF) * factor_256) >> 8;
+    let b = ((px & 0xFF) * factor_256) >> 8;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+#[inline(always)]
+fn lerp_rgb_256(a: u32, b: u32, t: u32) -> u32 {
+    if t == 0 {
+        return a;
+    }
+    if t >= 256 || a == b {
+        return b;
+    }
+    let inv = 256 - t;
+    let r = ((((a >> 16) & 0xFF) * inv) + (((b >> 16) & 0xFF) * t)) >> 8;
+    let g = ((((a >> 8) & 0xFF) * inv) + (((b >> 8) & 0xFF) * t)) >> 8;
+    let bl = (((a & 0xFF) * inv) + ((b & 0xFF) * t)) >> 8;
+    0xFF00_0000 | (r << 16) | (g << 8) | bl
+}
+
 /// Nearest-neighbor blit of an `ARGB8888` core frame into a `dst_w × dst_h` `ARGB8888` canvas.
 /// Clears letterbox/pillarbox margins to opaque black (`0xFF00_0000`).
 #[allow(clippy::too_many_arguments)]
@@ -223,6 +279,32 @@ pub fn blit_to_canvas(
     dst_w: usize,
     dst_h: usize,
     mode: AspectMode,
+) {
+    blit_to_canvas_filtered(
+        src,
+        src_w,
+        src_h,
+        aspect_ratio,
+        dst,
+        dst_w,
+        dst_h,
+        mode,
+        VideoFilter::None,
+    );
+}
+
+/// Blit an `ARGB8888` core frame into `dst_w × dst_h` `ARGB8888` canvas with a zero-alloc integer `VideoFilter`.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_to_canvas_filtered(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    aspect_ratio: f32,
+    dst: &mut [u32],
+    dst_w: usize,
+    dst_h: usize,
+    mode: AspectMode,
+    filter: VideoFilter,
 ) {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return;
@@ -247,7 +329,7 @@ pub fn blit_to_canvas(
         dst[bot_y * dst_w..dst_h * dst_w].fill(BLACK);
     }
 
-    // Precompute source X lookup table in 16.16 fixed-point-equivalent integer indices.
+    // Precompute source X lookup table in stack memory (zero heap allocation).
     let mut x_map = [0usize; 2048];
     let x_lut: &[usize] = if dw <= x_map.len() {
         for (i, slot) in x_map[..dw].iter_mut().enumerate() {
@@ -255,13 +337,33 @@ pub fn blit_to_canvas(
         }
         &x_map[..dw]
     } else {
-        // Fallback unreachable for 1024x768, handled safely below.
         &[]
     };
 
     let right_start = dx + dw;
     let has_left = dx > 0;
     let has_right = right_start < dst_w;
+
+    let lcd_scale_x = dw / src_w;
+    let lcd_scale_y = dh / src_h;
+    let lcd_active = filter == VideoFilter::LcdGrid && lcd_scale_x >= 2 && lcd_scale_y >= 2;
+
+    // Precompute sharp-bilinear X blend LUT when active.
+    let mut sb_x_idx = [0usize; 2048];
+    let mut sb_x_frac = [0u16; 2048];
+    let sharp_active = filter == VideoFilter::SharpBilinear && dw <= sb_x_idx.len();
+    if sharp_active {
+        for col in 0..dw {
+            // Fixed-point 8-bit fractional coordinate
+            let fp = (col * src_w * 256) / dw;
+            let idx = (fp >> 8).min(src_w - 1);
+            let frac = (fp & 0xFF) as u16;
+            // Sharpen: only blend in the outer 25% transition zone to preserve crisp pixel centers
+            let sharp_t = if frac > 192 { (frac - 192) * 4 } else { 0 };
+            sb_x_idx[col] = idx;
+            sb_x_frac[col] = sharp_t.min(256);
+        }
+    }
 
     for row in 0..dh {
         let sy = (row * src_h) / dh;
@@ -272,16 +374,110 @@ pub fn blit_to_canvas(
         if has_left {
             dst_row[..dx].fill(BLACK);
         }
-        if !x_lut.is_empty() {
-            let target = &mut dst_row[dx..right_start];
-            for (dst_px, &sx) in target.iter_mut().zip(x_lut.iter()) {
-                *dst_px = src_row[sx];
+        let target = &mut dst_row[dx..right_start];
+
+        match filter {
+            VideoFilter::None => {
+                if !x_lut.is_empty() {
+                    for (dst_px, &sx) in target.iter_mut().zip(x_lut.iter()) {
+                        *dst_px = src_row[sx];
+                    }
+                } else {
+                    for col in 0..dw {
+                        target[col] = src_row[(col * src_w) / dw];
+                    }
+                }
             }
-        } else {
-            for col in 0..dw {
-                dst_row[dx + col] = src_row[(col * src_w) / dw];
+            VideoFilter::Scanline => {
+                let odd = (row & 1) == 1;
+                if !x_lut.is_empty() {
+                    if odd {
+                        for (dst_px, &sx) in target.iter_mut().zip(x_lut.iter()) {
+                            *dst_px = scale_rgb_256(src_row[sx], 184);
+                        }
+                    } else {
+                        for (dst_px, &sx) in target.iter_mut().zip(x_lut.iter()) {
+                            *dst_px = src_row[sx];
+                        }
+                    }
+                } else {
+                    for col in 0..dw {
+                        let px = src_row[(col * src_w) / dw];
+                        target[col] = if odd { scale_rgb_256(px, 184) } else { px };
+                    }
+                }
+            }
+            VideoFilter::LcdGrid => {
+                if lcd_active {
+                    let y_border = (row % lcd_scale_y) == (lcd_scale_y - 1);
+                    if y_border {
+                        if !x_lut.is_empty() {
+                            for (dst_px, &sx) in target.iter_mut().zip(x_lut.iter()) {
+                                *dst_px = scale_rgb_256(src_row[sx], 204);
+                            }
+                        } else {
+                            for col in 0..dw {
+                                target[col] = scale_rgb_256(src_row[(col * src_w) / dw], 204);
+                            }
+                        }
+                    } else if !x_lut.is_empty() {
+                        for (col, (dst_px, &sx)) in target.iter_mut().zip(x_lut.iter()).enumerate() {
+                            let px = src_row[sx];
+                            *dst_px = if (col % lcd_scale_x) == (lcd_scale_x - 1) {
+                                scale_rgb_256(px, 212)
+                            } else {
+                                px
+                            };
+                        }
+                    } else {
+                        for col in 0..dw {
+                            let px = src_row[(col * src_w) / dw];
+                            target[col] = if (col % lcd_scale_x) == (lcd_scale_x - 1) {
+                                scale_rgb_256(px, 212)
+                            } else {
+                                px
+                            };
+                        }
+                    }
+                } else if !x_lut.is_empty() {
+                    for (dst_px, &sx) in target.iter_mut().zip(x_lut.iter()) {
+                        *dst_px = src_row[sx];
+                    }
+                } else {
+                    for col in 0..dw {
+                        target[col] = src_row[(col * src_w) / dw];
+                    }
+                }
+            }
+            VideoFilter::SharpBilinear => {
+                if sharp_active {
+                    let fp_y = (row * src_h * 256) / dh;
+                    let sy0 = (fp_y >> 8).min(src_h - 1);
+                    let sy1 = (sy0 + 1).min(src_h - 1);
+                    let frac_y = fp_y & 0xFF;
+                    let ty = if frac_y > 192 { ((frac_y - 192) * 4).min(256) as u32 } else { 0 };
+                    let r0 = &src[sy0 * src_w..(sy0 + 1) * src_w];
+                    let r1 = &src[sy1 * src_w..(sy1 + 1) * src_w];
+                    for col in 0..dw {
+                        let sx0 = sb_x_idx[col];
+                        let sx1 = (sx0 + 1).min(src_w - 1);
+                        let tx = sb_x_frac[col] as u32;
+                        let top = lerp_rgb_256(r0[sx0], r0[sx1], tx);
+                        target[col] = if ty == 0 || sy0 == sy1 {
+                            top
+                        } else {
+                            let bot = lerp_rgb_256(r1[sx0], r1[sx1], tx);
+                            lerp_rgb_256(top, bot, ty)
+                        };
+                    }
+                } else {
+                    for col in 0..dw {
+                        target[col] = src_row[(col * src_w) / dw];
+                    }
+                }
             }
         }
+
         if has_right {
             dst_row[right_start..].fill(BLACK);
         }
@@ -391,5 +587,31 @@ mod tests {
         // Bottom-left is blue, bottom-right is white
         assert_eq!(dst[11 * 16 + 2], 0xFF00_00FF);
         assert_eq!(dst[11 * 16 + 13], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn video_filters_produce_expected_pixels_and_handle_bounds() {
+        let src = vec![0xFFFF_FFFF; 2 * 2];
+        let mut dst = vec![0xFF00_0000; 8 * 8];
+
+        // Scanline darkens odd rows
+        blit_to_canvas_filtered(&src, 2, 2, 1.0, &mut dst, 8, 8, AspectMode::Full, VideoFilter::Scanline);
+        assert_eq!(dst[0], 0xFFFF_FFFF);
+        assert!(dst[8] != 0xFFFF_FFFF && dst[8] > 0xFF00_0000);
+
+        // LcdGrid darkens 4x4 cell borders
+        blit_to_canvas_filtered(&src, 2, 2, 1.0, &mut dst, 8, 8, AspectMode::Full, VideoFilter::LcdGrid);
+        assert_eq!(dst[0], 0xFFFF_FFFF);
+        assert!(dst[3] < 0xFFFF_FFFF);
+        assert!(dst[3 * 8] < 0xFFFF_FFFF);
+
+        // SharpBilinear with mixed colors
+        let mixed = vec![0xFFFF_0000, 0xFF00_00FF, 0xFF00_FF00, 0xFFFF_FFFF];
+        blit_to_canvas_filtered(&mixed, 2, 2, 1.0, &mut dst, 8, 8, AspectMode::Full, VideoFilter::SharpBilinear);
+        assert_eq!(dst[0], 0xFFFF_0000);
+
+        // Empty/undersized bounds never panic
+        let mut tiny = vec![0u32; 2];
+        blit_to_canvas_filtered(&[], 0, 0, 1.0, &mut tiny, 2, 1, AspectMode::Full, VideoFilter::SharpBilinear);
     }
 }

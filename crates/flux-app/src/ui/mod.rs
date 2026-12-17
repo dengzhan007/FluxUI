@@ -12,8 +12,9 @@ pub mod sysinfo;
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
+use flux_cloud::{CloudLaunchHook, default_cloud_config_path};
 use flux_core::{
-    NoopLaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, default_platforms_overlay_dir,
+    LaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, default_platforms_overlay_dir,
     execute_launch_plan,
 };
 use flux_led::LedClient;
@@ -131,6 +132,10 @@ pub fn run_ui(
             themes_root: pkg_dir.join("themes"),
             mods_roots: default_mods_roots(&pkg_dir),
             games_dir,
+            cloud_config_path: flux_cloud::default_cloud_config_path(),
+            saves_dir: ingame::saves_root_dir(),
+            bezels_dir: ingame::default_bezels_dir(),
+            cheats_dir: flux_libretro::default_cheats_dir(),
             suspended_game: Arc::clone(&web_suspended),
         };
         let handle = spawn_server(ctx, web_cfg.port);
@@ -855,7 +860,17 @@ fn launch_game_now(
         led.beat(4, &plan.led_color);
     }
 
+    let cloud_hook = CloudLaunchHook::new(
+        default_cloud_config_path(),
+        ingame::saves_root_dir(),
+        state.catalog.clone(),
+    );
+
     if platform.runner == RunnerKind::Retroarch {
+        let _ = cloud_hook.pre_launch(&plan);
+        if let Some(msg) = cloud_hook.take_last_notice() {
+            state.set_toast(msg);
+        }
         match try_load_direct_core(platform, game, core_mod.as_ref()) {
             Ok(core) => {
                 let mut sess = SuspendedSession {
@@ -876,6 +891,7 @@ fn launch_game_now(
                     &mut sess.session,
                 );
                 let play_secs = play_start.elapsed().as_secs();
+                let is_exited = matches!(run_res, Ok(InGameExit::Exited));
                 finish_ingame_return(
                     run_res,
                     play_secs,
@@ -889,6 +905,12 @@ fn launch_game_now(
                     led,
                     dirty_frames,
                 );
+                if is_exited {
+                    let _ = cloud_hook.post_exit(&plan, 0);
+                    if let Some(msg) = cloud_hook.take_last_notice() {
+                        state.set_toast(msg);
+                    }
+                }
                 return Ok(());
             }
             Err(err) => {
@@ -911,7 +933,7 @@ fn launch_game_now(
     );
     let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
     let play_start = Instant::now();
-    let res = execute_launch_plan(&plan, &NoopLaunchHook);
+    let res = execute_launch_plan(&plan, &cloud_hook);
     let play_secs = play_start.elapsed().as_secs();
     state.system_volume = vol_watcher.stop();
     std::thread::sleep(std::time::Duration::from_millis(60));
@@ -923,6 +945,9 @@ fn launch_game_now(
     let lcol = state.active_led_color().to_string();
     led_state.set_color(led, &lcol);
     state.record_play_session(&platform.id, game, play_secs);
+    if let Some(msg) = cloud_hook.take_last_notice() {
+        state.set_toast(msg);
+    }
     match res {
         Ok(0) => {}
         Ok(code) => {

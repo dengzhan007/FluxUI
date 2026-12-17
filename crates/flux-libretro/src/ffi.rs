@@ -180,3 +180,5 @@ pub type RetroLoadGameFn = unsafe extern "C" fn(game: *const RetroGameInfo) -> b
 pub type RetroUnloadGameFn = unsafe extern "C" fn();
 pub type RetroGetMemoryDataFn = unsafe extern "C" fn(id: c_uint) -> *mut c_void;
 pub type RetroGetMemorySizeFn = unsafe extern "C" fn(id: c_uint) -> usize;
+pub type RetroCheatResetFn = unsafe extern "C" fn();
+pub type RetroCheatSetFn = unsafe extern "C" fn(index: c_uint, enabled: bool, code: *const c_char);

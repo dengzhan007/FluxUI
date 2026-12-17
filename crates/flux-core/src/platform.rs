@@ -28,6 +28,19 @@ pub enum RunnerKind {
     Direct,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlatformSaveRule {
+    /// 相对 `/mnt/sdcard/Saves` 的子目录（默认 `<platform.id>`）
+    pub save_subdir: Option<String>,
+    /// 参与同步的后缀白名单（默认 srm/sav/mcr/mcd/eep/sra/fla/rtc/dsv/nv/hi）
+    pub extensions: Vec<String>,
+    /// 是否递归同步子目录（如 PPSSPP `PSP/SAVEDATA`、独立模拟器内存卡目录）
+    pub recursive: bool,
+    /// 远端命名空间（默认与 `platform.id` 一致，便于与 LinkSave 目录对齐）
+    pub remote_namespace: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformDef {
     pub id: String,
@@ -45,6 +58,8 @@ pub struct PlatformDef {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub save_rule: Option<PlatformSaveRule>,
 }
 
 fn default_led_color() -> String {

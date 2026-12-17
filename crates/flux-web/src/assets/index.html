@@ -80,6 +80,7 @@ th{color:var(--muted);font-weight:600}
     <button class="tab" data-tab="themes">主题与核心</button>
     <button class="tab" data-tab="platforms">平台与模拟器</button>
     <button class="tab" data-tab="library">游戏库与上传</button>
+    <button class="tab" data-tab="cloud">云存档与增强</button>
   </div>
 
   <!-- Tab 1: Wallpapers & LED -->
@@ -269,6 +270,55 @@ th{color:var(--muted);font-weight:600}
       <div class="grid" id="lib-grid"></div>
     </div>
   </div>
+
+  <!-- Tab 6: Cloud Save, Bezels & Cheats -->
+  <div class="panel" id="tab-cloud">
+    <div class="card">
+      <h2>WebDAV 云存档同步 <span class="badge" id="cloud-pw-badge">未设置密码</span></h2>
+      <div class="row" style="gap:12px;margin-bottom:10px">
+        <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-enabled"> 启用云同步</label>
+        <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-states"> 同步即时存档(.state)</label>
+        <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-launch"> 启动前拉取</label>
+        <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-exit"> 退出后上传</label>
+      </div>
+      <div class="row" style="gap:12px">
+        <div style="flex:2;min-width:220px"><label>WebDAV 地址</label><input id="cl-endpoint" placeholder="https://dav.example.com/dav/"></div>
+        <div style="flex:1;min-width:140px"><label>远端目录</label><input id="cl-root" placeholder="FluxUI/Saves"></div>
+      </div>
+      <div class="row" style="gap:12px;margin-top:8px">
+        <div style="flex:1;min-width:140px"><label>用户名</label><input id="cl-user"></div>
+        <div style="flex:1;min-width:140px"><label>密码 / 应用授权码</label><input id="cl-pass" type="password" placeholder="留空表示保留原密码"></div>
+        <div style="width:110px"><label>超时(秒)</label><input id="cl-timeout" type="number" min="1" max="30" value="4"></div>
+      </div>
+      <div class="row" style="gap:10px;margin-top:12px">
+        <button onclick="saveCloudConfig()">保存配置</button>
+        <button class="secondary" onclick="testCloudConn()">测试连接</button>
+        <button onclick="triggerCloudSync()">立即全平台同步</button>
+      </div>
+      <div id="cloud-status" style="font-size:13px;color:var(--muted);margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <h2>自定义边框 (Bezel) 与金手指 (.cht) 上传</h2>
+      <div class="row" style="gap:16px">
+        <div style="flex:1;min-width:220px">
+          <label>上传平台 PNG 边框 (/mnt/sdcard/Bezels)</label>
+          <div class="row" style="gap:8px;margin-top:6px">
+            <select id="bez-plat" style="width:140px"><option value="default">default (全局)</option></select>
+            <input type="file" id="bez-file" accept=".png" style="flex:1">
+            <button onclick="uploadBezel()">上传边框</button>
+          </div>
+        </div>
+        <div style="flex:1;min-width:220px">
+          <label>上传金手指 .cht (/mnt/sdcard/Cheats)</label>
+          <div class="row" style="gap:8px;margin-top:6px">
+            <select id="cht-plat" style="width:140px"></select>
+            <input type="file" id="cht-file" accept=".cht" style="flex:1">
+            <button onclick="uploadCheat()">上传 .cht</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -276,7 +326,7 @@ const BUTTONS=["back","home","start","select","a","b","x","y","l1","r1","l2","r2
 const ACTIONS=[
   ["pause_menu","暂停菜单"],["exit_game","退出游戏"],["suspend_home","HOME 挂起"],
   ["quick_save","即时存档"],["quick_load","即时读档"],["slot_prev","上一槽位"],
-  ["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward","快进"]
+  ["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward","快进"],["rewind","实时回溯"]
 ];
 let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[];
 
@@ -664,6 +714,101 @@ dropEl.addEventListener('drop',(e)=>{
   e.preventDefault();dropEl.classList.remove('drag');
   if(e.dataTransfer&&e.dataTransfer.files.length)handleRomFiles(e.dataTransfer.files);
 });
+
+async function loadCloudConfig(){
+  try{
+    const c=await api('/api/cloud/config');
+    document.getElementById('cl-enabled').checked=!!c.enabled;
+    document.getElementById('cl-states').checked=!!c.sync_states;
+    document.getElementById('cl-launch').checked=c.auto_sync_on_launch!==false;
+    document.getElementById('cl-exit').checked=c.auto_sync_on_exit!==false;
+    document.getElementById('cl-endpoint').value=c.endpoint||'';
+    document.getElementById('cl-root').value=c.remote_root||'FluxUI/Saves';
+    document.getElementById('cl-user').value=c.username||'';
+    document.getElementById('cl-pass').value='';
+    document.getElementById('cl-timeout').value=c.timeout_secs||4;
+    document.getElementById('cloud-pw-badge').textContent=c.has_password?'已设置密码':'未设置密码';
+  }catch(e){}
+  const bp=document.getElementById('bez-plat');
+  const cp=document.getElementById('cht-plat');
+  if(bp&&cp&&gPlatforms.length){
+    bp.innerHTML='<option value="default">default (全局)</option>'+gPlatforms.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})</option>`).join('');
+    cp.innerHTML=gPlatforms.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})</option>`).join('');
+  }
+}
+
+function readCloudForm(){
+  return {
+    enabled:document.getElementById('cl-enabled').checked,
+    sync_states:document.getElementById('cl-states').checked,
+    auto_sync_on_launch:document.getElementById('cl-launch').checked,
+    auto_sync_on_exit:document.getElementById('cl-exit').checked,
+    endpoint:document.getElementById('cl-endpoint').value.trim(),
+    remote_root:document.getElementById('cl-root').value.trim()||'FluxUI/Saves',
+    username:document.getElementById('cl-user').value.trim(),
+    password:document.getElementById('cl-pass').value,
+    timeout_secs:parseInt(document.getElementById('cl-timeout').value||'4',10)
+  };
+}
+
+async function saveCloudConfig(){
+  try{
+    const r=await api('/api/cloud/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readCloudForm())});
+    document.getElementById('cloud-pw-badge').textContent=r.config&&r.config.has_password?'已设置密码':'未设置密码';
+    document.getElementById('cl-pass').value='';
+    toast('云同步配置已保存');
+  }catch(e){toast('保存失败: '+e.message);}
+}
+
+async function testCloudConn(){
+  const st=document.getElementById('cloud-status');
+  st.textContent='正在测试 WebDAV 连接...';
+  try{
+    const r=await api('/api/cloud/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readCloudForm())});
+    st.textContent=`连接成功！远端目录已有 ${r.entries} 个条目。`;
+    toast('WebDAV 连接测试成功');
+  }catch(e){
+    st.textContent='连接失败: '+e.message;
+    toast('连接失败: '+e.message);
+  }
+}
+
+async function triggerCloudSync(){
+  const st=document.getElementById('cloud-status');
+  st.textContent='正在全平台同步存档...';
+  try{
+    const r=await api('/api/cloud/sync',{method:'POST'});
+    st.textContent=`同步完成：上传 ${r.uploaded}，下载 ${r.downloaded}，跳过 ${r.skipped}，备份 ${r.backups}`+(r.errors&&r.errors.length?`；错误: ${r.errors.join('; ')}`:'');
+    toast('云存档同步完成');
+  }catch(e){
+    st.textContent='同步失败: '+e.message;
+    toast('同步失败: '+e.message);
+  }
+}
+
+async function uploadBezel(){
+  const plat=document.getElementById('bez-plat').value;
+  const f=document.getElementById('bez-file').files[0];
+  if(!f){toast('请先选择 PNG 边框文件');return;}
+  try{
+    const buf=await f.arrayBuffer();
+    await api(`/api/bezels/upload?platform=${encodeURIComponent(plat)}`,{method:'POST',body:buf});
+    toast('边框上传成功');
+  }catch(e){toast('上传失败: '+e.message);}
+}
+
+async function uploadCheat(){
+  const plat=document.getElementById('cht-plat').value;
+  const f=document.getElementById('cht-file').files[0];
+  if(!plat||!f){toast('请选择平台与 .cht 文件');return;}
+  try{
+    const buf=await f.arrayBuffer();
+    await api(`/api/cheats/upload?platform=${encodeURIComponent(plat)}&filename=${encodeURIComponent(f.name)}`,{method:'POST',body:buf});
+    toast('金手指 .cht 上传成功');
+  }catch(e){toast('上传失败: '+e.message);}
+}
+
+setTimeout(loadCloudConfig, 600);
 </script>
 </body>
 </html>

@@ -6,6 +6,7 @@
 //!   to customize palette, surface translucency, typography, layout geometry, and media styling
 //!   without bloating the core runtime.
 
+pub use flux_libretro::VideoFilter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -452,6 +453,7 @@ pub struct HotkeyConfig {
     pub slot_next: HotkeyTrigger,
     pub aspect_cycle: HotkeyTrigger,
     pub fast_forward: HotkeyTrigger,
+    pub rewind: HotkeyTrigger,
 }
 
 impl Default for HotkeyConfig {
@@ -487,6 +489,9 @@ impl Default for HotkeyConfig {
             },
             fast_forward: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::R2,
+            },
+            rewind: HotkeyTrigger::ModifierCombo {
+                key: HotkeyButton::L2,
             },
         }
     }
@@ -535,7 +540,11 @@ pub fn discover_wallpapers(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_rewind_buffer_mb() -> u32 {
+    32
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPrefs {
     pub theme_id: Option<String>,
@@ -546,6 +555,35 @@ pub struct UserPrefs {
     pub wallpaper: Option<String>,
     pub wallpaper_dim: Option<f32>,
     pub led_color_source: LedColorSource,
+    pub video_filter: VideoFilter,
+    pub platform_filters: BTreeMap<String, VideoFilter>,
+    #[serde(default = "default_enabled")]
+    pub bezel_enabled: bool,
+    pub show_fps: bool,
+    pub rewind_enabled: bool,
+    #[serde(default = "default_rewind_buffer_mb")]
+    pub rewind_buffer_mb: u32,
+}
+
+impl Default for UserPrefs {
+    fn default() -> Self {
+        Self {
+            theme_id: None,
+            font_scale: None,
+            ui_sfx: None,
+            hotkeys: HotkeyConfig::default(),
+            platform_cores: BTreeMap::new(),
+            wallpaper: None,
+            wallpaper_dim: None,
+            led_color_source: LedColorSource::default(),
+            video_filter: VideoFilter::default(),
+            platform_filters: BTreeMap::new(),
+            bezel_enabled: true,
+            show_fps: false,
+            rewind_enabled: false,
+            rewind_buffer_mb: 32,
+        }
+    }
 }
 
 impl UserPrefs {
@@ -553,6 +591,17 @@ impl UserPrefs {
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
         self.wallpaper_dim.unwrap_or(0.45).clamp(0.0, 0.85)
+    }
+
+    pub fn effective_video_filter(&self, platform_id: &str) -> VideoFilter {
+        self.platform_filters
+            .get(platform_id)
+            .copied()
+            .unwrap_or(self.video_filter)
+    }
+
+    pub fn effective_rewind_buffer_mb(&self) -> u32 {
+        self.rewind_buffer_mb.clamp(16, 64)
     }
 
     pub fn load(path: &Path) -> Self {

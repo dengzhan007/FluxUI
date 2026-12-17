@@ -36,4 +36,19 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
+# Ensure only a single FluxUI instance holds KMSDRM / evdev at any time.
+if command -v killall >/dev/null 2>&1; then
+  killall -TERM fluxui >/dev/null 2>&1 || true
+  sleep 0.2 2>/dev/null || sleep 1
+  killall -KILL fluxui >/dev/null 2>&1 || true
+elif command -v pidof >/dev/null 2>&1; then
+  for pid in $(pidof fluxui 2>/dev/null || true); do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  sleep 0.2 2>/dev/null || sleep 1
+  for pid in $(pidof fluxui 2>/dev/null || true); do
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+fi
+
 "$BIN" --platforms "$PLATFORMS" --games "$FLUXUI_GAMES_DIR" >/tmp/fluxui.log 2>&1

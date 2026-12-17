@@ -46,6 +46,7 @@ pub fn blend_pixel(dst: u32, src: u32) -> u32 {
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
+#[derive(Clone)]
 pub struct DecodedImage {
     pub width: usize,
     pub height: usize,
