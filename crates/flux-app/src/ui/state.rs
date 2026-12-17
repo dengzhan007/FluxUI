@@ -1,10 +1,11 @@
 //! UI application state, category tabs, non-blocking LED pulse state machine,
 //! and deterministic snapshot library builder.
 
+use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{Canvas, DecodedImage, load_png};
 use flux_core::{GameEntry, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary, scan_library};
 use flux_led::LedClient;
-use flux_mod::{LoadedTheme, ThemeScheme, discover_themes};
+use flux_mod::{LoadedTheme, ThemeScheme, UserPrefs, discover_themes};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -87,6 +88,12 @@ impl LedPulseState {
     }
 }
 
+pub struct BgCache {
+    pub theme_idx: usize,
+    pub accent_argb: u32,
+    pub pixels: Vec<u32>,
+}
+
 pub struct AppState {
     pub catalog: PlatformCatalog,
     pub libraries: Vec<PlatformLibrary>,
@@ -98,8 +105,15 @@ pub struct AppState {
     pub game_idx: usize,
     pub show_grid: bool,
     pub grid_idx: usize,
+    pub show_sys_menu: bool,
+    pub sys_menu_idx: usize,
+    pub system_volume: u8,
+    pub volume_osd: Option<(u8, Instant)>,
+    pub user_prefs: UserPrefs,
+    pub user_prefs_path: Option<PathBuf>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
+    pub bg_cache: Option<BgCache>,
     pub status_msg: Option<(String, Instant)>,
     pub cursor_y_anim: f32,
     pub cover_fade: f32,
@@ -112,19 +126,38 @@ impl AppState {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let themes = discover_themes(&pkg_dir.join("themes"), &pkg_dir.join("mods"));
+        let user_prefs_path = std::env::var_os("FLUXUI_INSTANCE_DIR")
+            .map(|d| PathBuf::from(d).join("user.toml"));
+        let user_prefs = user_prefs_path
+            .as_deref()
+            .map(UserPrefs::load)
+            .unwrap_or_default();
+        let theme_idx = user_prefs
+            .theme_id
+            .as_deref()
+            .and_then(|id| themes.iter().position(|t| t.scheme.id == id))
+            .unwrap_or(0);
+        let system_volume = read_rk817_volume().unwrap_or(85);
         Self {
             catalog,
             libraries,
             games_dir,
             themes,
-            theme_idx: 0,
+            theme_idx,
             cat_idx: 0,
             platform_idx: 0,
             game_idx: 0,
             show_grid: false,
             grid_idx: 0,
+            show_sys_menu: false,
+            sys_menu_idx: 0,
+            system_volume,
+            volume_osd: None,
+            user_prefs,
+            user_prefs_path,
             cover_cache: HashMap::new(),
             bg_image: None,
+            bg_cache: None,
             status_msg: None,
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
@@ -225,8 +258,15 @@ impl AppState {
             game_idx: 0,
             show_grid: false,
             grid_idx: 0,
+            show_sys_menu: false,
+            sys_menu_idx: 0,
+            system_volume: 85,
+            volume_osd: None,
+            user_prefs: UserPrefs::default(),
+            user_prefs_path: None,
             cover_cache: HashMap::new(),
             bg_image: None,
+            bg_cache: None,
             status_msg: None,
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
@@ -237,6 +277,95 @@ impl AppState {
         &self.themes[self.theme_idx].scheme
     }
 
+    pub fn effective_theme(&self) -> ThemeScheme {
+        let mut s = self.themes[self.theme_idx].scheme.clone();
+        if let Some(fs) = self.user_prefs.font_scale {
+            s.font_scale = fs;
+        }
+        if let Some(sfx) = self.user_prefs.ui_sfx {
+            s.ui_sfx = sfx;
+        }
+        s
+    }
+
+    pub fn effective_ui_sfx(&self) -> bool {
+        self.user_prefs.ui_sfx.unwrap_or_else(|| self.theme().ui_sfx)
+    }
+
+    pub fn save_user_prefs(&self) {
+        if let Some(path) = &self.user_prefs_path {
+            let _ = self.user_prefs.save(path);
+        }
+    }
+
+    pub fn set_theme_idx(&mut self, idx: usize, canvas: &mut Canvas) {
+        self.theme_idx = idx % self.themes.len().max(1);
+        self.apply_theme_assets(canvas);
+        self.user_prefs.theme_id = Some(self.theme().id.clone());
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_font_scale(&mut self, dir: i8) {
+        let presets = UserPrefs::FONT_SCALE_PRESETS;
+        let cur = self
+            .user_prefs
+            .font_scale
+            .unwrap_or_else(|| self.theme().clamped_font_scale());
+        let cur_idx = presets
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                ((*a - cur).abs())
+                    .partial_cmp(&((*b - cur).abs()))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(1);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                presets.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % presets.len()
+        };
+        self.user_prefs.font_scale = Some(presets[next_idx]);
+        self.save_user_prefs();
+    }
+
+    pub fn font_scale_label(&self) -> String {
+        let s = self
+            .user_prefs
+            .font_scale
+            .unwrap_or_else(|| self.theme().clamped_font_scale());
+        let tag = if (s - 0.85).abs() < 0.03 {
+            "紧凑"
+        } else if (s - 1.00).abs() < 0.03 {
+            "标准"
+        } else if (s - 1.15).abs() < 0.03 {
+            "较大"
+        } else if (s - 1.30).abs() < 0.03 {
+            "超大"
+        } else {
+            "自定义"
+        };
+        format!("{s:.2}× ({tag})")
+    }
+
+    pub fn toggle_ui_sfx(&mut self) {
+        let next = !self.effective_ui_sfx();
+        self.user_prefs.ui_sfx = Some(next);
+        self.save_user_prefs();
+    }
+
+    pub fn adjust_volume(&mut self, delta: i8) {
+        let next = (self.system_volume as i16 + delta as i16).clamp(0, 100) as u8;
+        self.system_volume = next;
+        self.volume_osd = Some((next, Instant::now() + Duration::from_millis(1500)));
+        apply_rk817_volume_async(next);
+    }
+
     pub fn apply_theme_assets(&mut self, canvas: &mut Canvas) {
         let loaded = &self.themes[self.theme_idx];
         let font_path = loaded.resolved_font_path();
@@ -244,6 +373,7 @@ impl AppState {
         self.bg_image = loaded
             .resolved_background_path()
             .and_then(|p| load_png(&p));
+        self.bg_cache = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {

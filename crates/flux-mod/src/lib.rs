@@ -312,6 +312,36 @@ pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme>
     out
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserPrefs {
+    pub theme_id: Option<String>,
+    pub font_scale: Option<f32>,
+    pub ui_sfx: Option<bool>,
+}
+
+impl UserPrefs {
+    pub const FONT_SCALE_PRESETS: [f32; 4] = [0.85, 1.00, 1.15, 1.30];
+
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| toml::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create prefs dir {}: {e}", parent.display()))?;
+        }
+        let raw = toml::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize user prefs: {e}"))?;
+        fs::write(path, raw)
+            .map_err(|e| format!("failed to write user prefs {}: {e}", path.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +375,20 @@ list_ratio = 0.44
         assert!((s.clamped_font_scale() - 1.60).abs() < f32::EPSILON);
         s.font_scale = 1.1;
         assert_eq!(s.scaled_font(20), 22);
+    }
+
+    #[test]
+    fn roundtrips_user_prefs_toml() {
+        let dir = std::env::temp_dir().join(format!("fluxui_prefs_test_{}", std::process::id()));
+        let path = dir.join("user.toml");
+        let prefs = UserPrefs {
+            theme_id: Some("editorial-paper".into()),
+            font_scale: Some(1.15),
+            ui_sfx: Some(false),
+        };
+        prefs.save(&path).expect("save user prefs");
+        let loaded = UserPrefs::load(&path);
+        assert_eq!(loaded, prefs);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

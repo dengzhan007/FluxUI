@@ -1,7 +1,13 @@
 //! Lightweight system status reader (clock, battery, Wi-Fi).
 
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
+
+pub const RK817_AUDIO_BIN: &str = "/usr/sbin/baseos-rk817-audio";
+pub const BASEOS_REBOOT_BIN: &str = "/usr/sbin/baseos-reboot";
+pub const BASEOS_POWEROFF_BIN: &str = "/usr/sbin/baseos-poweroff";
 
 pub struct SystemStatus {
     pub time_str: String,
@@ -113,4 +119,45 @@ fn read_wifi_up() -> bool {
         }
     }
     false
+}
+
+/// Read current RK817 DAC volume percentage from `/usr/sbin/baseos-rk817-audio vol`.
+pub fn read_rk817_volume() -> Option<u8> {
+    if !Path::new(RK817_AUDIO_BIN).exists() {
+        return None;
+    }
+    let out = Command::new(RK817_AUDIO_BIN).arg("vol").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().trim_end_matches('%').parse::<u8>().ok().map(|v| v.min(100))
+}
+
+/// Non-blocking call to `/usr/sbin/baseos-rk817-audio vol <pct>`.
+pub fn apply_rk817_volume_async(pct: u8) {
+    if !Path::new(RK817_AUDIO_BIN).exists() {
+        return;
+    }
+    let arg = pct.min(100).to_string();
+    std::thread::spawn(move || {
+        let _ = Command::new(RK817_AUDIO_BIN).args(["vol", &arg]).status();
+    });
+}
+
+/// Execute BaseOS poweroff/reboot helper, falling back to standard binary name.
+pub fn exec_power_command(primary: &str, fallback: &str) -> Result<(), String> {
+    let bin = if Path::new(primary).exists() {
+        primary
+    } else {
+        fallback
+    };
+    let status = Command::new(bin)
+        .status()
+        .map_err(|e| format!("failed to run {bin}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{bin} exited with {:?}", status.code()))
+    }
 }

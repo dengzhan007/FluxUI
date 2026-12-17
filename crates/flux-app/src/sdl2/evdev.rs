@@ -17,6 +17,8 @@ mod linux_impl {
     const KEY_LEFT: u16 = 105;
     const KEY_RIGHT: u16 = 106;
     const KEY_DOWN: u16 = 108;
+    const KEY_VOLUMEDOWN: u16 = 114;
+    const KEY_VOLUMEUP: u16 = 115;
     const KEY_BACK: u16 = 158;
 
     const BTN_SOUTH: u16 = 0x130; // B
@@ -138,6 +140,8 @@ mod linux_impl {
                         KEY_DOWN,
                         KEY_LEFT,
                         KEY_RIGHT,
+                        KEY_VOLUMEDOWN,
+                        KEY_VOLUMEUP,
                     ]
                     .iter()
                     .any(|&k| bit_is_set(&keybits, k as usize));
@@ -221,6 +225,8 @@ mod linux_impl {
                         BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
                         BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
                         BTN_START if ev.value == 1 => out.push(InputAction::Exit),
+                        KEY_VOLUMEDOWN => out.push(InputAction::VolumeDown),
+                        KEY_VOLUMEUP => out.push(InputAction::VolumeUp),
                         _ => {}
                     },
                     EV_ABS => match ev.code {

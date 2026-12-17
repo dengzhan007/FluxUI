@@ -5,6 +5,7 @@ use std::process::Command;
 
 pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
 pub const CHROOT_RETROARCH_BIN: &str = "/usr/bin/retroarch";
+pub const CHROOT_RETROARCH_APPEND_CFG: &str = "/tmp/fluxui-ra.cfg";
 pub const CHROOT_LIBRETRO_DIR: &str = "/usr/lib/libretro";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +88,8 @@ pub fn build_launch_plan_with_bridge(
                     args: vec![
                         "exec".into(),
                         CHROOT_RETROARCH_BIN.into(),
+                        "--appendconfig".into(),
+                        CHROOT_RETROARCH_APPEND_CFG.into(),
                         "-L".into(),
                         resolve_chroot_core_path(&platform.core),
                         map_host_rom_to_chroot(&game.rom_path),
@@ -123,6 +126,20 @@ pub fn build_launch_plan_with_bridge(
 
 pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i32, String> {
     hook.pre_launch(plan)?;
+    if plan.command.program == Path::new(EMMC_BRIDGE_BIN)
+        && plan
+            .command
+            .args
+            .iter()
+            .any(|a| a == CHROOT_RETROARCH_APPEND_CFG)
+    {
+        // BaseOS uses BusyBox mdev (no udevd /run/udev), so RetroArch's default udev
+        // input driver fails inside chroot; force sdl2 input + joypad via /tmp bind.
+        let _ = std::fs::write(
+            CHROOT_RETROARCH_APPEND_CFG,
+            "input_driver = \"sdl2\"\ninput_joypad_driver = \"sdl2\"\n",
+        );
+    }
     let status = Command::new(&plan.command.program)
         .args(&plan.command.args)
         .status()
@@ -193,6 +210,8 @@ mod tests {
             vec![
                 "exec",
                 "/usr/bin/retroarch",
+                "--appendconfig",
+                "/tmp/fluxui-ra.cfg",
                 "-L",
                 "/usr/lib/libretro/mgba_libretro.so",
                 "/storage/roms/GBA/minish.gba",
