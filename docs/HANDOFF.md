@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/m5-controls-suspend-core-mods`
 - **Active Spec**: [`docs/specs/M5-controls-suspend-core-mods.md`](specs/M5-controls-suspend-core-mods.md)（M5：数据驱动人体工学热键 + `HOME` 挂后台 0ms 恢复 + `linkSlot` 式核心 Mod 扩展）
 - **Base Commit**: `main @ d1b85665`（PR #4 已合并）
@@ -42,7 +42,28 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-> 待 Antigravity 实装完成后填写。
+- **完成日期**: 2026-12-17（分支 `feat/m5-controls-suspend-core-mods` @ `5b4a265` + 本次报告提交）
+- **改动摘要**:
+  1. **`crates/flux-mod` 数据驱动热键与 Core Mod 扩展**（[`crates/flux-mod/src/lib.rs`](../crates/flux-mod/src/lib.rs)）：
+     - 新增 `HotkeyButton`、`HotkeyTrigger`（`ShortPress` / `LongPress` / `Combo` / `Disabled`）与 `HotkeyConfig`（默认 `back_short_max_ms = 600`、`start_tap_hold_ms = 150` 及 Pocket AIS 人体工学映射，支持 TOML + JSON 双向序列化），并挂入 `UserPrefs.hotkeys`。
+     - 扩展 `ModManifest` 支持 `[[cores]]`（`CoreModEntry`、`CoreRunnerPreference`、`DiscoveredCoreMod`），新增 `default_mods_roots`（`$FLUXUI_MODS_DIR` / 包内 `mods/` 与 `/mnt/sdcard/Mods/`）与 `discover_core_mods`（按 `priority` 降序 + `id` 升序排列），并在 `UserPrefs` 新增 `platform_cores: BTreeMap<String, String>`。
+  2. **`evdev.rs` 与 `SdlVideo` 实体按键解耦**（[`crates/flux-app/src/sdl2/evdev.rs`](../crates/flux-app/src/sdl2/evdev.rs)、[`crates/flux-app/src/sdl2/mod.rs`](../crates/flux-app/src/sdl2/mod.rs)）：
+     - 保留 64 位 `ioctl` 与 `EVIOCGABS` 摇杆归一化不变量，独立追踪物理 `BACK`（`BTN_TRIGGER_HAPPY1 0x2c0 | KEY_BACK 158`）与 `HOME`（`BTN_MODE 0x13c`），新增 `InputAction::Home` 与 `SystemButtons`，`poll_ingame` 同步返回物理系统键实时按住状态。
+  3. **数据驱动热键状态机、`HOME` 挂起 / 0ms 恢复与四级核心切换**（[`crates/flux-app/src/ui/hotkeys.rs`](../crates/flux-app/src/ui/hotkeys.rs)、[`crates/flux-app/src/ui/ingame.rs`](../crates/flux-app/src/ui/ingame.rs)、[`crates/flux-app/src/ui/mod.rs`](../crates/flux-app/src/ui/mod.rs)、[`crates/flux-app/src/ui/state.rs`](../crates/flux-app/src/ui/state.rs)、[`crates/flux-app/src/ui/render.rs`](../crates/flux-app/src/ui/render.rs)）：
+     - 实现 `HotkeyStateMachine`：`BACK` 短按切暂停菜单 / 长按 `≥700ms` 立即存 `.srm` 退出、`BACK + R1` 快捷存档、`BACK + R2` 切换 2× 快进（触发组合后屏蔽本次短/长按）；`START` 150ms Tap-Hold 缓冲（`<150ms` 松手补发 2 帧 `START`、`>150ms` 透传、`START + L1` 读档、`START + Left/Right` 切槽位 `0..=9`、`START + Up` 切画面比例）。
+     - 实现 `InGameExit::{Exited, Suspended}` 与 `SuspendedSession` 托管：按 `HOME` 立即停流并 `save_sram` 返回主界面，顶部状态栏显示「运行中: ... · HOME」胶囊徽标；主界面按 `HOME` 或重选同一 ROM 按 `A` 0ms 恢复；切不同 ROM 或退出/重启/关机前先 `save_sram` 并 `drop` 旧核心释放 `CORE_ACTIVE`。
+     - 实现四级核心解析与 UI 切换：游戏列表副标题显示当前生效核心，系统菜单新增「当前平台核心」支持在默认核心与各 Core Mod 间切换并持久化至 `UserPrefs.platform_cores`。
+- **本地与 CI 验证结果**:
+  - `cargo test --workspace`：全量 43 项单元测试通过，**零警告**（含 `HotkeyConfig` TOML/JSON 往返、`discover_core_mods` 优先级排序、`HotkeyStateMachine` 5 项状态机单测）。
+  - `cargo check --workspace --target aarch64-unknown-linux-gnu`：**零警告**。
+  - GitHub Actions CI Run `#50011456290`（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿通过，已通过 `tools/adb-update.ps1` 部署至真机（SHA256 `65f7814b...`）。
+- **Pocket AIS 真机闭环验收结果**:
+  - 通过 `/dev/input/event4` 实机按键注入验证 GBA（`釉色最终完美汉化版.gba` & `重装骑士.gba`）：
+    - `BACK + R1` 快捷存档（`state0` 528448 bytes）、`START + Right` 切槽位 1 后 `BACK + R1` 存 `state1`、`START + L1` 读 `state1` 均生效；
+    - `HOME` 挂起回主界面（`saved SRAM on suspend` 131072 bytes），主界面按 `HOME` 0ms 恢复同一核心实例；
+    - 挂起状态下切不同游戏 `重装骑士.gba`：自动落盘旧游戏 `.srm` 并释放核心，无 `CoreBusy` 报错，长按 `BACK` 自动保存 `.srm` 并退出；
+    - 临时构造 `/mnt/sdcard/Mods/test-gba-mod/mod.toml`（`priority = 100`）验证可被发现并优先加载 `test_armgba_libretro.so`，验收后已清理临时目录与测试存档。
+- **遗留问题**: 无阻塞项，请 `Gemini-Web` 验收并合并。
 
 ### 历史归档
 - **PR #4（已合并 @ `d1b85665`）**：M4 进程内直启 libretro 核心宿主（`crates/flux-libretro`、`flux-audio` 低延迟 PCM 环形缓冲与 1.45× 软限幅响度统一、`ingame.rs` 零重连循环、原生音量 OSD 与暂停菜单、三级核心策略），Pocket AIS GBA 实测稳定 59.7 FPS、0 条 `pageflip: -16`。
