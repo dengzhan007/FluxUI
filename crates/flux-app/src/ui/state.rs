@@ -5,7 +5,10 @@ use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{Canvas, DecodedImage, load_png};
 use flux_core::{GameEntry, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary, scan_library};
 use flux_led::LedClient;
-use flux_mod::{LoadedTheme, ThemeScheme, UserPrefs, discover_themes};
+use flux_mod::{
+    DiscoveredCoreMod, LoadedTheme, ThemeScheme, UserPrefs, default_mods_roots, discover_core_mods,
+    discover_themes,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -94,6 +97,13 @@ pub struct BgCache {
     pub pixels: Vec<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendedGameBadge {
+    pub platform_id: String,
+    pub game_title: String,
+    pub rom_path: PathBuf,
+}
+
 pub struct AppState {
     pub catalog: PlatformCatalog,
     pub libraries: Vec<PlatformLibrary>,
@@ -111,6 +121,8 @@ pub struct AppState {
     pub volume_osd: Option<(u8, Instant)>,
     pub user_prefs: UserPrefs,
     pub user_prefs_path: Option<PathBuf>,
+    pub core_mods: Vec<DiscoveredCoreMod>,
+    pub suspended_game: Option<SuspendedGameBadge>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
@@ -125,7 +137,9 @@ impl AppState {
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
-        let themes = discover_themes(&pkg_dir.join("themes"), &pkg_dir.join("mods"));
+        let mods_roots = default_mods_roots(&pkg_dir);
+        let themes = discover_themes(&pkg_dir.join("themes"), &mods_roots[0]);
+        let core_mods = discover_core_mods(&mods_roots);
         let user_prefs_path = std::env::var_os("FLUXUI_INSTANCE_DIR")
             .map(|d| PathBuf::from(d).join("user.toml"));
         let user_prefs = user_prefs_path
@@ -155,6 +169,8 @@ impl AppState {
             volume_osd: None,
             user_prefs,
             user_prefs_path,
+            core_mods,
+            suspended_game: None,
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
@@ -264,6 +280,8 @@ impl AppState {
             volume_osd: None,
             user_prefs: UserPrefs::default(),
             user_prefs_path: None,
+            core_mods: Vec::new(),
+            suspended_game: None,
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
@@ -357,6 +375,74 @@ impl AppState {
         let next = !self.effective_ui_sfx();
         self.user_prefs.ui_sfx = Some(next);
         self.save_user_prefs();
+    }
+
+    pub fn platform_core_mods(&self, platform_id: &str) -> Vec<&DiscoveredCoreMod> {
+        self.core_mods
+            .iter()
+            .filter(|m| m.entry.platforms.iter().any(|p| p == platform_id))
+            .collect()
+    }
+
+    pub fn resolved_core_mod(&self, platform_id: &str) -> Option<&DiscoveredCoreMod> {
+        let mods = self.platform_core_mods(platform_id);
+        if mods.is_empty() {
+            return None;
+        }
+        if let Some(pref) = self.user_prefs.platform_cores.get(platform_id) {
+            if pref == "default" {
+                return None;
+            }
+            if let Some(matched) = mods.iter().copied().find(|m| &m.entry.id == pref) {
+                return Some(matched);
+            }
+        }
+        mods.into_iter().find(|m| m.entry.priority > 0)
+    }
+
+    pub fn active_core_label(&self, platform: &PlatformDef) -> String {
+        if let Some(m) = self.resolved_core_mod(&platform.id) {
+            format!("{} (Mod)", m.entry.name)
+        } else {
+            platform.core.trim_end_matches("_libretro.so").to_string()
+        }
+    }
+
+    pub fn cycle_platform_core(&mut self, platform_id: &str, dir: i8) -> Option<String> {
+        let mod_ids: Vec<(String, String)> = self
+            .platform_core_mods(platform_id)
+            .into_iter()
+            .map(|m| (m.entry.id.clone(), format!("{} (Mod)", m.entry.name)))
+            .collect();
+        if mod_ids.is_empty() {
+            return None;
+        }
+        let mut options: Vec<(String, String)> = vec![("default".into(), "默认核心".into())];
+        options.extend(mod_ids);
+
+        let cur_id = self
+            .resolved_core_mod(platform_id)
+            .map(|m| m.entry.id.as_str())
+            .unwrap_or("default");
+        let cur_idx = options
+            .iter()
+            .position(|(id, _)| id == cur_id)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        let (next_id, next_label) = options[next_idx].clone();
+        self.user_prefs
+            .platform_cores
+            .insert(platform_id.to_string(), next_id);
+        self.save_user_prefs();
+        Some(next_label)
     }
 
     pub fn adjust_volume(&mut self, delta: i8) {

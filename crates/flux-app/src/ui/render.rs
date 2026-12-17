@@ -86,7 +86,16 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         }
 
         if theme.show_status_bar {
-            render_status_cluster(canvas, &theme, sys, txt_main, txt_subtle, accent);
+            render_status_cluster(
+                canvas,
+                &theme,
+                state,
+                sys,
+                badge_bg,
+                txt_main,
+                txt_subtle,
+                accent,
+            );
         }
 
         canvas.fill_rect(36, 66, SCREEN_W as i32 - 72, 1, with_alpha(divider, 160));
@@ -118,7 +127,11 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
             &idx_badge,
         );
 
-        let sub = format!("{} 款游戏", lib.games.len());
+        let sub = format!(
+            "{} 款游戏  ·  核心: {}",
+            lib.games.len(),
+            state.active_core_label(&lib.platform)
+        );
         canvas.draw_text(left_x, content_y + 52, sub_sz, txt_subtle, left_w, &sub);
         canvas.fill_rect(left_x, content_y + 86, left_w, 1, with_alpha(divider, 130));
 
@@ -404,10 +417,13 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_status_cluster(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
+    state: &AppState,
     sys: &SystemStatus,
+    badge_bg: u32,
     txt_main: u32,
     txt_subtle: u32,
     accent: u32,
@@ -448,6 +464,30 @@ fn render_status_cluster(
     canvas.fill_round_rect(rx - 15, 32, 3, 7, 1, wifi_col);
     canvas.fill_round_rect(rx - 10, 27, 3, 12, 1, wifi_col);
     canvas.fill_round_rect(rx - 5, 22, 3, 17, 1, wifi_col);
+    rx -= 30;
+
+    if let Some(susp) = &state.suspended_game {
+        let pill_sz = theme.scaled_font(16);
+        let label = format!("运行中: {} · HOME", susp.game_title);
+        let text_w = canvas.measure_text(pill_sz, &label).min(210);
+        let pill_w = text_w + 32;
+        let pill_h = 30;
+        let px = rx - pill_w;
+        let py = 18;
+        if px > 540 {
+            canvas.fill_round_rect(px, py, pill_w, pill_h, 15, with_alpha(badge_bg, 235));
+            canvas.stroke_round_rect(px, py, pill_w, pill_h, 15, with_alpha(accent, 180));
+            canvas.fill_circle(px + 14, py + pill_h / 2, 4, 0xFF22_C55E);
+            canvas.draw_text_ellipsis(
+                px + 24,
+                py + (pill_h - pill_sz as i32) / 2 - 1,
+                pill_sz,
+                txt_main,
+                pill_w - 32,
+                &label,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,7 +669,7 @@ fn render_system_menu(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 640;
-    let mh = 540;
+    let mh = 580;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
@@ -645,20 +685,31 @@ fn render_system_menu(
     canvas.fill_rect(mx + 28, my + 72, mw - 56, 1, with_alpha(divider, 160));
 
     let sfx_label = if state.effective_ui_sfx() { "开" } else { "关" };
-    let rows: [(&str, String); 7] = [
+    let core_label = if let Some(lib) = state.active_library() {
+        let active = state.active_core_label(&lib.platform);
+        if state.platform_core_mods(&lib.platform.id).is_empty() {
+            format!("{active} (无 Mod)")
+        } else {
+            format!("◀  {active}  ▶")
+        }
+    } else {
+        "无激活平台".to_string()
+    };
+    let rows: [(&str, String); 8] = [
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         ("界面字号", format!("◀  {}  ▶", state.font_scale_label())),
         ("界面音效", format!("◀  {sfx_label}  ▶")),
         ("切换主题", format!("◀  {}  ▶", theme.name)),
+        ("当前平台核心", core_label),
         ("退出到 BaseOS", "返回系统".to_string()),
         ("重启掌机", "baseos-reboot".to_string()),
         ("安全关机", "baseos-poweroff".to_string()),
     ];
 
-    let row_h = 58;
-    let start_y = my + 90;
-    let lbl_sz = theme.scaled_font(25);
-    let val_sz = theme.scaled_font(22);
+    let row_h = 56;
+    let start_y = my + 86;
+    let lbl_sz = theme.scaled_font(24);
+    let val_sz = theme.scaled_font(21);
 
     for (idx, (label, value)) in rows.iter().enumerate() {
         let ry = start_y + idx as i32 * row_h;
@@ -666,12 +717,12 @@ fn render_system_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 5 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 6 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 5 { 0xFFEF_4444 } else { accent }
+            if idx >= 6 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };

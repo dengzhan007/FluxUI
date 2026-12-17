@@ -27,6 +27,7 @@ pub enum InputAction {
     Right,
     Confirm,      // A
     Back,         // B / FN
+    Home,         // HOME (BTN_MODE)
     PlatformMenu, // Y / Select
     ToggleTheme,  // X / T
     PrevCat,      // L1
@@ -34,6 +35,12 @@ pub enum InputAction {
     Exit,         // Start / Esc
     VolumeUp,     // Volume + / =
     VolumeDown,   // Volume - / -
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemButtons {
+    pub back: bool,
+    pub home: bool,
 }
 
 #[cfg(unix)]
@@ -376,13 +383,18 @@ impl SdlVideo {
         actions
     }
 
-    pub fn poll_ingame(&mut self, axis_state: &mut (i8, i8)) -> (flux_libretro::JoypadState, Vec<InputAction>) {
+    pub fn poll_ingame(
+        &mut self,
+        axis_state: &mut (i8, i8),
+    ) -> (flux_libretro::JoypadState, Vec<InputAction>, SystemButtons) {
         let actions = self.poll_actions(axis_state);
         let mut joy = flux_libretro::JoypadState::default();
+        let mut sys = SystemButtons::default();
         for dev in &self.evdevs {
             dev.merge_joypad_state(&mut joy);
+            dev.merge_system_buttons(&mut sys);
         }
-        (joy, actions)
+        (joy, actions, sys)
     }
 
     pub fn delay(&self, ms: u32) {
@@ -442,8 +454,15 @@ impl SdlVideo {
         Vec::new()
     }
 
-    pub fn poll_ingame(&mut self, _axis_state: &mut (i8, i8)) -> (flux_libretro::JoypadState, Vec<InputAction>) {
-        (flux_libretro::JoypadState::default(), Vec::new())
+    pub fn poll_ingame(
+        &mut self,
+        _axis_state: &mut (i8, i8),
+    ) -> (flux_libretro::JoypadState, Vec<InputAction>, SystemButtons) {
+        (
+            flux_libretro::JoypadState::default(),
+            Vec::new(),
+            SystemButtons::default(),
+        )
     }
 
     pub fn delay(&self, ms: u32) {

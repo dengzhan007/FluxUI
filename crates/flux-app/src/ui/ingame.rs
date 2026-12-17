@@ -1,22 +1,54 @@
-//! In-process libretro game loop, native top volume OSD, and `SELECT + X` pause menu.
+//! In-process libretro game loop, data-driven hotkey state machine, native pause menu,
+//! and `HOME` background suspend / 0ms resume.
 //!
 //! Reuses FluxUI's existing KMSDRM/GLES2 `SdlVideo`, `Canvas`, `AudioEngine`, and `evdev`
 //! devices with zero display/audio teardown or reconnect flicker.
 
+use super::hotkeys::{HotkeyCommand, HotkeyStateMachine};
 use super::render::render_volume_osd;
 use super::state::AppState;
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use crate::sdl2::{InputAction, SdlVideo};
 use flux_audio::{AudioEngine, SfxKind};
 use flux_core::{GameEntry, PlatformDef};
-use flux_libretro::{AspectMode, JoypadState, LibretroCore, LoadError, resolve_core_path};
-use flux_mod::{ThemeScheme, ThemeVariant};
+use flux_libretro::{AspectMode, LibretroCore, LoadError, resolve_core_path};
+use flux_mod::{CoreRunnerPreference, DiscoveredCoreMod, ThemeScheme, ThemeVariant};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 6;
+const PAUSE_MENU_COUNT: usize = 7;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InGameExit {
+    Exited,
+    Suspended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InGameSessionState {
+    pub aspect_mode: AspectMode,
+    pub save_slot: u8,
+    pub fast_forward: bool,
+}
+
+impl Default for InGameSessionState {
+    fn default() -> Self {
+        Self {
+            aspect_mode: AspectMode::AspectFit,
+            save_slot: 0,
+            fast_forward: false,
+        }
+    }
+}
+
+pub struct SuspendedSession {
+    pub platform: PlatformDef,
+    pub game: GameEntry,
+    pub core: LibretroCore,
+    pub session: InGameSessionState,
+}
 
 pub fn bios_dir() -> PathBuf {
     std::env::var_os("FLUXUI_BIOS_DIR")
@@ -36,6 +68,21 @@ pub fn platform_save_dir(saves_root: &Path, platform_id: &str) -> PathBuf {
     saves_root.join(platform_id)
 }
 
+pub fn rom_save_state_path(
+    saves_root: &Path,
+    platform_id: &str,
+    rom_path: &Path,
+    slot: u8,
+) -> PathBuf {
+    let dir = platform_save_dir(saves_root, platform_id);
+    let stem = rom_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("game");
+    dir.join(format!("{stem}.state{slot}"))
+}
+
 pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> (PathBuf, PathBuf) {
     let dir = platform_save_dir(saves_root, platform_id);
     let stem = rom_path
@@ -46,21 +93,33 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
     (dir.join(format!("{stem}.srm")), dir.join(format!("{stem}.state0")))
 }
 
-/// Attempt 3-tier in-process libretro core loading:
-/// 1. `/mnt/sdcard/Cores/<core>.so`
-/// 2. Multi-path eMMC probe (with optional read-only `baseos-emmc-bridge mount`)
-/// 3. Return `Err(LoadError)` so caller falls back cleanly to RetroArch.
+/// Attempt 4-tier in-process libretro core loading:
+/// 1. User-selected Core Mod / High-priority Core Mod (`core_mod`)
+/// 2. `/mnt/sdcard/Cores/<core>.so`
+/// 3. Multi-path eMMC probe (with optional read-only `baseos-emmc-bridge mount`)
+/// 4. Return `Err(LoadError)` so caller falls back cleanly to RetroArch.
 pub fn try_load_direct_core(
     platform: &PlatformDef,
     game: &GameEntry,
+    core_mod: Option<&DiscoveredCoreMod>,
 ) -> Result<LibretroCore, LoadError> {
     if std::env::var("FLUXUI_DIRECT_LIBRETRO").as_deref() == Ok("0") {
         return Err(LoadError::CoreNotFound(
             "disabled via FLUXUI_DIRECT_LIBRETRO=0".into(),
         ));
     }
-    let core_path = resolve_core_path(&platform.core)
-        .ok_or_else(|| LoadError::CoreNotFound(platform.core.clone()))?;
+    let core_path = if let Some(m) = core_mod {
+        if m.entry.runner == CoreRunnerPreference::Retroarch {
+            return Err(LoadError::CoreNotFound(format!(
+                "core mod '{}' prefers RetroArch",
+                m.entry.id
+            )));
+        }
+        m.so_path.clone()
+    } else {
+        resolve_core_path(&platform.core)
+            .ok_or_else(|| LoadError::CoreNotFound(platform.core.clone()))?
+    };
     let sys_dir = bios_dir();
     let saves_root = saves_root_dir();
     let save_dir = platform_save_dir(&saves_root, &platform.id);
@@ -96,9 +155,9 @@ fn save_state_file(core: &LibretroCore, path: &Path) -> Result<usize, String> {
     Ok(data.len())
 }
 
-fn load_state_file(core: &mut LibretroCore, path: &Path) -> Result<usize, String> {
+fn load_state_file(core: &mut LibretroCore, path: &Path, slot: u8) -> Result<usize, String> {
     if !path.is_file() {
-        return Err("槽位 0 暂无即时存档".to_string());
+        return Err(format!("槽位 {slot} 暂无即时存档"));
     }
     let data = fs::read(path).map_err(|e| format!("读取即时存档失败: {e}"))?;
     if core.unserialize(&data) {
@@ -108,6 +167,7 @@ fn load_state_file(core: &mut LibretroCore, path: &Path) -> Result<usize, String
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_ingame_loop(
     sdl: &mut SdlVideo,
     canvas: &mut Canvas,
@@ -116,9 +176,10 @@ pub fn run_ingame_loop(
     platform: &PlatformDef,
     game: &GameEntry,
     core: &mut LibretroCore,
-) -> Result<(), String> {
+    session: &mut InGameSessionState,
+) -> Result<InGameExit, String> {
     let saves_root = saves_root_dir();
-    let (sram_path, state0_path) = rom_save_paths(&saves_root, &platform.id, &game.rom_path);
+    let (sram_path, _) = rom_save_paths(&saves_root, &platform.id, &game.rom_path);
 
     let fps = core.fps();
     let target_frame_us = ((1_000_000.0 / fps).round() as u64).max(MIN_KMSDRM_FRAME_US);
@@ -137,12 +198,11 @@ pub fn run_ingame_loop(
 
     audio.begin_game_stream();
 
-    let mut aspect_mode = AspectMode::AspectFit;
     let mut paused = false;
     let mut pause_idx: usize = 0;
     let mut pause_dirty: u8 = 0;
     let mut axis_state = (0i8, 0i8);
-    let mut prev_joy = JoypadState::default();
+    let mut hotkeys = HotkeyStateMachine::new(state.user_prefs.hotkeys.clone());
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
 
@@ -175,14 +235,7 @@ pub fn run_ingame_loop(
             }
         }
 
-        let (joy, actions) = sdl.poll_ingame(&mut axis_state);
-
-        // Rising edges for SELECT + combo hotkeys
-        let start_edge = joy.start && !prev_joy.start;
-        let x_edge = joy.x && !prev_joy.x;
-        let r_edge = joy.r && !prev_joy.r;
-        let l_edge = joy.l && !prev_joy.l;
-        prev_joy = joy;
+        let (joy, actions, sys_btns) = sdl.poll_ingame(&mut axis_state);
 
         // Hardware Vol+ / Vol- work seamlessly in both gameplay and pause menu
         for &action in &actions {
@@ -203,36 +256,22 @@ pub fn run_ingame_loop(
             }
         }
 
-        // Global SELECT + START -> save .srm and exit back to list
-        if joy.select && start_edge {
-            break;
-        }
-
-        // Global SELECT + X -> toggle native pause menu
-        if joy.select && x_edge {
-            paused = !paused;
-            if paused {
-                audio.clear_game_stream();
-                trigger_sfx(state, audio, SfxKind::Toggle);
-                pause_idx = 0;
-                pause_dirty = 2;
-            } else {
-                trigger_sfx(state, audio, SfxKind::Back);
-                resume_mask = true;
-                next_frame = Instant::now();
-            }
-            continue;
-        }
-
         if paused {
+            let state_path =
+                rom_save_state_path(&saves_root, &platform.id, &game.rom_path, session.save_slot);
             for action in actions {
                 match action {
                     InputAction::Back => {
                         trigger_sfx(state, audio, SfxKind::Back);
                         paused = false;
                         resume_mask = true;
+                        hotkeys.reset();
                         next_frame = Instant::now();
                         break;
+                    }
+                    InputAction::Home => {
+                        suspend_session(core, audio, &sram_path);
+                        return Ok(InGameExit::Suspended);
                     }
                     InputAction::Up => {
                         trigger_sfx(state, audio, SfxKind::Tick);
@@ -249,8 +288,17 @@ pub fn run_ingame_loop(
                         pause_dirty = 2;
                     }
                     InputAction::Left => match pause_idx {
+                        1 | 2 => {
+                            session.save_slot = if session.save_slot == 0 {
+                                9
+                            } else {
+                                session.save_slot - 1
+                            };
+                            trigger_sfx(state, audio, SfxKind::Tick);
+                            pause_dirty = 2;
+                        }
                         3 => {
-                            aspect_mode = aspect_mode.cycle(-1);
+                            session.aspect_mode = session.aspect_mode.cycle(-1);
                             trigger_sfx(state, audio, SfxKind::Tick);
                             pause_dirty = 2;
                         }
@@ -262,8 +310,13 @@ pub fn run_ingame_loop(
                         _ => {}
                     },
                     InputAction::Right => match pause_idx {
+                        1 | 2 => {
+                            session.save_slot = (session.save_slot + 1) % 10;
+                            trigger_sfx(state, audio, SfxKind::Tick);
+                            pause_dirty = 2;
+                        }
                         3 => {
-                            aspect_mode = aspect_mode.cycle(1);
+                            session.aspect_mode = session.aspect_mode.cycle(1);
                             trigger_sfx(state, audio, SfxKind::Tick);
                             pause_dirty = 2;
                         }
@@ -279,19 +332,21 @@ pub fn run_ingame_loop(
                             trigger_sfx(state, audio, SfxKind::Confirm);
                             paused = false;
                             resume_mask = true;
+                            hotkeys.reset();
                             next_frame = Instant::now();
                             break;
                         }
                         1 => {
-                            match save_state_file(core, &state0_path) {
+                            match save_state_file(core, &state_path) {
                                 Ok(bytes) => {
                                     eprintln!(
-                                        "FluxUI libretro: saved state0 ({bytes} bytes) -> {}",
-                                        state0_path.display()
+                                        "FluxUI libretro: saved state{} ({bytes} bytes) -> {}",
+                                        session.save_slot,
+                                        state_path.display()
                                     );
                                     trigger_sfx(state, audio, SfxKind::Confirm);
                                     ingame_toast = Some((
-                                        "即时存档已保存 (槽位 0)".to_string(),
+                                        format!("即时存档已保存 (槽位 {})", session.save_slot),
                                         Instant::now() + Duration::from_millis(1600),
                                     ));
                                 }
@@ -307,20 +362,22 @@ pub fn run_ingame_loop(
                             pause_dirty = 2;
                         }
                         2 => {
-                            match load_state_file(core, &state0_path) {
+                            match load_state_file(core, &state_path, session.save_slot) {
                                 Ok(bytes) => {
                                     eprintln!(
-                                        "FluxUI libretro: loaded state0 ({bytes} bytes) <- {}",
-                                        state0_path.display()
+                                        "FluxUI libretro: loaded state{} ({bytes} bytes) <- {}",
+                                        session.save_slot,
+                                        state_path.display()
                                     );
                                     audio.clear_game_stream();
                                     trigger_sfx(state, audio, SfxKind::Confirm);
                                     ingame_toast = Some((
-                                        "已读取即时存档 (槽位 0)".to_string(),
+                                        format!("已读取即时存档 (槽位 {})", session.save_slot),
                                         Instant::now() + Duration::from_millis(1600),
                                     ));
                                     paused = false;
                                     resume_mask = true;
+                                    hotkeys.reset();
                                     next_frame = Instant::now();
                                     break;
                                 }
@@ -336,7 +393,7 @@ pub fn run_ingame_loop(
                             }
                         }
                         3 => {
-                            aspect_mode = aspect_mode.cycle(1);
+                            session.aspect_mode = session.aspect_mode.cycle(1);
                             trigger_sfx(state, audio, SfxKind::Tick);
                             pause_dirty = 2;
                         }
@@ -347,9 +404,13 @@ pub fn run_ingame_loop(
                         }
                         5 => {
                             trigger_sfx(state, audio, SfxKind::Confirm);
-                            // Break outer loop to persist .srm and return to game list
+                            suspend_session(core, audio, &sram_path);
+                            return Ok(InGameExit::Suspended);
+                        }
+                        6 => {
+                            trigger_sfx(state, audio, SfxKind::Confirm);
                             persist_sram_and_finish(core, audio, state, &sram_path);
-                            return Ok(());
+                            return Ok(InGameExit::Exited);
                         }
                         _ => {}
                     },
@@ -364,15 +425,16 @@ pub fn run_ingame_loop(
                 }
                 let theme = state.effective_theme();
                 let accent = parse_hex_color(&platform.theme_color, 0xFF38_BDF8);
-                core.blit_to_canvas(&mut canvas.pixels, SCREEN_W, SCREEN_H, aspect_mode);
+                core.blit_to_canvas(&mut canvas.pixels, SCREEN_W, SCREEN_H, session.aspect_mode);
                 render_pause_menu(
                     canvas,
                     &theme,
                     &game.title,
                     pause_idx,
-                    aspect_mode,
+                    session.save_slot,
+                    session.aspect_mode,
                     state.system_volume,
-                    state0_path.is_file(),
+                    state_path.is_file(),
                     accent,
                 );
                 if let Some((msg, _)) = &ingame_toast {
@@ -390,56 +452,123 @@ pub fn run_ingame_loop(
             continue;
         }
 
-        // In-game quick save / quick load hotkeys
-        let mut hotkey_consumed = false;
-        if joy.select && r_edge {
-            hotkey_consumed = true;
-            match save_state_file(core, &state0_path) {
-                Ok(bytes) => {
-                    eprintln!(
-                        "FluxUI libretro: quick-saved state0 ({bytes} bytes) -> {}",
-                        state0_path.display()
-                    );
-                    ingame_toast = Some((
-                        "即时存档已保存 (槽位 0)".to_string(),
-                        Instant::now() + Duration::from_millis(1600),
-                    ));
-                }
-                Err(err) => {
-                    ingame_toast = Some((err, Instant::now() + Duration::from_millis(1800)));
-                }
-            }
-        } else if joy.select && l_edge {
-            hotkey_consumed = true;
-            match load_state_file(core, &state0_path) {
-                Ok(bytes) => {
-                    eprintln!(
-                        "FluxUI libretro: quick-loaded state0 ({bytes} bytes) <- {}",
-                        state0_path.display()
-                    );
+        // Data-driven hotkey evaluation
+        let hk = hotkeys.update(joy, sys_btns, now);
+        for cmd in hk.commands {
+            match cmd {
+                HotkeyCommand::PauseMenu => {
+                    paused = true;
                     audio.clear_game_stream();
+                    trigger_sfx(state, audio, SfxKind::Toggle);
+                    pause_idx = 0;
+                    pause_dirty = 2;
+                }
+                HotkeyCommand::ExitGame => {
+                    trigger_sfx(state, audio, SfxKind::Confirm);
+                    persist_sram_and_finish(core, audio, state, &sram_path);
+                    return Ok(InGameExit::Exited);
+                }
+                HotkeyCommand::SuspendHome => {
+                    trigger_sfx(state, audio, SfxKind::Toggle);
+                    suspend_session(core, audio, &sram_path);
+                    return Ok(InGameExit::Suspended);
+                }
+                HotkeyCommand::QuickSave => {
+                    let st_path = rom_save_state_path(
+                        &saves_root,
+                        &platform.id,
+                        &game.rom_path,
+                        session.save_slot,
+                    );
+                    match save_state_file(core, &st_path) {
+                        Ok(bytes) => {
+                            eprintln!(
+                                "FluxUI libretro: quick-saved state{} ({bytes} bytes) -> {}",
+                                session.save_slot,
+                                st_path.display()
+                            );
+                            ingame_toast = Some((
+                                format!("即时存档已保存 (槽位 {})", session.save_slot),
+                                Instant::now() + Duration::from_millis(1600),
+                            ));
+                        }
+                        Err(err) => {
+                            ingame_toast = Some((err, Instant::now() + Duration::from_millis(1800)));
+                        }
+                    }
+                }
+                HotkeyCommand::QuickLoad => {
+                    let st_path = rom_save_state_path(
+                        &saves_root,
+                        &platform.id,
+                        &game.rom_path,
+                        session.save_slot,
+                    );
+                    match load_state_file(core, &st_path, session.save_slot) {
+                        Ok(bytes) => {
+                            eprintln!(
+                                "FluxUI libretro: quick-loaded state{} ({bytes} bytes) <- {}",
+                                session.save_slot,
+                                st_path.display()
+                            );
+                            audio.clear_game_stream();
+                            ingame_toast = Some((
+                                format!("已读取即时存档 (槽位 {})", session.save_slot),
+                                Instant::now() + Duration::from_millis(1600),
+                            ));
+                        }
+                        Err(err) => {
+                            ingame_toast = Some((err, Instant::now() + Duration::from_millis(1800)));
+                        }
+                    }
+                }
+                HotkeyCommand::SlotPrev => {
+                    session.save_slot = if session.save_slot == 0 {
+                        9
+                    } else {
+                        session.save_slot - 1
+                    };
                     ingame_toast = Some((
-                        "已读取即时存档 (槽位 0)".to_string(),
-                        Instant::now() + Duration::from_millis(1600),
+                        format!("存档槽位: {}", session.save_slot),
+                        Instant::now() + Duration::from_millis(1200),
                     ));
                 }
-                Err(err) => {
-                    ingame_toast = Some((err, Instant::now() + Duration::from_millis(1800)));
+                HotkeyCommand::SlotNext => {
+                    session.save_slot = (session.save_slot + 1) % 10;
+                    ingame_toast = Some((
+                        format!("存档槽位: {}", session.save_slot),
+                        Instant::now() + Duration::from_millis(1200),
+                    ));
+                }
+                HotkeyCommand::AspectCycle => {
+                    session.aspect_mode = session.aspect_mode.cycle(1);
+                    ingame_toast = Some((
+                        format!("画面比例: {}", session.aspect_mode.label()),
+                        Instant::now() + Duration::from_millis(1200),
+                    ));
+                }
+                HotkeyCommand::FastForward => {
+                    session.fast_forward = !session.fast_forward;
+                    let label = if session.fast_forward {
+                        "2× 快进: 开启"
+                    } else {
+                        "2× 快进: 关闭"
+                    };
+                    ingame_toast = Some((
+                        label.to_string(),
+                        Instant::now() + Duration::from_millis(1200),
+                    ));
                 }
             }
+        }
+        if paused {
+            continue;
         }
 
         // Prepare masked joypad state for the core
-        let mut core_joy = joy;
-        if hotkey_consumed {
-            core_joy.select = false;
-            core_joy.start = false;
-            core_joy.x = false;
-            core_joy.l = false;
-            core_joy.r = false;
-        }
+        let mut core_joy = hk.masked_joy;
         if resume_mask {
-            if !joy.a && !joy.b && !joy.x && !joy.select && !joy.start {
+            if !joy.a && !joy.b && !joy.x && !joy.select && !joy.start && !sys_btns.back && !sys_btns.home {
                 resume_mask = false;
             } else {
                 core_joy.a = false;
@@ -451,6 +580,12 @@ pub fn run_ingame_loop(
         }
 
         let t0 = Instant::now();
+        if session.fast_forward {
+            core.run_frame(&core_joy);
+            if core.shutdown_requested() {
+                break;
+            }
+        }
         core.run_frame(&core_joy);
         let t1 = Instant::now();
 
@@ -463,7 +598,7 @@ pub fn run_ingame_loop(
             break;
         }
 
-        core.blit_to_canvas(&mut canvas.pixels, SCREEN_W, SCREEN_H, aspect_mode);
+        core.blit_to_canvas(&mut canvas.pixels, SCREEN_W, SCREEN_H, session.aspect_mode);
         let has_overlay = ingame_toast.is_some() || state.volume_osd.is_some();
         if has_overlay {
             let theme = state.effective_theme();
@@ -518,7 +653,32 @@ pub fn run_ingame_loop(
     }
 
     persist_sram_and_finish(core, audio, state, &sram_path);
-    Ok(())
+    Ok(InGameExit::Exited)
+}
+
+fn suspend_session(core: &LibretroCore, audio: &mut AudioEngine, sram_path: &Path) {
+    audio.clear_game_stream();
+    audio.end_game_stream();
+    match core.save_sram(sram_path) {
+        Ok(0) => {}
+        Ok(bytes) => {
+            eprintln!(
+                "FluxUI libretro: saved SRAM on suspend ({bytes} bytes) -> {}",
+                sram_path.display()
+            );
+        }
+        Err(err) => {
+            eprintln!("FluxUI libretro: SRAM save warning on suspend: {err}");
+        }
+    }
+}
+
+pub fn persist_sram_for_suspended(suspended: &SuspendedSession) {
+    let saves_root = saves_root_dir();
+    let (sram_path, _) = rom_save_paths(&saves_root, &suspended.platform.id, &suspended.game.rom_path);
+    if let Err(err) = suspended.core.save_sram(&sram_path) {
+        eprintln!("FluxUI libretro: failed to save SRAM before dropping suspended session: {err}");
+    }
 }
 
 fn persist_sram_and_finish(
@@ -579,9 +739,10 @@ fn render_pause_menu(
     theme: &ThemeScheme,
     game_title: &str,
     selected_idx: usize,
+    save_slot: u8,
     aspect_mode: AspectMode,
     volume: u8,
-    has_state0: bool,
+    has_state: bool,
     accent: u32,
 ) {
     let is_light = theme.variant == ThemeVariant::Light;
@@ -599,7 +760,7 @@ fn render_pause_menu(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 640;
-    let mh = 510;
+    let mh = 560;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
 
@@ -608,7 +769,7 @@ fn render_pause_menu(
     canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
 
     let title_sz = theme.scaled_font(28);
-    let sub_sz = theme.scaled_font(19);
+    let sub_sz = theme.scaled_font(18);
     canvas.draw_text_ellipsis(mx + 30, my + 22, title_sz, txt_main, mw - 60, game_title);
     canvas.draw_text(
         mx + 30,
@@ -616,28 +777,29 @@ fn render_pause_menu(
         sub_sz,
         txt_subtle,
         mw - 60,
-        "暂停菜单  ·  ◀▶ 调节  ·  A 确认  ·  B 继续",
+        "BACK 菜单 / 长按退出 · HOME 挂起 · ◀▶ 切槽位",
     );
     canvas.fill_rect(mx + 28, my + 90, mw - 56, 1, with_alpha(divider, 160));
 
-    let load_tag = if has_state0 {
-        "槽位 0 · 已有"
+    let load_tag = if has_state {
+        format!("◀  槽位 {save_slot} · 已有  ▶")
     } else {
-        "槽位 0 · 空"
+        format!("◀  槽位 {save_slot} · 空  ▶")
     };
     let rows: [(&str, String); PAUSE_MENU_COUNT] = [
         ("继续游戏", "返回画面".to_string()),
-        ("即时存档", "槽位 0".to_string()),
-        ("即时读档", load_tag.to_string()),
+        ("即时存档", format!("◀  槽位 {save_slot}  ▶")),
+        ("即时读档", load_tag),
         ("画面比例", format!("◀  {}  ▶", aspect_mode.label())),
         ("系统音量", format!("◀  {}%  ▶", volume)),
+        ("挂起回主界面", "HOME · 0ms 恢复".to_string()),
         ("退出回游戏列表", "自动保存 .srm".to_string()),
     ];
 
-    let row_h = 62;
-    let start_y = my + 108;
-    let lbl_sz = theme.scaled_font(25);
-    let val_sz = theme.scaled_font(22);
+    let row_h = 60;
+    let start_y = my + 106;
+    let lbl_sz = theme.scaled_font(24);
+    let val_sz = theme.scaled_font(21);
 
     for (idx, (label, value)) in rows.iter().enumerate() {
         let ry = start_y + idx as i32 * row_h;
@@ -645,12 +807,12 @@ fn render_pause_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx == 5 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx == 6 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx == 5 { 0xFFEF_4444 } else { accent }
+            if idx == 6 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };
@@ -690,6 +852,7 @@ mod tests {
             &theme,
             "釉色最终完美汉化版",
             3,
+            2,
             AspectMode::Integer,
             75,
             true,

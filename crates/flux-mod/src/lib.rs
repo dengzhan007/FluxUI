@@ -7,6 +7,7 @@
 //!   without bloating the core runtime.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -206,6 +207,32 @@ impl LoadedTheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreRunnerPreference {
+    Direct,
+    Retroarch,
+}
+
+impl Default for CoreRunnerPreference {
+    fn default() -> Self {
+        Self::Direct
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreModEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    pub core_so: String,
+    #[serde(default)]
+    pub runner: CoreRunnerPreference,
+    #[serde(default)]
+    pub priority: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModManifest {
     pub id: String,
@@ -217,6 +244,8 @@ pub struct ModManifest {
     pub scheme_file: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub cores: Vec<CoreModEntry>,
 }
 
 fn default_enabled() -> bool {
@@ -227,6 +256,65 @@ fn default_enabled() -> bool {
 pub struct DiscoveredMod {
     pub root: PathBuf,
     pub manifest: ModManifest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredCoreMod {
+    pub mod_id: String,
+    pub mod_root: PathBuf,
+    pub entry: CoreModEntry,
+    pub so_path: PathBuf,
+}
+
+pub fn default_mods_roots(pkg_dir: &Path) -> Vec<PathBuf> {
+    let primary = std::env::var_os("FLUXUI_MODS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pkg_dir.join("mods"));
+    let secondary = PathBuf::from("/mnt/sdcard/Mods");
+    if primary == secondary {
+        vec![primary]
+    } else {
+        vec![primary, secondary]
+    }
+}
+
+pub fn discover_core_mods(mods_roots: &[PathBuf]) -> Vec<DiscoveredCoreMod> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for root in mods_roots {
+        for m in discover_mods(root) {
+            if !m.manifest.enabled {
+                continue;
+            }
+            for entry in m.manifest.cores {
+                if !seen_ids.insert(entry.id.clone()) {
+                    continue;
+                }
+                let raw_so = Path::new(&entry.core_so);
+                let so_path = if raw_so.is_absolute() {
+                    raw_so.to_path_buf()
+                } else {
+                    m.root.join(raw_so)
+                };
+                if so_path.is_file() {
+                    out.push(DiscoveredCoreMod {
+                        mod_id: m.manifest.id.clone(),
+                        mod_root: m.root.clone(),
+                        entry,
+                        so_path,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        b.entry
+            .priority
+            .cmp(&a.entry.priority)
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+    out
 }
 
 pub fn discover_mods(mods_root: &Path) -> Vec<DiscoveredMod> {
@@ -312,12 +400,103 @@ pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme>
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyButton {
+    Back,
+    Home,
+    Start,
+    Select,
+    A,
+    B,
+    X,
+    Y,
+    L1,
+    R1,
+    L2,
+    R2,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HotkeyTrigger {
+    ShortPress { button: HotkeyButton },
+    LongPress { button: HotkeyButton, hold_ms: u64 },
+    Combo { modifier: HotkeyButton, key: HotkeyButton },
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub back_short_max_ms: u64,
+    pub start_tap_hold_ms: u64,
+    pub pause_menu: HotkeyTrigger,
+    pub exit_game: HotkeyTrigger,
+    pub suspend_home: HotkeyTrigger,
+    pub quick_save: HotkeyTrigger,
+    pub quick_load: HotkeyTrigger,
+    pub slot_prev: HotkeyTrigger,
+    pub slot_next: HotkeyTrigger,
+    pub aspect_cycle: HotkeyTrigger,
+    pub fast_forward: HotkeyTrigger,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            back_short_max_ms: 600,
+            start_tap_hold_ms: 150,
+            pause_menu: HotkeyTrigger::ShortPress {
+                button: HotkeyButton::Back,
+            },
+            exit_game: HotkeyTrigger::LongPress {
+                button: HotkeyButton::Back,
+                hold_ms: 700,
+            },
+            suspend_home: HotkeyTrigger::ShortPress {
+                button: HotkeyButton::Home,
+            },
+            quick_save: HotkeyTrigger::Combo {
+                modifier: HotkeyButton::Back,
+                key: HotkeyButton::R1,
+            },
+            quick_load: HotkeyTrigger::Combo {
+                modifier: HotkeyButton::Start,
+                key: HotkeyButton::L1,
+            },
+            slot_prev: HotkeyTrigger::Combo {
+                modifier: HotkeyButton::Start,
+                key: HotkeyButton::Left,
+            },
+            slot_next: HotkeyTrigger::Combo {
+                modifier: HotkeyButton::Start,
+                key: HotkeyButton::Right,
+            },
+            aspect_cycle: HotkeyTrigger::Combo {
+                modifier: HotkeyButton::Start,
+                key: HotkeyButton::Up,
+            },
+            fast_forward: HotkeyTrigger::Combo {
+                modifier: HotkeyButton::Back,
+                key: HotkeyButton::R2,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPrefs {
     pub theme_id: Option<String>,
     pub font_scale: Option<f32>,
     pub ui_sfx: Option<bool>,
+    pub hotkeys: HotkeyConfig,
+    pub platform_cores: BTreeMap<String, String>,
 }
 
 impl UserPrefs {
@@ -385,10 +564,119 @@ list_ratio = 0.44
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
             ui_sfx: Some(false),
+            ..UserPrefs::default()
         };
         prefs.save(&path).expect("save user prefs");
         let loaded = UserPrefs::load(&path);
         assert_eq!(loaded, prefs);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrips_hotkey_config_toml_and_json() {
+        let cfg = HotkeyConfig::default();
+        assert_eq!(cfg.back_short_max_ms, 600);
+        assert_eq!(cfg.start_tap_hold_ms, 150);
+
+        let toml_str = toml::to_string_pretty(&cfg).expect("serialize toml");
+        let from_toml: HotkeyConfig = toml::from_str(&toml_str).expect("parse toml");
+        assert_eq!(from_toml, cfg);
+
+        let json_str = serde_json::to_string(&cfg).expect("serialize json");
+        let from_json: HotkeyConfig = serde_json::from_str(&json_str).expect("parse json");
+        assert_eq!(from_json, cfg);
+    }
+
+    #[test]
+    fn discovers_and_sorts_core_mods_by_priority() {
+        let root = std::env::temp_dir().join(format!("fluxui_core_mods_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mod_a = root.join("mod-a");
+        let mod_b = root.join("mod-b");
+        let mod_disabled = root.join("mod-disabled");
+        fs::create_dir_all(mod_a.join("cores")).unwrap();
+        fs::create_dir_all(mod_b.join("cores")).unwrap();
+        fs::create_dir_all(mod_disabled.join("cores")).unwrap();
+
+        fs::write(mod_a.join("cores/a_libretro.so"), b"elf").unwrap();
+        fs::write(mod_b.join("cores/b_libretro.so"), b"elf").unwrap();
+        fs::write(mod_disabled.join("cores/d_libretro.so"), b"elf").unwrap();
+
+        fs::write(
+            mod_a.join("mod.toml"),
+            r#"
+id = "mod-a"
+name = "Mod A"
+version = "1.0.0"
+enabled = true
+
+[[cores]]
+id = "core-low"
+name = "Low Priority"
+platforms = ["gba"]
+core_so = "cores/a_libretro.so"
+priority = 10
+
+[[cores]]
+id = "core-missing"
+name = "Missing SO"
+platforms = ["gba"]
+core_so = "cores/missing_libretro.so"
+priority = 999
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            mod_b.join("mod.toml"),
+            r#"
+id = "mod-b"
+name = "Mod B"
+version = "1.0.0"
+enabled = true
+
+[[cores]]
+id = "armgba"
+name = "armGBA"
+platforms = ["gba"]
+core_so = "cores/b_libretro.so"
+runner = "direct"
+priority = 100
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            mod_disabled.join("mod.toml"),
+            r#"
+id = "mod-disabled"
+name = "Disabled"
+version = "1.0.0"
+enabled = false
+
+[[cores]]
+id = "core-off"
+name = "Disabled Core"
+platforms = ["gba"]
+core_so = "cores/d_libretro.so"
+priority = 200
+"#,
+        )
+        .unwrap();
+
+        let found = discover_core_mods(&[root.clone()]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].entry.id, "armgba");
+        assert_eq!(found[0].entry.priority, 100);
+        assert_eq!(found[1].entry.id, "core-low");
+
+        let mut prefs = UserPrefs::default();
+        prefs.platform_cores.insert("gba".into(), "armgba".into());
+        let prefs_path = root.join("user.toml");
+        prefs.save(&prefs_path).unwrap();
+        let reloaded = UserPrefs::load(&prefs_path);
+        assert_eq!(reloaded.platform_cores.get("gba").map(String::as_str), Some("armgba"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
