@@ -102,6 +102,7 @@ pub struct SuspendedGameBadge {
     pub platform_id: String,
     pub game_title: String,
     pub rom_path: PathBuf,
+    pub cover_path: Option<PathBuf>,
 }
 
 pub struct AppState {
@@ -129,6 +130,8 @@ pub struct AppState {
     pub status_msg: Option<(String, Instant)>,
     pub cursor_y_anim: f32,
     pub cover_fade: f32,
+    pub marquee_start: Instant,
+    pub marquee_active: bool,
 }
 
 impl AppState {
@@ -177,6 +180,8 @@ impl AppState {
             status_msg: None,
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
+            marquee_start: Instant::now(),
+            marquee_active: false,
         }
     }
 
@@ -288,7 +293,13 @@ impl AppState {
             status_msg: None,
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
+            marquee_start: Instant::now(),
+            marquee_active: false,
         }
+    }
+
+    pub fn reset_marquee(&mut self) {
+        self.marquee_start = Instant::now();
     }
 
     pub fn theme(&self) -> &ThemeScheme {
