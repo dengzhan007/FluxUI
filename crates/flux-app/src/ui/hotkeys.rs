@@ -20,12 +20,14 @@ pub enum HotkeyCommand {
     SlotNext,
     AspectCycle,
     FastForward,
+    Rewind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyUpdate {
     pub commands: Vec<HotkeyCommand>,
     pub masked_joy: JoypadState,
+    pub rewind_held: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +176,7 @@ impl HotkeyStateMachine {
         }
     }
 
-    fn triggers(&self) -> [(HotkeyCommand, &HotkeyTrigger); 9] {
+    fn triggers(&self) -> [(HotkeyCommand, &HotkeyTrigger); 10] {
         [
             (HotkeyCommand::PauseMenu, &self.config.pause_menu),
             (HotkeyCommand::ExitGame, &self.config.exit_game),
@@ -185,7 +187,29 @@ impl HotkeyStateMachine {
             (HotkeyCommand::SlotNext, &self.config.slot_next),
             (HotkeyCommand::AspectCycle, &self.config.aspect_cycle),
             (HotkeyCommand::FastForward, &self.config.fast_forward),
+            (HotkeyCommand::Rewind, &self.config.rewind),
         ]
+    }
+
+    fn is_trigger_currently_held(&self, trig: &HotkeyTrigger, curr: &[bool; BUTTON_COUNT]) -> bool {
+        match trig {
+            HotkeyTrigger::ModifierCombo { key } => {
+                let kidx = button_index(*key);
+                curr[kidx]
+                    && self
+                        .config
+                        .modifiers
+                        .iter()
+                        .any(|&m| m != *key && curr[button_index(m)])
+            }
+            HotkeyTrigger::Combo { modifier, key } => {
+                curr[button_index(*modifier)] && curr[button_index(*key)]
+            }
+            HotkeyTrigger::ShortPress { button } | HotkeyTrigger::LongPress { button, .. } => {
+                curr[button_index(*button)]
+            }
+            HotkeyTrigger::Disabled => false,
+        }
     }
 
     fn active_game_modifiers(&self) -> [bool; BUTTON_COUNT] {
@@ -386,9 +410,19 @@ impl HotkeyStateMachine {
             }
         }
 
+        let rewind_held = self.is_trigger_currently_held(&self.config.rewind, &curr);
+        if rewind_held {
+            if let HotkeyTrigger::ModifierCombo { key } | HotkeyTrigger::Combo { key, .. } =
+                &self.config.rewind
+            {
+                set_joy_button(*key, &mut masked_joy, false);
+            }
+        }
+
         HotkeyUpdate {
             commands,
             masked_joy,
+            rewind_held,
         }
     }
 }

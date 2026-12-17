@@ -10,9 +10,9 @@
 #[cfg(unix)]
 use crate::audio::{LinearResampler, TARGET_AUDIO_RATE};
 use crate::ffi::*;
-use crate::video::AspectMode;
+use crate::video::{AspectMode, VideoFilter};
 #[cfg(unix)]
-use crate::video::{PixelFormat, blit_to_canvas, convert_raw_frame_to_argb8888};
+use crate::video::{PixelFormat, blit_to_canvas_filtered, convert_raw_frame_to_argb8888};
 use libc::c_uint;
 #[cfg(unix)]
 use libc::{c_char, c_void};
@@ -495,6 +495,8 @@ pub struct LibretroCore {
     fn_unserialize: RetroUnserializeFn,
     fn_get_memory_data: RetroGetMemoryDataFn,
     fn_get_memory_size: RetroGetMemorySizeFn,
+    fn_cheat_reset: Option<RetroCheatResetFn>,
+    fn_cheat_set: Option<RetroCheatSetFn>,
     game_loaded: bool,
     core_path: PathBuf,
     library_name: String,
@@ -598,6 +600,14 @@ impl LibretroCore {
                 load_sym(&library, b"retro_get_memory_data\0", "retro_get_memory_data")?;
             let fn_get_memory_size: RetroGetMemorySizeFn =
                 load_sym(&library, b"retro_get_memory_size\0", "retro_get_memory_size")?;
+            let fn_cheat_reset: Option<RetroCheatResetFn> = library
+                .get::<RetroCheatResetFn>(b"retro_cheat_reset\0")
+                .ok()
+                .map(|s| *s);
+            let fn_cheat_set: Option<RetroCheatSetFn> = library
+                .get::<RetroCheatSetFn>(b"retro_cheat_set\0")
+                .ok()
+                .map(|s| *s);
 
             let mut sys_info = RetroSystemInfo::default();
             fn_get_sys_info(&mut sys_info);
@@ -636,6 +646,8 @@ impl LibretroCore {
                 fn_unserialize,
                 fn_get_memory_data,
                 fn_get_memory_size,
+                fn_cheat_reset,
+                fn_cheat_set,
                 game_loaded: false,
                 core_path: core_path.to_path_buf(),
                 library_name,
@@ -772,10 +784,22 @@ impl LibretroCore {
 
     /// Blit the latest rendered core frame onto an `ARGB8888` canvas.
     pub fn blit_to_canvas(&self, dst: &mut [u32], dst_w: usize, dst_h: usize, mode: AspectMode) {
+        self.blit_to_canvas_filtered(dst, dst_w, dst_h, mode, VideoFilter::None);
+    }
+
+    /// Blit the latest rendered core frame onto an `ARGB8888` canvas with a `VideoFilter`.
+    pub fn blit_to_canvas_filtered(
+        &self,
+        dst: &mut [u32],
+        dst_w: usize,
+        dst_h: usize,
+        mode: AspectMode,
+        filter: VideoFilter,
+    ) {
         if self.ctx.frame_width == 0 || self.ctx.frame_height == 0 {
             return;
         }
-        blit_to_canvas(
+        blit_to_canvas_filtered(
             &self.ctx.frame_pixels,
             self.ctx.frame_width,
             self.ctx.frame_height,
@@ -784,7 +808,36 @@ impl LibretroCore {
             dst_w,
             dst_h,
             mode,
+            filter,
         );
+    }
+
+    pub fn supports_cheats(&self) -> bool {
+        self.fn_cheat_reset.is_some() && self.fn_cheat_set.is_some()
+    }
+
+    pub fn reset_cheats(&mut self) {
+        if let Some(f) = self.fn_cheat_reset {
+            let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+            ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+            unsafe { f() };
+        }
+    }
+
+    pub fn apply_cheats(&mut self, cheats: &[crate::cheats::CheatEntry]) {
+        self.reset_cheats();
+        let Some(set_fn) = self.fn_cheat_set else {
+            return;
+        };
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        for (i, entry) in cheats.iter().enumerate() {
+            if let Ok(c_code) = CString::new(entry.code.as_str()) {
+                unsafe {
+                    set_fn(i as c_uint, entry.enabled, c_code.as_ptr());
+                }
+            }
+        }
     }
 
     pub fn reset(&mut self) {
@@ -947,6 +1000,24 @@ impl LibretroCore {
     pub fn run_frame(&mut self, _input: &JoypadState) {}
 
     pub fn blit_to_canvas(&self, _dst: &mut [u32], _dst_w: usize, _dst_h: usize, _mode: AspectMode) {}
+
+    pub fn blit_to_canvas_filtered(
+        &self,
+        _dst: &mut [u32],
+        _dst_w: usize,
+        _dst_h: usize,
+        _mode: AspectMode,
+        _filter: VideoFilter,
+    ) {
+    }
+
+    pub fn supports_cheats(&self) -> bool {
+        false
+    }
+
+    pub fn reset_cheats(&mut self) {}
+
+    pub fn apply_cheats(&mut self, _cheats: &[crate::cheats::CheatEntry]) {}
 
     pub fn reset(&mut self) {}
 

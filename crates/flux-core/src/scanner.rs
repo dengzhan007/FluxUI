@@ -252,6 +252,7 @@ mod tests {
             core: "duckstation".into(),
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
+            save_rule: None,
         };
 
         let games = scan_platform(&ps1, &root);

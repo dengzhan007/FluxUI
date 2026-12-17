@@ -213,6 +213,17 @@ input_save_state_btn = \"5\"
 input_load_state_btn = \"4\"
 ";
 
+pub fn build_chroot_retroarch_cfg(platform_id: &str) -> String {
+    let mut cfg = String::from(CHROOT_RETROARCH_CFG_CONTENT);
+    if !platform_id.is_empty() {
+        let save_dir = format!("/storage/saves/{platform_id}");
+        cfg.push_str(&format!(
+            "savefile_directory = \"{save_dir}\"\nsavestate_directory = \"{save_dir}\"\n"
+        ));
+    }
+    cfg
+}
+
 pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i32, String> {
     hook.pre_launch(plan)?;
     if plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
@@ -226,7 +237,15 @@ pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i
             .iter()
             .any(|a| a == CHROOT_RETROARCH_APPEND_CFG)
         {
-            let _ = std::fs::write(CHROOT_RETROARCH_APPEND_CFG, CHROOT_RETROARCH_CFG_CONTENT);
+            if Path::new("/mnt/sdcard/Saves").is_dir() && !plan.platform_id.is_empty() {
+                let _ = std::fs::create_dir_all(
+                    Path::new("/mnt/sdcard/Saves").join(&plan.platform_id),
+                );
+            }
+            let _ = std::fs::write(
+                CHROOT_RETROARCH_APPEND_CFG,
+                build_chroot_retroarch_cfg(&plan.platform_id),
+            );
         }
     }
     let mut cmd = Command::new(&plan.command.program);
@@ -269,6 +288,7 @@ mod tests {
             core: core.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            save_rule: None,
         }
     }
 
