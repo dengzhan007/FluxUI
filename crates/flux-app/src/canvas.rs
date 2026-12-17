@@ -179,7 +179,20 @@ impl Canvas {
         }
     }
 
+    /// Fast black-shadow darken blend (src RGB = 0, so only dst * inv_a).
+    #[inline(always)]
+    fn darken_span(slice: &mut [u32], inv: u32) {
+        for dst in slice.iter_mut() {
+            let d = *dst;
+            let r = div255(((d >> 16) & 0xFF) * inv);
+            let g = div255(((d >> 8) & 0xFF) * inv);
+            let b = div255((d & 0xFF) * inv);
+            *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+
     /// Layered soft drop shadow for floating cards and covers.
+    /// Skips the opaque interior cutout `[x+r..x+w-r, y+r..y+h-r]` that the foreground card overwrites.
     pub fn draw_drop_shadow(
         &mut self,
         x: i32,
@@ -189,23 +202,63 @@ impl Canvas {
         radius: i32,
         strength: f32,
     ) {
-        if strength <= 0.01 {
+        if strength <= 0.01 || w <= 0 || h <= 0 {
             return;
         }
+        let cut_r = radius.min(w / 2).min(h / 2).max(0);
+        let cut_x0 = (x + cut_r).max(0) as usize;
+        let cut_x1 = (x + w - cut_r).min(SCREEN_W as i32).max(0) as usize;
+        let cut_y0 = y + cut_r;
+        let cut_y1 = y + h - cut_r;
+        let has_cut = cut_x1 > cut_x0 && cut_y1 > cut_y0;
+
         let rings = [(14, 18, 0.18), (9, 12, 0.28), (4, 6, 0.42)];
         for (spread, y_off, weight) in rings {
-            let a = (strength.clamp(0.0, 1.0) * weight * 255.0) as u8;
+            let a = (strength.clamp(0.0, 1.0) * weight * 255.0) as u32;
             if a == 0 {
                 continue;
             }
-            self.fill_round_rect(
-                x - spread / 2,
-                y + y_off - spread / 2,
-                w + spread,
-                h + spread,
-                radius + spread / 2,
-                (a as u32) << 24,
-            );
+            let inv = 255 - a;
+            let rx = x - spread / 2;
+            let ry = y + y_off - spread / 2;
+            let rw = w + spread;
+            let rh = h + spread;
+            let rr = (radius + spread / 2).min(rw / 2).min(rh / 2).max(0);
+            let r2 = (rr * rr) as f32;
+            let y0 = ry.max(0);
+            let y1 = (ry + rh).min(SCREEN_H as i32);
+
+            for py in y0..y1 {
+                let inset = if rr > 0 && py < ry + rr {
+                    let dy = ((ry + rr) - py) as f32;
+                    let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                    (rr - span).max(0)
+                } else if rr > 0 && py >= ry + rh - rr {
+                    let dy = (py - (ry + rh - rr - 1)) as f32;
+                    let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                    (rr - span).max(0)
+                } else {
+                    0
+                };
+                let sx0 = (rx + inset).max(0) as usize;
+                let sx1 = (rx + rw - inset).min(SCREEN_W as i32).max(0) as usize;
+                if sx0 >= sx1 {
+                    continue;
+                }
+                let row = py as usize * SCREEN_W;
+                if has_cut && py >= cut_y0 && py < cut_y1 {
+                    if sx0 < cut_x0 {
+                        let end = sx1.min(cut_x0);
+                        Self::darken_span(&mut self.pixels[row + sx0..row + end], inv);
+                    }
+                    if sx1 > cut_x1 {
+                        let start = sx0.max(cut_x1);
+                        Self::darken_span(&mut self.pixels[row + start..row + sx1], inv);
+                    }
+                } else {
+                    Self::darken_span(&mut self.pixels[row + sx0..row + sx1], inv);
+                }
+            }
         }
     }
 
@@ -591,25 +644,31 @@ impl Canvas {
             let cb = color & 0xFF;
             let base_a = (color >> 24) & 0xFF;
 
-            for row_i in 0..metrics.height {
-                let py = gy + row_i as i32;
-                if py < 0 || py >= SCREEN_H as i32 {
-                    continue;
-                }
-                let row_off = py as usize * SCREEN_W;
-                for col_i in 0..metrics.width {
-                    let px = gx + col_i as i32;
-                    if px < 0 || px >= SCREEN_W as i32 {
-                        continue;
-                    }
-                    let cov = bitmap[row_i * metrics.width + col_i] as u32;
+            let opaque_color = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+            let row_start = (-gy).max(0) as usize;
+            let row_end = metrics.height.min((SCREEN_H as i32 - gy).max(0) as usize);
+            let col_start = (-gx).max(0) as usize;
+            let col_end = metrics.width.min((SCREEN_W as i32 - gx).max(0) as usize);
+            for row_i in row_start..row_end {
+                let row_off = (gy + row_i as i32) as usize * SCREEN_W;
+                let bmp_off = row_i * metrics.width;
+                for col_i in col_start..col_end {
+                    let cov = bitmap[bmp_off + col_i] as u32;
                     if cov == 0 {
                         continue;
                     }
-                    let a = (cov * base_a) / 255;
-                    let src = (a << 24) | (cr << 16) | (cg << 8) | cb;
-                    self.pixels[row_off + px as usize] =
-                        blend_pixel(self.pixels[row_off + px as usize], src);
+                    let a = if base_a == 255 { cov } else { div255(cov * base_a) };
+                    let dst_idx = row_off + (gx + col_i as i32) as usize;
+                    if a == 255 {
+                        self.pixels[dst_idx] = opaque_color;
+                    } else if a > 0 {
+                        let d = self.pixels[dst_idx];
+                        let inv = 255 - a;
+                        let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
+                        let g = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                        let b = div255(cb * a + (d & 0xFF) * inv);
+                        self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    }
                 }
             }
             cursor_x += metrics.advance_width;
