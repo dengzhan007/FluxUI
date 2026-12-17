@@ -55,7 +55,7 @@ fn synth_tick() -> Vec<f32> {
         let freq = 660.0 - 240.0 * t;
         phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
         let env = (1.0 - t).powf(2.4) * (i as f32 / 36.0).min(1.0);
-        out.push(phase.sin() * env * 0.11);
+        out.push(phase.sin() * env * 0.48);
     }
     out
 }
@@ -78,7 +78,7 @@ fn synth_confirm() -> Vec<f32> {
             let blend = ((i - split) as f32 / 240.0).min(1.0);
             p1.sin() * (1.0 - blend) * 0.45 + p2.sin() * blend
         };
-        out.push(mix * env * 0.14);
+        out.push(mix * env * 0.60);
     }
     out
 }
@@ -93,7 +93,7 @@ fn synth_back() -> Vec<f32> {
         phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
         let attack = (i as f32 / 90.0).min(1.0);
         let env = attack * (1.0 - t).powf(2.0);
-        out.push(phase.sin() * env * 0.11);
+        out.push(phase.sin() * env * 0.50);
     }
     out
 }
@@ -109,7 +109,7 @@ fn synth_toggle() -> Vec<f32> {
         p2 += 2.0 * PI * 1174.66 / SAMPLE_RATE as f32;
         let attack = (i as f32 / 80.0).min(1.0);
         let env = attack * (1.0 - t).powf(2.2);
-        out.push((p1.sin() * 0.8 + p2.sin() * 0.2) * env * 0.11);
+        out.push((p1.sin() * 0.8 + p2.sin() * 0.2) * env * 0.50);
     }
     out
 }
@@ -124,7 +124,7 @@ mod tests {
         for kind in [SfxKind::Tick, SfxKind::Confirm, SfxKind::Back, SfxKind::Toggle] {
             let s = bank.samples(kind);
             assert!(!s.is_empty());
-            assert!(s.iter().all(|v| v.is_finite() && v.abs() <= 0.3));
+            assert!(s.iter().all(|v| v.is_finite() && v.abs() <= 0.8));
         }
     }
 }
