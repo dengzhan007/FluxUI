@@ -740,7 +740,6 @@ mod tests {
     use super::*;
     use flux_core::{MediaType, PlatformCategory, RunnerKind};
     use std::collections::HashMap;
-    use std::io::Read;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
