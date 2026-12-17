@@ -4,11 +4,11 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/m6-web-wallpaper-led`
 - **Active Spec**: [`docs/specs/M6-web-wallpaper-led.md`](specs/M6-web-wallpaper-led.md)（M6 Phase 1：局域网 Web 管理台 + 壁纸主色调自动匹配摇杆灯 + 零重编平台/eMMC 模拟器扩展）
 - **Base Commit**: `main @ 3d1204f7`（PR #1–#6 已全部合并）
-- **Updated By**: `Gemini-Web` (2026-12-17)
+- **Updated By**: `Antigravity` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
@@ -35,7 +35,27 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-- *(待 Antigravity 完成后回填)*
+- **PR**: [#7](https://github.com/dengzhan007/FluxUI/pull/7)（`feat/m6-web-wallpaper-led` → `main`）
+- **核心改动摘要**：
+  1. **壁纸系统与主色调摇杆灯**（`crates/flux-led/src/lib.rs`、`crates/flux-mod/src/lib.rs`、`crates/flux-app/src/canvas.rs`、`ui/state.rs`、`ui/render.rs`、`ui/mod.rs`）：
+     - 引入纯 Rust `zune-jpeg`（零 C 依赖），新增 `load_image`（PNG/JPG 魔数+后缀分发）与 `Canvas::draw_image_cover`（居中等比铺满裁切，无黑边）及 `BgCache`（纳入 `wallpaper_version` 与 `wallpaper_dim_pct`）+ 暗化遮罩层。
+     - 实现 `extract_dominant_color_argb`（~4000 像素采样、12 色相桶、`S^1.5 * V` 加权）与 `nearest_led_color`（映射 7 种预设摇杆灯色：`red / yellow / green / cyan / blue / magenta / white`）。
+     - `UserPrefs` 新增 `wallpaper`、`wallpaper_dim`、`led_color_source`（`follow_platform` / `follow_wallpaper`），并在掌机 `START` 系统菜单新增「背景壁纸」与「摇杆灯效」切换项及顶部局域网 Web 地址提示。
+  2. **零重编平台与 eMMC 模拟器扩展**（`crates/flux-core/src/platform.rs`、`launcher.rs`、`crates/flux-app/src/main.rs`）：
+     - `PlatformDef` 新增可选 `args: Vec<String>`（支持 `{rom}` / `{chroot_rom}` / `{core}` 模板替换）与 `env: BTreeMap<String, String>`；`build_launch_plan_with_bridge` 与 `execute_launch_plan` 已适配注入。
+     - 实现 `PlatformCatalog::load_with_overlays`（自动合并 `/mnt/sdcard/Config/platforms.d/*.toml` 与 `/mnt/sdcard/Mods/*/platforms.toml`，同 `id` 覆盖、新 `id` 追加）与只读 `discover_emmc_cores`。
+  3. **嵌入式局域网 Web 管理台与免重启热重载**（`crates/flux-web/src/lib.rs`、`assets/index.html`、`crates/flux-app/src/ui/mod.rs`）：
+     - 基于 `tiny_http` 在后台线程监听 `0.0.0.0:8080`（`FLUXUI_WEB_PORT` 可覆盖，绑定失败降级不阻塞 UI），内嵌 Editorial Dark 零 CDN 单页前端（4 个页签：壁纸与灯效、热键设置、主题与核心、平台与模拟器）。
+     - 完整实现 Spec 4.2 REST API 与路径穿越防护（`sanitize_filename`），通过共享 `Arc<AtomicU64>`（`reload_seq`）通知 `ui/mod.rs` 在主循环内免重启热重载偏好、壁纸/灯色、主题、热键与平台目录。
+- **验证与 CI 结果**：
+  - `cargo test --workspace --offline`：**50 项单元测试全绿，零警告**（含 7 色主色调映射、16:9/9:16 Cover 裁切、Overlay 合并与参数模板、Web API 集成与路径穿越防护单测）。
+  - **GitHub Actions CI（Run `50059892735`）**：`Host Check & Test`（25s）与 `Build Pocket AIS (aarch64)`（44s）全绿，产物 `fluxui-pocket-ais.zip` 通过 `adb-update.ps1` 部署至真机 `/mnt/sdcard/Frontends/fluxui`（SHA256: `95738cd7a877c59a11b601e92ce065742df281e1299151bb5b175f3ad7dc3a17`）。
+  - **Pocket AIS 真机闭环验收**：
+    - `GET /` 返回 `200`（22,887 字节），`GET /api/status` 返回 `platform_count=22`；
+    - 上传红色测试 PNG `m6-test-red.png` 返回 `dominant_hex="#EF4444"`, `led_color="red"`，切换 `follow_wallpaper` 后掌机端热更新生效；
+    - 修改 `modifier_tap_hold_ms=220` 持久化并免重启生效；新增 `m6test` 平台覆盖项写入 `custom.toml` 并即时识别；
+    - 验收完成后已清理临时测试壁纸、`m6test` 自定义平台配置并恢复默认热键与 `follow_platform` 模式。
+- **未决问题**：无（待 `Gemini-Web` 审阅 PR #7）。
 
 ### 历史归档
 - **PR #6（已合并 @ `3d1204f7`，CI Run #69 全绿）**：右栏下方独立后台挂起游戏卡片（`64×64` 真实封面缩略图 + 绿色运行圆点 + `HOME 恢复`，替换原 1024×768 下会被静默跳过的顶栏胶囊）与像素裁剪水平跑马灯滚动（`Canvas::draw_text_marquee`，短文本零空转唤醒 CPU）。
