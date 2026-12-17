@@ -25,7 +25,12 @@ pub fn with_alpha(color: u32, alpha: u8) -> u32 {
     ((alpha as u32) << 24) | (color & 0x00FF_FFFF)
 }
 
-#[inline]
+#[inline(always)]
+fn div255(v: u32) -> u32 {
+    (v + 1 + (v >> 8)) >> 8
+}
+
+#[inline(always)]
 pub fn blend_pixel(dst: u32, src: u32) -> u32 {
     let a = (src >> 24) & 0xFF;
     if a == 0 {
@@ -35,9 +40,9 @@ pub fn blend_pixel(dst: u32, src: u32) -> u32 {
         return src;
     }
     let inv = 255 - a;
-    let r = (((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv) / 255;
-    let g = (((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv) / 255;
-    let b = ((src & 0xFF) * a + (dst & 0xFF) * inv) / 255;
+    let r = div255(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv);
+    let g = div255(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv);
+    let b = div255((src & 0xFF) * a + (dst & 0xFF) * inv);
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
@@ -229,7 +234,8 @@ impl Canvas {
     }
 
     pub fn fill_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
-        if w <= 0 || h <= 0 || (color >> 24) == 0 {
+        let a = (color >> 24) & 0xFF;
+        if w <= 0 || h <= 0 || a == 0 {
             return;
         }
         let r = r.min(w / 2).min(h / 2).max(0);
@@ -237,31 +243,34 @@ impl Canvas {
             self.fill_rect(x, y, w, h, color);
             return;
         }
-        let r2 = r * r;
-        let x0 = x.max(0);
+        let r2 = (r * r) as f32;
         let y0 = y.max(0);
-        let x1 = (x + w).min(SCREEN_W as i32);
         let y1 = (y + h).min(SCREEN_H as i32);
+        let opaque = a == 255;
         for py in y0..y1 {
-            let dy = if py < y + r {
-                (y + r) - py
+            let inset = if py < y + r {
+                let dy = ((y + r) - py) as f32;
+                let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                (r - span).max(0)
             } else if py >= y + h - r {
-                py - (y + h - r - 1)
+                let dy = (py - (y + h - r - 1)) as f32;
+                let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                (r - span).max(0)
             } else {
                 0
             };
+            let sx0 = (x + inset).max(0) as usize;
+            let sx1 = (x + w - inset).min(SCREEN_W as i32).max(0) as usize;
+            if sx0 >= sx1 {
+                continue;
+            }
             let row = py as usize * SCREEN_W;
-            for px in x0..x1 {
-                let dx = if px < x + r {
-                    (x + r) - px
-                } else if px >= x + w - r {
-                    px - (x + w - r - 1)
-                } else {
-                    0
-                };
-                if dx == 0 || dy == 0 || dx * dx + dy * dy <= r2 {
-                    self.pixels[row + px as usize] =
-                        blend_pixel(self.pixels[row + px as usize], color);
+            let slice = &mut self.pixels[row + sx0..row + sx1];
+            if opaque {
+                slice.fill(color);
+            } else {
+                for dst in slice.iter_mut() {
+                    *dst = blend_pixel(*dst, color);
                 }
             }
         }
@@ -291,6 +300,18 @@ impl Canvas {
                 0
             };
             let row = py as usize * SCREEN_W;
+            if dy == 0 && !on_tb {
+                if x >= 0 && x < SCREEN_W as i32 {
+                    let idx = row + x as usize;
+                    self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+                }
+                let rx = x + w - 1;
+                if rx >= 0 && rx < SCREEN_W as i32 {
+                    let idx = row + rx as usize;
+                    self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+                }
+                continue;
+            }
             for px in x0..x1 {
                 let on_lr = px == x || px == x + w - 1;
                 let dx = if px < x + r {
