@@ -426,6 +426,9 @@ pub enum HotkeyButton {
 pub enum HotkeyTrigger {
     ShortPress { button: HotkeyButton },
     LongPress { button: HotkeyButton, hold_ms: u64 },
+    /// Triggered when any button in `HotkeyConfig.modifiers` is held + `key` is pressed.
+    ModifierCombo { key: HotkeyButton },
+    /// Triggered when one specific `modifier` is held + `key` is pressed.
     Combo { modifier: HotkeyButton, key: HotkeyButton },
     Disabled,
 }
@@ -433,8 +436,13 @@ pub enum HotkeyTrigger {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
+    /// Shared hotkey modifier buttons (default: `[Home, Select]`).
+    /// Any `ModifierCombo { key }` works identically with every modifier listed here,
+    /// and can be fully customized from the future `flux-web` UI.
+    pub modifiers: Vec<HotkeyButton>,
     pub back_short_max_ms: u64,
-    pub start_tap_hold_ms: u64,
+    #[serde(alias = "start_tap_hold_ms")]
+    pub modifier_tap_hold_ms: u64,
     pub pause_menu: HotkeyTrigger,
     pub exit_game: HotkeyTrigger,
     pub suspend_home: HotkeyTrigger,
@@ -449,8 +457,9 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
+            modifiers: vec![HotkeyButton::Home, HotkeyButton::Select],
             back_short_max_ms: 600,
-            start_tap_hold_ms: 150,
+            modifier_tap_hold_ms: 150,
             pause_menu: HotkeyTrigger::ShortPress {
                 button: HotkeyButton::Back,
             },
@@ -461,28 +470,22 @@ impl Default for HotkeyConfig {
             suspend_home: HotkeyTrigger::ShortPress {
                 button: HotkeyButton::Home,
             },
-            quick_save: HotkeyTrigger::Combo {
-                modifier: HotkeyButton::Back,
+            quick_save: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::R1,
             },
-            quick_load: HotkeyTrigger::Combo {
-                modifier: HotkeyButton::Start,
+            quick_load: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::L1,
             },
-            slot_prev: HotkeyTrigger::Combo {
-                modifier: HotkeyButton::Start,
+            slot_prev: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::Left,
             },
-            slot_next: HotkeyTrigger::Combo {
-                modifier: HotkeyButton::Start,
+            slot_next: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::Right,
             },
-            aspect_cycle: HotkeyTrigger::Combo {
-                modifier: HotkeyButton::Start,
+            aspect_cycle: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::Up,
             },
-            fast_forward: HotkeyTrigger::Combo {
-                modifier: HotkeyButton::Back,
+            fast_forward: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::R2,
             },
         }
@@ -576,7 +579,8 @@ list_ratio = 0.44
     fn roundtrips_hotkey_config_toml_and_json() {
         let cfg = HotkeyConfig::default();
         assert_eq!(cfg.back_short_max_ms, 600);
-        assert_eq!(cfg.start_tap_hold_ms, 150);
+        assert_eq!(cfg.modifier_tap_hold_ms, 150);
+        assert_eq!(cfg.modifiers, vec![HotkeyButton::Home, HotkeyButton::Select]);
 
         let toml_str = toml::to_string_pretty(&cfg).expect("serialize toml");
         let from_toml: HotkeyConfig = toml::from_str(&toml_str).expect("parse toml");
