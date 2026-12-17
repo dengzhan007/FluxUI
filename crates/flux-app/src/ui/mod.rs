@@ -12,9 +12,13 @@ pub mod sysinfo;
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
-use flux_core::{NoopLaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, execute_launch_plan};
+use flux_core::{
+    NoopLaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, default_platforms_overlay_dir,
+    execute_launch_plan,
+};
 use flux_led::LedClient;
-use flux_mod::{AnimationSpeed, CoreRunnerPreference};
+use flux_mod::{AnimationSpeed, CoreRunnerPreference, default_mods_roots, default_wallpapers_dir};
+use flux_web::{WebConfig, WebServerContext, spawn_server};
 use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
     try_load_direct_core,
@@ -23,6 +27,8 @@ use launch_fx::{launch_duration_ms, render_launch_fx};
 use render::render_frame;
 use state::{AppState, CategoryTab, LedPulseState, SuspendedGameBadge, visible_selected_row};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
 
@@ -76,19 +82,59 @@ fn clear_linux_fb0() {
     }
 }
 
-pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool) -> Result<(), String> {
+pub fn run_ui(
+    catalog: PlatformCatalog,
+    base_platforms_path: PathBuf,
+    games_dir: PathBuf,
+    audio_enabled: bool,
+) -> Result<(), String> {
     clear_linux_fb0();
     let mut sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
     let mut canvas = Canvas::new();
     let led = LedClient::from_env();
-    let mut state = AppState::new(catalog, games_dir);
+    let mut state = AppState::new(catalog, games_dir.clone());
     state.apply_theme_assets(&mut canvas);
     let mut audio = AudioEngine::open_best_effort(audio_enabled);
     sync_theme_bgm(&state, &mut audio);
     let mut led_throttler = LedAudioThrottler::default_25hz();
     let mut sys = SystemStatus::new();
 
-    let mut led_state = LedPulseState::new(&led, state.active_platform_color().1);
+    let reload_seq = Arc::new(AtomicU64::new(0));
+    let mut last_reload_seq = 0u64;
+    let web_suspended = Arc::new(Mutex::new(None::<String>));
+    let web_cfg = WebConfig::default();
+    let _web_handle = if web_cfg.enabled {
+        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let prefs_path = state.user_prefs_path.clone().unwrap_or_else(|| {
+            std::env::var_os("FLUXUI_INSTANCE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| pkg_dir.clone())
+                .join("user.toml")
+        });
+        let ctx = WebServerContext {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: prefs_path,
+            wallpapers_dir: default_wallpapers_dir(),
+            platforms_overlay_dir: default_platforms_overlay_dir(),
+            base_platforms_path: base_platforms_path.clone(),
+            themes_root: pkg_dir.join("themes"),
+            mods_roots: default_mods_roots(&pkg_dir),
+            games_dir,
+            suspended_game: Arc::clone(&web_suspended),
+        };
+        let handle = spawn_server(ctx, web_cfg.port);
+        if let Some(ref h) = handle {
+            state.web_listen_addr = Some(h.lan_url.clone());
+        }
+        handle
+    } else {
+        None
+    };
+
+    let mut led_state = LedPulseState::new(&led, state.active_led_color());
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
     let mut suspended_session: Option<SuspendedSession> = None;
@@ -99,6 +145,18 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
     let mut bench_window_start = Instant::now();
 
     loop {
+        let cur_seq = reload_seq.load(Ordering::Acquire);
+        if cur_seq != last_reload_seq {
+            last_reload_seq = cur_seq;
+            state.apply_hot_reload(&base_platforms_path, &mut canvas);
+            sync_theme_bgm(&state, &mut audio);
+            let lcol = state.active_led_color().to_string();
+            led_state.set_color(&led, &lcol);
+            dirty_frames = dirty_frames.max(2);
+        }
+        if let Ok(mut guard) = web_suspended.lock() {
+            *guard = state.suspended_game.as_ref().map(|g| g.game_title.clone());
+        }
         led_state.tick(&led);
         audio.tick_idle();
         if let Some(spec) = audio.latest_spectrum() {
@@ -216,149 +274,107 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                     InputAction::Up => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.sys_menu_idx = if state.sys_menu_idx == 0 {
-                            7
+                            9
                         } else {
                             state.sys_menu_idx - 1
                         };
                     }
                     InputAction::Down => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.sys_menu_idx = (state.sys_menu_idx + 1) % 8;
+                        state.sys_menu_idx = (state.sys_menu_idx + 1) % 10;
                     }
-                    InputAction::Left => match state.sys_menu_idx {
-                        0 => {
-                            state.adjust_volume(-5);
-                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        }
-                        1 => {
-                            state.cycle_font_scale(-1);
-                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        }
-                        2 => {
-                            state.toggle_ui_sfx();
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                        }
-                        3 => {
-                            let prev = if state.theme_idx == 0 {
-                                state.themes.len().saturating_sub(1)
-                            } else {
-                                state.theme_idx - 1
-                            };
-                            state.set_theme_idx(prev, &mut canvas);
-                            sync_theme_bgm(&state, &mut audio);
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                        }
-                        4 => {
-                            if let Some(lib) = state.active_library() {
-                                let pid = lib.platform.id.clone();
-                                if let Some(lbl) = state.cycle_platform_core(&pid, -1) {
-                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                    state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                    InputAction::Left | InputAction::Right | InputAction::Confirm => {
+                        let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
+                        match state.sys_menu_idx {
+                            0 => {
+                                state.adjust_volume(dir * 5);
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                            1 => {
+                                state.cycle_font_scale(dir);
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                            2 => {
+                                state.toggle_ui_sfx();
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                            }
+                            3 => {
+                                let len = state.themes.len().max(1);
+                                let next = if dir < 0 {
+                                    if state.theme_idx == 0 { len - 1 } else { state.theme_idx - 1 }
+                                } else {
+                                    (state.theme_idx + 1) % len
+                                };
+                                state.set_theme_idx(next, &mut canvas);
+                                sync_theme_bgm(&state, &mut audio);
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                            }
+                            4 => {
+                                let lbl = state.cycle_wallpaper(dir);
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                let lcol = state.active_led_color().to_string();
+                                led_state.set_color(&led, &lcol);
+                                state.set_toast(format!("壁纸: {lbl}"));
+                            }
+                            5 => {
+                                state.toggle_led_color_source();
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                let lcol = state.active_led_color().to_string();
+                                led_state.set_color(&led, &lcol);
+                                state.set_toast(format!("摇杆灯: {}", state.led_source_label()));
+                            }
+                            6 => {
+                                if let Some(lib) = state.active_library() {
+                                    let pid = lib.platform.id.clone();
+                                    if let Some(lbl) = state.cycle_platform_core(&pid, dir) {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                        state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                                    }
                                 }
                             }
-                        }
-                        _ => {}
-                    },
-                    InputAction::Right => match state.sys_menu_idx {
-                        0 => {
-                            state.adjust_volume(5);
-                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        }
-                        1 => {
-                            state.cycle_font_scale(1);
-                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        }
-                        2 => {
-                            state.toggle_ui_sfx();
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                        }
-                        3 => {
-                            let next = (state.theme_idx + 1) % state.themes.len().max(1);
-                            state.set_theme_idx(next, &mut canvas);
-                            sync_theme_bgm(&state, &mut audio);
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                        }
-                        4 => {
-                            if let Some(lib) = state.active_library() {
-                                let pid = lib.platform.id.clone();
-                                if let Some(lbl) = state.cycle_platform_core(&pid, 1) {
-                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                    state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                            7 if action == InputAction::Confirm => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                if let Some(old) = suspended_session.take() {
+                                    persist_sram_for_suspended(&old);
+                                    drop(old);
+                                    state.suspended_game = None;
                                 }
+                                led.restore();
+                                return Ok(());
                             }
-                        }
-                        _ => {}
-                    },
-                    InputAction::Confirm => match state.sys_menu_idx {
-                        0 => {
-                            state.adjust_volume(5);
-                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        }
-                        1 => {
-                            state.cycle_font_scale(1);
-                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        }
-                        2 => {
-                            state.toggle_ui_sfx();
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                        }
-                        3 => {
-                            let next = (state.theme_idx + 1) % state.themes.len().max(1);
-                            state.set_theme_idx(next, &mut canvas);
-                            sync_theme_bgm(&state, &mut audio);
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                        }
-                        4 => {
-                            if let Some(lib) = state.active_library() {
-                                let pid = lib.platform.id.clone();
-                                if let Some(lbl) = state.cycle_platform_core(&pid, 1) {
-                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                    state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                            8 if action == InputAction::Confirm => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                if let Some(old) = suspended_session.take() {
+                                    persist_sram_for_suspended(&old);
+                                    drop(old);
+                                    state.suspended_game = None;
                                 }
+                                led.restore();
+                                audio.pause_and_release();
+                                drop(sdl);
+                                if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                    eprintln!("FluxUI reboot error: {err}");
+                                }
+                                return Ok(());
                             }
+                            9 if action == InputAction::Confirm => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                if let Some(old) = suspended_session.take() {
+                                    persist_sram_for_suspended(&old);
+                                    drop(old);
+                                    state.suspended_game = None;
+                                }
+                                led.restore();
+                                audio.pause_and_release();
+                                drop(sdl);
+                                if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
+                                    eprintln!("FluxUI poweroff error: {err}");
+                                }
+                                return Ok(());
+                            }
+                            _ => {}
                         }
-                        5 => {
-                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                            if let Some(old) = suspended_session.take() {
-                                persist_sram_for_suspended(&old);
-                                drop(old);
-                                state.suspended_game = None;
-                            }
-                            led.restore();
-                            return Ok(());
-                        }
-                        6 => {
-                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                            if let Some(old) = suspended_session.take() {
-                                persist_sram_for_suspended(&old);
-                                drop(old);
-                                state.suspended_game = None;
-                            }
-                            led.restore();
-                            audio.pause_and_release();
-                            drop(sdl);
-                            if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
-                                eprintln!("FluxUI reboot error: {err}");
-                            }
-                            return Ok(());
-                        }
-                        7 => {
-                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                            if let Some(old) = suspended_session.take() {
-                                persist_sram_for_suspended(&old);
-                                drop(old);
-                                state.suspended_game = None;
-                            }
-                            led.restore();
-                            audio.pause_and_release();
-                            drop(sdl);
-                            if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
-                                eprintln!("FluxUI poweroff error: {err}");
-                            }
-                            return Ok(());
-                        }
-                        _ => {}
-                    },
+                    }
                     _ => {}
                 }
                 continue;
@@ -432,7 +448,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
                         }
                         state.show_grid = false;
-                        let lcol = state.active_platform_color().1.to_string();
+                        let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                     }
                     _ => {}
@@ -473,7 +489,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
-                    let lcol = state.active_platform_color().1.to_string();
+                    let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                 }
                 InputAction::NextCat => {
@@ -484,7 +500,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
-                    let lcol = state.active_platform_color().1.to_string();
+                    let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                 }
                 InputAction::Left => {
@@ -500,7 +516,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
-                        let lcol = state.active_platform_color().1.to_string();
+                        let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                     }
                 }
@@ -513,7 +529,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
-                        let lcol = state.active_platform_color().1.to_string();
+                        let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                     }
                 }
@@ -722,7 +738,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             audio.resume();
                             led_throttler.reset();
                             dirty_frames = 2;
-                            let lcol = state.active_platform_color().1.to_string();
+                            let lcol = state.active_led_color().to_string();
                             led_state.set_color(&led, &lcol);
                             match res {
                                 Ok(0) => {}
@@ -777,7 +793,7 @@ fn finish_ingame_return(
     led_throttler.reset();
     *dirty_frames = 2;
     state.reset_marquee();
-    let lcol = state.active_platform_color().1.to_string();
+    let lcol = state.active_led_color().to_string();
     led_state.set_color(led, &lcol);
     match run_res {
         Ok(InGameExit::Suspended) => {

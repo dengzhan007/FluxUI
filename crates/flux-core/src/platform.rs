@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +41,10 @@ pub struct PlatformDef {
     pub extensions: Vec<String>,
     pub runner: RunnerKind,
     pub core: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 fn default_led_color() -> String {
@@ -70,6 +75,95 @@ impl PlatformCatalog {
     pub fn by_category(&self, cat: PlatformCategory) -> Vec<&PlatformDef> {
         self.platforms.iter().filter(|p| p.category == cat).collect()
     }
+
+    pub fn merge_overlay(&mut self, overlay: PlatformCatalog) {
+        for item in overlay.platforms {
+            if let Some(existing) = self.platforms.iter_mut().find(|p| p.id == item.id) {
+                *existing = item;
+            } else {
+                self.platforms.push(item);
+            }
+        }
+    }
+
+    pub fn load_with_overlays(base_path: &Path, overlay_dirs: &[PathBuf]) -> Result<Self, String> {
+        let mut catalog = Self::load_file(base_path)?;
+        for dir in overlay_dirs {
+            if dir.is_file() {
+                match Self::load_file(dir) {
+                    Ok(ov) => catalog.merge_overlay(ov),
+                    Err(err) => eprintln!("FluxUI platform overlay warning: {err}"),
+                }
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            let mut toml_files = Vec::new();
+            let mut mod_platform_files = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml") {
+                    toml_files.push(p);
+                } else if p.is_dir() {
+                    let mod_plat = p.join("platforms.toml");
+                    if mod_plat.is_file() {
+                        mod_platform_files.push(mod_plat);
+                    }
+                }
+            }
+            toml_files.sort();
+            mod_platform_files.sort();
+            for file in toml_files.into_iter().chain(mod_platform_files) {
+                match Self::load_file(&file) {
+                    Ok(ov) => catalog.merge_overlay(ov),
+                    Err(err) => eprintln!("FluxUI platform overlay warning: {err}"),
+                }
+            }
+        }
+        Ok(catalog)
+    }
+}
+
+pub fn default_platforms_overlay_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_PLATFORMS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Config/platforms.d"))
+}
+
+/// Read-only probe of available `.so` libretro cores across eMMC and TF card directories.
+pub fn discover_emmc_cores(extra_dirs: &[PathBuf]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let default_dirs = [
+        PathBuf::from("/usr/lib/libretro"),
+        PathBuf::from("/mnt/emmc/usr/lib/libretro"),
+        PathBuf::from("/mnt/sdcard/Cores"),
+    ];
+    for dir in default_dirs.iter().chain(extra_dirs.iter()) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("so") {
+                found.insert(p.to_string_lossy().into_owned());
+            } else if p.is_dir() {
+                for sub_dir in [p.clone(), p.join("cores")] {
+                    if let Ok(sub_entries) = fs::read_dir(&sub_dir) {
+                        for sub in sub_entries.flatten() {
+                            let sp = sub.path();
+                            if sp.is_file() && sp.extension().and_then(|e| e.to_str()) == Some("so")
+                            {
+                                found.insert(sp.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -86,5 +180,89 @@ mod tests {
         assert_eq!(ps1.runner, RunnerKind::EmmcBridge);
         let gba = catalog.by_id("gba").expect("gba present");
         assert_eq!(gba.media_type, MediaType::Cart);
+    }
+
+    #[test]
+    fn load_with_overlays_overrides_same_id_and_appends_new_platforms() {
+        let root = std::env::temp_dir().join(format!("fluxui_overlay_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let overlay_dir = root.join("platforms.d");
+        let mods_dir = root.join("Mods").join("custom-emu");
+        fs::create_dir_all(&overlay_dir).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        let base_path = root.join("base.toml");
+        fs::write(
+            &base_path,
+            r##"
+[[platforms]]
+id = "gba"
+name = "Game Boy Advance"
+category = "handheld"
+media_type = "cart"
+theme_color = "#6C5CE7"
+led_color = "blue"
+rom_dir = "GBA"
+extensions = ["gba"]
+runner = "retroarch"
+core = "mgba_libretro.so"
+"##,
+        )
+        .unwrap();
+
+        fs::write(
+            overlay_dir.join("custom.toml"),
+            r##"
+[[platforms]]
+id = "gba"
+name = "GBA Custom"
+category = "handheld"
+media_type = "cart"
+theme_color = "#38BDF8"
+led_color = "cyan"
+rom_dir = "GBA"
+extensions = ["gba"]
+runner = "direct"
+core = "/usr/bin/custom-gba"
+args = ["--fullscreen", "{rom}"]
+
+[platforms.env]
+SDL_VIDEODRIVER = "kmsdrm"
+"##,
+        )
+        .unwrap();
+
+        fs::write(
+            mods_dir.join("platforms.toml"),
+            r##"
+[[platforms]]
+id = "pico8"
+name = "PICO-8"
+category = "handheld"
+media_type = "cart"
+theme_color = "#EF4444"
+led_color = "red"
+rom_dir = "PICO8"
+extensions = ["p8", "png"]
+runner = "emmc_bridge"
+core = "/usr/bin/pico8"
+"##,
+        )
+        .unwrap();
+
+        let catalog = PlatformCatalog::load_with_overlays(
+            &base_path,
+            &[overlay_dir, root.join("Mods")],
+        )
+        .expect("load_with_overlays");
+        assert_eq!(catalog.platforms.len(), 2);
+        let gba = catalog.by_id("gba").unwrap();
+        assert_eq!(gba.name, "GBA Custom");
+        assert_eq!(gba.runner, RunnerKind::Direct);
+        assert_eq!(gba.args, vec!["--fullscreen", "{rom}"]);
+        assert_eq!(gba.env.get("SDL_VIDEODRIVER").map(String::as_str), Some("kmsdrm"));
+        assert!(catalog.by_id("pico8").is_some());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

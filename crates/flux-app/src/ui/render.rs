@@ -40,25 +40,44 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
     );
 
-    // 1. Cached static gradient canvas + optional Mod background + subtle platform ambient glow
-    let cache_hit = state
-        .bg_cache
-        .as_ref()
-        .is_some_and(|c| c.theme_idx == state.theme_idx && c.accent_argb == accent);
+    // 1. Cached static gradient canvas + optional user/Mod background + subtle platform ambient glow
+    let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
+    let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
+        c.theme_idx == state.theme_idx
+            && c.accent_argb == accent
+            && c.wallpaper_version == state.wallpaper_version
+            && c.wallpaper_dim_pct == wallpaper_dim_pct
+    });
     if cache_hit {
         if let Some(c) = state.bg_cache.as_ref() {
             canvas.pixels.copy_from_slice(&c.pixels);
         }
     } else {
-        canvas.clear_gradient(bg_top, bg_bot);
-        if let Some(bg) = state.bg_image.as_ref() {
-            canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+        if let Some(wp) = state.wallpaper_image.as_ref() {
+            canvas.draw_image_cover(wp, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+            let dim_alpha = (state.user_prefs.effective_wallpaper_dim() * 255.0).round() as u8;
+            if dim_alpha > 0 {
+                canvas.fill_rect(
+                    0,
+                    0,
+                    SCREEN_W as i32,
+                    SCREEN_H as i32,
+                    with_alpha(0x0000_0000, dim_alpha),
+                );
+            }
+        } else {
+            canvas.clear_gradient(bg_top, bg_bot);
+            if let Some(bg) = state.bg_image.as_ref() {
+                canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+            }
         }
         canvas.draw_radial_glow(820, 180, 440, accent, theme.ambient_glow);
         canvas.draw_radial_glow(160, 680, 280, accent, theme.ambient_glow * 0.35);
         state.bg_cache = Some(BgCache {
             theme_idx: state.theme_idx,
             accent_argb: accent,
+            wallpaper_version: state.wallpaper_version,
+            wallpaper_dim_pct,
             pixels: canvas.pixels.clone(),
         });
     }
@@ -791,21 +810,25 @@ fn render_system_menu(
     let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD407_090E };
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
-    let mw = 640;
-    let mh = 580;
+    let mw = 660;
+    let mh = 612;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
     canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
     canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
 
-    let title_sz = theme.scaled_font(30);
-    let hint_sz = theme.scaled_font(19);
-    canvas.draw_text(mx + 30, my + 24, title_sz, txt_main, 220, "系统菜单");
-    let hint = "◀▶ 调节  ·  A 确认  ·  B/ST 关闭";
-    let hw = canvas.measure_text(hint_sz, hint);
-    canvas.draw_text(mx + mw - 30 - hw, my + 30, hint_sz, txt_subtle, hw + 8, hint);
-    canvas.fill_rect(mx + 28, my + 72, mw - 56, 1, with_alpha(divider, 160));
+    let title_sz = theme.scaled_font(28);
+    let hint_sz = theme.scaled_font(18);
+    canvas.draw_text(mx + 30, my + 20, title_sz, txt_main, 220, "系统菜单");
+    let hint = if let Some(addr) = &state.web_listen_addr {
+        format!("Web: http://{addr}")
+    } else {
+        "◀▶ 调节  ·  A 确认  ·  B/ST 关闭".to_string()
+    };
+    let hw = canvas.measure_text(hint_sz, &hint);
+    canvas.draw_text(mx + mw - 30 - hw, my + 26, hint_sz, txt_subtle, hw + 12, &hint);
+    canvas.fill_rect(mx + 28, my + 64, mw - 56, 1, with_alpha(divider, 160));
 
     let sfx_label = if state.effective_ui_sfx() { "开" } else { "关" };
     let core_label = if let Some(lib) = state.active_library() {
@@ -818,21 +841,23 @@ fn render_system_menu(
     } else {
         "无激活平台".to_string()
     };
-    let rows: [(&str, String); 8] = [
+    let rows: [(&str, String); 10] = [
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         ("界面字号", format!("◀  {}  ▶", state.font_scale_label())),
         ("界面音效", format!("◀  {sfx_label}  ▶")),
         ("切换主题", format!("◀  {}  ▶", theme.name)),
+        ("背景壁纸", format!("◀  {}  ▶", state.wallpaper_label())),
+        ("摇杆灯效", format!("◀  {}  ▶", state.led_source_label())),
         ("当前平台核心", core_label),
         ("退出到 BaseOS", "返回系统".to_string()),
         ("重启掌机", "baseos-reboot".to_string()),
         ("安全关机", "baseos-poweroff".to_string()),
     ];
 
-    let row_h = 56;
-    let start_y = my + 86;
-    let lbl_sz = theme.scaled_font(24);
-    let val_sz = theme.scaled_font(21);
+    let row_h = 51;
+    let start_y = my + 76;
+    let lbl_sz = theme.scaled_font(22);
+    let val_sz = theme.scaled_font(19);
 
     for (idx, (label, value)) in rows.iter().enumerate() {
         let ry = start_y + idx as i32 * row_h;
@@ -840,20 +865,20 @@ fn render_system_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 6 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 8 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 6 { 0xFFEF_4444 } else { accent }
+            if idx >= 8 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };
         let ty = ry + (row_h - 6 - lbl_sz as i32) / 2;
-        canvas.draw_text(mx + 46, ty, lbl_sz, lcol, 260, label);
-        let vw = canvas.measure_text(val_sz, value);
+        canvas.draw_text(mx + 46, ty, lbl_sz, lcol, 240, label);
+        let vw = canvas.measure_text(val_sz, value).min(300);
         let vy = ry + (row_h - 6 - val_sz as i32) / 2;
-        canvas.draw_text(mx + mw - 42 - vw, vy, val_sz, vcol, vw + 8, value);
+        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 300, value);
     }
 }
 

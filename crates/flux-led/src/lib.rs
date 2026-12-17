@@ -68,6 +68,122 @@ impl LedClient {
     }
 }
 
+pub fn led_preset_hex(name: &str) -> &'static str {
+    match name {
+        "red" => "#EF4444",
+        "yellow" => "#FACC15",
+        "green" => "#22C55E",
+        "cyan" => "#06B6D4",
+        "blue" => "#3B82F6",
+        "magenta" => "#D946EF",
+        _ => "#F8FAFC",
+    }
+}
+
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let v = max;
+    let s = if max > 1e-5 { delta / max } else { 0.0 };
+    let mut h = if delta <= 1e-5 {
+        0.0
+    } else if (max - rf).abs() < 1e-5 {
+        60.0 * (((gf - bf) / delta) % 6.0)
+    } else if (max - gf).abs() < 1e-5 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    if h < 0.0 {
+        h += 360.0;
+    }
+    (h, s, v)
+}
+
+/// Extract dominant RGB color from an ARGB8888 pixel buffer by sampling ~4000 pixels
+/// into 12 hue buckets weighted by `saturation^1.5 * value`.
+pub fn extract_dominant_color_argb(pixels: &[u32], width: usize, height: usize) -> (u8, u8, u8) {
+    let total = width.saturating_mul(height).min(pixels.len());
+    if total == 0 {
+        return (240, 244, 248);
+    }
+    let step = (total / 4000).max(1);
+    let mut buckets_w = [0.0f64; 12];
+    let mut buckets_r = [0.0f64; 12];
+    let mut buckets_g = [0.0f64; 12];
+    let mut buckets_b = [0.0f64; 12];
+    let mut sampled = 0usize;
+    let mut chromatic = 0usize;
+
+    let mut idx = 0usize;
+    while idx < total {
+        let px = pixels[idx];
+        let a = (px >> 24) & 0xFF;
+        if a >= 32 {
+            sampled += 1;
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            let (h, s, v) = rgb_to_hsv(r, g, b);
+            if v >= 0.14 && !(v > 0.96 && s < 0.08) && s >= 0.16 {
+                chromatic += 1;
+                let bucket = ((h / 30.0).floor() as usize) % 12;
+                let w = (s.powf(1.5) * v) as f64;
+                buckets_w[bucket] += w;
+                buckets_r[bucket] += (r as f64) * w;
+                buckets_g[bucket] += (g as f64) * w;
+                buckets_b[bucket] += (b as f64) * w;
+            }
+        }
+        idx += step;
+    }
+
+    if sampled == 0 || (chromatic * 100) < (sampled * 8) {
+        return (240, 244, 248);
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_w = -1.0f64;
+    for (i, &w) in buckets_w.iter().enumerate() {
+        if w > best_w {
+            best_w = w;
+            best_idx = i;
+        }
+    }
+    if best_w <= 0.0 {
+        return (240, 244, 248);
+    }
+    let r = (buckets_r[best_idx] / best_w).round().clamp(0.0, 255.0) as u8;
+    let g = (buckets_g[best_idx] / best_w).round().clamp(0.0, 255.0) as u8;
+    let b = (buckets_b[best_idx] / best_w).round().clamp(0.0, 255.0) as u8;
+    (r, g, b)
+}
+
+/// Map an RGB color to the closest Pocket AIS hardware LED preset name.
+pub fn nearest_led_color(r: u8, g: u8, b: u8) -> &'static str {
+    let (h, s, _v) = rgb_to_hsv(r, g, b);
+    if s < 0.16 {
+        return "white";
+    }
+    if !(25.0..330.0).contains(&h) {
+        "red"
+    } else if h < 75.0 {
+        "yellow"
+    } else if h < 155.0 {
+        "green"
+    } else if h < 205.0 {
+        "cyan"
+    } else if h < 270.0 {
+        "blue"
+    } else {
+        "magenta"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +195,23 @@ mod tests {
         client.beat(4, "blue");
         client.audio(80, 90, 40, 20);
         client.restore();
+    }
+
+    #[test]
+    fn dominant_color_maps_all_seven_led_presets() {
+        let cases = [
+            (0xFFEF_4444u32, "red"),
+            (0xFFFA_CC15u32, "yellow"),
+            (0xFF22_C55Eu32, "green"),
+            (0xFF06_B6D4u32, "cyan"),
+            (0xFF3B_82F6u32, "blue"),
+            (0xFFD9_46EFu32, "magenta"),
+            (0xFFD0_D4D8u32, "white"),
+        ];
+        for (argb, expected) in cases {
+            let pixels = vec![argb; 64 * 64];
+            let (r, g, b) = extract_dominant_color_argb(&pixels, 64, 64);
+            assert_eq!(nearest_led_color(r, g, b), expected, "failed for {expected}");
+        }
     }
 }

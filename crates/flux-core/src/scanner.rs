@@ -226,6 +226,8 @@ mod tests {
             extensions: vec!["cue".into(), "bin".into()],
             runner: RunnerKind::EmmcBridge,
             core: "duckstation".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
         };
 
         let games = scan_platform(&ps1, &root);

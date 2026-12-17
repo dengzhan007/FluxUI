@@ -69,7 +69,14 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    let catalog = match PlatformCatalog::load_file(&platforms_path) {
+    let pkg_dir = env::var("BASEOS_PACKAGE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let mods_roots = flux_mod::default_mods_roots(&pkg_dir);
+    let mut overlay_dirs = vec![flux_core::default_platforms_overlay_dir()];
+    overlay_dirs.extend(mods_roots);
+
+    let catalog = match PlatformCatalog::load_with_overlays(&platforms_path, &overlay_dirs) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("FluxUI error: {err}");
@@ -132,7 +139,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Err(err) = ui::run_ui(catalog, games_dir, !no_audio) {
+    if let Err(err) = ui::run_ui(catalog, platforms_path, games_dir, !no_audio) {
         eprintln!("FluxUI UI error: {err}");
         return ExitCode::from(1);
     }

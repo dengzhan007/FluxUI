@@ -492,6 +492,49 @@ impl Default for HotkeyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LedColorSource {
+    #[default]
+    FollowPlatform,
+    FollowWallpaper,
+}
+
+pub fn default_wallpapers_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_WALLPAPERS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Wallpapers"))
+}
+
+pub fn is_supported_wallpaper_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            matches!(lower.as_str(), "png" | "jpg" | "jpeg")
+        })
+}
+
+pub fn discover_wallpapers(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_supported_wallpaper_ext(p))
+        .collect();
+    out.sort_by(|a, b| {
+        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        na.to_ascii_lowercase()
+            .cmp(&nb.to_ascii_lowercase())
+            .then_with(|| na.cmp(nb))
+    });
+    out
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPrefs {
@@ -500,10 +543,17 @@ pub struct UserPrefs {
     pub ui_sfx: Option<bool>,
     pub hotkeys: HotkeyConfig,
     pub platform_cores: BTreeMap<String, String>,
+    pub wallpaper: Option<String>,
+    pub wallpaper_dim: Option<f32>,
+    pub led_color_source: LedColorSource,
 }
 
 impl UserPrefs {
     pub const FONT_SCALE_PRESETS: [f32; 4] = [0.85, 1.00, 1.15, 1.30];
+
+    pub fn effective_wallpaper_dim(&self) -> f32 {
+        self.wallpaper_dim.unwrap_or(0.45).clamp(0.0, 0.85)
+    }
 
     pub fn load(path: &Path) -> Self {
         fs::read_to_string(path)

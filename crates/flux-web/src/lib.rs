@@ -1,6 +1,27 @@
-//! Web management dashboard & LinkSave cloud-save configuration skeleton.
+//! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
+use flux_core::{
+    PlatformCatalog, PlatformDef, discover_emmc_cores, scan_library,
+};
+use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
+use flux_mod::{
+    HotkeyConfig, LedColorSource, UserPrefs, discover_core_mods, discover_themes,
+    discover_wallpapers, is_supported_wallpaper_ext,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs;
+use std::io::Read;
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+const INDEX_HTML: &str = include_str!("assets/index.html");
+const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebConfig {
@@ -19,18 +40,13 @@ impl Default for WebConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudSyncProvider {
+    #[default]
     Disabled,
     LinkSave,
     WebDav,
-}
-
-impl Default for CloudSyncProvider {
-    fn default() -> Self {
-        Self::Disabled
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -47,9 +63,666 @@ impl WebConfig {
     }
 }
 
+#[derive(Clone)]
+pub struct WebServerContext {
+    pub version: String,
+    pub reload_seq: Arc<AtomicU64>,
+    pub user_prefs_path: PathBuf,
+    pub wallpapers_dir: PathBuf,
+    pub platforms_overlay_dir: PathBuf,
+    pub base_platforms_path: PathBuf,
+    pub themes_root: PathBuf,
+    pub mods_roots: Vec<PathBuf>,
+    pub games_dir: PathBuf,
+    pub suspended_game: Arc<Mutex<Option<String>>>,
+}
+
+pub struct WebServerHandle {
+    pub port: u16,
+    pub lan_ip: String,
+    pub lan_url: String,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for WebServerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+pub fn detect_lan_ip() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("192.168.1.1:80").is_ok() || sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip().to_string();
+                if ip != "0.0.0.0" {
+                    return ip;
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+pub fn spawn_server(ctx: WebServerContext, default_port: u16) -> Option<WebServerHandle> {
+    let port = std::env::var("FLUXUI_WEB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(default_port);
+    spawn_server_bind(ctx, &format!("0.0.0.0:{port}"))
+}
+
+pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebServerHandle> {
+    let server = match Server::http(bind_addr) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("FluxUI web server bind {bind_addr} failed (degraded): {err}");
+            return None;
+        }
+    };
+    let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(8080);
+    let lan_ip = if bind_addr.starts_with("127.0.0.1") {
+        "127.0.0.1".to_string()
+    } else {
+        detect_lan_ip()
+    };
+    let lan_url = format!("{lan_ip}:{port}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let lan_ip_bg = lan_ip.clone();
+    let lan_url_bg = lan_url.clone();
+
+    let join = thread::Builder::new()
+        .name("fluxui-web".into())
+        .spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match server.recv_timeout(Duration::from_millis(120)) {
+                    Ok(Some(req)) => handle_request(req, &ctx, &lan_ip_bg, port, &lan_url_bg),
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok()?;
+
+    Some(WebServerHandle {
+        port,
+        lan_ip,
+        lan_url,
+        stop,
+        join: Some(join),
+    })
+}
+
+fn json_response(status: u16, value: serde_json::Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(h);
+    }
+    resp
+}
+
+fn err_response(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(status, json!({ "error": msg }))
+}
+
+fn html_response(html: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut resp = Response::from_string(html).with_status_code(StatusCode(200));
+    if let Ok(h) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
+        resp.add_header(h);
+    }
+    resp
+}
+
+pub fn sanitize_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if !is_supported_wallpaper_ext(p) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_body_limited(req: &mut Request, limit: usize) -> Result<Vec<u8>, &'static str> {
+    let mut buf = Vec::new();
+    let reader = req.as_reader();
+    let mut limited = reader.take((limit + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "failed to read request body")?;
+    if buf.len() > limit {
+        return Err("payload exceeds 15MB limit");
+    }
+    Ok(buf)
+}
+
+fn decode_image_rgb_argb(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().ok()?;
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).ok()?;
+        let data = &buf[..info.buffer_size()];
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let mut pixels = Vec::with_capacity(w * h);
+        match info.color_type {
+            png::ColorType::Rgba => {
+                for c in data.chunks_exact(4) {
+                    pixels.push(
+                        ((c[3] as u32) << 24)
+                            | ((c[0] as u32) << 16)
+                            | ((c[1] as u32) << 8)
+                            | c[2] as u32,
+                    );
+                }
+            }
+            png::ColorType::Rgb => {
+                for c in data.chunks_exact(3) {
+                    pixels.push(
+                        0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
+                    );
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for c in data.chunks_exact(2) {
+                    let v = c[0] as u32;
+                    pixels.push(((c[1] as u32) << 24) | (v << 16) | (v << 8) | v);
+                }
+            }
+            png::ColorType::Grayscale => {
+                for &v in data {
+                    let v = v as u32;
+                    pixels.push(0xFF00_0000 | (v << 16) | (v << 8) | v);
+                }
+            }
+            _ => return None,
+        }
+        return Some((w, h, pixels));
+    }
+
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        use zune_jpeg::JpegDecoder;
+        use zune_jpeg::zune_core::colorspace::ColorSpace;
+        let mut dec = JpegDecoder::new(bytes);
+        dec.decode_headers().ok()?;
+        let info = dec.info()?;
+        let w = info.width as usize;
+        let h = info.height as usize;
+        let data = dec.decode().ok()?;
+        let cs = dec.get_output_colorspace()?;
+        let mut pixels = Vec::with_capacity(w * h);
+        match cs {
+            ColorSpace::RGB => {
+                for c in data.chunks_exact(3) {
+                    pixels.push(
+                        0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
+                    );
+                }
+            }
+            ColorSpace::RGBA => {
+                for c in data.chunks_exact(4) {
+                    pixels.push(
+                        ((c[3] as u32) << 24)
+                            | ((c[0] as u32) << 16)
+                            | ((c[1] as u32) << 8)
+                            | c[2] as u32,
+                    );
+                }
+            }
+            ColorSpace::Luma => {
+                for &v in &data {
+                    let v = v as u32;
+                    pixels.push(0xFF00_0000 | (v << 16) | (v << 8) | v);
+                }
+            }
+            _ => return None,
+        }
+        return Some((w, h, pixels));
+    }
+    None
+}
+
+fn analyze_wallpaper_file(path: &Path) -> (String, &'static str) {
+    if let Ok(bytes) = fs::read(path) {
+        if let Some((w, h, pixels)) = decode_image_rgb_argb(&bytes) {
+            let (r, g, b) = extract_dominant_color_argb(&pixels, w, h);
+            let led = nearest_led_color(r, g, b);
+            return (format!("#{r:02X}{g:02X}{b:02X}"), led);
+        }
+    }
+    ("#F8FAFC".to_string(), "white")
+}
+
+fn save_prefs_atomic(prefs: &UserPrefs, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create prefs dir: {e}"))?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    prefs.save(&tmp)?;
+    if fs::rename(&tmp, path).is_err() {
+        prefs.save(path)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn extract_multipart_file(content_type: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
+    let boundary_key = "boundary=";
+    let b_pos = content_type.find(boundary_key)?;
+    let boundary = content_type[b_pos + boundary_key.len()..]
+        .split(';')
+        .next()?
+        .trim()
+        .trim_matches('"');
+    let marker = format!("--{boundary}").into_bytes();
+    let start = body.windows(marker.len()).position(|w| w == marker.as_slice())?;
+    let after_marker = &body[start + marker.len()..];
+    let header_end = after_marker.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let headers_str = String::from_utf8_lossy(&after_marker[..header_end]);
+    let fname = headers_str.split("filename=\"").nth(1)?.split('"').next()?.to_string();
+    let data_start = &after_marker[header_end + 4..];
+    let end_rel = data_start
+        .windows(marker.len())
+        .position(|w| w == marker.as_slice())
+        .unwrap_or(data_start.len());
+    let mut payload = &data_start[..end_rel];
+    if let Some(stripped) = payload.strip_suffix(b"\r\n") {
+        payload = stripped;
+    }
+    Some((fname, payload.to_vec()))
+}
+
+fn load_effective_catalog(ctx: &WebServerContext) -> Result<PlatformCatalog, String> {
+    let mut overlays = vec![ctx.platforms_overlay_dir.clone()];
+    overlays.extend(ctx.mods_roots.iter().cloned());
+    PlatformCatalog::load_with_overlays(&ctx.base_platforms_path, &overlays)
+}
+
+fn handle_request(
+    mut req: Request,
+    ctx: &WebServerContext,
+    lan_ip: &str,
+    port: u16,
+    lan_url: &str,
+) {
+    let method = req.method().clone();
+    let raw_url = req.url().to_string();
+    let path = raw_url.split('?').next().unwrap_or("/");
+
+    let resp = match (method, path) {
+        (Method::Get, "/") => html_response(INDEX_HTML),
+        (Method::Get, "/api/status") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let libs = scan_library(&catalog, &ctx.games_dir);
+            let game_count: usize = libs.iter().map(|l| l.games.len()).sum();
+            let suspended = ctx.suspended_game.lock().ok().and_then(|g| g.clone());
+            let (dom_hex, led_name) = prefs
+                .wallpaper
+                .as_deref()
+                .and_then(|w| {
+                    let p = if Path::new(w).is_absolute() {
+                        PathBuf::from(w)
+                    } else {
+                        ctx.wallpapers_dir.join(w)
+                    };
+                    p.is_file().then(|| analyze_wallpaper_file(&p))
+                })
+                .unwrap_or_else(|| ("#38BDF8".to_string(), "cyan"));
+            let led_color = if prefs.led_color_source == LedColorSource::FollowWallpaper
+                && prefs.wallpaper.is_some()
+            {
+                led_name
+            } else {
+                libs.first()
+                    .map(|l| l.platform.led_color.as_str())
+                    .unwrap_or("cyan")
+            };
+            json_response(
+                200,
+                json!({
+                    "version": ctx.version,
+                    "lan_ip": lan_ip,
+                    "port": port,
+                    "lan_url": lan_url,
+                    "platform_count": catalog.platforms.len(),
+                    "game_count": game_count,
+                    "suspended_game": suspended,
+                    "wallpaper": prefs.wallpaper,
+                    "dominant_hex": dom_hex,
+                    "led_color": led_color,
+                    "led_color_hex": led_preset_hex(led_color),
+                    "led_color_source": prefs.led_color_source,
+                }),
+            )
+        }
+        (Method::Get, "/api/prefs") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            json_response(200, serde_json::to_value(prefs).unwrap_or_default())
+        }
+        (Method::Put, "/api/prefs") => match read_body_limited(&mut req, 1024 * 1024) {
+            Ok(body) => match serde_json::from_slice::<UserPrefs>(&body) {
+                Ok(mut prefs) => {
+                    if let Some(dim) = prefs.wallpaper_dim {
+                        prefs.wallpaper_dim = Some(dim.clamp(0.0, 0.85));
+                    }
+                    if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                        err_response(500, &e)
+                    } else {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        let (dom_hex, led_name) = prefs
+                            .wallpaper
+                            .as_deref()
+                            .and_then(|w| {
+                                let p = ctx.wallpapers_dir.join(w);
+                                p.is_file().then(|| analyze_wallpaper_file(&p))
+                            })
+                            .unwrap_or_else(|| ("#38BDF8".to_string(), "cyan"));
+                        json_response(
+                            200,
+                            json!({
+                                "prefs": prefs,
+                                "dominant_hex": dom_hex,
+                                "led_color": led_name,
+                                "led_color_hex": led_preset_hex(led_name),
+                            }),
+                        )
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid prefs json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/prefs/hotkeys/reset") => {
+            let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+            prefs.hotkeys = HotkeyConfig::default();
+            if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                err_response(500, &e)
+            } else {
+                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                json_response(200, serde_json::to_value(prefs).unwrap_or_default())
+            }
+        }
+        (Method::Get, "/api/wallpapers") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let active_name = prefs
+                .wallpaper
+                .as_deref()
+                .and_then(|w| Path::new(w).file_name().and_then(|n| n.to_str()))
+                .map(|s| s.to_string());
+            let list: Vec<serde_json::Value> = discover_wallpapers(&ctx.wallpapers_dir)
+                .into_iter()
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let (dom_hex, led_name) = analyze_wallpaper_file(&p);
+                    let active = active_name.as_deref() == Some(name.as_str());
+                    Some(json!({
+                        "name": name,
+                        "size": size,
+                        "active": active,
+                        "dominant_hex": dom_hex,
+                        "led_color": led_name,
+                        "led_color_hex": led_preset_hex(led_name),
+                    }))
+                })
+                .collect();
+            json_response(200, json!({ "wallpapers": list }))
+        }
+        (Method::Get, p) if p.starts_with("/api/wallpapers/file/") => {
+            let raw_name = url_decode(&p["/api/wallpapers/file/".len()..]);
+            match sanitize_filename(&raw_name) {
+                None => err_response(403, "invalid wallpaper filename"),
+                Some(name) => {
+                    let target = ctx.wallpapers_dir.join(&name);
+                    if !target.is_file() {
+                        err_response(404, "wallpaper not found")
+                    } else if let Ok(bytes) = fs::read(&target) {
+                        let mime = if name.to_ascii_lowercase().ends_with(".png") {
+                            "image/png"
+                        } else {
+                            "image/jpeg"
+                        };
+                        let mut r = Response::from_data(bytes).with_status_code(StatusCode(200));
+                        if let Ok(h) = Header::from_bytes("Content-Type", mime) {
+                            r.add_header(h);
+                        }
+                        r
+                    } else {
+                        err_response(500, "failed to read wallpaper")
+                    }
+                }
+            }
+        }
+        (Method::Post, "/api/wallpapers/upload") => {
+            let content_type = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Content-Type"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            let header_fname = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("X-Filename"))
+                .map(|h| url_decode(h.value.as_str()));
+
+            match read_body_limited(&mut req, MAX_UPLOAD_BYTES) {
+                Err(e) => err_response(400, e),
+                Ok(body) => {
+                    let parsed = if content_type.contains("multipart/form-data") {
+                        extract_multipart_file(&content_type, &body)
+                    } else {
+                        header_fname.map(|n| (n, body))
+                    };
+                    match parsed {
+                        None => err_response(400, "missing filename or multipart payload"),
+                        Some((raw_name, bytes)) => match sanitize_filename(&raw_name) {
+                            None => err_response(403, "invalid or unsupported filename"),
+                            Some(name) => {
+                                if decode_image_rgb_argb(&bytes).is_none() {
+                                    err_response(400, "invalid PNG or JPEG image data")
+                                } else if let Err(e) = fs::create_dir_all(&ctx.wallpapers_dir) {
+                                    err_response(500, &format!("mkdir failed: {e}"))
+                                } else {
+                                    let dest = ctx.wallpapers_dir.join(&name);
+                                    if let Err(e) = fs::write(&dest, &bytes) {
+                                        err_response(500, &format!("write failed: {e}"))
+                                    } else {
+                                        let (dom_hex, led_name) = analyze_wallpaper_file(&dest);
+                                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                        json_response(
+                                            200,
+                                            json!({
+                                                "name": name,
+                                                "size": bytes.len(),
+                                                "dominant_hex": dom_hex,
+                                                "led_color": led_name,
+                                                "led_color_hex": led_preset_hex(led_name),
+                                            }),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        (Method::Delete, p) if p.starts_with("/api/wallpapers/") => {
+            let raw_name = url_decode(&p["/api/wallpapers/".len()..]);
+            match sanitize_filename(&raw_name) {
+                None => err_response(403, "invalid wallpaper filename"),
+                Some(name) => {
+                    let target = ctx.wallpapers_dir.join(&name);
+                    if target.is_file() {
+                        let _ = fs::remove_file(&target);
+                    }
+                    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                    let active_matches = prefs
+                        .wallpaper
+                        .as_deref()
+                        .and_then(|w| Path::new(w).file_name().and_then(|n| n.to_str()))
+                        == Some(name.as_str());
+                    if active_matches {
+                        prefs.wallpaper = None;
+                        let _ = save_prefs_atomic(&prefs, &ctx.user_prefs_path);
+                    }
+                    ctx.reload_seq.fetch_add(1, Ordering::Release);
+                    json_response(200, json!({ "ok": true }))
+                }
+            }
+        }
+        (Method::Get, "/api/themes") => {
+            let mods_root = ctx.mods_roots.first().map(PathBuf::as_path).unwrap_or(Path::new("."));
+            let themes: Vec<serde_json::Value> = discover_themes(&ctx.themes_root, mods_root)
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "id": t.scheme.id,
+                        "name": t.scheme.name,
+                        "variant": t.scheme.variant,
+                    })
+                })
+                .collect();
+            json_response(200, json!({ "themes": themes }))
+        }
+        (Method::Get, "/api/cores") => {
+            let core_mods: Vec<serde_json::Value> = discover_core_mods(&ctx.mods_roots)
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "id": m.entry.id,
+                        "name": m.entry.name,
+                        "platforms": m.entry.platforms,
+                        "runner": m.entry.runner,
+                        "so_path": m.so_path.to_string_lossy(),
+                    })
+                })
+                .collect();
+            let emmc_cores = discover_emmc_cores(&ctx.mods_roots);
+            json_response(200, json!({ "core_mods": core_mods, "emmc_cores": emmc_cores }))
+        }
+        (Method::Get, "/api/platforms") => {
+            let base = PlatformCatalog::load_file(&ctx.base_platforms_path).unwrap_or_default();
+            let custom_path = ctx.platforms_overlay_dir.join("custom.toml");
+            let custom = PlatformCatalog::load_file(&custom_path).unwrap_or_default();
+            let eff = load_effective_catalog(ctx).unwrap_or_else(|_| base.clone());
+            let list: Vec<serde_json::Value> = eff
+                .platforms
+                .into_iter()
+                .map(|p| {
+                    let source = if custom.by_id(&p.id).is_some() {
+                        "overlay"
+                    } else if base.by_id(&p.id).is_some() {
+                        "builtin"
+                    } else {
+                        "overlay"
+                    };
+                    let mut val = serde_json::to_value(&p).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("source".into(), json!(source));
+                    }
+                    val
+                })
+                .collect();
+            json_response(200, json!({ "platforms": list }))
+        }
+        (Method::Post, "/api/platforms") => match read_body_limited(&mut req, 512 * 1024) {
+            Ok(body) => match serde_json::from_slice::<PlatformDef>(&body) {
+                Ok(plat) => {
+                    if plat.id.trim().is_empty() || plat.name.trim().is_empty() {
+                        err_response(400, "platform id and name are required")
+                    } else {
+                        let custom_path = ctx.platforms_overlay_dir.join("custom.toml");
+                        let mut custom = PlatformCatalog::load_file(&custom_path).unwrap_or_default();
+                        let pid = plat.id.clone();
+                        custom.merge_overlay(PlatformCatalog {
+                            platforms: vec![plat],
+                        });
+                        if let Err(e) = fs::create_dir_all(&ctx.platforms_overlay_dir) {
+                            err_response(500, &format!("mkdir failed: {e}"))
+                        } else {
+                            match toml::to_string_pretty(&custom) {
+                                Ok(raw) => {
+                                    if let Err(e) = fs::write(&custom_path, raw) {
+                                        err_response(500, &format!("write failed: {e}"))
+                                    } else {
+                                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                        json_response(200, json!({ "ok": true, "id": pid }))
+                                    }
+                                }
+                                Err(e) => err_response(500, &format!("toml error: {e}")),
+                            }
+                        }
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid platform json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Delete, p) if p.starts_with("/api/platforms/") => {
+            let id = url_decode(&p["/api/platforms/".len()..]);
+            let custom_path = ctx.platforms_overlay_dir.join("custom.toml");
+            let mut custom = PlatformCatalog::load_file(&custom_path).unwrap_or_default();
+            let before = custom.platforms.len();
+            custom.platforms.retain(|item| item.id != id);
+            if custom.platforms.len() != before {
+                if custom.platforms.is_empty() {
+                    let _ = fs::remove_file(&custom_path);
+                } else if let Ok(raw) = toml::to_string_pretty(&custom) {
+                    let _ = fs::write(&custom_path, raw);
+                }
+                ctx.reload_seq.fetch_add(1, Ordering::Release);
+            }
+            json_response(200, json!({ "ok": true }))
+        }
+        _ => err_response(404, "not found"),
+    };
+    let _ = req.respond(resp);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
 
     #[test]
     fn roundtrips_web_config_json() {
@@ -57,5 +730,158 @@ mod tests {
         let json = cfg.to_json_pretty().expect("serialize");
         let parsed: WebConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn sanitize_filename_blocks_path_traversal() {
+        assert!(sanitize_filename("../secret.png").is_none());
+        assert!(sanitize_filename("sub/a.png").is_none());
+        assert!(sanitize_filename(r"sub\a.png").is_none());
+        assert!(sanitize_filename(".hidden.png").is_none());
+        assert!(sanitize_filename("evil.sh").is_none());
+        assert_eq!(sanitize_filename("bg_01.jpg").as_deref(), Some("bg_01.jpg"));
+    }
+
+    fn http_call(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect test server");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut resp_body = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        reader.read_to_string(&mut resp_body).unwrap();
+        (code, resp_body)
+    }
+
+    fn make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 8, 8);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut data = Vec::with_capacity(8 * 8 * 4);
+            for _ in 0..64 {
+                data.extend_from_slice(&[r, g, b, 255]);
+            }
+            writer.write_image_data(&data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn web_api_integration_roundtrip_and_security() {
+        let root = std::env::temp_dir().join(format!("fluxui_web_int_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: root.join("user.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            suspended_game: Arc::new(Mutex::new(None)),
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // 1. GET /api/status
+        let (code, body) = http_call(port, "GET", "/api/status", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(body.contains("0.1.0-test"));
+
+        // 2. GET & PUT /api/prefs
+        let (code, _) = http_call(port, "GET", "/api/prefs", &[], &[]);
+        assert_eq!(code, 200);
+        let prefs_json = serde_json::to_vec(&UserPrefs {
+            wallpaper_dim: Some(0.55),
+            led_color_source: LedColorSource::FollowWallpaper,
+            ..UserPrefs::default()
+        })
+        .unwrap();
+        let (code, _) = http_call(
+            port,
+            "PUT",
+            "/api/prefs",
+            &[("Content-Type", "application/json")],
+            &prefs_json,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(reload_seq.load(Ordering::Acquire), 1);
+
+        // 3. POST /api/wallpapers/upload -> returns dominant color & led_color
+        let png_bytes = make_solid_png(34, 197, 94);
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/wallpapers/upload",
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("X-Filename", "emerald.png"),
+            ],
+            &png_bytes,
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("\"green\""));
+        assert_eq!(reload_seq.load(Ordering::Acquire), 2);
+
+        // 4. Path traversal rejected
+        let (code, _) = http_call(port, "GET", "/api/wallpapers/file/..%2Fuser.toml", &[], &[]);
+        assert!(code == 400 || code == 403);
+
+        // 5. POST /api/platforms -> writes custom.toml & increments reload_seq
+        let plat_json = br##"{"id":"pico8","name":"PICO-8","category":"handheld","media_type":"cart","theme_color":"#EF4444","led_color":"red","rom_dir":"PICO8","extensions":["p8"],"runner":"direct","core":"/usr/bin/pico8"}"##;
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/platforms",
+            &[("Content-Type", "application/json")],
+            plat_json,
+        );
+        assert_eq!(code, 200);
+        assert!(root.join("platforms.d/custom.toml").is_file());
+        assert_eq!(reload_seq.load(Ordering::Acquire), 3);
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
     }
 }
