@@ -21,6 +21,7 @@ fn main() -> ExitCode {
     let mut list_platforms = false;
     let mut scan_only = false;
     let mut led_test = false;
+    let mut no_audio = false;
     let mut dump_frame_dir: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
             "--list-platforms" => list_platforms = true,
             "--scan" => scan_only = true,
             "--led-test" => led_test = true,
+            "--no-audio" => no_audio = true,
             "--dump-frame" => {
                 if let Some(v) = args.get(i + 1) {
                     dump_frame_dir = Some(PathBuf::from(v));
@@ -130,7 +132,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Err(err) = ui::run_ui(catalog, games_dir) {
+    if let Err(err) = ui::run_ui(catalog, games_dir, !no_audio) {
         eprintln!("FluxUI UI error: {err}");
         return ExitCode::from(1);
     }
@@ -146,6 +148,7 @@ fn print_help() {
            --list-platforms     Print all configured platforms and exit\n\
            --scan               Scan ROM library and print active platforms\n\
            --led-test           Send a beat pulse to /run/baseos-led.sock\n\
+           --no-audio           Disable UI sound effects and BGM\n\
            --dump-frame <DIR>   Render headless 1024x768 PNG snapshots to DIR and exit\n\
            -V, --version        Print version"
     );

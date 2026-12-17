@@ -9,6 +9,7 @@ pub mod sysinfo;
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
+use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
 use flux_core::{NoopLaunchHook, PlatformCatalog, build_launch_plan, execute_launch_plan};
 use flux_led::LedClient;
 use flux_mod::AnimationSpeed;
@@ -17,26 +18,98 @@ use render::render_frame;
 use state::{AppState, CategoryTab, LedPulseState, visible_selected_row};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use sysinfo::SystemStatus;
+use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
 
-pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String> {
+fn trigger_sfx(state: &AppState, audio: &mut AudioEngine, kind: SfxKind) {
+    if state.effective_ui_sfx() {
+        audio.play_sfx(kind);
+    }
+}
+
+fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
+    if let Some(theme) = state.themes.get(state.theme_idx) {
+        if let Some(rel) = &theme.scheme.bgm_file {
+            let base = theme.root_dir.as_deref().unwrap_or_else(|| Path::new("."));
+            let candidate = base.join(rel);
+            if audio.start_bgm(&candidate) {
+                return;
+            }
+        }
+    }
+    let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let pkg_bgm = pkg_dir.join("assets").join("bgm.wav");
+    if pkg_bgm.is_file() && audio.start_bgm(&pkg_bgm) {
+        return;
+    }
+    let local_bgm = Path::new("assets/bgm.wav");
+    if local_bgm.is_file() && audio.start_bgm(local_bgm) {
+        return;
+    }
+    audio.stop_bgm();
+}
+
+/// Zero `/dev/fb0` on Linux KMSDRM handoff so `drm_fb_helper` never flashes stale diagnostics/boot pixels.
+fn clear_linux_fb0() {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/fb0") {
+            let zeros = [0u8; 64 * 1024];
+            let total = SCREEN_W * SCREEN_H * 4;
+            let mut written = 0;
+            while written < total {
+                let chunk = (total - written).min(zeros.len());
+                if f.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                written += chunk;
+            }
+        }
+    }
+}
+
+pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool) -> Result<(), String> {
+    clear_linux_fb0();
     let mut sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
     let mut canvas = Canvas::new();
     let led = LedClient::from_env();
     let mut state = AppState::new(catalog, games_dir);
     state.apply_theme_assets(&mut canvas);
+    let mut audio = AudioEngine::open_best_effort(audio_enabled);
+    sync_theme_bgm(&state, &mut audio);
+    let mut led_throttler = LedAudioThrottler::default_25hz();
     let mut sys = SystemStatus::new();
 
     let mut led_state = LedPulseState::new(&led, state.active_platform_color().1);
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
+    let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
+    let mut bench_frames: u32 = 0;
+    let mut bench_render_us: u64 = 0;
+    let mut bench_present_us: u64 = 0;
+    let mut bench_window_start = Instant::now();
 
     loop {
         led_state.tick(&led);
+        audio.tick_idle();
+        if let Some(spec) = audio.latest_spectrum() {
+            if led_throttler.should_send(Instant::now()) {
+                led.audio(spec.level, spec.bass, spec.mid, spec.treble);
+            }
+        }
 
         if let Some((_, until)) = &state.status_msg {
             if Instant::now() >= *until {
                 state.status_msg = None;
+                dirty_frames = dirty_frames.max(2);
+            }
+        }
+
+        if let Some((_, until)) = &state.volume_osd {
+            if Instant::now() >= *until {
+                state.volume_osd = None;
                 dirty_frames = dirty_frames.max(2);
             }
         }
@@ -46,27 +119,59 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
         }
 
         let target_row = visible_selected_row(&state) as f32;
-        let anim_step = match state.theme().anim_speed {
-            AnimationSpeed::Off => 1.0,
-            AnimationSpeed::Fast => 0.45,
-            AnimationSpeed::Full => 0.28,
+        let linear_step = match state.theme().anim_speed {
+            AnimationSpeed::Off => 100.0,
+            AnimationSpeed::Fast => 0.22,
+            AnimationSpeed::Full => 0.14,
         };
         let mut animating = false;
         let dy = target_row - state.cursor_y_anim;
-        if dy.abs() > 0.02 {
-            state.cursor_y_anim += dy * anim_step;
+        if dy.abs() > linear_step {
+            state.cursor_y_anim += dy.signum() * linear_step;
+            animating = true;
+        } else if dy.abs() > 0.001 {
+            state.cursor_y_anim = target_row;
             animating = true;
         } else {
             state.cursor_y_anim = target_row;
         }
         if state.cover_fade < 0.99 {
-            state.cover_fade = (state.cover_fade + anim_step * 0.65).min(1.0);
+            let fade_step = match state.theme().anim_speed {
+                AnimationSpeed::Off => 1.0,
+                AnimationSpeed::Fast => 0.35,
+                AnimationSpeed::Full => 0.25,
+            };
+            state.cover_fade = (state.cover_fade + fade_step).min(1.0);
             animating = true;
         }
 
+        let mut frame_started: Option<Instant> = None;
         if dirty_frames > 0 || animating {
+            let frame_t0 = Instant::now();
+            frame_started = Some(frame_t0);
+            let t0 = if bench_fps { Some(frame_t0) } else { None };
             render_frame(&mut canvas, &mut state, &sys);
+            let t1 = if bench_fps { Some(Instant::now()) } else { None };
             sdl.present(&canvas.pixels)?;
+            if let (Some(s0), Some(s1)) = (t0, t1) {
+                bench_render_us += s1.duration_since(s0).as_micros() as u64;
+                bench_present_us += s1.elapsed().as_micros() as u64;
+                bench_frames += 1;
+                if bench_frames >= 20 {
+                    let wall_ms = bench_window_start.elapsed().as_secs_f32() * 1000.0;
+                    let avg_render = bench_render_us as f32 / bench_frames as f32 / 1000.0;
+                    let avg_present = bench_present_us as f32 / bench_frames as f32 / 1000.0;
+                    let avg_frame = avg_render + avg_present;
+                    let fps = if avg_frame > 0.01 { 1000.0 / avg_frame } else { 0.0 };
+                    eprintln!(
+                        "FluxUI perf ({bench_frames}f): render={avg_render:.2}ms present={avg_present:.2}ms total={avg_frame:.2}ms (~{fps:.1} FPS, wall={wall_ms:.0}ms)"
+                    );
+                    bench_frames = 0;
+                    bench_render_us = 0;
+                    bench_present_us = 0;
+                    bench_window_start = Instant::now();
+                }
+            }
             if dirty_frames > 0 {
                 dirty_frames -= 1;
             }
@@ -76,22 +181,157 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
         for action in actions {
             dirty_frames = 2;
 
+            match action {
+                InputAction::VolumeUp => {
+                    state.adjust_volume(5);
+                    continue;
+                }
+                InputAction::VolumeDown => {
+                    state.adjust_volume(-5);
+                    continue;
+                }
+                _ => {}
+            }
+
+            if state.show_sys_menu {
+                match action {
+                    InputAction::Back | InputAction::Exit => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.show_sys_menu = false;
+                    }
+                    InputAction::Up => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        state.sys_menu_idx = if state.sys_menu_idx == 0 {
+                            6
+                        } else {
+                            state.sys_menu_idx - 1
+                        };
+                    }
+                    InputAction::Down => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        state.sys_menu_idx = (state.sys_menu_idx + 1) % 7;
+                    }
+                    InputAction::Left => match state.sys_menu_idx {
+                        0 => {
+                            state.adjust_volume(-5);
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                        1 => {
+                            state.cycle_font_scale(-1);
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                        2 => {
+                            state.toggle_ui_sfx();
+                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        }
+                        3 => {
+                            let prev = if state.theme_idx == 0 {
+                                state.themes.len().saturating_sub(1)
+                            } else {
+                                state.theme_idx - 1
+                            };
+                            state.set_theme_idx(prev, &mut canvas);
+                            sync_theme_bgm(&state, &mut audio);
+                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        }
+                        _ => {}
+                    },
+                    InputAction::Right => match state.sys_menu_idx {
+                        0 => {
+                            state.adjust_volume(5);
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                        1 => {
+                            state.cycle_font_scale(1);
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                        2 => {
+                            state.toggle_ui_sfx();
+                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        }
+                        3 => {
+                            let next = (state.theme_idx + 1) % state.themes.len().max(1);
+                            state.set_theme_idx(next, &mut canvas);
+                            sync_theme_bgm(&state, &mut audio);
+                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        }
+                        _ => {}
+                    },
+                    InputAction::Confirm => match state.sys_menu_idx {
+                        0 => {
+                            state.adjust_volume(5);
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                        1 => {
+                            state.cycle_font_scale(1);
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                        2 => {
+                            state.toggle_ui_sfx();
+                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        }
+                        3 => {
+                            let next = (state.theme_idx + 1) % state.themes.len().max(1);
+                            state.set_theme_idx(next, &mut canvas);
+                            sync_theme_bgm(&state, &mut audio);
+                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        }
+                        4 => {
+                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                            led.restore();
+                            return Ok(());
+                        }
+                        5 => {
+                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                            led.restore();
+                            audio.pause_and_release();
+                            drop(sdl);
+                            if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                eprintln!("FluxUI reboot error: {err}");
+                            }
+                            return Ok(());
+                        }
+                        6 => {
+                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                            led.restore();
+                            audio.pause_and_release();
+                            drop(sdl);
+                            if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
+                                eprintln!("FluxUI poweroff error: {err}");
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                continue;
+            }
+
             if state.show_grid {
                 let grid_items = state.grid_platforms();
                 let count = grid_items.len();
                 match action {
-                    InputAction::Back | InputAction::PlatformMenu => state.show_grid = false,
+                    InputAction::Back | InputAction::PlatformMenu => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.show_grid = false;
+                    }
                     InputAction::Exit => {
-                        led.restore();
-                        return Ok(());
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        state.show_grid = false;
+                        state.show_sys_menu = true;
+                        state.sys_menu_idx = 0;
                     }
                     InputAction::ToggleTheme => {
-                        state.theme_idx = (state.theme_idx + 1) % state.themes.len();
-                        state.apply_theme_assets(&mut canvas);
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        let next = (state.theme_idx + 1) % state.themes.len().max(1);
+                        state.set_theme_idx(next, &mut canvas);
+                        sync_theme_bgm(&state, &mut audio);
                         let name = state.theme().name.clone();
                         state.set_toast(format!("主题: {name}"));
                     }
                     InputAction::Left if count > 0 => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.grid_idx = if state.grid_idx == 0 {
                             count - 1
                         } else {
@@ -101,21 +341,25 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Right if count > 0 => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.grid_idx = (state.grid_idx + 1) % count;
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Up if count > 0 => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.grid_idx = state.grid_idx.saturating_sub(3);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Down if count > 0 => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.grid_idx = (state.grid_idx + 3).min(count - 1);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Confirm if count > 0 => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                         let chosen_id = state.grid_platforms()[state.grid_idx].id.clone();
                         state.cat_idx = 0;
                         if let Some(pos) = state
@@ -141,22 +385,27 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
 
             match action {
                 InputAction::Exit => {
-                    led.restore();
-                    return Ok(());
+                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                    state.show_sys_menu = true;
+                    state.sys_menu_idx = 0;
                 }
                 InputAction::ToggleTheme => {
-                    state.theme_idx = (state.theme_idx + 1) % state.themes.len();
-                    state.apply_theme_assets(&mut canvas);
+                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                    let next = (state.theme_idx + 1) % state.themes.len().max(1);
+                    state.set_theme_idx(next, &mut canvas);
+                    sync_theme_bgm(&state, &mut audio);
                     let name = state.theme().name.clone();
                     state.set_toast(format!("主题: {name}"));
                 }
                 InputAction::PlatformMenu => {
+                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                     state.show_grid = true;
                     state.grid_idx = state
                         .platform_idx
                         .min(state.grid_platforms().len().saturating_sub(1));
                 }
                 InputAction::PrevCat => {
+                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
                     state.cat_idx = if state.cat_idx == 0 {
                         CategoryTab::ALL.len() - 1
                     } else {
@@ -170,6 +419,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     led_state.set_color(&led, &lcol);
                 }
                 InputAction::NextCat => {
+                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
                     state.cat_idx = (state.cat_idx + 1) % CategoryTab::ALL.len();
                     state.platform_idx = 0;
                     state.game_idx = 0;
@@ -181,6 +431,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                 InputAction::Left => {
                     let count = state.filtered_libraries().len();
                     if count > 0 {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.platform_idx = if state.platform_idx == 0 {
                             count - 1
                         } else {
@@ -196,6 +447,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                 InputAction::Right => {
                     let count = state.filtered_libraries().len();
                     if count > 0 {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.platform_idx = (state.platform_idx + 1) % count;
                         state.game_idx = 0;
                         state.cursor_y_anim = 0.0;
@@ -208,6 +460,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     if let Some(lib) = state.active_library() {
                         let count = lib.games.len();
                         if count > 0 {
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             state.game_idx = if state.game_idx == 0 {
                                 count - 1
                             } else {
@@ -221,6 +474,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                     if let Some(lib) = state.active_library() {
                         let count = lib.games.len();
                         if count > 0 {
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             state.game_idx = (state.game_idx + 1) % count;
                             state.cover_fade = 0.35;
                         }
@@ -229,10 +483,11 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                 InputAction::Confirm => {
                     if let Some(lib) = state.active_library().cloned() {
                         if let Some(game) = lib.games.get(state.game_idx).cloned() {
+                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                             let plan = build_launch_plan(&lib.platform, &game);
                             let total_ms = launch_duration_ms(state.theme().anim_speed);
                             if total_ms > 0 {
-                                let theme_snapshot = state.theme().clone();
+                                let theme_snapshot = state.effective_theme();
                                 let start = Instant::now();
                                 let mut beat_sent = false;
                                 loop {
@@ -265,26 +520,61 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String
                                 led.beat(4, &plan.led_color);
                             }
 
-                            // Release SDL/GLES/KMSDRM before handing off display to external emulator
+                            // Release audio device (ALSA card0) and SDL/GLES/KMSDRM before handing off to external emulator
+                            audio.pause_and_release();
+                            clear_linux_fb0();
                             drop(sdl);
+                            eprintln!(
+                                "FluxUI launch [{}]: {} {}",
+                                plan.platform_id,
+                                plan.command.program.display(),
+                                plan.command.args.join(" ")
+                            );
+                            let vol_watcher =
+                                crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
                             let res = execute_launch_plan(&plan, &NoopLaunchHook);
+                            state.system_volume = vol_watcher.stop();
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            clear_linux_fb0();
                             sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
+                            audio.resume();
+                            led_throttler.reset();
                             dirty_frames = 2;
                             let lcol = state.active_platform_color().1.to_string();
                             led_state.set_color(&led, &lcol);
-                            if let Err(err) = res {
-                                state.set_toast(format!("启动失败: {err}"));
+                            match res {
+                                Ok(0) => {}
+                                Ok(code) => {
+                                    eprintln!("FluxUI launch exited with code={code}");
+                                    state.set_toast(format!("模拟器退出 (code={code})"));
+                                }
+                                Err(err) => {
+                                    eprintln!("FluxUI launch error: {err}");
+                                    state.set_toast(format!("启动失败: {err}"));
+                                }
                             }
                         }
                     } else {
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                         state.show_grid = true;
                     }
                 }
-                InputAction::Back => {}
+                InputAction::Back => {
+                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                }
+                InputAction::VolumeUp | InputAction::VolumeDown => {}
             }
         }
 
-        sdl.delay(16);
+        if let Some(t0) = frame_started {
+            // Pace active frames to <= 60Hz (16.6ms) so RK3562 KMSDRM never hits -EBUSY (-16) pageflip errors.
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            if elapsed_us < 16_600 {
+                std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+            }
+        } else if !animating && dirty_frames == 0 {
+            sdl.delay(16);
+        }
     }
 }
 

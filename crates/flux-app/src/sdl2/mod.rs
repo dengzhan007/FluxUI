@@ -32,6 +32,8 @@ pub enum InputAction {
     PrevCat,      // L1
     NextCat,      // R1
     Exit,         // Start / Esc
+    VolumeUp,     // Volume + / =
+    VolumeDown,   // Volume - / -
 }
 
 #[cfg(unix)]
@@ -70,6 +72,8 @@ mod unix_impl {
     const SDLK_Y: i32 = b'y' as i32;
     const SDLK_Q: i32 = b'q' as i32;
     const SDLK_T: i32 = b't' as i32;
+    const SDLK_MINUS: i32 = b'-' as i32;
+    const SDLK_EQUALS: i32 = b'=' as i32;
 
     const SDL_HAT_UP: u8 = 0x01;
     const SDL_HAT_RIGHT: u8 = 0x02;
@@ -303,6 +307,8 @@ impl SdlVideo {
                         SDLK_T => actions.push(InputAction::ToggleTheme),
                         SDLK_Y | SDLK_TAB => actions.push(InputAction::PlatformMenu),
                         SDLK_ESCAPE | SDLK_Q => actions.push(InputAction::Exit),
+                        SDLK_MINUS => actions.push(InputAction::VolumeDown),
+                        SDLK_EQUALS => actions.push(InputAction::VolumeUp),
                         _ => {}
                     },
                     SDL_JOYHATMOTION if !use_evdev => {

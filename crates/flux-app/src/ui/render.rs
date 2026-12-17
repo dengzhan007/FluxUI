@@ -1,14 +1,14 @@
 //! Editorial Dark / Paper magazine renderer, status cluster, keycap bar, and platform grid.
 
 use super::silhouettes::render_tactile_media;
-use super::state::{AppState, CategoryTab, visible_window};
+use super::state::{AppState, BgCache, CategoryTab, visible_window};
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use flux_core::MediaType;
 use flux_mod::{ThemeScheme, ThemeVariant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
-    let theme = state.theme().clone();
+    let theme = state.effective_theme();
     let is_light = theme.variant == ThemeVariant::Light;
 
     let bg_top = parse_hex_color(&theme.bg_color, 0xFF0D_1016);
@@ -34,13 +34,28 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
     );
 
-    // 1. Clean gradient canvas + optional Mod background + subtle platform ambient glow
-    canvas.clear_gradient(bg_top, bg_bot);
-    if let Some(bg) = state.bg_image.as_ref() {
-        canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+    // 1. Cached static gradient canvas + optional Mod background + subtle platform ambient glow
+    let cache_hit = state
+        .bg_cache
+        .as_ref()
+        .is_some_and(|c| c.theme_idx == state.theme_idx && c.accent_argb == accent);
+    if cache_hit {
+        if let Some(c) = state.bg_cache.as_ref() {
+            canvas.pixels.copy_from_slice(&c.pixels);
+        }
+    } else {
+        canvas.clear_gradient(bg_top, bg_bot);
+        if let Some(bg) = state.bg_image.as_ref() {
+            canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+        }
+        canvas.draw_radial_glow(820, 180, 440, accent, theme.ambient_glow);
+        canvas.draw_radial_glow(160, 680, 280, accent, theme.ambient_glow * 0.35);
+        state.bg_cache = Some(BgCache {
+            theme_idx: state.theme_idx,
+            accent_argb: accent,
+            pixels: canvas.pixels.clone(),
+        });
     }
-    canvas.draw_radial_glow(820, 180, 440, accent, theme.ambient_glow);
-    canvas.draw_radial_glow(160, 680, 280, accent, theme.ambient_glow * 0.35);
 
     // 2. Top Editorial Bar (62px)
     if theme.show_category_bar || theme.show_status_bar {
@@ -333,7 +348,7 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "主题", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "L/R", "分类", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-        let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "退出", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "菜单", badge_bg, is_light, badge_bg, hairline, txt_subtle);
 
         let t_sz = theme.scaled_font(20);
         let tw = canvas.measure_text(t_sz, &theme.name);
@@ -354,6 +369,37 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
             theme.shadow_strength,
             theme.card_radius,
             is_light,
+        );
+    }
+
+    // 6. START System Menu Overlay
+    if state.show_sys_menu {
+        render_system_menu(
+            canvas,
+            &theme,
+            state,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+            is_light,
+        );
+    }
+
+    // 7. Top Volume OSD (1.5s)
+    if let Some((vol, _)) = state.volume_osd {
+        render_volume_osd(
+            canvas,
+            &theme,
+            vol,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
         );
     }
 }
@@ -563,4 +609,114 @@ fn color_luminance(argb: u32) -> u32 {
     let g = (argb >> 8) & 0xFF;
     let b = argb & 0xFF;
     (r * 299 + g * 587 + b * 114) / 1000
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_system_menu(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &AppState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD407_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 640;
+    let mh = 540;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(30);
+    let hint_sz = theme.scaled_font(19);
+    canvas.draw_text(mx + 30, my + 24, title_sz, txt_main, 220, "系统菜单");
+    let hint = "◀▶ 调节  ·  A 确认  ·  B/ST 关闭";
+    let hw = canvas.measure_text(hint_sz, hint);
+    canvas.draw_text(mx + mw - 30 - hw, my + 30, hint_sz, txt_subtle, hw + 8, hint);
+    canvas.fill_rect(mx + 28, my + 72, mw - 56, 1, with_alpha(divider, 160));
+
+    let sfx_label = if state.effective_ui_sfx() { "开" } else { "关" };
+    let rows: [(&str, String); 7] = [
+        ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
+        ("界面字号", format!("◀  {}  ▶", state.font_scale_label())),
+        ("界面音效", format!("◀  {sfx_label}  ▶")),
+        ("切换主题", format!("◀  {}  ▶", theme.name)),
+        ("退出到 BaseOS", "返回系统".to_string()),
+        ("重启掌机", "baseos-reboot".to_string()),
+        ("安全关机", "baseos-poweroff".to_string()),
+    ];
+
+    let row_h = 58;
+    let start_y = my + 90;
+    let lbl_sz = theme.scaled_font(25);
+    let val_sz = theme.scaled_font(22);
+
+    for (idx, (label, value)) in rows.iter().enumerate() {
+        let ry = start_y + idx as i32 * row_h;
+        let selected = idx == state.sys_menu_idx;
+        if selected {
+            canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
+            canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
+            let bar_col = if idx >= 5 { 0xFFEF_4444 } else { accent };
+            canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
+        }
+        let lcol = if selected { txt_main } else { txt_subtle };
+        let vcol = if selected {
+            if idx >= 5 { 0xFFEF_4444 } else { accent }
+        } else {
+            txt_subtle
+        };
+        let ty = ry + (row_h - 6 - lbl_sz as i32) / 2;
+        canvas.draw_text(mx + 46, ty, lbl_sz, lcol, 260, label);
+        let vw = canvas.measure_text(val_sz, value);
+        let vy = ry + (row_h - 6 - val_sz as i32) / 2;
+        canvas.draw_text(mx + mw - 42 - vw, vy, val_sz, vcol, vw + 8, value);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_volume_osd(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    vol: u8,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+) {
+    let bw = 340;
+    let bh = 46;
+    let bx = (SCREEN_W as i32 - bw) / 2;
+    let by = 14;
+    canvas.draw_drop_shadow(bx, by, bw, bh, 23, theme.shadow_strength);
+    canvas.fill_round_rect(bx, by, bw, bh, 23, card_bg);
+    canvas.stroke_round_rect(bx, by, bw, bh, 23, with_alpha(accent, 190));
+
+    let lbl_sz = theme.scaled_font(19);
+    let ty = by + (bh - lbl_sz as i32) / 2;
+    canvas.draw_text(bx + 20, ty, lbl_sz, txt_subtle, 60, "音量");
+
+    let bar_x = bx + 76;
+    let bar_w = 186;
+    let bar_h = 8;
+    let bar_y = by + (bh - bar_h) / 2;
+    canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, 4, surface);
+    let fill_w = ((bar_w * vol as i32) / 100).max(if vol > 0 { 6 } else { 0 });
+    if fill_w > 0 {
+        canvas.fill_round_rect(bar_x, bar_y, fill_w, bar_h, 4, accent);
+    }
+
+    let pct_s = format!("{vol}%");
+    let pw = canvas.measure_text(lbl_sz, &pct_s);
+    canvas.draw_text(bx + bw - 20 - pw, ty, lbl_sz, txt_main, pw + 6, &pct_s);
 }
