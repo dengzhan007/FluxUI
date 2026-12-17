@@ -12,6 +12,7 @@ use sdl_audio::SdlAudioBackend;
 use sfx::{SAMPLE_RATE, SfxBank};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use wav::BgmTrack;
 
 pub use sfx::SfxKind;
@@ -22,6 +23,8 @@ const MAX_VOICES: usize = 8;
 const BGM_TARGET_GAIN: f32 = 0.45;
 #[cfg_attr(not(unix), allow(dead_code))]
 const BGM_FADE_SAMPLES: u32 = SAMPLE_RATE * 12 / 10; // 1.2s fade-in
+/// Auto-close ALSA/SDL audio stream after 1.2s of silence so RK817 speaker amp powers down cleanly.
+const IDLE_SUSPEND_DELAY: Duration = Duration::from_millis(1200);
 
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -154,26 +157,31 @@ impl MixerState {
     }
 }
 
-/// Non-blocking audio engine with graceful silent fallback and emulator handoff release/resume.
+/// Non-blocking audio engine with lazy open, idle auto-suspend (prevents RK817 amp hiss),
+/// graceful silent fallback, and emulator handoff release/resume.
 pub struct AudioEngine {
     enabled: bool,
     mixer: Arc<Mutex<MixerState>>,
     backend: Option<SdlAudioBackend>,
+    last_activity: Option<Instant>,
 }
 
 impl AudioEngine {
-    /// Open audio output on a best-effort basis; falls back to silent no-op if unavailable.
+    /// Prepare audio engine on a best-effort basis; the ALSA/SDL device opens lazily on first
+    /// sound or BGM and auto-suspends after idle silence to avoid speaker amp noise floor.
     pub fn open_best_effort(enabled: bool) -> Self {
         let mixer = Arc::new(Mutex::new(MixerState::new()));
-        let backend = if enabled {
-            SdlAudioBackend::open(Arc::clone(&mixer))
-        } else {
-            None
-        };
         Self {
             enabled,
             mixer,
-            backend,
+            backend: None,
+            last_activity: None,
+        }
+    }
+
+    fn ensure_backend(&mut self) {
+        if self.enabled && self.backend.is_none() {
+            self.backend = SdlAudioBackend::open(Arc::clone(&self.mixer));
         }
     }
 
@@ -181,34 +189,54 @@ impl AudioEngine {
         self.enabled && self.backend.is_some()
     }
 
-    pub fn play_sfx(&self, kind: SfxKind) {
-        if !self.is_active() {
+    pub fn play_sfx(&mut self, kind: SfxKind) {
+        if !self.enabled || self.is_muted() {
+            return;
+        }
+        self.ensure_backend();
+        if self.backend.is_none() {
             return;
         }
         if let Ok(mut guard) = self.mixer.lock() {
             guard.trigger_sfx(kind);
+            self.last_activity = Some(Instant::now());
         }
     }
 
     /// Load and loop a WAV BGM file with smooth fade-in. Missing/invalid files stay silent.
-    pub fn start_bgm<P: AsRef<Path>>(&self, path: P) -> bool {
+    pub fn start_bgm<P: AsRef<Path>>(&mut self, path: P) -> bool {
         let path_ref = path.as_ref();
-        if let Ok(guard) = self.mixer.lock() {
-            if guard.bgm_path.as_deref() == Some(path_ref) && guard.bgm.is_some() {
-                return true;
+        let already_loaded = self
+            .mixer
+            .lock()
+            .map(|g| g.bgm_path.as_deref() == Some(path_ref) && g.bgm.is_some())
+            .unwrap_or(false);
+        if already_loaded {
+            if !self.is_muted() {
+                self.ensure_backend();
             }
+            return true;
         }
         let Ok(track) = BgmTrack::load_file(path_ref) else {
             return false;
         };
-        if let Ok(mut guard) = self.mixer.lock() {
+        let installed = if let Ok(mut guard) = self.mixer.lock() {
             guard.set_bgm(path_ref.to_path_buf(), track);
+            true
+        } else {
+            false
+        };
+        if installed {
+            if !self.is_muted() {
+                self.ensure_backend();
+            }
+            self.last_activity = Some(Instant::now());
             return true;
         }
         false
     }
 
-    pub fn stop_bgm(&self) {
+    pub fn stop_bgm(&mut self) {
         if let Ok(mut guard) = self.mixer.lock() {
             guard.clear_bgm();
         }
@@ -225,11 +253,40 @@ impl AudioEngine {
         self.mixer.lock().map(|g| g.muted).unwrap_or(false)
     }
 
-    pub fn set_muted(&self, muted: bool) {
+    pub fn set_muted(&mut self, muted: bool) {
         if let Ok(mut guard) = self.mixer.lock() {
             guard.muted = muted;
             if muted {
                 guard.reset_fade_and_spectrum();
+            }
+        }
+        if muted {
+            self.backend = None;
+            self.last_activity = None;
+        } else if self.has_bgm() {
+            self.ensure_backend();
+        }
+    }
+
+    /// Close the ALSA/SDL audio stream when idle (no BGM and no active SFX for `IDLE_SUSPEND_DELAY`)
+    /// so hardware codecs like RK817 power down the speaker amp instead of outputting hiss.
+    pub fn tick_idle(&mut self) {
+        if self.backend.is_none() {
+            return;
+        }
+        let is_silent = self
+            .mixer
+            .lock()
+            .map(|g| g.muted || (g.bgm.is_none() && g.voices.iter().all(|v| v.is_none())))
+            .unwrap_or(true);
+        if is_silent {
+            let expired = self
+                .last_activity
+                .map(|t| t.elapsed() >= IDLE_SUSPEND_DELAY)
+                .unwrap_or(true);
+            if expired {
+                self.backend = None;
+                self.last_activity = None;
             }
         }
     }
@@ -237,15 +294,16 @@ impl AudioEngine {
     /// Release ALSA / SDL audio device before handing off to an external emulator.
     pub fn pause_and_release(&mut self) {
         self.backend = None;
+        self.last_activity = None;
         if let Ok(mut guard) = self.mixer.lock() {
             guard.reset_fade_and_spectrum();
         }
     }
 
-    /// Re-open SDL audio device after returning from an external emulator.
+    /// Re-open SDL audio device after returning from an external emulator only if BGM is active.
     pub fn resume(&mut self) {
-        if self.enabled && self.backend.is_none() {
-            self.backend = SdlAudioBackend::open(Arc::clone(&self.mixer));
+        if self.enabled && self.has_bgm() && !self.is_muted() {
+            self.ensure_backend();
         }
     }
 
@@ -279,10 +337,13 @@ mod tests {
 
     #[test]
     fn missing_bgm_file_degrades_gracefully() {
-        let engine = AudioEngine::open_best_effort(true);
+        let mut engine = AudioEngine::open_best_effort(true);
+        assert!(!engine.is_active());
         assert!(!engine.start_bgm("/tmp/nonexistent-fluxui-bgm.wav"));
         assert!(!engine.has_bgm());
         assert!(engine.latest_spectrum().is_none());
+        engine.tick_idle();
+        assert!(!engine.is_active());
     }
 
     #[test]
