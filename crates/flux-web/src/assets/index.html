@@ -51,6 +51,16 @@ th{color:var(--muted);font-weight:600}
 .badge.overlay{color:var(--accent);border-color:var(--accent)}
 .toast{position:fixed;bottom:20px;right:20px;background:var(--surface);border:1px solid var(--accent);color:var(--text);padding:10px 16px;border-radius:12px;font-size:13px;opacity:0;pointer-events:none;transition:.2s;z-index:99}
 .toast.show{opacity:1}
+.dropzone{border:2px dashed var(--border);border-radius:12px;padding:22px;text-align:center;color:var(--muted);cursor:pointer;transition:.15s;margin-top:10px}
+.dropzone.drag{border-color:var(--accent);color:var(--text);background:rgba(56,189,248,.08)}
+.prog-wrap{height:8px;background:var(--panel);border-radius:999px;overflow:hidden;margin-top:10px;display:none}
+.prog-bar{height:100%;width:0;background:var(--accent);transition:width .1s}
+.lib-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.lib-thumb{width:100%;height:140px;object-fit:cover;background:#090c12;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px}
+.lib-body{padding:10px;display:flex;flex-direction:column;gap:6px;flex:1}
+.lib-title{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.star-btn{background:none;border:none;font-size:18px;padding:0 4px;cursor:pointer;color:var(--muted)}
+.star-btn.fav{color:#facc15}
 </style>
 </head>
 <body>
@@ -69,6 +79,7 @@ th{color:var(--muted);font-weight:600}
     <button class="tab" data-tab="hotkeys">热键设置</button>
     <button class="tab" data-tab="themes">主题与核心</button>
     <button class="tab" data-tab="platforms">平台与模拟器</button>
+    <button class="tab" data-tab="library">游戏库与上传</button>
   </div>
 
   <!-- Tab 1: Wallpapers & LED -->
@@ -229,6 +240,33 @@ th{color:var(--muted);font-weight:600}
           <tbody id="pl-tbody"></tbody>
         </table>
       </div>
+    </div>
+  </div>
+
+  <!-- Tab 5: Library & ROM/Cover Upload -->
+  <div class="panel" id="tab-library">
+    <div class="card">
+      <h2>拖拽上传 ROM（流式直写 TF 卡，支持大镜像）</h2>
+      <div class="form-grid">
+        <div>
+          <label>目标平台</label>
+          <select id="lib-plat" onchange="loadLibrary()"></select>
+        </div>
+        <div>
+          <label>关键词搜索</label>
+          <input type="text" id="lib-search" placeholder="输入游戏标题或文件名..." oninput="loadLibrary()">
+        </div>
+      </div>
+      <div class="dropzone" id="rom-drop" onclick="document.getElementById('rom-file').click()">
+        将 ROM 文件拖拽到此处，或点击选择文件上传至当前选定平台（支持大体积镜像）
+        <input type="file" id="rom-file" style="display:none" multiple onchange="handleRomFiles(this.files)">
+      </div>
+      <div class="prog-wrap" id="rom-prog-wrap"><div class="prog-bar" id="rom-prog-bar"></div></div>
+      <div id="rom-prog-txt" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
+    </div>
+    <div class="card">
+      <h2>游戏列表 <span class="badge" id="lib-count">0</span></h2>
+      <div class="grid" id="lib-grid"></div>
     </div>
   </div>
 </div>
@@ -476,7 +514,156 @@ async function deletePlatform(id){
   await refreshAll();
 }
 
-refreshAll().catch(e=>toast('加载失败: '+e.message));
+refreshAll().then(()=>loadLibrary()).catch(e=>toast('加载失败: '+e.message));
+
+let gCoverNonce=Date.now();
+function fmtDur(secs){
+  if(!secs)return '未游玩';
+  if(secs<60)return `已玩 ${secs}s`;
+  if(secs<3600)return `已玩 ${Math.floor(secs/60)}m`;
+  return `已玩 ${(secs/3600).toFixed(1)}h`;
+}
+
+function populateLibPlatforms(){
+  const sel=document.getElementById('lib-plat');
+  const cur=sel.value;
+  sel.innerHTML='<option value="">全部平台 (上传请先选具体平台)</option>'+
+    gPlatforms.map(p=>`<option value="${p.id}">${p.name} (${p.id} · ${(p.extensions||[]).join(',')})</option>`).join('');
+  if(cur)sel.value=cur;
+}
+
+async function loadLibrary(){
+  populateLibPlatforms();
+  const plat=document.getElementById('lib-plat').value;
+  const q=document.getElementById('lib-search').value.trim();
+  const params=new URLSearchParams();
+  if(plat)params.set('platform',plat);
+  if(q)params.set('q',q);
+  const res=await api('/api/library?'+params.toString());
+  const cards=[];
+  for(const pl of (res.platforms||[])){
+    for(const g of (pl.games||[])){
+      cards.push({plat:pl,game:g});
+    }
+  }
+  document.getElementById('lib-count').textContent=cards.length;
+  const grid=document.getElementById('lib-grid');
+  grid.innerHTML=cards.map(({plat,game})=>{
+    const ep=encodeURIComponent(plat.platform_id);
+    const es=encodeURIComponent(game.stem);
+    const coverHtml=game.has_cover
+      ?`<img class="lib-thumb" src="/api/covers/file?platform=${ep}&stem=${es}&t=${gCoverNonce}" alt="">`
+      :`<div class="lib-thumb">${plat.platform_id.toUpperCase()} · 无封面</div>`;
+    const favCls=game.favorite?'fav':'';
+    const favIcon=game.favorite?'★':'☆';
+    return `<div class="lib-card">
+      ${coverHtml}
+      <div class="lib-body">
+        <div class="row" style="justify-content:space-between;flex-wrap:nowrap">
+          <div class="lib-title" title="${game.title}">${game.title}</div>
+          <button class="star-btn ${favCls}" onclick='toggleLibFav(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.rom_path)},${JSON.stringify(game.title)})'>${favIcon}</button>
+        </div>
+        <div style="font-size:11px;color:var(--muted)">${plat.platform_id.toUpperCase()} · ${fmtDur(game.play_seconds)}</div>
+        <div class="row" style="margin-top:auto">
+          <button onclick='triggerCoverUpload(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.stem)})'>更换封面</button>
+          <button class="btn-danger" onclick='deleteRom(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.filename)})'>删除</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function toggleLibFav(platform_id,rom_path,title){
+  await api('/api/library/favorite',{
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({platform_id,rom_path,title})
+  });
+  await loadLibrary();
+}
+
+function triggerCoverUpload(platId,stem){
+  const inp=document.createElement('input');
+  inp.type='file';inp.accept='.png,.jpg,.jpeg,image/png,image/jpeg';
+  inp.onchange=async()=>{
+    const f=inp.files[0];if(!f)return;
+    const r=await fetch('/api/covers/upload',{
+      method:'POST',
+      headers:{
+        'X-Platform-Id':encodeURIComponent(platId),
+        'X-Rom-Stem':encodeURIComponent(stem),
+        'X-Filename':encodeURIComponent(f.name)
+      },
+      body:f
+    });
+    const d=await r.json();
+    if(!r.ok)return toast(d.error||'封面上传失败');
+    gCoverNonce=Date.now();
+    toast('封面已更新，掌机端热刷新中');
+    await loadLibrary();
+  };
+  inp.click();
+}
+
+async function deleteRom(platform_id,filename){
+  if(!confirm(`确认删除 ${filename} ？`))return;
+  await api('/api/roms',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({platform_id,filename})});
+  toast(`已删除 ${filename}`);
+  await loadLibrary();
+}
+
+function uploadSingleRom(platId,file){
+  return new Promise((resolve,reject)=>{
+    const wrap=document.getElementById('rom-prog-wrap');
+    const bar=document.getElementById('rom-prog-bar');
+    const txt=document.getElementById('rom-prog-txt');
+    wrap.style.display='block';bar.style.width='0%';
+    txt.textContent=`正在上传 ${file.name}...`;
+    const xhr=new XMLHttpRequest();
+    xhr.open('POST','/api/roms/upload');
+    xhr.setRequestHeader('X-Platform-Id',encodeURIComponent(platId));
+    xhr.setRequestHeader('X-Filename',encodeURIComponent(file.name));
+    xhr.upload.onprogress=(e)=>{
+      if(e.lengthComputable){
+        const pct=Math.round((e.loaded/e.total)*100);
+        bar.style.width=pct+'%';
+        txt.textContent=`正在上传 ${file.name}: ${pct}% (${(e.loaded/1048576).toFixed(1)} / ${(e.total/1048576).toFixed(1)} MB)`;
+      }
+    };
+    xhr.onload=()=>{
+      let d={};try{d=JSON.parse(xhr.responseText);}catch(_){}
+      if(xhr.status>=200&&xhr.status<300){
+        txt.textContent=`上传完成: ${file.name}`;
+        resolve(d);
+      }else{
+        reject(new Error(d.error||xhr.statusText));
+      }
+    };
+    xhr.onerror=()=>reject(new Error('网络错误'));
+    xhr.send(file);
+  });
+}
+
+async function handleRomFiles(files){
+  const platId=document.getElementById('lib-plat').value;
+  if(!platId){toast('请先在上方下拉框选择目标平台');return;}
+  for(const f of files){
+    try{
+      await uploadSingleRom(platId,f);
+      toast(`已上传 ${f.name}`);
+    }catch(e){
+      toast(`上传失败: ${e.message}`);
+    }
+  }
+  await loadLibrary();
+}
+
+const dropEl=document.getElementById('rom-drop');
+dropEl.addEventListener('dragover',(e)=>{e.preventDefault();dropEl.classList.add('drag');});
+dropEl.addEventListener('dragleave',()=>dropEl.classList.remove('drag'));
+dropEl.addEventListener('drop',(e)=>{
+  e.preventDefault();dropEl.classList.remove('drag');
+  if(e.dataTransfer&&e.dataTransfer.files.length)handleRomFiles(e.dataTransfer.files);
+});
 </script>
 </body>
 </html>

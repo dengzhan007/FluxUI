@@ -44,8 +44,10 @@ mod linux_impl {
 
     const ABS_X: u16 = 0x00;
     const ABS_Y: u16 = 0x01;
+    const ABS_Z: u16 = 0x02;
     const ABS_RX: u16 = 0x03;
     const ABS_RY: u16 = 0x04;
+    const ABS_RZ: u16 = 0x05;
     const ABS_HAT0X: u16 = 0x10;
     const ABS_HAT0Y: u16 = 0x11;
 
@@ -107,10 +109,14 @@ mod linux_impl {
         abs_ly: Option<InputAbsInfo>,
         abs_rx: Option<InputAbsInfo>,
         abs_ry: Option<InputAbsInfo>,
+        abs_z: Option<InputAbsInfo>,
+        abs_rz: Option<InputAbsInfo>,
         lx_dir: i8,
         ly_dir: i8,
         rx_dir: i8,
         ry_dir: i8,
+        l2_active: bool,
+        r2_active: bool,
         hat_x: i8,
         hat_y: i8,
         held: HeldButtons,
@@ -161,6 +167,8 @@ mod linux_impl {
                         BTN_WEST,
                         BTN_TL,
                         BTN_TR,
+                        BTN_TL2,
+                        BTN_TR2,
                         BTN_SELECT,
                         BTN_START,
                         BTN_MODE,
@@ -181,7 +189,7 @@ mod linux_impl {
                     .any(|&k| bit_is_set(&keybits, k as usize));
 
                 let interested_abs = has_abs
-                    && [ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_HAT0X, ABS_HAT0Y]
+                    && [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y]
                         .iter()
                         .any(|&a| bit_is_set(&absbits, a as usize));
 
@@ -217,10 +225,14 @@ mod linux_impl {
                     abs_ly: get_abs(ABS_Y),
                     abs_rx: get_abs(ABS_RX),
                     abs_ry: get_abs(ABS_RY),
+                    abs_z: get_abs(ABS_Z),
+                    abs_rz: get_abs(ABS_RZ),
                     lx_dir: 0,
                     ly_dir: 0,
                     rx_dir: 0,
                     ry_dir: 0,
+                    l2_active: false,
+                    r2_active: false,
                     hat_x: 0,
                     hat_y: 0,
                     held: HeldButtons::default(),
@@ -279,11 +291,16 @@ mod linux_impl {
                                 }
                                 BTN_MODE if ev.value == 1 => out.push(InputAction::Home),
                                 BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
-                                BTN_WEST | BTN_SELECT if ev.value == 1 => {
+                                BTN_WEST if ev.value == 1 => {
                                     out.push(InputAction::PlatformMenu)
+                                }
+                                BTN_SELECT if ev.value == 1 => {
+                                    out.push(InputAction::ToggleFavorite)
                                 }
                                 BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
                                 BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
+                                BTN_TL2 if ev.value == 1 => out.push(InputAction::JumpPrev),
+                                BTN_TR2 if ev.value == 1 => out.push(InputAction::JumpNext),
                                 BTN_START if ev.value == 1 => out.push(InputAction::Exit),
                                 KEY_VOLUMEDOWN => out.push(InputAction::VolumeDown),
                                 KEY_VOLUMEUP => out.push(InputAction::VolumeUp),
@@ -370,6 +387,26 @@ mod linux_impl {
                                 self.ry_dir = dir;
                             }
                         }
+                        ABS_Z => {
+                            if let Some(info) = self.abs_z {
+                                let pressed = trigger_pressed(ev.value, info, self.l2_active);
+                                if pressed && !self.l2_active {
+                                    out.push(InputAction::JumpPrev);
+                                }
+                                self.l2_active = pressed;
+                                self.held.l2 = pressed;
+                            }
+                        }
+                        ABS_RZ => {
+                            if let Some(info) = self.abs_rz {
+                                let pressed = trigger_pressed(ev.value, info, self.r2_active);
+                                if pressed && !self.r2_active {
+                                    out.push(InputAction::JumpNext);
+                                }
+                                self.r2_active = pressed;
+                                self.held.r2 = pressed;
+                            }
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -432,6 +469,16 @@ mod linux_impl {
         let byte = idx / 8;
         let bit = idx % 8;
         byte < bits.len() && (bits[byte] & (1u8 << bit)) != 0
+    }
+
+    fn trigger_pressed(value: i32, info: InputAbsInfo, was_active: bool) -> bool {
+        let span = (info.maximum as i64 - info.minimum as i64).max(1);
+        let pct = ((value as i64 - info.minimum as i64) * 100) / span;
+        if was_active {
+            pct >= 35
+        } else {
+            pct >= 55
+        }
     }
 
     fn axis_norm(value: i32, info: InputAbsInfo) -> i16 {

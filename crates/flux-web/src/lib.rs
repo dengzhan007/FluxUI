@@ -1,7 +1,7 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
 use flux_core::{
-    PlatformCatalog, PlatformDef, discover_emmc_cores, scan_library,
+    PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, scan_library, scan_platform,
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_mod::{
@@ -22,6 +22,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
+const MAX_ROM_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB streaming limit
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebConfig {
@@ -68,6 +69,7 @@ pub struct WebServerContext {
     pub version: String,
     pub reload_seq: Arc<AtomicU64>,
     pub user_prefs_path: PathBuf,
+    pub play_stats_path: PathBuf,
     pub wallpapers_dir: PathBuf,
     pub platforms_overlay_dir: PathBuf,
     pub base_platforms_path: PathBuf,
@@ -180,6 +182,15 @@ fn html_response(html: &str) -> Response<std::io::Cursor<Vec<u8>>> {
 }
 
 pub fn sanitize_filename(raw: &str) -> Option<String> {
+    let trimmed = sanitize_plain_filename(raw)?;
+    let p = Path::new(&trimmed);
+    if !is_supported_wallpaper_ext(p) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+pub fn sanitize_plain_filename(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('.')
@@ -190,11 +201,30 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let p = Path::new(trimmed);
-    if !is_supported_wallpaper_ext(p) {
-        return None;
-    }
     Some(trimmed.to_string())
+}
+
+fn header_val(req: &Request, name: &'static str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| url_decode(h.value.as_str()))
+}
+
+fn query_param(raw_url: &str, key: &str) -> Option<String> {
+    let query = raw_url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(&v.replace('+', " ")));
+            }
+        }
+    }
+    None
+}
+
+fn find_platform<'a>(catalog: &'a PlatformCatalog, id: &str) -> Option<&'a PlatformDef> {
+    catalog.platforms.iter().find(|p| p.id == id)
 }
 
 fn url_decode(input: &str) -> String {
@@ -713,6 +743,307 @@ fn handle_request(
             }
             json_response(200, json!({ "ok": true }))
         }
+        (Method::Get, "/api/library") => {
+            let plat_filter = query_param(&raw_url, "platform").unwrap_or_default();
+            let kw_filter = query_param(&raw_url, "q")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let stats = PlayStatsStore::load(&ctx.play_stats_path);
+            let mut platforms_json = Vec::new();
+            for plat in &catalog.platforms {
+                if !plat_filter.is_empty() && plat.id != plat_filter {
+                    continue;
+                }
+                let games = scan_platform(plat, &ctx.games_dir);
+                let mut games_json = Vec::new();
+                for g in games {
+                    let fname = g
+                        .rom_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !kw_filter.is_empty()
+                        && !g.title.to_ascii_lowercase().contains(&kw_filter)
+                        && !fname.to_ascii_lowercase().contains(&kw_filter)
+                    {
+                        continue;
+                    }
+                    let rom_str = g.rom_path.to_string_lossy().into_owned();
+                    let meta = stats.get(&rom_str);
+                    let stem = g
+                        .rom_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    games_json.push(json!({
+                        "title": g.title,
+                        "rom_path": rom_str,
+                        "filename": fname,
+                        "stem": stem,
+                        "has_cover": g.cover_path.as_ref().is_some_and(|p| p.is_file()),
+                        "favorite": meta.is_some_and(|m| m.favorite),
+                        "play_seconds": meta.map_or(0, |m| m.play_seconds),
+                        "last_played_unix": meta.map_or(0, |m| m.last_played_unix),
+                        "disc_count": g.disc_paths.len(),
+                    }));
+                }
+                platforms_json.push(json!({
+                    "platform_id": plat.id,
+                    "platform_name": plat.name,
+                    "rom_dir": plat.rom_dir,
+                    "extensions": plat.extensions,
+                    "games": games_json,
+                }));
+            }
+            json_response(200, json!({ "platforms": platforms_json }))
+        }
+        (Method::Post, "/api/library/favorite") => {
+            #[derive(Deserialize)]
+            struct FavReq {
+                rom_path: String,
+                #[serde(default)]
+                platform_id: String,
+                #[serde(default)]
+                title: String,
+            }
+            match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<FavReq>(&body) {
+                    Ok(f) => {
+                        let mut stats = PlayStatsStore::load(&ctx.play_stats_path);
+                        let fav = stats.toggle_favorite(&f.platform_id, &f.rom_path, &f.title);
+                        if let Err(e) = stats.save(&ctx.play_stats_path) {
+                            err_response(500, &format!("failed to save play_stats: {e}"))
+                        } else {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(200, json!({ "favorite": fav }))
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+        (Method::Post, "/api/roms/upload") => {
+            let plat_id = header_val(&req, "X-Platform-Id").unwrap_or_default();
+            let raw_name = header_val(&req, "X-Filename").unwrap_or_default();
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let Some(plat) = find_platform(&catalog, &plat_id).cloned() else {
+                let _ = req.respond(err_response(400, "unknown platform_id"));
+                return;
+            };
+            let Some(filename) = sanitize_plain_filename(&raw_name) else {
+                let _ = req.respond(err_response(400, "invalid filename"));
+                return;
+            };
+            let ext = Path::new(&filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let allowed_ext = plat
+                .extensions
+                .iter()
+                .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext));
+            if !allowed_ext {
+                let _ = req.respond(err_response(400, "unsupported rom extension for platform"));
+                return;
+            }
+            let target_dir = ctx.games_dir.join(&plat.rom_dir);
+            if let Err(e) = fs::create_dir_all(&target_dir) {
+                let _ = req.respond(err_response(500, &format!("mkdir failed: {e}")));
+                return;
+            }
+            let target_path = target_dir.join(&filename);
+            let tmp_path = target_dir.join(format!(".{filename}.uploading"));
+            let written_res = (|| -> Result<u64, String> {
+                let file = fs::File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                let mut limited = req.as_reader().take(MAX_ROM_UPLOAD_BYTES + 1);
+                let written = std::io::copy(&mut limited, &mut writer)
+                    .map_err(|e| format!("stream copy failed: {e}"))?;
+                use std::io::Write;
+                writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                if written > MAX_ROM_UPLOAD_BYTES {
+                    return Err("rom exceeds 2GB limit".to_string());
+                }
+                Ok(written)
+            })();
+            match written_res {
+                Ok(written) => {
+                    if let Err(e) = fs::rename(&tmp_path, &target_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        err_response(500, &format!("rename failed: {e}"))
+                    } else {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(
+                            200,
+                            json!({
+                                "ok": true,
+                                "platform_id": plat.id,
+                                "filename": filename,
+                                "size": written,
+                            }),
+                        )
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    err_response(400, &e)
+                }
+            }
+        }
+        (Method::Delete, "/api/roms") => {
+            #[derive(Deserialize)]
+            struct DeleteRomReq {
+                platform_id: String,
+                filename: String,
+            }
+            match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<DeleteRomReq>(&body) {
+                    Ok(del) => {
+                        let catalog = load_effective_catalog(ctx).unwrap_or_default();
+                        let Some(plat) = find_platform(&catalog, &del.platform_id) else {
+                            let _ = req.respond(err_response(400, "unknown platform_id"));
+                            return;
+                        };
+                        let Some(filename) = sanitize_plain_filename(&del.filename) else {
+                            let _ = req.respond(err_response(400, "invalid filename"));
+                            return;
+                        };
+                        let target_dir = ctx.games_dir.join(&plat.rom_dir);
+                        let target_path = target_dir.join(&filename);
+                        if !target_path.is_file() {
+                            err_response(404, "rom not found")
+                        } else if let Err(e) = fs::remove_file(&target_path) {
+                            err_response(500, &format!("delete failed: {e}"))
+                        } else {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(200, json!({ "ok": true }))
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+        (Method::Post, "/api/covers/upload") => {
+            let plat_id = header_val(&req, "X-Platform-Id").unwrap_or_default();
+            let raw_stem = header_val(&req, "X-Rom-Stem").unwrap_or_default();
+            let raw_name = header_val(&req, "X-Filename").unwrap_or_default();
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let Some(plat) = find_platform(&catalog, &plat_id).cloned() else {
+                let _ = req.respond(err_response(400, "unknown platform_id"));
+                return;
+            };
+            let Some(rom_stem) = sanitize_plain_filename(&raw_stem) else {
+                let _ = req.respond(err_response(400, "invalid rom_stem"));
+                return;
+            };
+            let Some(filename) = sanitize_filename(&raw_name) else {
+                let _ = req.respond(err_response(400, "invalid cover filename (png/jpg/jpeg only)"));
+                return;
+            };
+            let ext = Path::new(&filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| "png".to_string());
+            match read_body_limited(&mut req, MAX_UPLOAD_BYTES) {
+                Ok(bytes) => {
+                    if decode_image_rgb_argb(&bytes).is_none() {
+                        err_response(400, "invalid or corrupt PNG/JPEG image")
+                    } else {
+                        let imgs_dir = ctx.games_dir.join(&plat.rom_dir).join("Imgs");
+                        if let Err(e) = fs::create_dir_all(&imgs_dir) {
+                            err_response(500, &format!("mkdir failed: {e}"))
+                        } else {
+                            for old_ext in ["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"] {
+                                let old_p = imgs_dir.join(format!("{rom_stem}.{old_ext}"));
+                                if old_p.is_file() {
+                                    let _ = fs::remove_file(&old_p);
+                                }
+                            }
+                            let cover_name = format!("{rom_stem}.{ext}");
+                            let target = imgs_dir.join(&cover_name);
+                            let tmp = imgs_dir.join(format!(".{cover_name}.tmp"));
+                            if let Err(e) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &target)) {
+                                let _ = fs::remove_file(&tmp);
+                                err_response(500, &format!("write failed: {e}"))
+                            } else {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(200, json!({ "ok": true, "cover_file": cover_name }))
+                            }
+                        }
+                    }
+                }
+                Err(e) => err_response(400, e),
+            }
+        }
+        (Method::Get, "/api/covers/file") => {
+            let plat_id = query_param(&raw_url, "platform").unwrap_or_default();
+            let raw_stem = query_param(&raw_url, "stem").unwrap_or_default();
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let Some(plat) = find_platform(&catalog, &plat_id) else {
+                let _ = req.respond(err_response(404, "platform not found"));
+                return;
+            };
+            let Some(stem) = sanitize_plain_filename(&raw_stem) else {
+                let _ = req.respond(err_response(400, "invalid stem"));
+                return;
+            };
+            let plat_dir = ctx.games_dir.join(&plat.rom_dir);
+            let mut found: Option<PathBuf> = None;
+            for folder in ["Imgs", "imgs"] {
+                for ext in ["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"] {
+                    let p = plat_dir.join(folder).join(format!("{stem}.{ext}"));
+                    if p.is_file() {
+                        found = Some(p);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if found.is_none() {
+                let games = scan_platform(plat, &ctx.games_dir);
+                for g in games {
+                    if g.rom_path.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()) {
+                        if let Some(cp) = g.cover_path.filter(|p| p.is_file()) {
+                            found = Some(cp);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(cover_path) = found {
+                if let Ok(bytes) = fs::read(&cover_path) {
+                    let mime = if cover_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                    {
+                        "image/png"
+                    } else {
+                        "image/jpeg"
+                    };
+                    let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
+                    if let Ok(h) = Header::from_bytes("Content-Type", mime) {
+                        resp.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+                        resp.add_header(h);
+                    }
+                    let _ = req.respond(resp);
+                    return;
+                }
+            }
+            err_response(404, "cover not found")
+        }
         _ => err_response(404, "not found"),
     };
     let _ = req.respond(resp);
@@ -770,7 +1101,6 @@ mod tests {
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let mut resp_body = String::new();
         let mut line = String::new();
         loop {
             line.clear();
@@ -779,8 +1109,9 @@ mod tests {
                 break;
             }
         }
-        reader.read_to_string(&mut resp_body).unwrap();
-        (code, resp_body)
+        let mut raw_body = Vec::new();
+        reader.read_to_end(&mut raw_body).unwrap();
+        (code, String::from_utf8_lossy(&raw_body).into_owned())
     }
 
     fn make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
@@ -812,6 +1143,7 @@ mod tests {
             version: "0.1.0-test".into(),
             reload_seq: Arc::clone(&reload_seq),
             user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
             wallpapers_dir: root.join("Wallpapers"),
             platforms_overlay_dir: root.join("platforms.d"),
             base_platforms_path: base_plat,
@@ -880,6 +1212,108 @@ mod tests {
         assert_eq!(code, 200);
         assert!(root.join("platforms.d/custom.toml").is_file());
         assert_eq!(reload_seq.load(Ordering::Acquire), 3);
+
+        // 6. M7: Streaming ROM upload + extension check + path traversal rejection
+        let gba_plat = br##"{"id":"gba","name":"Game Boy Advance","category":"handheld","media_type":"cart","theme_color":"#8B5CF6","led_color":"magenta","rom_dir":"GBA","extensions":["gba","zip"],"runner":"retroarch","core":"mgba_libretro.so"}"##;
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/platforms",
+            &[("Content-Type", "application/json")],
+            gba_plat,
+        );
+        assert_eq!(code, 200);
+
+        // Reject path traversal
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/roms/upload",
+            &[("X-Platform-Id", "gba"), ("X-Filename", "../evil.gba")],
+            b"ROMDATA",
+        );
+        assert_eq!(code, 400);
+
+        // Reject mismatched extension
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/roms/upload",
+            &[("X-Platform-Id", "gba"), ("X-Filename", "bad.iso")],
+            b"ROMDATA",
+        );
+        assert_eq!(code, 400);
+
+        // Upload valid GBA ROM
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/roms/upload",
+            &[("X-Platform-Id", "gba"), ("X-Filename", "Metroid Fusion.gba")],
+            b"GBA_TEST_ROM_BYTES",
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("\"ok\":true"));
+        assert!(root.join("Games/GBA/Metroid Fusion.gba").is_file());
+
+        // 7. M7: Cover upload (PNG) & GET /api/library filter & GET /api/covers/file
+        let cover_png = make_solid_png(56, 189, 248);
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/covers/upload",
+            &[
+                ("X-Platform-Id", "gba"),
+                ("X-Rom-Stem", "Metroid Fusion"),
+                ("X-Filename", "cover.png"),
+            ],
+            &cover_png,
+        );
+        assert_eq!(code, 200);
+        assert!(root.join("Games/GBA/Imgs/Metroid Fusion.png").is_file());
+
+        let (code, body) = http_call(port, "GET", "/api/library?platform=gba&q=metroid", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(body.contains("Metroid Fusion"));
+        assert!(body.contains("\"has_cover\":true"));
+
+        let (code, _) = http_call(
+            port,
+            "GET",
+            "/api/covers/file?platform=gba&stem=Metroid+Fusion",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 200);
+
+        // 8. M7: Favorite toggle + DELETE /api/roms
+        let rom_path_str = root.join("Games/GBA/Metroid Fusion.gba").to_string_lossy().into_owned();
+        let fav_req = serde_json::to_vec(&json!({
+            "rom_path": rom_path_str,
+            "platform_id": "gba",
+            "title": "Metroid Fusion"
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/library/favorite",
+            &[("Content-Type", "application/json")],
+            &fav_req,
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("\"favorite\":true"));
+
+        let del_req = br#"{"platform_id":"gba","filename":"Metroid Fusion.gba"}"#;
+        let (code, _) = http_call(
+            port,
+            "DELETE",
+            "/api/roms",
+            &[("Content-Type", "application/json")],
+            del_req,
+        );
+        assert_eq!(code, 200);
+        assert!(!root.join("Games/GBA/Metroid Fusion.gba").exists());
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);
