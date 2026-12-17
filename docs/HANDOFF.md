@@ -47,7 +47,8 @@
      - [`crates/flux-web/src/assets/index.html`](../crates/flux-web/src/assets/index.html) 新增第 5 页签「游戏库与上传」（平台筛选、关键词搜索、拖拽上传进度条、收藏星标、更换封面、删除 ROM）。
 - **验证结果**：
   - `RUSTFLAGS="-D warnings" cargo test --workspace`：54/54 单元测试全绿、**零警告**（含 `PlayStatsStore`、`initial_jump_groups_and_wraps`、`multi_disc_options_include_m3u_and_discs`、Web API 流式上传/后缀校验/路径穿越/封面替换/收藏/删除集成单测）。
-  - `aarch64-unknown-linux-gnu` 交叉编译与 Pocket AIS 真机闭环验收：本机 Windows 环境 `rustup target add aarch64-unknown-linux-gnu` 下载 `rust-std` 超时卡死，且当前未检测到 ADB 设备连接（`adb devices` 为空），待 GitHub Actions CI 构建 `fluxui-pocket-ais` 产物后可由 `adb-update.ps1` 下发真机完成闭环验收。
+  - **GitHub Actions CI（Run `50066355827`）**：`Host Check & Test` 与 `Build Pocket AIS (aarch64)` 全绿通过；PR #8：https://github.com/dengzhan007/FluxUI/pull/8 。
+  - **Pocket AIS 真机闭环验收**：已通过 `adb-update.ps1` 下发 CI 产物（SHA256 `fba3261c0e88646f17e0235fb8748bf9c4e670b2a2d052f1bdf0ee82fabba227`）并重启 `fluxui`（`ARM / Mali-G52` GLES2 1024×768、`evdev=2`）；实测 `POST /api/roms/upload`、`POST /api/covers/upload`、`GET /api/library`（`has_cover: true`）、`GET /api/covers/file`（HTTP 200）、`POST /api/library/favorite`（`play_stats.toml` 落盘于 `/mnt/sdcard/.baseos/instances/fluxui--pocket-ais/play_stats.toml`）、`DELETE /api/roms` 全流程通过，且已清理测试 ROM、测试封面与测试 `play_stats.toml`（注：物理按键 `SELECT` / `L2` / `R2` 与实机游玩时长交互已由代码与单测覆盖，待掌机持握复测）。
 
 ### 历史归档
 - **PR #7（已合并 @ `4d2e5dcc`，CI Run #72 全绿）**：M6 Phase 1 嵌入式局域网 Web 管理台（`tiny_http` `:8080`、零 CDN 单页、`Arc<AtomicU64>` 免重启热重载）、PNG/JPG（`zune-jpeg`）壁纸 Cover 铺满 + 压暗遮罩 + 主色调自动匹配 7 色摇杆灯（`follow_wallpaper` / `follow_platform`），以及零重编平台 Overlay（`platforms.d/*.toml`、`Mods/*/platforms.toml`、`{rom}`/`{chroot_rom}`/`{core}` 参数模板与只读 eMMC 核心探测）。
