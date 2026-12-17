@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FluxUI 管理台 · Pocket AIS</title>
+<style>
+:root{
+  --bg:#0D1016;--bg2:#080A0E;--panel:#151922;--surface:#1B212E;--card:#131720;
+  --text:#F4F6FA;--muted:#8B96AC;--accent:#38BDF8;--border:#262E3F;--danger:#EF4444;--ok:#22C55E;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh;line-height:1.5}
+.wrap{max-width:1080px;margin:0 auto;padding:20px 16px 48px}
+.topbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:14px 18px;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:700}
+.brand-dot{width:12px;height:12px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px}
+.pill{background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:5px 12px;display:inline-flex;align-items:center;gap:7px;color:var(--muted)}
+.pill strong{color:var(--text);font-weight:600}
+.led-dot{width:10px;height:10px;border-radius:50%;display:inline-block;border:1px solid rgba(255,255,255,.35)}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.tab{background:var(--card);border:1px solid var(--border);color:var(--muted);padding:10px 18px;border-radius:12px;cursor:pointer;font-size:14px;font-weight:600;transition:.15s}
+.tab.active{background:var(--surface);color:var(--text);border-color:var(--accent)}
+.panel{display:none}
+.panel.active{display:block}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:18px;margin-bottom:16px}
+.card h2{font-size:16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px;margin-top:12px}
+.wp-card{background:var(--panel);border:1px solid var(--border);border-radius:14px;overflow:hidden;display:flex;flex-direction:column}
+.wp-card.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.wp-thumb{width:100%;aspect-ratio:4/3;object-fit:cover;background:#080A0E;display:block}
+.wp-body{padding:10px 12px;display:flex;flex-direction:column;gap:8px;font-size:13px}
+.wp-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--muted);font-size:12px}
+.swatch{width:14px;height:14px;border-radius:4px;border:1px solid rgba(255,255,255,.25);display:inline-block;vertical-align:middle}
+button,.btn{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer}
+button:hover{border-color:var(--accent)}
+.btn-primary{background:var(--accent);color:#081018;border-color:var(--accent)}
+.btn-danger{color:#FCA5A5;border-color:#7F1D1D;background:#2A1215}
+.btn-sm{padding:5px 10px;font-size:12px}
+input[type=text],input[type=number],select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:13px;width:100%}
+label{font-size:13px;color:var(--muted);display:block;margin-bottom:4px}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.check-group{display:flex;flex-wrap:wrap;gap:8px}
+.check-pill{display:inline-flex;align-items:center;gap:6px;background:var(--panel);border:1px solid var(--border);padding:6px 11px;border-radius:999px;font-size:13px;cursor:pointer}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-weight:600}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.badge.overlay{color:var(--accent);border-color:var(--accent)}
+.toast{position:fixed;bottom:20px;right:20px;background:var(--surface);border:1px solid var(--accent);color:var(--text);padding:10px 16px;border-radius:12px;font-size:13px;opacity:0;pointer-events:none;transition:.2s;z-index:99}
+.toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand"><span class="brand-dot"></span>FluxUI 管理台</div>
+    <div class="pills">
+      <span class="pill">地址 <strong id="st-url">--</strong></span>
+      <span class="pill"><span class="led-dot" id="st-led-dot"></span>摇杆灯 <strong id="st-led">--</strong></span>
+      <span class="pill">后台挂起 <strong id="st-susp">无</strong></span>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="wallpapers">壁纸与灯效</button>
+    <button class="tab" data-tab="hotkeys">热键设置</button>
+    <button class="tab" data-tab="themes">主题与核心</button>
+    <button class="tab" data-tab="platforms">平台与模拟器</button>
+  </div>
+
+  <!-- Tab 1: Wallpapers & LED -->
+  <div class="panel active" id="tab-wallpapers">
+    <div class="card">
+      <h2>上传壁纸与灯效联动</h2>
+      <div class="row" style="gap:16px">
+        <div style="flex:1;min-width:220px">
+          <label>上传壁纸（PNG / JPG，≤ 15MB）</label>
+          <input type="file" id="wp-file" accept=".png,.jpg,.jpeg,image/png,image/jpeg">
+        </div>
+        <button class="btn-primary" onclick="uploadWallpaper()">上传并提取主色</button>
+        <button onclick="setWallpaper(null)">恢复主题默认背景</button>
+      </div>
+      <div class="form-grid" style="margin-top:16px">
+        <div>
+          <label>壁纸压暗遮罩: <strong id="dim-val">45%</strong></label>
+          <input type="range" id="wp-dim" min="0" max="85" value="45" oninput="document.getElementById('dim-val').textContent=this.value+'%'">
+        </div>
+        <div>
+          <label>摇杆灯颜色来源</label>
+          <select id="led-source">
+            <option value="follow_platform">跟随当前平台配色</option>
+            <option value="follow_wallpaper">跟随壁纸主色调</option>
+          </select>
+        </div>
+        <div style="display:flex;align-items:flex-end">
+          <button class="btn-primary" onclick="saveWallpaperPrefs()">保存灯效与压暗</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>TF 卡壁纸库 <span class="badge" id="wp-count">0</span></h2>
+      <div class="grid" id="wp-grid"></div>
+    </div>
+  </div>
+
+  <!-- Tab 2: Hotkeys -->
+  <div class="panel" id="tab-hotkeys">
+    <div class="card">
+      <h2>共享修饰键与触发器
+        <span class="row">
+          <button class="btn-danger btn-sm" onclick="resetHotkeys()">一键恢复默认</button>
+          <button class="btn-primary btn-sm" onclick="saveHotkeys()">保存热键</button>
+        </span>
+      </h2>
+      <div style="margin-bottom:14px">
+        <label>共享修饰键（Modifiers，可多选）</label>
+        <div class="check-group" id="hk-mods"></div>
+      </div>
+      <div class="form-grid" style="margin-bottom:16px">
+        <div>
+          <label>修饰键 Tap-Hold 阈值: <strong id="hk-tap-lbl">150ms</strong></label>
+          <input type="range" id="hk-tap-ms" min="50" max="400" step="10" value="150" oninput="document.getElementById('hk-tap-lbl').textContent=this.value+'ms'">
+        </div>
+        <div>
+          <label>BACK 短按上限: <strong id="hk-back-lbl">600ms</strong></label>
+          <input type="range" id="hk-back-ms" min="250" max="1200" step="50" value="600" oninput="document.getElementById('hk-back-lbl').textContent=this.value+'ms'">
+        </div>
+      </div>
+      <div class="form-grid" id="hk-actions"></div>
+    </div>
+  </div>
+
+  <!-- Tab 3: Themes & Cores -->
+  <div class="panel" id="tab-themes">
+    <div class="card">
+      <h2>界面外观与 Core Mod</h2>
+      <div class="form-grid">
+        <div>
+          <label>当前主题</label>
+          <select id="pref-theme"></select>
+        </div>
+        <div>
+          <label>界面字号</label>
+          <select id="pref-font">
+            <option value="0.85">0.85× 紧凑</option>
+            <option value="1">1.00× 标准</option>
+            <option value="1.15">1.15× 较大</option>
+            <option value="1.3">1.30× 超大</option>
+          </select>
+        </div>
+        <div>
+          <label>界面音效</label>
+          <select id="pref-sfx">
+            <option value="true">开启</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:14px">
+        <button class="btn-primary" onclick="saveThemePrefs()">保存外观设置</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>平台 Core Mod 选择</h2>
+      <div id="core-mods-list" class="form-grid"></div>
+    </div>
+  </div>
+
+  <!-- Tab 4: Platforms & Emulators -->
+  <div class="panel" id="tab-platforms">
+    <div class="card">
+      <h2>新增 / 覆盖平台（写入 custom.toml，免重启生效）</h2>
+      <div class="form-grid">
+        <div><label>平台 ID（如 gba / psp / custom）</label><input type="text" id="pl-id" placeholder="gba"></div>
+        <div><label>显示名称</label><input type="text" id="pl-name" placeholder="Game Boy Advance"></div>
+        <div><label>分类</label>
+          <select id="pl-cat">
+            <option value="handheld">handheld (掌机)</option>
+            <option value="cart_console">cart_console (卡带)</option>
+            <option value="disc_console">disc_console (光盘)</option>
+            <option value="arcade_ports">arcade_ports (街机与移植)</option>
+          </select>
+        </div>
+        <div><label>介质图标</label>
+          <select id="pl-media">
+            <option value="cart">cart</option>
+            <option value="disc">disc</option>
+            <option value="arcade">arcade</option>
+          </select>
+        </div>
+        <div><label>ROM 子目录</label><input type="text" id="pl-romdir" placeholder="GBA"></div>
+        <div><label>扩展名（逗号分隔）</label><input type="text" id="pl-ext" placeholder="gba,zip"></div>
+        <div><label>运行器</label>
+          <select id="pl-runner">
+            <option value="retroarch">retroarch</option>
+            <option value="emmc_bridge">emmc_bridge</option>
+            <option value="direct">direct</option>
+          </select>
+        </div>
+        <div><label>核心 / 可执行路径</label><input type="text" id="pl-core" placeholder="mgba_libretro.so"></div>
+        <div><label>eMMC 已探测核心快速填入</label><select id="emmc-cores" onchange="if(this.value)document.getElementById('pl-core').value=this.value"><option value="">-- 选择已探测核心 --</option></select></div>
+        <div><label>主题色 (#RRGGBB)</label><input type="text" id="pl-color" value="#38BDF8"></div>
+        <div><label>摇杆灯预设色</label>
+          <select id="pl-led">
+            <option value="cyan">cyan</option><option value="blue">blue</option>
+            <option value="red">red</option><option value="yellow">yellow</option>
+            <option value="green">green</option><option value="magenta">magenta</option>
+            <option value="white">white</option>
+          </select>
+        </div>
+        <div><label>自定义参数模板（空格分隔，支持 {rom}/{chroot_rom}/{core}）</label><input type="text" id="pl-args" placeholder="--fullscreen {chroot_rom}"></div>
+      </div>
+      <div style="margin-top:12px">
+        <label>附加环境变量（每行 KEY=VALUE）</label>
+        <textarea id="pl-env" rows="2" placeholder="SDL_AUDIODRIVER=alsa"></textarea>
+      </div>
+      <div style="margin-top:14px">
+        <button class="btn-primary" onclick="savePlatform()">保存自定义平台</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>当前生效平台目录</h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>ID</th><th>名称</th><th>运行器</th><th>核心</th><th>来源</th><th>操作</th></tr></thead>
+          <tbody id="pl-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const BUTTONS=["back","home","start","select","a","b","x","y","l1","r1","l2","r2","up","down","left","right"];
+const ACTIONS=[
+  ["pause_menu","暂停菜单"],["exit_game","退出游戏"],["suspend_home","HOME 挂起"],
+  ["quick_save","即时存档"],["quick_load","即时读档"],["slot_prev","上一槽位"],
+  ["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward","快进"]
+];
+let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[];
+
+document.querySelectorAll('.tab').forEach(btn=>{
+  btn.onclick=()=>{
+    document.querySelectorAll('.tab,.panel').forEach(e=>e.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-'+btn.dataset.tab).classList.add('active');
+  };
+});
+
+function toast(msg){
+  const t=document.getElementById('toast');
+  t.textContent=msg;t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'),2400);
+}
+async function api(url,opt){
+  const r=await fetch(url,opt);
+  const txt=await r.text();
+  let data=null;try{data=JSON.parse(txt);}catch(_){}
+  if(!r.ok)throw new Error((data&&data.error)||txt||r.statusText);
+  return data;
+}
+
+async function refreshAll(){
+  const [st,prefs,wps,themes,cores,plats]=await Promise.all([
+    api('/api/status'),api('/api/prefs'),api('/api/wallpapers'),
+    api('/api/themes'),api('/api/cores'),api('/api/platforms')
+  ]);
+  gPrefs=prefs;gCores=cores;gPlatforms=plats.platforms||[];
+  document.getElementById('st-url').textContent=st.lan_url;
+  document.getElementById('st-led').textContent=st.led_color;
+  document.getElementById('st-led-dot').style.background=st.led_color_hex;
+  document.getElementById('st-susp').textContent=st.suspended_game||'无';
+
+  const dimPct=Math.round(((prefs.wallpaper_dim??0.45)*100));
+  document.getElementById('wp-dim').value=dimPct;
+  document.getElementById('dim-val').textContent=dimPct+'%';
+  document.getElementById('led-source').value=prefs.led_color_source||'follow_platform';
+
+  renderWallpapers(wps.wallpapers||[]);
+  renderHotkeys(prefs.hotkeys||{});
+  renderThemesAndCores(themes.themes||[],cores);
+  renderPlatforms(gPlatforms,cores.emmc_cores||[]);
+}
+
+function renderWallpapers(list){
+  document.getElementById('wp-count').textContent=list.length;
+  const grid=document.getElementById('wp-grid');
+  grid.innerHTML=list.map(w=>`
+    <div class="wp-card ${w.active?'active':''}">
+      <img class="wp-thumb" src="/api/wallpapers/file/${encodeURIComponent(w.name)}" loading="lazy">
+      <div class="wp-body">
+        <div style="font-weight:600;word-break:break-all">${w.name}</div>
+        <div class="wp-meta">
+          <span><span class="swatch" style="background:${w.dominant_hex}"></span> ${w.led_color}</span>
+          <span>${(w.size/1024).toFixed(0)} KB</span>
+        </div>
+        <div class="row" style="gap:6px">
+          <button class="btn-sm ${w.active?'btn-primary':''}" onclick="setWallpaper('${w.name.replace(/'/g,"\\'")}')">${w.active?'当前壁纸':'设为壁纸'}</button>
+          <button class="btn-sm btn-danger" onclick="deleteWallpaper('${w.name.replace(/'/g,"\\'")}')">删除</button>
+        </div>
+      </div>
+    </div>`).join('')||'<div style="color:var(--muted);padding:12px">暂无壁纸，请上传 PNG 或 JPG</div>';
+}
+
+async function uploadWallpaper(){
+  const inp=document.getElementById('wp-file');
+  if(!inp.files.length)return toast('请先选择图片文件');
+  const f=inp.files[0];
+  const res=await api('/api/wallpapers/upload',{
+    method:'POST',
+    headers:{'Content-Type':'application/octet-stream','X-Filename':encodeURIComponent(f.name)},
+    body:f
+  });
+  inp.value='';
+  toast(`已上传 ${res.name} · 主色匹配摇杆灯: ${res.led_color}`);
+  await refreshAll();
+}
+
+async function setWallpaper(name){
+  gPrefs.wallpaper=name;
+  await api('/api/prefs',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(gPrefs)});
+  toast(name?`已切换壁纸: ${name}`:'已恢复主题默认背景');
+  await refreshAll();
+}
+
+async function saveWallpaperPrefs(){
+  gPrefs.wallpaper_dim=Number(document.getElementById('wp-dim').value)/100;
+  gPrefs.led_color_source=document.getElementById('led-source').value;
+  await api('/api/prefs',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(gPrefs)});
+  toast('壁纸与灯效设置已热更新');
+  await refreshAll();
+}
+
+async function deleteWallpaper(name){
+  await api('/api/wallpapers/'+encodeURIComponent(name),{method:'DELETE'});
+  toast(`已删除 ${name}`);
+  await refreshAll();
+}
+
+function renderHotkeys(hk){
+  const mods=new Set(hk.modifiers||[]);
+  document.getElementById('hk-mods').innerHTML=BUTTONS.map(b=>
+    `<label class="check-pill"><input type="checkbox" value="${b}" ${mods.has(b)?'checked':''}>${b.toUpperCase()}</label>`
+  ).join('');
+  document.getElementById('hk-tap-ms').value=hk.modifier_tap_hold_ms||150;
+  document.getElementById('hk-tap-lbl').textContent=(hk.modifier_tap_hold_ms||150)+'ms';
+  document.getElementById('hk-back-ms').value=hk.back_short_max_ms||600;
+  document.getElementById('hk-back-lbl').textContent=(hk.back_short_max_ms||600)+'ms';
+
+  document.getElementById('hk-actions').innerHTML=ACTIONS.map(([key,lbl])=>{
+    const tr=hk[key]||{kind:'disabled'};
+    const kind=tr.kind||'disabled';
+    const btn=tr.button||tr.key||'r1';
+    const hold=tr.hold_ms||700;
+    return `<div style="background:var(--panel);padding:10px;border-radius:12px;border:1px solid var(--border)">
+      <label>${lbl}</label>
+      <select id="hk-k-${key}">
+        <option value="modifier_combo" ${kind==='modifier_combo'?'selected':''}>修饰键组合</option>
+        <option value="short_press" ${kind==='short_press'?'selected':''}>短按</option>
+        <option value="long_press" ${kind==='long_press'?'selected':''}>长按</option>
+        <option value="disabled" ${kind==='disabled'?'selected':''}>禁用</option>
+      </select>
+      <div class="row" style="margin-top:6px;gap:6px">
+        <select id="hk-b-${key}" style="flex:1">${BUTTONS.map(b=>`<option value="${b}" ${btn===b?'selected':''}>${b.toUpperCase()}</option>`).join('')}</select>
+        <input id="hk-h-${key}" type="number" value="${hold}" style="width:82px" title="长按ms">
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function saveHotkeys(){
+  const hk=Object.assign({},gPrefs.hotkeys||{});
+  hk.modifiers=[...document.querySelectorAll('#hk-mods input:checked')].map(i=>i.value);
+  hk.modifier_tap_hold_ms=Number(document.getElementById('hk-tap-ms').value);
+  hk.back_short_max_ms=Number(document.getElementById('hk-back-ms').value);
+  for(const [key] of ACTIONS){
+    const kind=document.getElementById('hk-k-'+key).value;
+    const button=document.getElementById('hk-b-'+key).value;
+    const hold_ms=Number(document.getElementById('hk-h-'+key).value)||700;
+    if(kind==='modifier_combo')hk[key]={kind,key:button};
+    else if(kind==='short_press')hk[key]={kind,button};
+    else if(kind==='long_press')hk[key]={kind,button,hold_ms};
+    else hk[key]={kind:'disabled'};
+  }
+  gPrefs.hotkeys=hk;
+  await api('/api/prefs',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(gPrefs)});
+  toast('热键已保存并在掌机端免重启生效');
+  await refreshAll();
+}
+
+async function resetHotkeys(){
+  await api('/api/prefs/hotkeys/reset',{method:'POST'});
+  toast('已恢复默认热键');
+  await refreshAll();
+}
+
+function renderThemesAndCores(themes,cores){
+  const sel=document.getElementById('pref-theme');
+  sel.innerHTML=themes.map(t=>`<option value="${t.id}" ${gPrefs.theme_id===t.id?'selected':''}>${t.name} (${t.variant})</option>`).join('');
+  document.getElementById('pref-font').value=String(gPrefs.font_scale||1);
+  document.getElementById('pref-sfx').value=String(gPrefs.ui_sfx!==false);
+
+  const byPlat={};
+  for(const m of (cores.core_mods||[])){
+    for(const pid of (m.platforms||[])){
+      (byPlat[pid]=byPlat[pid]||[]).push(m);
+    }
+  }
+  const box=document.getElementById('core-mods-list');
+  const pids=Object.keys(byPlat);
+  box.innerHTML=pids.length?pids.map(pid=>`<div><label>${pid.toUpperCase()}</label>
+    <select onchange="setPlatformCore('${pid}',this.value)">
+      <option value="default">默认核心</option>
+      ${byPlat[pid].map(m=>`<option value="${m.id}" ${(gPrefs.platform_cores||{})[pid]===m.id?'selected':''}>${m.name} (${m.runner})</option>`).join('')}
+    </select></div>`).join(''):'<div style="color:var(--muted)">暂未发现 Core Mod</div>';
+}
+
+async function saveThemePrefs(){
+  gPrefs.theme_id=document.getElementById('pref-theme').value;
+  gPrefs.font_scale=Number(document.getElementById('pref-font').value);
+  gPrefs.ui_sfx=document.getElementById('pref-sfx').value==='true';
+  await api('/api/prefs',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(gPrefs)});
+  toast('外观设置已热更新');
+  await refreshAll();
+}
+
+async function setPlatformCore(pid,cid){
+  gPrefs.platform_cores=gPrefs.platform_cores||{};
+  gPrefs.platform_cores[pid]=cid;
+  await api('/api/prefs',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(gPrefs)});
+  toast(`已切换 ${pid.toUpperCase()} 核心`);
+}
+
+function renderPlatforms(list,emmc){
+  document.getElementById('emmc-cores').innerHTML='<option value="">-- 选择已探测核心 ('+emmc.length+') --</option>'+
+    emmc.map(c=>`<option value="${c}">${c}</option>`).join('');
+  document.getElementById('pl-tbody').innerHTML=list.map(p=>`<tr>
+    <td><strong>${p.id}</strong></td><td>${p.name}</td><td>${p.runner}</td>
+    <td style="font-family:monospace;font-size:12px">${p.core}</td>
+    <td><span class="badge ${p.source==='overlay'?'overlay':''}">${p.source}</span></td>
+    <td>${p.source==='overlay'?`<button class="btn-sm btn-danger" onclick="deletePlatform('${p.id}')">删除覆盖</button>`:''}</td>
+  </tr>`).join('');
+}
+
+async function savePlatform(){
+  const env={};
+  for(const line of document.getElementById('pl-env').value.split('\n')){
+    const idx=line.indexOf('=');
+    if(idx>0)env[line.slice(0,idx).trim()]=line.slice(idx+1).trim();
+  }
+  const args=document.getElementById('pl-args').value.trim()?document.getElementById('pl-args').value.trim().split(/\s+/):[];
+  const payload={
+    id:document.getElementById('pl-id').value.trim(),
+    name:document.getElementById('pl-name').value.trim(),
+    category:document.getElementById('pl-cat').value,
+    media_type:document.getElementById('pl-media').value,
+    theme_color:document.getElementById('pl-color').value.trim()||'#38BDF8',
+    led_color:document.getElementById('pl-led').value,
+    rom_dir:document.getElementById('pl-romdir').value.trim(),
+    extensions:document.getElementById('pl-ext').value.split(',').map(s=>s.trim()).filter(Boolean),
+    runner:document.getElementById('pl-runner').value,
+    core:document.getElementById('pl-core').value.trim(),
+    args,env
+  };
+  await api('/api/platforms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  toast(`已保存平台 ${payload.id}`);
+  await refreshAll();
+}
+
+async function deletePlatform(id){
+  await api('/api/platforms/'+encodeURIComponent(id),{method:'DELETE'});
+  toast(`已移除自定义平台 ${id}`);
+  await refreshAll();
+}
+
+refreshAll().catch(e=>toast('加载失败: '+e.message));
+</script>
+</body>
+</html>

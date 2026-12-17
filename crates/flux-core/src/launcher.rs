@@ -1,5 +1,6 @@
 use crate::platform::{PlatformDef, RunnerKind};
 use crate::scanner::GameEntry;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,6 +13,7 @@ pub const CHROOT_LIBRETRO_DIR: &str = "/usr/lib/libretro";
 pub struct LaunchCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,12 +76,20 @@ pub fn build_launch_plan(platform: &PlatformDef, game: &GameEntry) -> LaunchPlan
     build_launch_plan_with_bridge(platform, game, has_bridge)
 }
 
+fn expand_arg_template(tmpl: &str, host_rom: &str, chroot_rom: &str, core: &str) -> String {
+    tmpl.replace("{rom}", host_rom)
+        .replace("{chroot_rom}", chroot_rom)
+        .replace("{core}", core)
+}
+
 pub fn build_launch_plan_with_bridge(
     platform: &PlatformDef,
     game: &GameEntry,
     use_emmc_bridge: bool,
 ) -> LaunchPlan {
     let host_rom = game.rom_path.to_string_lossy().to_string();
+    let chroot_rom = map_host_rom_to_chroot(&game.rom_path);
+    let chroot_core = resolve_chroot_core_path(&platform.core);
     let command = match platform.runner {
         RunnerKind::Retroarch => {
             if use_emmc_bridge {
@@ -93,29 +103,57 @@ pub fn build_launch_plan_with_bridge(
                         "--appendconfig".into(),
                         CHROOT_RETROARCH_APPEND_CFG.into(),
                         "-L".into(),
-                        resolve_chroot_core_path(&platform.core),
-                        map_host_rom_to_chroot(&game.rom_path),
+                        chroot_core,
+                        chroot_rom,
                     ],
+                    env: BTreeMap::new(),
                 }
             } else {
                 LaunchCommand {
                     program: PathBuf::from("retroarch"),
                     args: vec!["-L".into(), platform.core.clone(), host_rom],
+                    env: platform.env.clone(),
                 }
             }
         }
-        RunnerKind::EmmcBridge => LaunchCommand {
-            program: PathBuf::from(EMMC_BRIDGE_BIN),
-            args: vec![
-                "exec".into(),
-                platform.core.clone(),
-                map_host_rom_to_chroot(&game.rom_path),
-            ],
-        },
-        RunnerKind::Direct => LaunchCommand {
-            program: PathBuf::from(&platform.core),
-            args: vec![host_rom],
-        },
+        RunnerKind::EmmcBridge => {
+            let mut args = vec!["exec".to_string()];
+            if !platform.env.is_empty() {
+                args.push("/usr/bin/env".to_string());
+                for (k, v) in &platform.env {
+                    args.push(format!("{k}={v}"));
+                }
+            }
+            args.push(platform.core.clone());
+            if platform.args.is_empty() {
+                args.push(chroot_rom);
+            } else {
+                for tmpl in &platform.args {
+                    args.push(expand_arg_template(tmpl, &host_rom, &chroot_rom, &chroot_core));
+                }
+            }
+            LaunchCommand {
+                program: PathBuf::from(EMMC_BRIDGE_BIN),
+                args,
+                env: BTreeMap::new(),
+            }
+        }
+        RunnerKind::Direct => {
+            let args = if platform.args.is_empty() {
+                vec![host_rom]
+            } else {
+                platform
+                    .args
+                    .iter()
+                    .map(|tmpl| expand_arg_template(tmpl, &host_rom, &chroot_rom, &chroot_core))
+                    .collect()
+            };
+            LaunchCommand {
+                program: PathBuf::from(&platform.core),
+                args,
+                env: platform.env.clone(),
+            }
+        }
     };
 
     LaunchPlan {
@@ -193,6 +231,9 @@ pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i
     }
     let mut cmd = Command::new(&plan.command.program);
     cmd.args(&plan.command.args);
+    if !plan.command.env.is_empty() {
+        cmd.envs(&plan.command.env);
+    }
     #[cfg(unix)]
     if plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
         if let Ok(tty) = std::fs::File::open("/dev/tty1")
@@ -226,6 +267,8 @@ mod tests {
             extensions: vec!["gba".into()],
             runner,
             core: core.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
         }
     }
 
@@ -300,5 +343,34 @@ mod tests {
             plan.command.args,
             vec!["-L", "mgba_libretro.so", "/mnt/sdcard/Games/GBA/minish.gba"]
         );
+    }
+
+    #[test]
+    fn expands_custom_args_and_env_for_emmc_bridge_and_direct() {
+        let mut emu = sample_platform("psp", RunnerKind::EmmcBridge, "/usr/bin/ppsspp");
+        emu.args = vec!["--fullscreen".into(), "{chroot_rom}".into(), "--core={core}".into()];
+        emu.env.insert("SDL_AUDIODRIVER".into(), "alsa".into());
+        let game = sample_game("/mnt/sdcard/Games/PSP/ridge.iso");
+        let plan = build_launch_plan_with_bridge(&emu, &game, true);
+        assert_eq!(
+            plan.command.args,
+            vec![
+                "exec",
+                "/usr/bin/env",
+                "SDL_AUDIODRIVER=alsa",
+                "/usr/bin/ppsspp",
+                "--fullscreen",
+                "/storage/roms/PSP/ridge.iso",
+                "--core=/usr/bin/ppsspp",
+            ]
+        );
+
+        let mut direct = sample_platform("pico8", RunnerKind::Direct, "/usr/bin/pico8");
+        direct.args = vec!["-run".into(), "{rom}".into()];
+        direct.env.insert("HOME".into(), "/mnt/sdcard".into());
+        let dplan = build_launch_plan_with_bridge(&direct, &game, false);
+        assert_eq!(dplan.command.program, PathBuf::from("/usr/bin/pico8"));
+        assert_eq!(dplan.command.args, vec!["-run", "/mnt/sdcard/Games/PSP/ridge.iso"]);
+        assert_eq!(dplan.command.env.get("HOME").map(String::as_str), Some("/mnt/sdcard"));
     }
 }

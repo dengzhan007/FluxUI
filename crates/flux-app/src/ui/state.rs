@@ -2,12 +2,12 @@
 //! and deterministic snapshot library builder.
 
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
-use crate::canvas::{Canvas, DecodedImage, load_png};
+use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
 use flux_core::{GameEntry, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary, scan_library};
-use flux_led::LedClient;
+use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    DiscoveredCoreMod, LoadedTheme, ThemeScheme, UserPrefs, default_mods_roots, discover_core_mods,
-    discover_themes,
+    DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs, default_mods_roots,
+    default_wallpapers_dir, discover_core_mods, discover_themes, discover_wallpapers,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -94,6 +94,8 @@ impl LedPulseState {
 pub struct BgCache {
     pub theme_idx: usize,
     pub accent_argb: u32,
+    pub wallpaper_version: u64,
+    pub wallpaper_dim_pct: u8,
     pub pixels: Vec<u32>,
 }
 
@@ -127,6 +129,13 @@ pub struct AppState {
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
+    pub wallpapers_dir: PathBuf,
+    pub wallpapers: Vec<PathBuf>,
+    pub wallpaper_image: Option<DecodedImage>,
+    pub wallpaper_dominant_rgb: Option<(u8, u8, u8)>,
+    pub wallpaper_led_color: Option<&'static str>,
+    pub wallpaper_version: u64,
+    pub web_listen_addr: Option<String>,
     pub status_msg: Option<(String, Instant)>,
     pub cursor_y_anim: f32,
     pub cover_fade: f32,
@@ -155,7 +164,9 @@ impl AppState {
             .and_then(|id| themes.iter().position(|t| t.scheme.id == id))
             .unwrap_or(0);
         let system_volume = read_rk817_volume().unwrap_or(85);
-        Self {
+        let wallpapers_dir = default_wallpapers_dir();
+        let wallpapers = discover_wallpapers(&wallpapers_dir);
+        let mut s = Self {
             catalog,
             libraries,
             games_dir,
@@ -177,12 +188,21 @@ impl AppState {
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
+            wallpapers_dir,
+            wallpapers,
+            wallpaper_image: None,
+            wallpaper_dominant_rgb: None,
+            wallpaper_led_color: None,
+            wallpaper_version: 0,
+            web_listen_addr: None,
             status_msg: None,
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
             marquee_start: Instant::now(),
             marquee_active: false,
-        }
+        };
+        s.refresh_wallpaper();
+        s
     }
 
     /// Build deterministic mock libraries for `--dump-frame` when no SD card ROMs exist.
@@ -290,6 +310,13 @@ impl AppState {
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
+            wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
+            wallpapers: Vec::new(),
+            wallpaper_image: None,
+            wallpaper_dominant_rgb: None,
+            wallpaper_led_color: None,
+            wallpaper_version: 0,
+            web_listen_addr: None,
             status_msg: None,
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
@@ -508,6 +535,146 @@ impl AppState {
         } else {
             (&self.theme().accent_color, "cyan")
         }
+    }
+
+    pub fn active_led_color(&self) -> &str {
+        if self.user_prefs.led_color_source == LedColorSource::FollowWallpaper {
+            if let Some(c) = self.wallpaper_led_color {
+                return c;
+            }
+        }
+        self.active_platform_color().1
+    }
+
+    pub fn refresh_wallpaper(&mut self) {
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        let resolved = self.user_prefs.wallpaper.as_deref().and_then(|spec| {
+            let p = Path::new(spec);
+            if p.is_absolute() && p.is_file() {
+                Some(p.to_path_buf())
+            } else {
+                let joined = self.wallpapers_dir.join(spec);
+                joined.is_file().then_some(joined)
+            }
+        });
+        if let Some(path) = resolved {
+            if let Some(img) = load_image(&path) {
+                let rgb = extract_dominant_color(&img);
+                let led = nearest_led_color(rgb.0, rgb.1, rgb.2);
+                self.wallpaper_image = Some(img);
+                self.wallpaper_dominant_rgb = Some(rgb);
+                self.wallpaper_led_color = Some(led);
+            } else {
+                self.wallpaper_image = None;
+                self.wallpaper_dominant_rgb = None;
+                self.wallpaper_led_color = None;
+            }
+        } else {
+            self.wallpaper_image = None;
+            self.wallpaper_dominant_rgb = None;
+            self.wallpaper_led_color = None;
+        }
+        self.wallpaper_version = self.wallpaper_version.wrapping_add(1);
+        self.bg_cache = None;
+    }
+
+    pub fn cycle_wallpaper(&mut self, dir: i8) -> String {
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        let total = self.wallpapers.len() + 1;
+        let cur_idx = self
+            .user_prefs
+            .wallpaper
+            .as_deref()
+            .and_then(|cur| {
+                self.wallpapers.iter().position(|p| {
+                    p.file_name().and_then(|n| n.to_str()) == Some(cur) || p.to_string_lossy() == cur
+                })
+            })
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                total - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % total
+        };
+        self.user_prefs.wallpaper = if next_idx == 0 {
+            None
+        } else {
+            self.wallpapers[next_idx - 1]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        };
+        self.save_user_prefs();
+        self.refresh_wallpaper();
+        self.wallpaper_label()
+    }
+
+    pub fn wallpaper_label(&self) -> String {
+        self.user_prefs
+            .wallpaper
+            .as_deref()
+            .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("默认")
+            .to_string()
+    }
+
+    pub fn toggle_led_color_source(&mut self) -> LedColorSource {
+        self.user_prefs.led_color_source = match self.user_prefs.led_color_source {
+            LedColorSource::FollowPlatform => LedColorSource::FollowWallpaper,
+            LedColorSource::FollowWallpaper => LedColorSource::FollowPlatform,
+        };
+        self.save_user_prefs();
+        self.user_prefs.led_color_source
+    }
+
+    pub fn led_source_label(&self) -> &'static str {
+        match self.user_prefs.led_color_source {
+            LedColorSource::FollowPlatform => "跟随平台",
+            LedColorSource::FollowWallpaper => "跟随壁纸 (主色)",
+        }
+    }
+
+    pub fn apply_hot_reload(&mut self, base_platforms_path: &Path, canvas: &mut Canvas) {
+        if let Some(path) = &self.user_prefs_path {
+            self.user_prefs = UserPrefs::load(path);
+        }
+        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let mods_roots = default_mods_roots(&pkg_dir);
+        self.themes = discover_themes(&pkg_dir.join("themes"), &mods_roots[0]);
+        self.core_mods = discover_core_mods(&mods_roots);
+
+        if let Some(tid) = self.user_prefs.theme_id.as_deref() {
+            if let Some(pos) = self.themes.iter().position(|t| t.scheme.id == tid) {
+                self.theme_idx = pos;
+            }
+        }
+        self.theme_idx = self.theme_idx.min(self.themes.len().saturating_sub(1));
+        self.apply_theme_assets(canvas);
+        self.refresh_wallpaper();
+
+        let mut overlays = vec![flux_core::default_platforms_overlay_dir()];
+        overlays.extend(mods_roots);
+        if let Ok(new_catalog) = PlatformCatalog::load_with_overlays(base_platforms_path, &overlays) {
+            self.catalog = new_catalog;
+            self.libraries = scan_library(&self.catalog, &self.games_dir);
+            let flen = self.filtered_libraries().len();
+            if flen == 0 {
+                self.platform_idx = 0;
+                self.game_idx = 0;
+            } else {
+                self.platform_idx = self.platform_idx.min(flen - 1);
+                let glen = self.active_library().map(|l| l.games.len()).unwrap_or(0);
+                self.game_idx = if glen == 0 { 0 } else { self.game_idx.min(glen - 1) };
+            }
+        }
+        self.bg_cache = None;
     }
 
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {

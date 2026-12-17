@@ -101,6 +101,85 @@ pub fn load_png(path: &Path) -> Option<DecodedImage> {
     })
 }
 
+pub fn decode_jpeg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    let mut decoder = JpegDecoder::new(bytes);
+    decoder.decode_headers().ok()?;
+    let info = decoder.info()?;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let decoded = decoder.decode().ok()?;
+    let cs = decoder.get_output_colorspace()?;
+    let mut pixels = Vec::with_capacity(w * h);
+    match cs {
+        ColorSpace::RGB => {
+            for c in decoded.chunks_exact(3) {
+                pixels.push(
+                    0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
+                );
+            }
+        }
+        ColorSpace::RGBA => {
+            for c in decoded.chunks_exact(4) {
+                pixels.push(
+                    ((c[3] as u32) << 24)
+                        | ((c[0] as u32) << 16)
+                        | ((c[1] as u32) << 8)
+                        | c[2] as u32,
+                );
+            }
+        }
+        ColorSpace::Luma => {
+            for &v in &decoded {
+                let v = v as u32;
+                pixels.push(0xFF00_0000 | (v << 16) | (v << 8) | v);
+            }
+        }
+        ColorSpace::LumaA => {
+            for c in decoded.chunks_exact(2) {
+                let v = c[0] as u32;
+                pixels.push(((c[1] as u32) << 24) | (v << 16) | (v << 8) | v);
+            }
+        }
+        _ => return None,
+    }
+    if pixels.len() != w * h {
+        return None;
+    }
+    Some(DecodedImage {
+        width: w,
+        height: h,
+        pixels,
+    })
+}
+
+pub fn load_image(path: &Path) -> Option<DecodedImage> {
+    let head = fs::read(path).ok()?;
+    if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return load_png(path);
+    }
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return decode_jpeg_bytes(&head);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => load_png(path),
+        Some("jpg") | Some("jpeg") => decode_jpeg_bytes(&head),
+        _ => None,
+    }
+}
+
+pub fn extract_dominant_color(img: &DecodedImage) -> (u8, u8, u8) {
+    flux_led::extract_dominant_color_argb(&img.pixels, img.width, img.height)
+}
+
 pub struct Canvas {
     pub pixels: Vec<u32>,
     font: Option<Font>,
@@ -439,6 +518,44 @@ impl Canvas {
             }
         }
         (ox, oy, dw, dh)
+    }
+
+    /// Draw image scaled to cover `[x, x + w) x [y, y + h)` with centered aspect-preserving crop.
+    pub fn draw_image_cover(
+        &mut self,
+        img: &DecodedImage,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) {
+        if img.width == 0 || img.height == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let scale = (w as f32 / img.width as f32).max(h as f32 / img.height as f32);
+        let scaled_w = img.width as f32 * scale;
+        let scaled_h = img.height as f32 * scale;
+        let crop_ox = (scaled_w - w as f32) * 0.5;
+        let crop_oy = (scaled_h - h as f32) * 0.5;
+
+        for dy in 0..h {
+            let py = y + dy;
+            if py < 0 || py >= SCREEN_H as i32 {
+                continue;
+            }
+            let sy = (((dy as f32 + crop_oy) / scale) as usize).min(img.height - 1);
+            let row = py as usize * SCREEN_W;
+            let src_row = sy * img.width;
+            for dx in 0..w {
+                let px = x + dx;
+                if px < 0 || px >= SCREEN_W as i32 {
+                    continue;
+                }
+                let sx = (((dx as f32 + crop_ox) / scale) as usize).min(img.width - 1);
+                let src = img.pixels[src_row + sx];
+                self.pixels[row + px as usize] = blend_pixel(self.pixels[row + px as usize], src);
+            }
+        }
     }
 
     pub fn measure_text(&mut self, size: u16, text: &str) -> i32 {
@@ -892,5 +1009,29 @@ mod tests {
                 assert_eq!(canvas.pixels[y * SCREEN_W + x], 0xFF00_0000);
             }
         }
+    }
+
+    #[test]
+    fn draw_image_cover_fills_target_without_letterbox_for_wide_and_tall_images() {
+        let mut canvas = Canvas::new();
+        // 16:9 widescreen image
+        let wide = DecodedImage {
+            width: 320,
+            height: 180,
+            pixels: vec![0xFF22_C55E; 320 * 180],
+        };
+        canvas.pixels.fill(0xFF00_0000);
+        canvas.draw_image_cover(&wide, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+        assert!(canvas.pixels.iter().all(|&p| p == 0xFF22_C55E));
+
+        // 9:16 portrait image + out-of-bounds rect safety
+        let tall = DecodedImage {
+            width: 180,
+            height: 320,
+            pixels: vec![0xFF38_BDF8; 180 * 320],
+        };
+        canvas.pixels.fill(0xFF00_0000);
+        canvas.draw_image_cover(&tall, -10, -10, SCREEN_W as i32 + 20, SCREEN_H as i32 + 20);
+        assert!(canvas.pixels.iter().all(|&p| p == 0xFF38_BDF8));
     }
 }
