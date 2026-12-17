@@ -30,11 +30,16 @@
   - [x] `ui/mod.rs` 接入导航/确认/返回/切主题 SFX、25 Hz（40ms 节流，位于 20–30 Hz 区间）`LedClient::audio(...)` 律动联动（无 BGM 时绝不覆盖静态平台灯色），以及启动外部模拟器前释放 `AudioEngine` 与 `SdlVideo`、返回后恢复
   - [x] `main.rs` 支持 `--no-audio`
   - [x] 保持零外部 C 头文件依赖，兼容 `aarch64` CI 交叉编译与 `dist/fluxui-pocket-ais.zip` 打包结构
+  - [x] 实机 `adb` 只读探测 `/run/emmc-sys` 并完成 `launcher.rs` chroot 路径映射（`/mnt/sdcard/{Games,Roms}` → `/storage/roms`）、`Retroarch` 经 `baseos-emmc-bridge exec /usr/bin/retroarch -L /usr/lib/libretro/<core>` 启动、`config/platforms.toml` 核心名对齐与 `docs/HARDWARE_QUIRKS.md` 契约补齐
 - **Verification**:
-  - `cargo test --workspace --offline`: **20/20 通过，零编译警告**（`flux-app` 5、`flux-audio` 9、`flux-core` 2、`flux-led` 1、`flux-mod` 2、`flux-web` 1）
+  - `cargo test --workspace --offline`: **23/23 通过，零编译警告**（`flux-app` 5、`flux-audio` 9、`flux-core` 5、`flux-led` 1、`flux-mod` 2、`flux-web` 1）
   - `cargo check --workspace --target aarch64-unknown-linux-gnu --offline`: **通过，零编译警告**
+- **Device Probe Summary (`/run/emmc-sys` 只读探测)**:
+  - **RetroArch**: `/usr/bin/retroarch`（64 位主用）、`/usr/bin/retroarch32`（32 位）；核心目录 `/usr/lib/libretro/*_libretro.so`（120 个，含 `gambatte` / `mgba` / `melonds` / `beetle_ngp` / `fceumm` / `snes9x` / `genesis_plus_gx` / `beetle_pce_fast` / `fbneo` / `mame2003_plus` 等）与 `/usr/lib32/libretro/`（3 个）。
+  - **独立模拟器**: `/usr/bin/ppsspp`、`duckstation-sa`、`/usr/local/bin/mupen64plus`、`yabasanshiro`、`flycast`、`/usr/bin/start_portmaster.sh`；`drastic` 仅预置 `start_drastic.sh`（需用户自行在 `/storage/.config/drastic/` 放置二进制），故 `nds` 已切为预置的 `melonds_libretro.so`；`ruffle-leafos` 当前固件未预装。
+  - **推荐首测平台**: **`gba`（`mgba_libretro.so`）** — 实机 `/mnt/sdcard/Games/GBA` 与 `/mnt/sdcard/Roms/GBA` 目录已就绪，且走标准 `baseos-emmc-bridge exec /usr/bin/retroarch` 链路，最适合作为首批实机启动验证。
 - **Branch / PR / Commit**:
-  - Branch: `feat/m3-phase2-audio-led` -> `main`（已提交推送并开启 PR）
+  - Branch: `feat/m3-phase2-audio-led` -> `main` / PR #3 (https://github.com/dengzhan007/FluxUI/pull/3)
 - **Open Questions for Gemini-Web**:
   - 无
 

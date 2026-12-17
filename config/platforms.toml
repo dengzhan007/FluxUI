@@ -48,8 +48,9 @@ theme_color = "#54A0FF"
 led_color = "cyan"
 rom_dir = "NDS"
 extensions = ["nds", "zip", "7z"]
-runner = "emmc_bridge"
-core = "drastic"
+runner = "retroarch"
+# Stock eMMC SYSTEM pre-installs melonds_libretro.so; standalone drastic requires user files in /storage/.config/drastic
+core = "melonds_libretro.so"
 
 [[platforms]]
 id = "psp"
@@ -85,7 +86,7 @@ led_color = "yellow"
 rom_dir = "NGP"
 extensions = ["ngp", "ngc", "zip", "7z"]
 runner = "retroarch"
-core = "mednafen_ngp_libretro.so"
+core = "beetle_ngp_libretro.so"
 
 [[platforms]]
 id = "fc"
@@ -133,7 +134,7 @@ led_color = "white"
 rom_dir = "PCE"
 extensions = ["pce", "zip", "7z"]
 runner = "retroarch"
-core = "mednafen_pce_fast_libretro.so"
+core = "beetle_pce_fast_libretro.so"
 
 [[platforms]]
 id = "n64"
@@ -157,7 +158,7 @@ led_color = "white"
 rom_dir = "PS"
 extensions = ["chd", "m3u", "cue", "pbp", "iso", "bin"]
 runner = "emmc_bridge"
-core = "duckstation"
+core = "duckstation-sa"
 
 [[platforms]]
 id = "ss"
@@ -193,7 +194,7 @@ led_color = "red"
 rom_dir = "PCECD"
 extensions = ["chd", "m3u", "cue"]
 runner = "retroarch"
-core = "mednafen_pce_fast_libretro.so"
+core = "beetle_pce_fast_libretro.so"
 
 [[platforms]]
 id = "segacd"
@@ -253,7 +254,7 @@ led_color = "rainbow"
 rom_dir = "Ports"
 extensions = ["sh"]
 runner = "emmc_bridge"
-core = "portmaster"
+core = "start_portmaster.sh"
 
 [[platforms]]
 id = "flash"
@@ -265,4 +266,5 @@ led_color = "magenta"
 rom_dir = "flash"
 extensions = ["swf"]
 runner = "direct"
+# Note: ruffle-leafos is not installed on current Pocket AIS BaseOS / eMMC SYSTEM firmware
 core = "ruffle-leafos"

@@ -74,9 +74,15 @@ Pocket AIS 实机不能单纯依赖 SDL Joystick 默认映射（曾实测导致*
   - `SDL_VIDEODRIVER=kmsdrm`、`SDL_AUDIODRIVER=alsa`
   - **日志规范**：启动输出重定向到 `/tmp/fluxui.log`（`>/tmp/fluxui.log 2>&1`）。
 - **三种启动方式契约（`crates/flux-core/src/launcher.rs`）**：
-  - `RunnerKind::Retroarch`：`retroarch -L <core> <rom_path>`
-  - `RunnerKind::EmmcBridge`：`/usr/sbin/baseos-emmc-bridge exec <target> <rom_path>`（用于独立模拟器与 PortMaster 等需要访问 eMMC 运行环境的 target）
+  - `RunnerKind::Retroarch`：实机存在 `/usr/sbin/baseos-emmc-bridge` 时，经 `/usr/sbin/baseos-emmc-bridge exec /usr/bin/retroarch -L /usr/lib/libretro/<core> <chroot_rom_path>` 启动（桌面或无 bridge 环境回退 `retroarch -L <core> <rom_path>`）。
+  - `RunnerKind::EmmcBridge`：`/usr/sbin/baseos-emmc-bridge exec <target> <chroot_rom_path>`（用于独立模拟器与 PortMaster 等需要访问 eMMC 运行环境的 target）。
   - `RunnerKind::Direct`：`<core_or_binary> <rom_path>`
+- **`baseos-emmc-bridge` chroot 绑定路径契约（实机已验证 `/run/emmc-sys`）**：
+  - `Games` / `Roms`（`/mnt/sdcard/Games` 或 `/mnt/sdcard/Roms`）→ `/storage/roms`
+  - `BIOS`（`/mnt/sdcard/BIOS`）→ `/storage/roms/bios`
+  - `Saves`（`/mnt/sdcard/Saves`）→ `/storage/saves`
+  - `Ports`（`/mnt/sdcard/Games/Ports` 或 `/mnt/sdcard/Roms/PORTS` / `ports`）→ `/storage/roms/ports`
+  - 实机核心目录：64 位 `/usr/lib/libretro/*_libretro.so`（主用，120 个核心），32 位 `/usr/lib32/libretro/`（仅 3 个兼容核心）；`retroarch` 位于 `/usr/bin/retroarch`；独立模拟器位于 `/usr/bin/ppsspp`、`/usr/bin/duckstation-sa`、`/usr/local/bin/mupen64plus`、`/usr/bin/yabasanshiro`、`/usr/bin/flycast`、`/usr/bin/start_portmaster.sh`（`ruffle-leafos` 当前固件未预装）。
 - **中文字体路径**：
   - 实机可用中文字体优先级首项为 **`/usr/share/baseos/boot-cjk.ttc`**。桌面端可额外增加 `FLUXUI_FONT_PATH` 与常见 Windows/Linux CJK 字体回退，但不得移除 `/usr/share/baseos/boot-cjk.ttc`。
 - **音频设备**：
