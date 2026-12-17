@@ -1,9 +1,11 @@
-//! Fast 1024x768 ARGB8888 software canvas with fontdue CJK text and PNG cover decoding.
+//! Fast 1024x768 ARGB8888 software canvas with fontdue CJK text, PNG decoding,
+//! soft radial ambient glow, multi-ring drop shadows, 1px hairline strokes, and vector badges.
 
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 
 pub const SCREEN_W: usize = 1024;
 pub const SCREEN_H: usize = 768;
@@ -16,6 +18,11 @@ pub fn parse_hex_color(hex: &str, fallback: u32) -> u32 {
     u32::from_str_radix(s, 16)
         .map(|rgb| 0xFF00_0000 | rgb)
         .unwrap_or(fallback)
+}
+
+#[inline]
+pub fn with_alpha(color: u32, alpha: u8) -> u32 {
+    ((alpha as u32) << 24) | (color & 0x00FF_FFFF)
 }
 
 #[inline]
@@ -54,13 +61,18 @@ pub fn load_png(path: &Path) -> Option<DecodedImage> {
         png::ColorType::Rgba => {
             for c in bytes.chunks_exact(4) {
                 pixels.push(
-                    ((c[3] as u32) << 24) | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
+                    ((c[3] as u32) << 24)
+                        | ((c[0] as u32) << 16)
+                        | ((c[1] as u32) << 8)
+                        | c[2] as u32,
                 );
             }
         }
         png::ColorType::Rgb => {
             for c in bytes.chunks_exact(3) {
-                pixels.push(0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32);
+                pixels.push(
+                    0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
+                );
             }
         }
         png::ColorType::GrayscaleAlpha => {
@@ -92,11 +104,18 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new() -> Self {
-        let font = load_system_font();
+        let font = load_system_font(None);
         Self {
-            pixels: vec![0xFF0F_1117; SCREEN_W * SCREEN_H],
+            pixels: vec![0xFF0D_1016; SCREEN_W * SCREEN_H],
             font,
             glyph_cache: HashMap::with_capacity(512),
+        }
+    }
+
+    pub fn set_custom_font(&mut self, path: Option<&Path>) {
+        if let Some(f) = load_system_font(path) {
+            self.font = Some(f);
+            self.glyph_cache.clear();
         }
     }
 
@@ -117,6 +136,71 @@ impl Canvas {
             let row_color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
             let start = y * SCREEN_W;
             self.pixels[start..start + SCREEN_W].fill(row_color);
+        }
+    }
+
+    /// Subtle quadratic falloff radial ambient glow for magazine depth.
+    pub fn draw_radial_glow(&mut self, cx: i32, cy: i32, radius: i32, rgb: u32, max_alpha: f32) {
+        if radius <= 0 || max_alpha <= 0.005 {
+            return;
+        }
+        let max_a = (max_alpha.clamp(0.0, 1.0) * 255.0) as i64;
+        let r2 = (radius as i64) * (radius as i64);
+        let x0 = (cx - radius).max(0);
+        let y0 = (cy - radius).max(0);
+        let x1 = (cx + radius).min(SCREEN_W as i32);
+        let y1 = (cy + radius).min(SCREEN_H as i32);
+        let base_rgb = rgb & 0x00FF_FFFF;
+
+        for py in y0..y1 {
+            let dy = (py - cy) as i64;
+            let dy2 = dy * dy;
+            let row = py as usize * SCREEN_W;
+            for px in x0..x1 {
+                let dx = (px - cx) as i64;
+                let d2 = dx * dx + dy2;
+                if d2 >= r2 {
+                    continue;
+                }
+                let rem = r2 - d2;
+                // Smooth quadratic falloff: ((r2 - d2) / r2)^2
+                let falloff = (rem * rem) / (r2 * (r2 / 256).max(1));
+                let a = ((max_a * falloff) / 256).clamp(0, 255) as u32;
+                if a > 0 {
+                    self.pixels[row + px as usize] =
+                        blend_pixel(self.pixels[row + px as usize], (a << 24) | base_rgb);
+                }
+            }
+        }
+    }
+
+    /// Layered soft drop shadow for floating cards and covers.
+    pub fn draw_drop_shadow(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        strength: f32,
+    ) {
+        if strength <= 0.01 {
+            return;
+        }
+        let rings = [(14, 18, 0.18), (9, 12, 0.28), (4, 6, 0.42)];
+        for (spread, y_off, weight) in rings {
+            let a = (strength.clamp(0.0, 1.0) * weight * 255.0) as u8;
+            if a == 0 {
+                continue;
+            }
+            self.fill_round_rect(
+                x - spread / 2,
+                y + y_off - spread / 2,
+                w + spread,
+                h + spread,
+                radius + spread / 2,
+                (a as u32) << 24,
+            );
         }
     }
 
@@ -145,7 +229,7 @@ impl Canvas {
     }
 
     pub fn fill_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || (color >> 24) == 0 {
             return;
         }
         let r = r.min(w / 2).min(h / 2).max(0);
@@ -176,15 +260,83 @@ impl Canvas {
                     0
                 };
                 if dx == 0 || dy == 0 || dx * dx + dy * dy <= r2 {
-                    self.pixels[row + px as usize] = blend_pixel(self.pixels[row + px as usize], color);
+                    self.pixels[row + px as usize] =
+                        blend_pixel(self.pixels[row + px as usize], color);
                 }
             }
         }
     }
 
-    pub fn draw_image_fit(&mut self, img: &DecodedImage, x: i32, y: i32, max_w: i32, max_h: i32) {
-        if img.width == 0 || img.height == 0 || max_w <= 0 || max_h <= 0 {
+    /// Crisp 1px rounded outline stroke for subtle glass/paper edges.
+    pub fn stroke_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+        if w <= 2 || h <= 2 || (color >> 24) == 0 {
             return;
+        }
+        let r = r.min(w / 2).min(h / 2).max(0);
+        let r_out2 = r * r;
+        let r_in = (r - 1).max(0);
+        let r_in2 = r_in * r_in;
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(SCREEN_W as i32);
+        let y1 = (y + h).min(SCREEN_H as i32);
+
+        for py in y0..y1 {
+            let on_tb = py == y || py == y + h - 1;
+            let dy = if py < y + r {
+                (y + r) - py
+            } else if py >= y + h - r {
+                py - (y + h - r - 1)
+            } else {
+                0
+            };
+            let row = py as usize * SCREEN_W;
+            for px in x0..x1 {
+                let on_lr = px == x || px == x + w - 1;
+                let dx = if px < x + r {
+                    (x + r) - px
+                } else if px >= x + w - r {
+                    px - (x + w - r - 1)
+                } else {
+                    0
+                };
+                let draw_px = if dx == 0 && dy == 0 {
+                    on_tb || on_lr
+                } else if dx == 0 {
+                    on_tb
+                } else if dy == 0 {
+                    on_lr
+                } else {
+                    let d2 = dx * dx + dy * dy;
+                    d2 <= r_out2 && d2 >= r_in2
+                };
+                if draw_px {
+                    self.pixels[row + px as usize] =
+                        blend_pixel(self.pixels[row + px as usize], color);
+                }
+            }
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
+        self.fill_round_rect(cx - r, cy - r, r * 2, r * 2, r, color);
+    }
+
+    pub fn stroke_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
+        self.stroke_round_rect(cx - r, cy - r, r * 2, r * 2, r, color);
+    }
+
+    /// Draw image fitted inside box; returns actual drawn `(ox, oy, dw, dh)` for shadow/border alignment.
+    pub fn draw_image_fit(
+        &mut self,
+        img: &DecodedImage,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+    ) -> (i32, i32, i32, i32) {
+        if img.width == 0 || img.height == 0 || max_w <= 0 || max_h <= 0 {
+            return (x, y, 0, 0);
         }
         let scale_w = max_w as f32 / img.width as f32;
         let scale_h = max_h as f32 / img.height as f32;
@@ -212,6 +364,182 @@ impl Canvas {
                 self.pixels[row + px as usize] = blend_pixel(self.pixels[row + px as usize], src);
             }
         }
+        (ox, oy, dw, dh)
+    }
+
+    pub fn measure_text(&mut self, size: u16, text: &str) -> i32 {
+        let Some(font) = self.font.as_ref() else {
+            return 0;
+        };
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            if ch == '\n' {
+                break;
+            }
+            let key = (ch, size);
+            if !self.glyph_cache.contains_key(&key) {
+                let (metrics, bitmap) = font.rasterize(ch, size as f32);
+                self.glyph_cache.insert(key, (metrics, bitmap));
+            }
+            w += self.glyph_cache[&key].0.advance_width;
+        }
+        w.ceil() as i32
+    }
+
+    pub fn draw_text_centered(
+        &mut self,
+        cx: i32,
+        y: i32,
+        size: u16,
+        color: u32,
+        max_w: i32,
+        text: &str,
+    ) {
+        let tw = self.measure_text(size, text).min(max_w);
+        self.draw_text_ellipsis(cx - tw / 2, y, size, color, max_w, text);
+    }
+
+    pub fn wrap_text_lines(&mut self, size: u16, max_w: i32, max_lines: usize, text: &str) -> Vec<String> {
+        if max_lines == 0 || max_w <= 0 {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        let mut remaining = text.trim();
+        while !remaining.is_empty() && lines.len() + 1 < max_lines {
+            if self.measure_text(size, remaining) <= max_w {
+                lines.push(remaining.to_string());
+                remaining = "";
+                break;
+            }
+            let mut split_idx = 0usize;
+            for (idx, ch) in remaining.char_indices() {
+                let end = idx + ch.len_utf8();
+                if self.measure_text(size, &remaining[..end]) > max_w {
+                    break;
+                }
+                split_idx = end;
+            }
+            if split_idx == 0 {
+                if let Some((idx, ch)) = remaining.char_indices().next() {
+                    split_idx = idx + ch.len_utf8();
+                }
+            }
+            // Avoid leaving opening brackets hanging at the end of a wrapped line
+            let candidate = remaining[..split_idx].trim_end();
+            if let Some((last_idx, last_ch)) = candidate.char_indices().last() {
+                if last_idx > 0 && matches!(last_ch, '(' | '（' | '[' | '【' | '《' | '{' | '「' | '『') {
+                    split_idx = last_idx;
+                }
+            }
+            let chunk = remaining[..split_idx].trim_end();
+            lines.push(chunk.to_string());
+            remaining = remaining[split_idx..].trim_start();
+        }
+        if !remaining.is_empty() {
+            lines.push(remaining.to_string());
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_centered_wrapped(
+        &mut self,
+        cx: i32,
+        y: i32,
+        size: u16,
+        line_gap: i32,
+        color: u32,
+        max_w: i32,
+        max_lines: usize,
+        text: &str,
+    ) {
+        let lines = self.wrap_text_lines(size, max_w, max_lines, text);
+        let step = size as i32 + line_gap;
+        for (i, line) in lines.iter().enumerate() {
+            let ly = y + i as i32 * step;
+            let tw = self.measure_text(size, line).min(max_w);
+            self.draw_text_ellipsis(cx - tw / 2, ly, size, color, max_w, line);
+        }
+    }
+
+    pub fn draw_text_ellipsis(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: u16,
+        color: u32,
+        max_w: i32,
+        text: &str,
+    ) {
+        if max_w <= 0 {
+            return;
+        }
+        if self.measure_text(size, text) <= max_w {
+            self.draw_text(x, y, size, color, max_w, text);
+            return;
+        }
+        let Some(font) = self.font.as_ref() else {
+            return;
+        };
+        let ell = "…";
+        let ell_key = ('…', size);
+        if !self.glyph_cache.contains_key(&ell_key) {
+            let (m, b) = font.rasterize('…', size as f32);
+            self.glyph_cache.insert(ell_key, (m, b));
+        }
+        let ell_w = self.glyph_cache[&ell_key].0.advance_width;
+        let budget = (max_w as f32 - ell_w).max(0.0);
+
+        let mut acc = 0.0f32;
+        let mut end_byte = 0usize;
+        for (idx, ch) in text.char_indices() {
+            if ch == '\n' {
+                break;
+            }
+            let key = (ch, size);
+            if !self.glyph_cache.contains_key(&key) {
+                let (m, b) = font.rasterize(ch, size as f32);
+                self.glyph_cache.insert(key, (m, b));
+            }
+            let adv = self.glyph_cache[&key].0.advance_width;
+            if acc + adv > budget {
+                break;
+            }
+            acc += adv;
+            end_byte = idx + ch.len_utf8();
+        }
+        let truncated = format!("{}{}", &text[..end_byte], ell);
+        self.draw_text(x, y, size, color, max_w, &truncated);
+    }
+
+    pub fn save_png(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let file = fs::File::create(path)
+            .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        let w = BufWriter::new(file);
+        let mut encoder = png::Encoder::new(w, SCREEN_W as u32, SCREEN_H as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("png header failed: {e}"))?;
+
+        let mut rgba = Vec::with_capacity(SCREEN_W * SCREEN_H * 4);
+        for &px in &self.pixels {
+            let a = ((px >> 24) & 0xFF) as u8;
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| format!("png write failed: {e}"))
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, size: u16, color: u32, max_w: i32, text: &str) {
@@ -268,21 +596,91 @@ impl Canvas {
     }
 }
 
-fn load_system_font() -> Option<Font> {
-    let candidates = [
+pub fn resolve_font_candidates(custom: Option<&Path>, env_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(p) = custom {
+        if !p.as_os_str().is_empty() {
+            out.push(p.to_path_buf());
+        }
+    }
+    if let Some(p) = env_path {
+        if !p.as_os_str().is_empty() {
+            out.push(p.to_path_buf());
+        }
+    }
+    let system_candidates = [
+        // Pocket AIS / BaseOS primary CJK font (must remain first system candidate)
         "/usr/share/baseos/boot-cjk.ttc",
         "/usr/share/baseos/boot.ttf",
+        // Desktop Linux CJK fallbacks
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        // Desktop Windows CJK fallbacks
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\segoeui.ttf",
     ];
-    for path in candidates {
-        if let Ok(bytes) = fs::read(path) {
+    for p in system_candidates {
+        out.push(PathBuf::from(p));
+    }
+    out
+}
+
+fn load_system_font(custom: Option<&Path>) -> Option<Font> {
+    let env_font = std::env::var_os("FLUXUI_FONT_PATH").map(PathBuf::from);
+    for path in resolve_font_candidates(custom, env_font.as_deref()) {
+        if let Ok(bytes) = fs::read(&path) {
             if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
                 return Some(font);
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_fallback_preserves_order_with_pocket_ais_first_system_candidate() {
+        let custom = Path::new("themes/custom/font.ttf");
+        let env_p = Path::new("/tmp/override.ttc");
+        let list = resolve_font_candidates(Some(custom), Some(env_p));
+        assert_eq!(list[0], custom);
+        assert_eq!(list[1], env_p);
+        assert_eq!(list[2], Path::new("/usr/share/baseos/boot-cjk.ttc"));
+        assert!(list.iter().any(|p| p == Path::new(r"C:\Windows\Fonts\msyh.ttc")));
+    }
+
+    #[test]
+    fn save_png_writes_valid_1024x768_image() {
+        let mut canvas = Canvas::new();
+        canvas.fill_rect(10, 10, 100, 50, 0xFF38_BDF8);
+        let dir = std::env::temp_dir().join("fluxui_canvas_test");
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join("test_frame.png");
+        canvas.save_png(&out).expect("save_png should succeed");
+        let decoded = load_png(&out).expect("load_png should decode written png");
+        assert_eq!(decoded.width, SCREEN_W);
+        assert_eq!(decoded.height, SCREEN_H);
+        assert_eq!(decoded.pixels[10 * SCREEN_W + 10], 0xFF38_BDF8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_text_lines_avoids_hanging_opening_bracket() {
+        let mut canvas = Canvas::new();
+        let lines = canvas.wrap_text_lines(22, 200, 2, "恶魔城：晓月圆舞曲 (中文典藏版)");
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].ends_with('(') && !lines[0].ends_with('（'));
+        let lines_cn = canvas.wrap_text_lines(22, 200, 2, "恶魔城：晓月圆舞曲（中文典藏版）");
+        assert_eq!(lines_cn.len(), 2);
+        assert!(!lines_cn[0].ends_with('(') && !lines_cn[0].ends_with('（'));
+    }
 }

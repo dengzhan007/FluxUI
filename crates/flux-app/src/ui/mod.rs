@@ -1,0 +1,353 @@
+//! FluxUI event loop, double-buffered KMSDRM scheduling, emulator handoff,
+//! and headless `--dump-frame` PNG snapshot exporter.
+
+pub mod launch_fx;
+pub mod render;
+pub mod silhouettes;
+pub mod state;
+pub mod sysinfo;
+
+use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
+use crate::sdl2::{InputAction, SdlVideo};
+use flux_core::{NoopLaunchHook, PlatformCatalog, build_launch_plan, execute_launch_plan};
+use flux_led::LedClient;
+use flux_mod::AnimationSpeed;
+use launch_fx::{launch_duration_ms, render_launch_fx};
+use render::render_frame;
+use state::{AppState, CategoryTab, LedPulseState, visible_selected_row};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use sysinfo::SystemStatus;
+
+pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf) -> Result<(), String> {
+    let mut sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
+    let mut canvas = Canvas::new();
+    let led = LedClient::from_env();
+    let mut state = AppState::new(catalog, games_dir);
+    state.apply_theme_assets(&mut canvas);
+    let mut sys = SystemStatus::new();
+
+    let mut led_state = LedPulseState::new(&led, state.active_platform_color().1);
+    let mut axis_state = (0i8, 0i8);
+    let mut dirty_frames: u8 = 2;
+
+    loop {
+        led_state.tick(&led);
+
+        if let Some((_, until)) = &state.status_msg {
+            if Instant::now() >= *until {
+                state.status_msg = None;
+                dirty_frames = dirty_frames.max(2);
+            }
+        }
+
+        if sys.refresh_if_needed() {
+            dirty_frames = dirty_frames.max(2);
+        }
+
+        let target_row = visible_selected_row(&state) as f32;
+        let anim_step = match state.theme().anim_speed {
+            AnimationSpeed::Off => 1.0,
+            AnimationSpeed::Fast => 0.45,
+            AnimationSpeed::Full => 0.28,
+        };
+        let mut animating = false;
+        let dy = target_row - state.cursor_y_anim;
+        if dy.abs() > 0.02 {
+            state.cursor_y_anim += dy * anim_step;
+            animating = true;
+        } else {
+            state.cursor_y_anim = target_row;
+        }
+        if state.cover_fade < 0.99 {
+            state.cover_fade = (state.cover_fade + anim_step * 0.65).min(1.0);
+            animating = true;
+        }
+
+        if dirty_frames > 0 || animating {
+            render_frame(&mut canvas, &mut state, &sys);
+            sdl.present(&canvas.pixels)?;
+            if dirty_frames > 0 {
+                dirty_frames -= 1;
+            }
+        }
+
+        let actions = sdl.poll_actions(&mut axis_state);
+        for action in actions {
+            dirty_frames = 2;
+
+            if state.show_grid {
+                let grid_items = state.grid_platforms();
+                let count = grid_items.len();
+                match action {
+                    InputAction::Back | InputAction::PlatformMenu => state.show_grid = false,
+                    InputAction::Exit => {
+                        led.restore();
+                        return Ok(());
+                    }
+                    InputAction::ToggleTheme => {
+                        state.theme_idx = (state.theme_idx + 1) % state.themes.len();
+                        state.apply_theme_assets(&mut canvas);
+                        let name = state.theme().name.clone();
+                        state.set_toast(format!("主题: {name}"));
+                    }
+                    InputAction::Left if count > 0 => {
+                        state.grid_idx = if state.grid_idx == 0 {
+                            count - 1
+                        } else {
+                            state.grid_idx - 1
+                        };
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        led_state.set_color(&led, &c);
+                    }
+                    InputAction::Right if count > 0 => {
+                        state.grid_idx = (state.grid_idx + 1) % count;
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        led_state.set_color(&led, &c);
+                    }
+                    InputAction::Up if count > 0 => {
+                        state.grid_idx = state.grid_idx.saturating_sub(3);
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        led_state.set_color(&led, &c);
+                    }
+                    InputAction::Down if count > 0 => {
+                        state.grid_idx = (state.grid_idx + 3).min(count - 1);
+                        let c = state.grid_platforms()[state.grid_idx].led_color.clone();
+                        led_state.set_color(&led, &c);
+                    }
+                    InputAction::Confirm if count > 0 => {
+                        let chosen_id = state.grid_platforms()[state.grid_idx].id.clone();
+                        state.cat_idx = 0;
+                        if let Some(pos) = state
+                            .libraries
+                            .iter()
+                            .position(|l| l.platform.id == chosen_id)
+                        {
+                            state.platform_idx = pos;
+                            state.game_idx = 0;
+                            state.cursor_y_anim = 0.0;
+                            state.cover_fade = 0.2;
+                        } else {
+                            state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
+                        }
+                        state.show_grid = false;
+                        let lcol = state.active_platform_color().1.to_string();
+                        led_state.set_color(&led, &lcol);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            match action {
+                InputAction::Exit => {
+                    led.restore();
+                    return Ok(());
+                }
+                InputAction::ToggleTheme => {
+                    state.theme_idx = (state.theme_idx + 1) % state.themes.len();
+                    state.apply_theme_assets(&mut canvas);
+                    let name = state.theme().name.clone();
+                    state.set_toast(format!("主题: {name}"));
+                }
+                InputAction::PlatformMenu => {
+                    state.show_grid = true;
+                    state.grid_idx = state
+                        .platform_idx
+                        .min(state.grid_platforms().len().saturating_sub(1));
+                }
+                InputAction::PrevCat => {
+                    state.cat_idx = if state.cat_idx == 0 {
+                        CategoryTab::ALL.len() - 1
+                    } else {
+                        state.cat_idx - 1
+                    };
+                    state.platform_idx = 0;
+                    state.game_idx = 0;
+                    state.cursor_y_anim = 0.0;
+                    state.cover_fade = 0.25;
+                    let lcol = state.active_platform_color().1.to_string();
+                    led_state.set_color(&led, &lcol);
+                }
+                InputAction::NextCat => {
+                    state.cat_idx = (state.cat_idx + 1) % CategoryTab::ALL.len();
+                    state.platform_idx = 0;
+                    state.game_idx = 0;
+                    state.cursor_y_anim = 0.0;
+                    state.cover_fade = 0.25;
+                    let lcol = state.active_platform_color().1.to_string();
+                    led_state.set_color(&led, &lcol);
+                }
+                InputAction::Left => {
+                    let count = state.filtered_libraries().len();
+                    if count > 0 {
+                        state.platform_idx = if state.platform_idx == 0 {
+                            count - 1
+                        } else {
+                            state.platform_idx - 1
+                        };
+                        state.game_idx = 0;
+                        state.cursor_y_anim = 0.0;
+                        state.cover_fade = 0.25;
+                        let lcol = state.active_platform_color().1.to_string();
+                        led_state.set_color(&led, &lcol);
+                    }
+                }
+                InputAction::Right => {
+                    let count = state.filtered_libraries().len();
+                    if count > 0 {
+                        state.platform_idx = (state.platform_idx + 1) % count;
+                        state.game_idx = 0;
+                        state.cursor_y_anim = 0.0;
+                        state.cover_fade = 0.25;
+                        let lcol = state.active_platform_color().1.to_string();
+                        led_state.set_color(&led, &lcol);
+                    }
+                }
+                InputAction::Up => {
+                    if let Some(lib) = state.active_library() {
+                        let count = lib.games.len();
+                        if count > 0 {
+                            state.game_idx = if state.game_idx == 0 {
+                                count - 1
+                            } else {
+                                state.game_idx - 1
+                            };
+                            state.cover_fade = 0.35;
+                        }
+                    }
+                }
+                InputAction::Down => {
+                    if let Some(lib) = state.active_library() {
+                        let count = lib.games.len();
+                        if count > 0 {
+                            state.game_idx = (state.game_idx + 1) % count;
+                            state.cover_fade = 0.35;
+                        }
+                    }
+                }
+                InputAction::Confirm => {
+                    if let Some(lib) = state.active_library().cloned() {
+                        if let Some(game) = lib.games.get(state.game_idx).cloned() {
+                            let plan = build_launch_plan(&lib.platform, &game);
+                            let total_ms = launch_duration_ms(state.theme().anim_speed);
+                            if total_ms > 0 {
+                                let theme_snapshot = state.theme().clone();
+                                let start = Instant::now();
+                                let mut beat_sent = false;
+                                loop {
+                                    let elapsed = start.elapsed().as_millis() as u64;
+                                    let p = (elapsed as f32 / total_ms as f32).min(1.0);
+                                    if !beat_sent && p >= 0.33 {
+                                        led.beat(4, &plan.led_color);
+                                        beat_sent = true;
+                                    }
+                                    render_frame(&mut canvas, &mut state, &sys);
+                                    let cover = game
+                                        .cover_path
+                                        .as_deref()
+                                        .and_then(|cp| state.get_cover(cp));
+                                    render_launch_fx(
+                                        &mut canvas,
+                                        &theme_snapshot,
+                                        &lib.platform,
+                                        &game.title,
+                                        cover,
+                                        p,
+                                    );
+                                    let _ = sdl.present(&canvas.pixels);
+                                    if elapsed >= total_ms {
+                                        break;
+                                    }
+                                    sdl.delay(16);
+                                }
+                            } else {
+                                led.beat(4, &plan.led_color);
+                            }
+
+                            // Release SDL/GLES/KMSDRM before handing off display to external emulator
+                            drop(sdl);
+                            let res = execute_launch_plan(&plan, &NoopLaunchHook);
+                            sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
+                            dirty_frames = 2;
+                            let lcol = state.active_platform_color().1.to_string();
+                            led_state.set_color(&led, &lcol);
+                            if let Err(err) = res {
+                                state.set_toast(format!("启动失败: {err}"));
+                            }
+                        }
+                    } else {
+                        state.show_grid = true;
+                    }
+                }
+                InputAction::Back => {}
+            }
+        }
+
+        sdl.delay(16);
+    }
+}
+
+/// Headless 1024×768 PNG snapshot exporter (`--dump-frame <dir>`).
+/// Does not touch SDL2 or `/dev/input/event*`.
+pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut canvas = Canvas::new();
+    let mut state = AppState::new_for_snapshot(catalog);
+    state.apply_theme_assets(&mut canvas);
+    let sys = SystemStatus::snapshot_mock();
+    let mut written = Vec::new();
+
+    // 1. Editorial Dark main view
+    state.theme_idx = 0;
+    state.show_grid = false;
+    state.platform_idx = 0;
+    state.game_idx = 0;
+    state.cursor_y_anim = 0.0;
+    render_frame(&mut canvas, &mut state, &sys);
+    let p1 = out_dir.join("01-dark-main.png");
+    canvas.save_png(&p1)?;
+    written.push(p1);
+
+    // 2. Editorial Paper main view
+    state.theme_idx = 1;
+    render_frame(&mut canvas, &mut state, &sys);
+    let p2 = out_dir.join("02-paper-main.png");
+    canvas.save_png(&p2)?;
+    written.push(p2);
+
+    // 3. Platform grid overlay (on Editorial Dark, showcasing full 22-platform catalog)
+    state.theme_idx = 0;
+    state.show_grid = true;
+    state.grid_idx = 2;
+    let saved_libs = std::mem::take(&mut state.libraries);
+    render_frame(&mut canvas, &mut state, &sys);
+    state.libraries = saved_libs;
+    let p3 = out_dir.join("03-platform-grid.png");
+    canvas.save_png(&p3)?;
+    written.push(p3);
+    state.show_grid = false;
+
+    // 4-6. Launch animation keyframes (Cart, Disc, Arcade)
+    let launch_cases = [
+        (0usize, 0.55f32, "04-launch-cart.png"),
+        (1usize, 0.55f32, "05-launch-disc.png"),
+        (2usize, 0.52f32, "06-launch-arcade.png"),
+    ];
+    for (plat_idx, progress, filename) in launch_cases {
+        state.platform_idx = plat_idx.min(state.libraries.len().saturating_sub(1));
+        state.game_idx = 0;
+        state.cursor_y_anim = 0.0;
+        render_frame(&mut canvas, &mut state, &sys);
+        if let Some(lib) = state.active_library().cloned() {
+            if let Some(game) = lib.games.first() {
+                let theme = state.theme().clone();
+                render_launch_fx(&mut canvas, &theme, &lib.platform, &game.title, None, progress);
+            }
+        }
+        let path = out_dir.join(filename);
+        canvas.save_png(&path)?;
+        written.push(path);
+    }
+
+    Ok(written)
+}

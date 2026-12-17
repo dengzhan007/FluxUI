@@ -1,0 +1,38 @@
+# FluxUI Theme Pack Example — Editorial Paper (Warm Minimalist Magazine)
+# Drop any folder with a `scheme.toml` under `themes/` (or a Mod folder with `mod.toml`
+# under `mods/`) to customize colors, typography, layout ratio, and optional font/background PNG.
+
+id = "editorial-paper"
+name = "Editorial Paper"
+author = "FluxUI"
+variant = "light"
+
+bg_color = "#F6F4EF"
+bg_bottom = "#ECE8DF"
+panel_color = "#FFFFFF"
+surface_color = "#EFECE4"
+card_color = "#FFFFFF"
+text_primary = "#171A21"
+text_muted = "#6C7280"
+accent_color = "#0284C7"
+badge_bg = "#E6E1D6"
+badge_text = "#2A303D"
+divider_color = "#DBD5C9"
+
+ambient_glow = 0.14
+shadow_strength = 0.16
+hairline_alpha = 0.12
+card_radius = 18
+item_radius = 11
+
+list_ratio = 0.46
+visible_rows = 9
+show_status_bar = true
+show_category_bar = true
+show_key_hints = true
+show_media_stage = true
+anim_speed = "full"
+
+# Optional custom assets relative to this folder:
+# font_file = "Inter-CJK.ttf"
+# background_image = "paper-grain.png"

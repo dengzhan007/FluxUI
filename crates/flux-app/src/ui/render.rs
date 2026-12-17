@@ -1,0 +1,566 @@
+//! Editorial Dark / Paper magazine renderer, status cluster, keycap bar, and platform grid.
+
+use super::silhouettes::render_tactile_media;
+use super::state::{AppState, CategoryTab, visible_window};
+use super::sysinfo::SystemStatus;
+use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
+use flux_core::MediaType;
+use flux_mod::{ThemeScheme, ThemeVariant};
+
+pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
+    let theme = state.theme().clone();
+    let is_light = theme.variant == ThemeVariant::Light;
+
+    let bg_top = parse_hex_color(&theme.bg_color, 0xFF0D_1016);
+    let bg_bot = parse_hex_color(&theme.bg_bottom, 0xFF08_0A0E);
+    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
+    let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
+    let txt_muted = parse_hex_color(&theme.text_muted, 0xFF8B_96AC);
+    // Higher-contrast secondary text: #9BA5B7 on Editorial Dark, #4B5563 on Editorial Paper
+    let txt_subtle = if is_light {
+        0xFF4B_5563
+    } else if theme.id == "editorial-dark" {
+        0xFF9B_A5B7
+    } else {
+        txt_muted
+    };
+    let badge_bg = parse_hex_color(&theme.badge_bg, 0xFF23_2A39);
+    let badge_txt = parse_hex_color(&theme.badge_text, 0xFFDC_E4F2);
+    let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
+    let accent = parse_hex_color(state.active_platform_color().0, 0xFF38_BDF8);
+    let hairline = with_alpha(
+        if is_light { 0x0000_0000 } else { 0x00FF_FFFF },
+        (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    );
+
+    // 1. Clean gradient canvas + optional Mod background + subtle platform ambient glow
+    canvas.clear_gradient(bg_top, bg_bot);
+    if let Some(bg) = state.bg_image.as_ref() {
+        canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+    }
+    canvas.draw_radial_glow(820, 180, 440, accent, theme.ambient_glow);
+    canvas.draw_radial_glow(160, 680, 280, accent, theme.ambient_glow * 0.35);
+
+    // 2. Top Editorial Bar (62px)
+    if theme.show_category_bar || theme.show_status_bar {
+        if theme.show_category_bar {
+            let brand_sz = theme.scaled_font(26);
+            let tab_sz = theme.scaled_font(24);
+            canvas.fill_circle(42, 34, 7, accent);
+            canvas.draw_text(58, 18, brand_sz, txt_main, 96, "Flux");
+
+            let mut tx = 146;
+            for (idx, tab) in CategoryTab::ALL.iter().enumerate() {
+                let active = idx == state.cat_idx;
+                let label = tab.label();
+                let lw = canvas.measure_text(tab_sz, label);
+                canvas.draw_text(
+                    tx,
+                    20,
+                    tab_sz,
+                    if active { txt_main } else { txt_subtle },
+                    lw + 12,
+                    label,
+                );
+                if active {
+                    canvas.fill_round_rect(tx, 53, lw.max(24), 4, 2, accent);
+                }
+                tx += lw + 18;
+            }
+        }
+
+        if theme.show_status_bar {
+            render_status_cluster(canvas, &theme, sys, txt_main, txt_subtle, accent);
+        }
+
+        canvas.fill_rect(36, 66, SCREEN_W as i32 - 72, 1, with_alpha(divider, 160));
+    }
+
+    // 3. Main Borderless Split Columns
+    let ratio = theme.list_ratio.clamp(0.36, 0.58);
+    let left_x = 36;
+    let left_w = ((SCREEN_W as f32 - 104.0) * ratio) as i32;
+    let right_x = left_x + left_w + 32;
+    let right_w = SCREEN_W as i32 - right_x - 36;
+    let content_y = 80;
+    let content_h = 610;
+
+    let filtered_count = state.filtered_libraries().len();
+    if let Some(lib) = state.active_library().cloned() {
+        let title_sz = theme.scaled_font(42);
+        let idx_sz = theme.scaled_font(22);
+        let sub_sz = theme.scaled_font(23);
+        canvas.draw_text_ellipsis(left_x, content_y, title_sz, txt_main, left_w - 102, &lib.platform.name);
+        let idx_badge = format!("{:02} / {:02}", state.platform_idx + 1, filtered_count);
+        let bw = canvas.measure_text(idx_sz, &idx_badge);
+        canvas.draw_text(
+            left_x + left_w - bw,
+            content_y + 14,
+            idx_sz,
+            txt_subtle,
+            bw + 8,
+            &idx_badge,
+        );
+
+        let sub = format!("{} 款游戏", lib.games.len());
+        canvas.draw_text(left_x, content_y + 52, sub_sz, txt_subtle, left_w, &sub);
+        canvas.fill_rect(left_x, content_y + 86, left_w, 1, with_alpha(divider, 130));
+
+        let visible = theme.visible_rows.clamp(4, 8);
+        let list_y = content_y + 98;
+        let row_h = ((content_h - 102) / visible as i32).clamp(62, 86);
+        let (start, end) = visible_window(lib.games.len(), state.game_idx, visible);
+
+        if !lib.games.is_empty() {
+            let pill_y = list_y + (state.cursor_y_anim * row_h as f32).round() as i32;
+            let pill_h = row_h - 6;
+            let pill_col = if is_light {
+                with_alpha(card_bg, 248)
+            } else {
+                with_alpha(surface, 225)
+            };
+            if is_light {
+                canvas.draw_drop_shadow(
+                    left_x,
+                    pill_y,
+                    left_w,
+                    pill_h,
+                    theme.item_radius,
+                    theme.shadow_strength * 0.65,
+                );
+            }
+            canvas.fill_round_rect(left_x, pill_y, left_w, pill_h, theme.item_radius, pill_col);
+            canvas.stroke_round_rect(left_x, pill_y, left_w, pill_h, theme.item_radius, hairline);
+            canvas.fill_round_rect(left_x + 6, pill_y + 10, 4, pill_h - 20, 2, accent);
+        }
+
+        let sel_sz = theme.scaled_font(34);
+        let unsel_sz = theme.scaled_font(31);
+        for (slot, idx) in (start..end).enumerate() {
+            let game = &lib.games[idx];
+            let selected = idx == state.game_idx;
+            let ry = list_y + slot as i32 * row_h;
+            let text_col = if selected { txt_main } else { txt_subtle };
+            let mut label = game.title.clone();
+            if game.disc_paths.len() > 1 {
+                label = format!("{}  [{}CD]", label, game.disc_paths.len());
+            }
+            let font_sz = if selected { sel_sz } else { unsel_sz };
+            let ty = ry + (row_h - 6 - font_sz as i32) / 2;
+            canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, left_w - 34, &label);
+        }
+
+        if theme.show_media_stage {
+            if let Some(game) = lib.games.get(state.game_idx).cloned() {
+                let fade_dy = ((1.0 - state.cover_fade) * 14.0) as i32;
+                let stage_x = right_x;
+                let stage_y = content_y + 6 + fade_dy;
+                let stage_w = right_w;
+                let stage_h = 344;
+
+                let cover_ptr = game
+                    .cover_path
+                    .as_ref()
+                    .and_then(|p| state.get_cover(p))
+                    .map(|img| img as *const DecodedImage);
+
+                if let Some(ptr) = cover_ptr {
+                    let img = unsafe { &*ptr };
+                    let sw = (stage_w - 24) as f32 / img.width.max(1) as f32;
+                    let sh = (stage_h - 20) as f32 / img.height.max(1) as f32;
+                    let sc = sw.min(sh);
+                    let dw = ((img.width as f32 * sc) as i32).max(1);
+                    let dh = ((img.height as f32 * sc) as i32).max(1);
+                    let ox = stage_x + (stage_w - dw) / 2;
+                    let oy = stage_y + (stage_h - dh) / 2;
+                    canvas.draw_drop_shadow(ox, oy, dw, dh, 10, theme.shadow_strength);
+                    let (rx, ry, rw, rh) = canvas.draw_image_fit(
+                        img,
+                        stage_x + 12,
+                        stage_y + 10,
+                        stage_w - 24,
+                        stage_h - 20,
+                    );
+                    canvas.stroke_round_rect(rx, ry, rw, rh, 2, hairline);
+                } else {
+                    render_tactile_media(
+                        canvas,
+                        &theme,
+                        &lib.platform,
+                        &game.title,
+                        accent,
+                        card_bg,
+                        surface,
+                        txt_main,
+                        txt_subtle,
+                        hairline,
+                        theme.shadow_strength,
+                        is_light,
+                        stage_x,
+                        stage_y,
+                        stage_w,
+                        stage_h,
+                    );
+                }
+
+                // Editorial metadata block below showcase
+                let meta_y = content_y + 372;
+                let gtitle_sz = theme.scaled_font(34);
+                let pill_sz = theme.scaled_font(21);
+                let file_sz = theme.scaled_font(20);
+                canvas.draw_text_ellipsis(right_x, meta_y, gtitle_sz, txt_main, right_w, &game.title);
+                canvas.fill_rect(right_x, meta_y + 48, right_w, 1, with_alpha(divider, 150));
+
+                let media_tag = match lib.platform.media_type {
+                    MediaType::Cart => "卡带",
+                    MediaType::Disc => "光盘",
+                    MediaType::Arcade => "街机",
+                };
+                let mut px = right_x;
+                let pill_y = meta_y + 62;
+                for tag in [
+                    lib.platform.id.to_uppercase(),
+                    media_tag.to_string(),
+                    lib.platform.core.replace("_libretro.so", ""),
+                ] {
+                    let tw = canvas.measure_text(pill_sz, &tag);
+                    let pw = tw + 22;
+                    if px + pw <= right_x + right_w {
+                        canvas.fill_round_rect(px, pill_y, pw, 36, 10, badge_bg);
+                        canvas.stroke_round_rect(px, pill_y, pw, 36, 10, hairline);
+                        canvas.draw_text(px + 11, pill_y + 6, pill_sz, badge_txt, tw + 4, &tag);
+                        px += pw + 8;
+                    }
+                }
+
+                let rom_name = game
+                    .rom_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                canvas.draw_text_ellipsis(right_x, meta_y + 112, file_sz, txt_subtle, right_w, rom_name);
+            }
+        }
+    } else {
+        canvas.draw_text(left_x, content_y + 32, theme.scaled_font(36), txt_main, left_w, "准备好装入游戏");
+        canvas.draw_text(
+            left_x,
+            content_y + 88,
+            theme.scaled_font(20),
+            txt_subtle,
+            left_w,
+            "将 ROM 放入对应平台目录即可自动识别：",
+        );
+        let path_str = format!("{}", state.games_dir.display());
+        let path_sz = theme.scaled_font(19);
+        let pw = (canvas.measure_text(path_sz, &path_str) + 32).min(left_w);
+        canvas.fill_round_rect(left_x, content_y + 126, pw, 40, 10, badge_bg);
+        canvas.stroke_round_rect(left_x, content_y + 126, pw, 40, 10, hairline);
+        canvas.draw_text_ellipsis(left_x + 16, content_y + 135, path_sz, txt_main, pw - 24, &path_str);
+
+        let tip_sz = theme.scaled_font(19);
+        canvas.draw_text(
+            left_x,
+            content_y + 194,
+            tip_sz,
+            txt_subtle,
+            left_w,
+            "•  按 Y / Select 浏览全部 22 个平台",
+        );
+        canvas.draw_text(
+            left_x,
+            content_y + 230,
+            tip_sz,
+            txt_subtle,
+            left_w,
+            "•  按 X 即时切换深色 / 暖白杂志主题",
+        );
+        canvas.draw_text(
+            left_x,
+            content_y + 266,
+            tip_sz,
+            txt_subtle,
+            left_w,
+            "•  放入 themes/ 或 mods/ 目录即可扩展主题包",
+        );
+
+        let cx = right_x + 36;
+        let cy = content_y + 36;
+        let cw = right_w - 72;
+        let ch = 410;
+        canvas.draw_drop_shadow(cx, cy, cw, ch, theme.card_radius, theme.shadow_strength);
+        canvas.fill_round_rect(cx, cy, cw, ch, theme.card_radius, card_bg);
+        canvas.stroke_round_rect(cx, cy, cw, ch, theme.card_radius, hairline);
+        canvas.fill_round_rect(cx + 28, cy + 28, 44, 6, 3, accent);
+        canvas.draw_text(cx + 28, cy + 64, theme.scaled_font(36), txt_main, cw - 56, "FluxUI");
+        canvas.draw_text_ellipsis(
+            cx + 28,
+            cy + 116,
+            theme.scaled_font(20),
+            txt_subtle,
+            cw - 56,
+            &format!("当前主题 · {}", theme.name),
+        );
+        canvas.fill_rect(cx + 28, cy + 162, cw - 56, 1, with_alpha(divider, 140));
+        let card_info_sz = theme.scaled_font(19);
+        canvas.draw_text(cx + 28, cy + 188, card_info_sz, txt_subtle, cw - 56, "1024 × 768 · Mali-G52 GLES2");
+        canvas.draw_text(cx + 28, cy + 224, card_info_sz, txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
+        canvas.draw_text(cx + 28, cy + 260, card_info_sz, accent, cw - 56, "支持 scheme.toml / Mod 主题扩展");
+    }
+
+    if let Some((msg, _)) = &state.status_msg {
+        let toast_sz = theme.scaled_font(19);
+        let tw = canvas.measure_text(toast_sz, msg);
+        let box_w = (tw + 48).clamp(200, 600);
+        let bx = (SCREEN_W as i32 - box_w) / 2;
+        let by = 648;
+        canvas.draw_drop_shadow(bx, by, box_w, 44, 12, theme.shadow_strength);
+        canvas.fill_round_rect(bx, by, box_w, 44, 12, card_bg);
+        canvas.stroke_round_rect(bx, by, box_w, 44, 12, with_alpha(accent, 180));
+        canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 11, toast_sz, txt_main, box_w - 24, msg);
+    }
+
+    // 4. Bottom Physical Keycap Bar (60px)
+    if theme.show_key_hints {
+        canvas.fill_rect(36, 708, SCREEN_W as i32 - 72, 1, with_alpha(divider, 140));
+        let key_sz = theme.scaled_font(20);
+        let lbl_sz = theme.scaled_font(22);
+        let mut kx = 36;
+        let ky = 738;
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "A", "启动", accent, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "B", "返回", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "主题", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "L/R", "分类", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "退出", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+
+        let t_sz = theme.scaled_font(20);
+        let tw = canvas.measure_text(t_sz, &theme.name);
+        canvas.draw_text(SCREEN_W as i32 - 36 - tw, 726, t_sz, txt_subtle, tw + 8, &theme.name);
+    }
+
+    // 5. Platform Grid Overlay
+    if state.show_grid {
+        render_platform_grid(
+            canvas,
+            &theme,
+            state,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            hairline,
+            theme.shadow_strength,
+            theme.card_radius,
+            is_light,
+        );
+    }
+}
+
+fn render_status_cluster(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    sys: &SystemStatus,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+) {
+    let mut rx = SCREEN_W as i32 - 36;
+    let time_sz = theme.scaled_font(24);
+    let bat_sz = theme.scaled_font(21);
+
+    let tw = canvas.measure_text(time_sz, &sys.time_str);
+    rx -= tw;
+    canvas.draw_text(rx, 20, time_sz, txt_main, tw + 6, &sys.time_str);
+    rx -= 18;
+
+    if let Some(pct) = sys.battery_pct {
+        let pct_s = format!("{pct}%");
+        let pw = canvas.measure_text(bat_sz, &pct_s);
+        rx -= pw;
+        canvas.draw_text(rx, 21, bat_sz, txt_subtle, pw + 6, &pct_s);
+        rx -= 36;
+
+        let bx = rx;
+        let by = 22;
+        canvas.stroke_round_rect(bx, by, 28, 17, 3, txt_subtle);
+        canvas.fill_rect(bx + 28, by + 5, 2, 7, txt_subtle);
+        let fill_w = ((pct as i32 * 22) / 100).clamp(2, 22);
+        let fill_col = if sys.charging {
+            accent
+        } else if pct <= 15 {
+            0xFFEF_4444
+        } else {
+            txt_main
+        };
+        canvas.fill_round_rect(bx + 3, by + 3, fill_w, 11, 2, fill_col);
+        rx -= 18;
+    }
+
+    let wifi_col = if sys.wifi_up { accent } else { with_alpha(txt_subtle, 90) };
+    canvas.fill_round_rect(rx - 15, 32, 3, 7, 1, wifi_col);
+    canvas.fill_round_rect(rx - 10, 27, 3, 12, 1, wifi_col);
+    canvas.fill_round_rect(rx - 5, 22, 3, 17, 1, wifi_col);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_keycap_hint(
+    canvas: &mut Canvas,
+    x: i32,
+    cy: i32,
+    key_sz: u16,
+    lbl_sz: u16,
+    key: &str,
+    label: &str,
+    cap_bg: u32,
+    is_light: bool,
+    neutral_bg: u32,
+    hairline: u32,
+    txt_subtle: u32,
+) -> i32 {
+    let is_accent = cap_bg != neutral_bg;
+    let kw = if key.len() <= 1 { 36 } else { 54 };
+    let kh = 36;
+    let cap_txt = if is_accent {
+        0xFF0A_0D12
+    } else if is_light {
+        0xFF1E_2430
+    } else {
+        0xFFE6_ECF8
+    };
+    canvas.fill_round_rect(x, cy - kh / 2, kw, kh, kh / 2, cap_bg);
+    canvas.stroke_round_rect(x, cy - kh / 2, kw, kh, kh / 2, hairline);
+    canvas.draw_text_centered(x + kw / 2, cy - key_sz as i32 / 2 - 1, key_sz, cap_txt, kw, key);
+
+    let lw = canvas.measure_text(lbl_sz, label);
+    canvas.draw_text(x + kw + 8, cy - lbl_sz as i32 / 2 - 1, lbl_sz, txt_subtle, lw + 6, label);
+    x + kw + 8 + lw + 18
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_platform_grid(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &AppState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    hairline: u32,
+    shadow_strength: f32,
+    card_radius: i32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD407_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mx = 48;
+    let my = 46;
+    let mw = 928;
+    let mh = 676;
+    canvas.draw_drop_shadow(mx, my, mw, mh, card_radius, shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, card_radius, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, card_radius, hairline);
+
+    let title_sz = theme.scaled_font(32);
+    let hint_sz = theme.scaled_font(21);
+    canvas.draw_text(mx + 32, my + 22, title_sz, txt_main, 260, "选择平台");
+    let items = state.grid_platforms();
+    let per_page = 12usize;
+    let total_pages = items.len().max(1).div_ceil(per_page);
+    let cur_page = (state.grid_idx / per_page) + 1;
+    let count_hint = format!(
+        "第 {cur_page} / {total_pages} 页  ·  {} 个平台  ·  A 确认  ·  B/Y 关闭",
+        items.len()
+    );
+    let hw = canvas.measure_text(hint_sz, &count_hint);
+    canvas.draw_text(mx + mw - 32 - hw, my + 28, hint_sz, txt_subtle, hw + 8, &count_hint);
+
+    let cols = 3;
+    let card_w = 276;
+    let card_h = 112;
+    let gap = 18;
+    let start_x = mx + 32;
+    let start_y = my + 86;
+
+    let name_sz = theme.scaled_font(27);
+    let dir_sz = theme.scaled_font(21);
+
+    let page_offset = (state.grid_idx / per_page) * per_page;
+    for (slot, plat) in items.iter().skip(page_offset).take(per_page).enumerate() {
+        let abs_idx = page_offset + slot;
+        let col = (slot % cols) as i32;
+        let row = (slot / cols) as i32;
+        let cx = start_x + col * (card_w + gap);
+        let cy = start_y + row * (card_h + gap);
+        let selected = abs_idx == state.grid_idx;
+        let pcol = parse_hex_color(&plat.theme_color, 0xFF38_BDF8);
+
+        let fill = if selected { pcol } else { surface };
+        if selected {
+            canvas.draw_drop_shadow(cx, cy, card_w, card_h, 12, shadow_strength * 0.55);
+        }
+        canvas.fill_round_rect(cx, cy, card_w, card_h, 12, fill);
+        let (sel_title, sel_sub, sel_bar) = if color_luminance(pcol) < 165 {
+            (0xFFFF_FFFF, 0xFFE2_E8F0, 0xFFFF_FFFF)
+        } else {
+            (0xFF0A_0D12, 0xFF1A_202C, 0xFF0A_0D12)
+        };
+        if !selected {
+            canvas.stroke_round_rect(cx, cy, card_w, card_h, 12, hairline);
+            canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, pcol);
+        } else {
+            canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, sel_bar);
+        }
+        let short_name = grid_short_name(&plat.name);
+        canvas.draw_text_ellipsis(
+            cx + 22,
+            cy + 18,
+            name_sz,
+            if selected { sel_title } else { txt_main },
+            card_w - 30,
+            short_name,
+        );
+        canvas.draw_text_ellipsis(
+            cx + 22,
+            cy + 62,
+            dir_sz,
+            if selected { sel_sub } else { txt_subtle },
+            card_w - 30,
+            &plat.rom_dir,
+        );
+    }
+
+    if total_pages > 1 {
+        let track_x = mx + mw - 18;
+        let track_y = start_y + 4;
+        let track_h = 4 * card_h + 3 * gap - 8;
+        canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 60));
+        let thumb_h = (track_h / total_pages as i32).max(48);
+        let thumb_y = track_y
+            + ((track_h - thumb_h) * (cur_page as i32 - 1)) / (total_pages as i32 - 1).max(1);
+        canvas.fill_round_rect(track_x, thumb_y, 4, thumb_h, 2, with_alpha(txt_main, 200));
+
+        let page_footer = format!("{cur_page} / {total_pages} 页");
+        canvas.draw_text_centered(
+            mx + mw / 2,
+            my + mh - 38,
+            theme.scaled_font(20),
+            txt_subtle,
+            220,
+            &page_footer,
+        );
+    }
+}
+
+fn grid_short_name(name: &str) -> &str {
+    name.split(" / ").next().unwrap_or(name)
+}
+
+fn color_luminance(argb: u32) -> u32 {
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    (r * 299 + g * 587 + b * 114) / 1000
+}
