@@ -145,8 +145,11 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
             animating = true;
         }
 
+        let mut frame_started: Option<Instant> = None;
         if dirty_frames > 0 || animating {
-            let t0 = if bench_fps { Some(Instant::now()) } else { None };
+            let frame_t0 = Instant::now();
+            frame_started = Some(frame_t0);
+            let t0 = if bench_fps { Some(frame_t0) } else { None };
             render_frame(&mut canvas, &mut state, &sys);
             let t1 = if bench_fps { Some(Instant::now()) } else { None };
             sdl.present(&canvas.pixels)?;
@@ -531,6 +534,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                                 crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
                             let res = execute_launch_plan(&plan, &NoopLaunchHook);
                             state.system_volume = vol_watcher.stop();
+                            std::thread::sleep(std::time::Duration::from_millis(60));
                             clear_linux_fb0();
                             sdl = SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?;
                             audio.resume();
@@ -562,7 +566,13 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
             }
         }
 
-        if !animating && dirty_frames == 0 {
+        if let Some(t0) = frame_started {
+            // Pace active frames to <= 60Hz (16.6ms) so RK3562 KMSDRM never hits -EBUSY (-16) pageflip errors.
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            if elapsed_us < 16_600 {
+                std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+            }
+        } else if !animating && dirty_frames == 0 {
             sdl.delay(16);
         }
     }
