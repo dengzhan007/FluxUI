@@ -84,11 +84,11 @@ fn render_cart_fx(
 
     // Phase 1 (0..0.33): dim background & gather radial accent glow
     let dim_alpha = if p < 0.33 {
-        (ease_out_cubic(p / 0.33) * 205.0) as u8
+        (ease_out_cubic(p / 0.33) * 236.0) as u8
     } else {
-        205
+        236
     };
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0007_090E, dim_alpha));
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0006_080D, dim_alpha));
     let glow_r = if p < 0.33 {
         (220.0 + 180.0 * ease_out_cubic(p / 0.33)) as i32
     } else {
@@ -136,14 +136,17 @@ fn render_cart_fx(
         );
     }
 
-    // Cartridge slot housing & lip so the lower edge of the cart disappears into the slot
+    // Cartridge slot housing with metallic bevel lip so the lower edge of the cart disappears into the slot
     let slot_y = cy + 168;
-    canvas.fill_round_rect(cx - 210, slot_y, 420, 120, 14, 0xFF0A_0C11);
-    canvas.fill_rect(cx - 210, slot_y, 420, 2, with_alpha(accent, 140));
+    canvas.fill_round_rect(cx - 216, slot_y, 432, 124, 14, 0xFF0B_0E15);
+    canvas.stroke_round_rect(cx - 216, slot_y, 432, 124, 14, with_alpha(0x00FF_FFFF, 36));
+    canvas.fill_rect(cx - 208, slot_y, 416, 6, 0xFF04_0508);
+    canvas.fill_rect(cx - 214, slot_y, 428, 1, with_alpha(0x00FF_FFFF, 85));
+    canvas.fill_rect(cx - 210, slot_y + 1, 420, 2, with_alpha(accent, 150));
     if (0.33..=0.78).contains(&p) {
         let seam_t = ((p - 0.33) / 0.45).clamp(0.0, 1.0);
         let seam_w = (40.0 + 360.0 * (1.0 - (seam_t * 2.0 - 1.0).abs())) as i32;
-        canvas.fill_round_rect(cx - seam_w / 2, slot_y - 1, seam_w, 4, 2, with_alpha(accent, 235));
+        canvas.fill_round_rect(cx - seam_w / 2, slot_y, seam_w, 3, 2, with_alpha(accent, 240));
     }
 
     // Phase 3 (0.76..1.0): clean fade to black
@@ -178,11 +181,11 @@ fn render_disc_fx(
     let cy = SCREEN_H as i32 / 2;
 
     let dim_alpha = if p < 0.33 {
-        (ease_out_cubic(p / 0.33) * 210.0) as u8
+        (ease_out_cubic(p / 0.33) * 232.0) as u8
     } else {
-        210
+        232
     };
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0007_090E, dim_alpha));
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0006_080D, dim_alpha));
 
     // Expanding soft radial halo during spin-up (0.33..0.76)
     let halo_r = if p < 0.33 {
@@ -215,22 +218,28 @@ fn render_disc_fx(
         );
     }
 
-    // Specular sweep / accelerating spin markers
+    // Subtle inner label ring separating printed label area from outer data track
+    canvas.stroke_circle(cx, cy, 146, with_alpha(accent, 75));
+    // Outer translucent data-track band
+    canvas.stroke_circle(cx, cy, 174, with_alpha(accent, 130));
+    canvas.stroke_circle(cx, cy, 184, with_alpha(accent, 55));
+
+    // Specular sweep / accelerating spin markers strictly on outer track band (r = 179)
     let angle = if p < 0.33 {
         (p / 0.33) * 0.9
     } else {
         0.9 + ease_in_quad((p - 0.33) / 0.67) * 14.0
     };
     for k in 0..3 {
-        let a = angle + (k as f32) * 2.094;
-        let rx = cx + (a.cos() * 112.0) as i32;
-        let ry = cy + (a.sin() * 112.0) as i32;
-        canvas.fill_circle(rx, ry, 10, with_alpha(accent, 140));
-        canvas.fill_circle(rx, ry, 4, 0xCCFF_FFFF);
+        let base_a = angle + (k as f32) * 2.094;
+        for (trail, rad, alpha) in [(0.0f32, 4, 235u8), (0.09, 3, 150), (0.18, 2, 85)] {
+            let a = base_a - trail;
+            let rx = cx + (a.cos() * 179.0) as i32;
+            let ry = cy + (a.sin() * 179.0) as i32;
+            canvas.fill_circle(rx, ry, rad + 3, with_alpha(accent, alpha / 2));
+            canvas.fill_circle(rx, ry, rad, with_alpha(0x00FF_FFFF, alpha));
+        }
     }
-
-    // Outer spin ring
-    canvas.stroke_circle(cx, cy, 174, with_alpha(accent, 190));
 
     if p > 0.76 {
         let fade = ease_in_quad((p - 0.76) / 0.24);
@@ -260,7 +269,7 @@ fn render_arcade_fx(
     let cx = SCREEN_W as i32 / 2;
     let cy = SCREEN_H as i32 / 2;
 
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, 0xDF07_090E);
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, 0xEB06_080D);
 
     // Subtle CRT horizontal scanlines
     for y in (0..SCREEN_H as i32).step_by(6) {

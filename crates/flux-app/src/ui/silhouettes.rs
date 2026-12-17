@@ -53,8 +53,8 @@ pub fn render_tactile_media(
             canvas.fill_round_rect(lx, ly, lw, lh, 12, surface);
             canvas.fill_round_rect(lx, ly, lw, 6, 3, accent);
             canvas.stroke_round_rect(lx, ly, lw, lh, 12, hairline);
-            canvas.draw_text_centered(cx, ly + 74, 21, txt_main, lw - 28, title);
-            canvas.draw_text_centered(cx, ly + 114, 15, txt_muted, lw - 28, &platform.name);
+            canvas.draw_text_centered_wrapped(cx, ly + 56, 20, 8, txt_main, lw - 36, 2, title);
+            canvas.draw_text_centered(cx, ly + 132, 15, txt_muted, lw - 36, &platform.name);
 
             // Bottom subtle alignment notch
             canvas.fill_round_rect(cx - 26, oy + ch - 26, 52, 8, 4, with_alpha(accent, 170));

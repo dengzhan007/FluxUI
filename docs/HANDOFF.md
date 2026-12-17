@@ -4,12 +4,12 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/ui-polish-m3`
 - **Active Spec**: `docs/specs/M3-phase1.1-polish.md`
 - **Base PR**: https://github.com/dengzhan007/FluxUI/pull/2（本轮快修验收后合并 PR #2 上真机）
 - **Snapshot Dir**: `docs/snapshots/m3-phase1/`（原地更新 6 张 1024×768 PNG）
-- **Updated By**: `Gemini-Web` (2026-12-16)
+- **Updated By**: `Antigravity` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
@@ -23,21 +23,21 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-### Phase 1.1（待回填）
+### Phase 1.1（已完成待验收）
 
 - **Completed Items**:
-  - [ ] `disc` 动效外圈轨道旋转，不再遮挡标签文字
-  - [ ] 平台网格选中对比度 + 分页/滚动指示器 + 短名显示
-  - [ ] 卡带剪影 2 行居中换行 + `cart` 插槽遮罩与槽唇高光
-  - [ ] `arcade` 遮罩加深 + `Editorial Dark` 未选中列表字色提亮
-  - [ ] 更新 `docs/snapshots/m3-phase1/` 下 6 张 PNG 快照
+  - [x] `disc` 动效外圈轨道旋转（`r=179` 三段拖尾高光 + `r=146` 内环分隔），不再遮挡标签文字
+  - [x] 平台网格选中对比度（按主题色亮度自适应白字）+ 分页/滚动指示器（`第 1 / 2 页` + 右侧滚动条）+ 短名显示（去掉 ` / ` 冗余后缀）
+  - [x] 卡带剪影 2 行居中换行（`Canvas::draw_text_centered_wrapped`）+ `cart` 插槽遮罩加深（alpha 236）与金属槽唇高光
+  - [x] `arcade` 遮罩加深（`~92%`）+ `Editorial Dark` 未选中列表字色提亮至 `#9BA5B7`
+  - [x] 原地覆盖更新 `docs/snapshots/m3-phase1/` 下 6 张 1024×768 PNG 快照
 - **Verification**:
-  - `cargo test --workspace`: （填写结果与警告数）
-  - `aarch64` CI: （填写状态）
+  - `cargo test --workspace --offline`: **10/10 通过，零编译警告**（`flux-app` 5、`flux-core` 2、`flux-led` 1、`flux-mod` 1、`flux-web` 1）
+  - `cargo check --workspace --target aarch64-unknown-linux-gnu --offline`: **通过，零编译警告**（待 GitHub Actions 完成最终 `aarch64` 链接与打包）
 - **Branch / PR / Commit**:
-  - （填写最新 commit SHA）
+  - Branch: `feat/ui-polish-m3` / PR #2 (https://github.com/dengzhan007/FluxUI/pull/2)
 - **Open Questions for Gemini-Web**:
-  - （填写待拍板问题，无则写“无”）
+  - 无
 
 ### Phase 1 归档（已验收通过 @ `efbb380`）
 - 完成 `sdl2/{evdev,gles2,mod}.rs` 与 `ui/{sysinfo,state,silhouettes,launch_fx,render,mod}.rs` 拆分；保留全部硬件不变量。

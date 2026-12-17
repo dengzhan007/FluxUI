@@ -399,6 +399,62 @@ impl Canvas {
         self.draw_text_ellipsis(cx - tw / 2, y, size, color, max_w, text);
     }
 
+    pub fn wrap_text_lines(&mut self, size: u16, max_w: i32, max_lines: usize, text: &str) -> Vec<String> {
+        if max_lines == 0 || max_w <= 0 {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        let mut remaining = text.trim();
+        while !remaining.is_empty() && lines.len() + 1 < max_lines {
+            if self.measure_text(size, remaining) <= max_w {
+                lines.push(remaining.to_string());
+                remaining = "";
+                break;
+            }
+            let mut split_idx = 0usize;
+            for (idx, ch) in remaining.char_indices() {
+                let end = idx + ch.len_utf8();
+                if self.measure_text(size, &remaining[..end]) > max_w {
+                    break;
+                }
+                split_idx = end;
+            }
+            if split_idx == 0 {
+                if let Some((idx, ch)) = remaining.char_indices().next() {
+                    split_idx = idx + ch.len_utf8();
+                }
+            }
+            let chunk = remaining[..split_idx].trim_end();
+            lines.push(chunk.to_string());
+            remaining = remaining[split_idx..].trim_start();
+        }
+        if !remaining.is_empty() {
+            lines.push(remaining.to_string());
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_centered_wrapped(
+        &mut self,
+        cx: i32,
+        y: i32,
+        size: u16,
+        line_gap: i32,
+        color: u32,
+        max_w: i32,
+        max_lines: usize,
+        text: &str,
+    ) {
+        let lines = self.wrap_text_lines(size, max_w, max_lines, text);
+        let step = size as i32 + line_gap;
+        for (i, line) in lines.iter().enumerate() {
+            let ly = y + i as i32 * step;
+            let tw = self.measure_text(size, line).min(max_w);
+            self.draw_text_ellipsis(cx - tw / 2, ly, size, color, max_w, line);
+        }
+    }
+
     pub fn draw_text_ellipsis(
         &mut self,
         x: i32,
@@ -608,5 +664,14 @@ mod tests {
         assert_eq!(decoded.height, SCREEN_H);
         assert_eq!(decoded.pixels[10 * SCREEN_W + 10], 0xFF38_BDF8);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_text_lines_splits_long_title_into_two_lines() {
+        let mut canvas = Canvas::new();
+        let lines = canvas.wrap_text_lines(20, 180, 2, "恶魔城：晓月圆舞曲 (中文典藏版)");
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].is_empty());
+        assert!(!lines[1].is_empty());
     }
 }

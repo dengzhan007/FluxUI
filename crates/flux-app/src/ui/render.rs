@@ -17,8 +17,14 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
     let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
     let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
     let txt_muted = parse_hex_color(&theme.text_muted, 0xFF8B_96AC);
-    // Slightly higher-contrast secondary text for Editorial Paper small labels/keycaps
-    let txt_subtle = if is_light { 0xFF4B_5563 } else { txt_muted };
+    // Higher-contrast secondary text: #9BA5B7 on Editorial Dark, #4B5563 on Editorial Paper
+    let txt_subtle = if is_light {
+        0xFF4B_5563
+    } else if theme.id == "editorial-dark" {
+        0xFF9B_A5B7
+    } else {
+        txt_muted
+    };
     let badge_bg = parse_hex_color(&theme.badge_bg, 0xFF23_2A39);
     let badge_txt = parse_hex_color(&theme.badge_text, 0xFFDC_E4F2);
     let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
@@ -433,7 +439,13 @@ fn render_platform_grid(
 
     canvas.draw_text(mx + 32, my + 24, 24, txt_main, 300, "选择平台");
     let items = state.grid_platforms();
-    let count_hint = format!("{} 个平台  ·  A 确认  ·  B/Y 关闭", items.len());
+    let per_page = 20usize;
+    let total_pages = items.len().max(1).div_ceil(per_page);
+    let cur_page = (state.grid_idx / per_page) + 1;
+    let count_hint = format!(
+        "第 {cur_page} / {total_pages} 页  ·  {} 个平台  ·  A 确认  ·  B/Y 关闭",
+        items.len()
+    );
     let hw = canvas.measure_text(15, &count_hint);
     canvas.draw_text(mx + mw - 32 - hw, my + 30, 15, txt_subtle, hw + 8, &count_hint);
 
@@ -444,8 +456,8 @@ fn render_platform_grid(
     let start_x = mx + 32;
     let start_y = my + 78;
 
-    let page_offset = (state.grid_idx / 20) * 20;
-    for (slot, plat) in items.iter().skip(page_offset).take(20).enumerate() {
+    let page_offset = (state.grid_idx / per_page) * per_page;
+    for (slot, plat) in items.iter().skip(page_offset).take(per_page).enumerate() {
         let abs_idx = page_offset + slot;
         let col = (slot % cols) as i32;
         let row = (slot / cols) as i32;
@@ -459,27 +471,65 @@ fn render_platform_grid(
             canvas.draw_drop_shadow(cx, cy, card_w, card_h, 12, shadow_strength * 0.55);
         }
         canvas.fill_round_rect(cx, cy, card_w, card_h, 12, fill);
+        let (sel_title, sel_sub, sel_bar) = if color_luminance(pcol) < 165 {
+            (0xFFFF_FFFF, 0xFFE2_E8F0, 0xFFFF_FFFF)
+        } else {
+            (0xFF0A_0D12, 0xFF1A_202C, 0xFF0A_0D12)
+        };
         if !selected {
             canvas.stroke_round_rect(cx, cy, card_w, card_h, 12, hairline);
             canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, pcol);
         } else {
-            canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, 0xFF0A_0D12);
+            canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, sel_bar);
         }
+        let short_name = grid_short_name(&plat.name);
         canvas.draw_text_ellipsis(
             cx + 22,
             cy + 20,
             17,
-            if selected { 0xFF0A_0D12 } else { txt_main },
+            if selected { sel_title } else { txt_main },
             card_w - 30,
-            &plat.name,
+            short_name,
         );
         canvas.draw_text_ellipsis(
             cx + 22,
             cy + 48,
             14,
-            if selected { 0xFF1A_202C } else { txt_subtle },
+            if selected { sel_sub } else { txt_subtle },
             card_w - 30,
             &plat.rom_dir,
         );
     }
+
+    if total_pages > 1 {
+        let track_x = mx + mw - 18;
+        let track_y = start_y + 4;
+        let track_h = 5 * card_h + 4 * gap - 8;
+        canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 60));
+        let thumb_h = (track_h / total_pages as i32).max(48);
+        let thumb_y = track_y
+            + ((track_h - thumb_h) * (cur_page as i32 - 1)) / (total_pages as i32 - 1).max(1);
+        canvas.fill_round_rect(track_x, thumb_y, 4, thumb_h, 2, with_alpha(txt_main, 200));
+
+        let page_footer = format!("{cur_page} / {total_pages} 页");
+        canvas.draw_text_centered(
+            mx + mw / 2,
+            my + mh - 36,
+            14,
+            txt_subtle,
+            160,
+            &page_footer,
+        );
+    }
+}
+
+fn grid_short_name(name: &str) -> &str {
+    name.split(" / ").next().unwrap_or(name)
+}
+
+fn color_luminance(argb: u32) -> u32 {
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    (r * 299 + g * 587 + b * 114) / 1000
 }
