@@ -8,7 +8,15 @@ PLATFORMS="$PKG_DIR/config/platforms.toml"
 
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-kmsdrm}"
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}"
-export FLUXUI_GAMES_DIR="${BASEOS_GAMES_DIR:-/mnt/sdcard/Games}"
+# Match baseos-emmc-bridge bind_runtime_dirs() precedence (/mnt/sdcard/Roms before /mnt/sdcard/Games)
+if [ -n "${BASEOS_GAMES_DIR:-}" ]; then
+  DEFAULT_GAMES_DIR="$BASEOS_GAMES_DIR"
+elif [ -d /mnt/sdcard/Roms ]; then
+  DEFAULT_GAMES_DIR="/mnt/sdcard/Roms"
+else
+  DEFAULT_GAMES_DIR="/mnt/sdcard/Games"
+fi
+export FLUXUI_GAMES_DIR="${FLUXUI_GAMES_DIR:-$DEFAULT_GAMES_DIR}"
 export FLUXUI_SAVES_DIR="${BASEOS_SAVES_DIR:-/mnt/sdcard/Saves}"
 export FLUXUI_BIOS_DIR="${BASEOS_BIOS_DIR:-/mnt/sdcard/Bios}"
 export FLUXUI_INSTANCE_DIR="${BASEOS_INSTANCE_DIR:-/mnt/sdcard/.baseos/instances/fluxui--pocket-ais}"
