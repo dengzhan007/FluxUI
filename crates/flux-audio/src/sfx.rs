@@ -46,61 +46,65 @@ impl Default for SfxBank {
     }
 }
 
+fn soft_loud(x: f32, drive: f32, peak: f32) -> f32 {
+    (x * drive).tanh() * peak
+}
+
 fn synth_tick() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.048) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.060) as usize;
     let mut out = Vec::with_capacity(len);
     let mut phase = 0.0f32;
     for i in 0..len {
         let t = i as f32 / len as f32;
-        let freq = 720.0 - 260.0 * t;
+        let freq = 760.0 - 280.0 * t;
         phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-        let env = (1.0 - t).powf(1.5) * (i as f32 / 24.0).min(1.0);
-        let tone = phase.sin() * 0.78 + (phase * 2.0).sin() * 0.22;
-        out.push(tone * env * 0.88);
+        let env = (1.0 - t).powf(1.1) * (i as f32 / 20.0).min(1.0);
+        let tone = phase.sin() * 0.72 + (phase * 2.0).sin() * 0.28;
+        out.push(soft_loud(tone * env, 2.4, 0.96));
     }
     out
 }
 
 fn synth_confirm() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.125) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.130) as usize;
     let mut out = Vec::with_capacity(len);
     let mut p1 = 0.0f32;
     let mut p2 = 0.0f32;
     let split = len * 42 / 100;
     for i in 0..len {
         let t = i as f32 / len as f32;
-        let attack = (i as f32 / 80.0).min(1.0);
-        let env = attack * (1.0 - t).powf(1.6);
+        let attack = (i as f32 / 60.0).min(1.0);
+        let env = attack * (1.0 - t).powf(1.2);
         p1 += 2.0 * PI * 523.25 / SAMPLE_RATE as f32; // C5
         p2 += 2.0 * PI * 659.25 / SAMPLE_RATE as f32; // E5
         let mix = if i < split {
-            p1.sin() * 0.88
+            p1.sin() * 0.90
         } else {
-            let blend = ((i - split) as f32 / 220.0).min(1.0);
+            let blend = ((i - split) as f32 / 180.0).min(1.0);
             p1.sin() * (1.0 - blend) * 0.45 + p2.sin() * blend
         };
-        out.push(mix * env * 0.92);
+        out.push(soft_loud(mix * env, 2.4, 0.96));
     }
     out
 }
 
 fn synth_back() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.095) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.100) as usize;
     let mut out = Vec::with_capacity(len);
     let mut phase = 0.0f32;
     for i in 0..len {
         let t = i as f32 / len as f32;
         let freq = 440.0 - 110.0 * t;
         phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-        let attack = (i as f32 / 70.0).min(1.0);
-        let env = attack * (1.0 - t).powf(1.7);
-        out.push(phase.sin() * env * 0.88);
+        let attack = (i as f32 / 55.0).min(1.0);
+        let env = attack * (1.0 - t).powf(1.25);
+        out.push(soft_loud(phase.sin() * env, 2.4, 0.96));
     }
     out
 }
 
 fn synth_toggle() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.085) as usize;
+    let len = (SAMPLE_RATE as f32 * 0.090) as usize;
     let mut out = Vec::with_capacity(len);
     let mut p1 = 0.0f32;
     let mut p2 = 0.0f32;
@@ -108,9 +112,9 @@ fn synth_toggle() -> Vec<f32> {
         let t = i as f32 / len as f32;
         p1 += 2.0 * PI * 587.33 / SAMPLE_RATE as f32; // D5
         p2 += 2.0 * PI * 1174.66 / SAMPLE_RATE as f32;
-        let attack = (i as f32 / 65.0).min(1.0);
-        let env = attack * (1.0 - t).powf(1.8);
-        out.push((p1.sin() * 0.8 + p2.sin() * 0.2) * env * 0.88);
+        let attack = (i as f32 / 50.0).min(1.0);
+        let env = attack * (1.0 - t).powf(1.3);
+        out.push(soft_loud((p1.sin() * 0.78 + p2.sin() * 0.22) * env, 2.4, 0.96));
     }
     out
 }

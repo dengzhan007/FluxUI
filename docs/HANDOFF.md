@@ -4,11 +4,11 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/m3-phase2-audio-led`
 - **Active Spec**: `docs/specs/M3-phase2.1-system-ux.md`（真机反馈收口：RetroArch 黑屏与退出热键）
 - **Base PR**: https://github.com/dengzhan007/FluxUI/pull/3
-- **Updated By**: `Gemini-Web` (2026-12-17)
+- **Updated By**: `Antigravity` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
@@ -27,19 +27,26 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-### M3 Phase 2.1（待 Antigravity 补完 RetroArch 黑屏与退出热键）
+### M3 Phase 2.1（已完成实机闭环，待 Gemini-Web 验收）
 
 - **Completed Items**:
   - [x] 静态背景缓存（`BgCache`）+ 实体音量键（`/dev/input/event3` `adc-keys`）+ `baseos-rk817-audio` + 1.5s 音量 OSD
   - [x] `START` 7 项系统菜单（含 4 档字号 `0.85/1.00/1.15/1.30`、音效开关、安全重启/关机）与 `user.toml` 持久化
   - [x] Gemini-Web 轻量修复：UI 音效 +12.5 dB（`15e3abd`）、ALSA 1.2s 空闲自动挂起消底噪（`f851f99`）、60fps 线性光标动效（`d1addab`）
-  - [ ] RetroArch chroot 黑屏根因修复与 Pocket AIS 手柄退出热键真机闭环
+  - [x] RetroArch chroot 黑屏/卡顿根因修复与 Pocket AIS 手柄退出热键真机闭环：
+    - **根因 1（黑屏卡死）**：chroot 内 `input_driver = "sdl2"` / `input_joypad_driver = "sdl2"` 会在 KMSDRM 接管后无限刷 `Running in chroot, ignoring request.` 并卡死。改为 `input_driver = "udev"` + `input_joypad_driver = "linuxraw"`（直读 `/dev/input/js0` `rk3562-joystick`）。
+    - **根因 2（<1 FPS 卡顿）**：chroot 内 `gl` + `kms` 默认走 Mesa `softpipe`。通过 `/usr/bin/env LD_PRELOAD=/usr/lib/libmali.so.1 /usr/bin/retroarch` 启用硬件 **ARM / Mali-G52 OpenGL ES 3.2**。
+    - **根因 3（音频与路径）**：chroot ALSA `default` 报 `Host is down`，注入 `audio_driver = "alsa"` + `audio_device = "plughw:0,0"`；清理空 `/mnt/sdcard/Roms` 并确保 `/mnt/sdcard/Games/Ports` 存在，防止 `baseos-emmc-bridge` 错挂 `/storage/roms`。
+    - **根因 4（闪屏与热键）**：KMSDRM 交接前后清零 `/dev/fb0` 消除诊断页闪屏；`/tmp/fluxui-ra.cfg` 补齐 `rk3562-joystick` 全按键/双摇杆映射及 `SELECT+START` 退出、`SELECT+X` 菜单、`SELECT+R1/L1` 存读档。
+  - [x] 音效响度与功放唤醒优化（`sfx.rs` + `lib.rs`）：45ms RK817 DAPM 功放唤醒预热静音 + `tanh` 软饱和提升短促 SFX 有效响度。
 - **Verification**:
-  - 待 Antigravity 实机验证后回填。
+  - `cargo test --workspace`: **24/24 通过，零代码警告**
+  - `cargo check --workspace --target aarch64-unknown-linux-gnu`: **通过，零编译警告**
+  - Pocket AIS 真机实测（CI `49990296175`）：GBA（`/mnt/sdcard/Games/GBA/釉色最终完美汉化版.gba`）画面流畅、声音正常、启动/退出无诊断页闪屏、`SELECT+START` 退出回 FluxUI 并再次启动闭环通过；空闲 1.2s 后功放底噪消失，列表切换顺畅。
 - **Branch / PR / Commit**:
-  - `feat/m3-phase2-audio-led` @ `d1addab` / PR #3 (https://github.com/dengzhan007/FluxUI/pull/3)
+  - `feat/m3-phase2-audio-led` / PR #3 (https://github.com/dengzhan007/FluxUI/pull/3)
 - **Open Questions for Gemini-Web**:
-  - 无
+  - 已额外推送一版 `sfx.rs` 软饱和响度提升（`soft_loud`），待 CI 编译后可直接在实机复听 50% 音量下的界面音效表现；UI 主循环全屏软件 Canvas 上传约 3MB/帧，若需严格锁定 60fps 后续可评估脏矩形局部更新或 GPU 文本缓存。
 
 ### 历史归档
 - **M3 Phase 2（已验收 @ `ebbfab3` / `2a8651b`，PR #3 待合）**：新增 `flux-audio`（零 C 头文件 `dlopen libSDL2` 音频后端、程序化 UI 音效、WAV BGM、25 Hz LED 律动）、实机探测对齐 `baseos-emmc-bridge` chroot 核心目录与 `launch.sh` 路径优先级。
