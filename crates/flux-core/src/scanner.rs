@@ -119,7 +119,8 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
         let title = info
             .and_then(|m| m.name.clone())
             .unwrap_or_else(|| base_title.clone());
-        let cover_path = info.and_then(|m| m.image.clone());
+        let cover_path = find_imgs_cover(&dir, &primary)
+            .or_else(|| info.and_then(|m| m.image.clone()));
         result.push(GameEntry {
             id: format!("{}:{}", platform.id, rel_key),
             title,
@@ -129,6 +130,29 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
         });
     }
     result
+}
+
+fn find_imgs_cover(platform_dir: &Path, rom_path: &Path) -> Option<PathBuf> {
+    let stem = rom_path.file_stem().and_then(|s| s.to_str())?;
+    let base_stem = strip_disc_suffix(stem);
+    for folder in ["Imgs", "imgs"] {
+        let dir = platform_dir.join(folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        for candidate_stem in [stem, base_stem.as_str()] {
+            if candidate_stem.is_empty() {
+                continue;
+            }
+            for ext in ["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"] {
+                let p = dir.join(format!("{candidate_stem}.{ext}"));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn strip_disc_suffix(stem: &str) -> String {

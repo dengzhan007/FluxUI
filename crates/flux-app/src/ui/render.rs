@@ -1,10 +1,10 @@
 //! Editorial Dark / Paper magazine renderer, status cluster, keycap bar, and platform grid.
 
 use super::silhouettes::render_tactile_media;
-use super::state::{AppState, BgCache, CategoryTab, visible_window};
+use super::state::{AppState, BgCache, CategoryTab, DiscSelectState, visible_window};
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
-use flux_core::MediaType;
+use flux_core::{MediaType, format_play_duration};
 use flux_mod::{AnimationSpeed, ThemeScheme, ThemeVariant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
@@ -135,13 +135,36 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
     let content_y = 80;
     let content_h = 610;
 
+    let is_virtual = state.is_virtual_tab();
+    let active_games = state.active_games();
+    let active_lib = state.active_library().cloned();
     let filtered_count = state.filtered_libraries().len();
-    if let Some(lib) = state.active_library().cloned() {
+    if is_virtual || active_lib.is_some() {
         let title_sz = theme.scaled_font(42);
         let idx_sz = theme.scaled_font(22);
         let sub_sz = theme.scaled_font(23);
-        canvas.draw_text_ellipsis(left_x, content_y, title_sz, txt_main, left_w - 102, &lib.platform.name);
-        let idx_badge = format!("{:02} / {:02}", state.platform_idx + 1, filtered_count);
+        let (header_title, idx_badge, sub) = if is_virtual {
+            let title = match state.current_category() {
+                CategoryTab::Recent => "最近游玩",
+                CategoryTab::Favorite => "我的收藏",
+                _ => "",
+            };
+            let sub = format!("{} 款游戏  ·  跨平台视图", active_games.len());
+            (title.to_string(), format!("{:02} 款", active_games.len()), sub)
+        } else {
+            let lib = active_lib.as_ref().unwrap();
+            let sub = format!(
+                "{} 款游戏  ·  核心: {}",
+                lib.games.len(),
+                state.active_core_label(&lib.platform)
+            );
+            (
+                lib.platform.name.clone(),
+                format!("{:02} / {:02}", state.platform_idx + 1, filtered_count),
+                sub,
+            )
+        };
+        canvas.draw_text_ellipsis(left_x, content_y, title_sz, txt_main, left_w - 102, &header_title);
         let bw = canvas.measure_text(idx_sz, &idx_badge);
         canvas.draw_text(
             left_x + left_w - bw,
@@ -151,21 +174,31 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
             bw + 8,
             &idx_badge,
         );
-
-        let sub = format!(
-            "{} 款游戏  ·  核心: {}",
-            lib.games.len(),
-            state.active_core_label(&lib.platform)
-        );
         canvas.draw_text(left_x, content_y + 52, sub_sz, txt_subtle, left_w, &sub);
         canvas.fill_rect(left_x, content_y + 86, left_w, 1, with_alpha(divider, 130));
 
         let visible = theme.visible_rows.clamp(4, 8);
         let list_y = content_y + 98;
         let row_h = ((content_h - 102) / visible as i32).clamp(62, 86);
-        let (start, end) = visible_window(lib.games.len(), state.game_idx, visible);
+        let (start, end) = visible_window(active_games.len(), state.game_idx, visible);
 
-        if !lib.games.is_empty() {
+        if active_games.is_empty() && is_virtual {
+            let empty_msg = match state.current_category() {
+                CategoryTab::Recent => "暂无游玩记录，启动任意游戏后自动记录",
+                CategoryTab::Favorite => "暂无收藏游戏，在列表按 SELECT 一键收藏",
+                _ => "暂无游戏",
+            };
+            canvas.draw_text_ellipsis(
+                left_x + 12,
+                list_y + 24,
+                theme.scaled_font(22),
+                txt_subtle,
+                left_w - 24,
+                empty_msg,
+            );
+        }
+
+        if !active_games.is_empty() {
             let pill_y = list_y + (state.cursor_y_anim * row_h as f32).round() as i32;
             let pill_h = row_h - 6;
             let pill_col = if is_light {
@@ -190,36 +223,60 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
 
         let sel_sz = theme.scaled_font(34);
         let unsel_sz = theme.scaled_font(31);
+        let gold_star = 0xFFFA_CC15;
         for (slot, idx) in (start..end).enumerate() {
-            let game = &lib.games[idx];
+            let row = &active_games[idx];
+            let game = &row.game;
             let selected = idx == state.game_idx;
             let ry = list_y + slot as i32 * row_h;
             let text_col = if selected { txt_main } else { txt_subtle };
-            let mut label = game.title.clone();
+            let is_fav = state
+                .play_stats
+                .is_favorite(&game.rom_path.to_string_lossy());
+            let mut label = if is_virtual {
+                format!("[{}] {}", row.platform.id.to_uppercase(), game.title)
+            } else {
+                game.title.clone()
+            };
             if game.disc_paths.len() > 1 {
                 label = format!("{}  [{}CD]", label, game.disc_paths.len());
             }
             let font_sz = if selected { sel_sz } else { unsel_sz };
             let ty = ry + (row_h - 6 - font_sz as i32) / 2;
+            let star_reserve = if is_fav { 30 } else { 0 };
+            if is_fav {
+                let star_sz = theme.scaled_font(22);
+                let sy = ry + (row_h - 6 - star_sz as i32) / 2;
+                canvas.draw_text(left_x + left_w - 32, sy, star_sz, gold_star, 28, "★");
+            }
             if selected {
                 if canvas.draw_text_marquee(
                     left_x + 22,
                     ty,
                     font_sz,
                     text_col,
-                    left_w - 34,
+                    left_w - 34 - star_reserve,
                     &label,
                     marquee_secs,
                 ) {
                     state.marquee_active = true;
                 }
             } else {
-                canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, left_w - 34, &label);
+                canvas.draw_text_ellipsis(
+                    left_x + 22,
+                    ty,
+                    font_sz,
+                    text_col,
+                    left_w - 34 - star_reserve,
+                    &label,
+                );
             }
         }
 
         if theme.show_media_stage {
-            if let Some(game) = lib.games.get(state.game_idx).cloned() {
+            if let Some(row) = active_games.get(state.game_idx).cloned() {
+                let game = &row.game;
+                let plat = &row.platform;
                 let fade_dy = ((1.0 - state.cover_fade) * 14.0) as i32;
                 let stage_x = right_x;
                 let stage_y = content_y + 6 + fade_dy;
@@ -254,7 +311,7 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                     render_tactile_media(
                         canvas,
                         &theme,
-                        &lib.platform,
+                        plat,
                         &game.title,
                         accent,
                         card_bg,
@@ -276,23 +333,45 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                 let gtitle_sz = theme.scaled_font(34);
                 let pill_sz = theme.scaled_font(21);
                 let file_sz = theme.scaled_font(20);
-                if canvas.draw_text_marquee(right_x, meta_y, gtitle_sz, txt_main, right_w, &game.title, marquee_secs) {
+                let rom_str = game.rom_path.to_string_lossy();
+                let play_meta = state.play_stats.get(&rom_str).cloned();
+                let is_fav = play_meta.as_ref().is_some_and(|m| m.favorite);
+                let title_reserve = if is_fav { 30 } else { 0 };
+                if is_fav {
+                    canvas.draw_text(right_x, meta_y + 4, theme.scaled_font(26), gold_star, 28, "★");
+                }
+                if canvas.draw_text_marquee(
+                    right_x + title_reserve,
+                    meta_y,
+                    gtitle_sz,
+                    txt_main,
+                    right_w - title_reserve,
+                    &game.title,
+                    marquee_secs,
+                ) {
                     state.marquee_active = true;
                 }
                 canvas.fill_rect(right_x, meta_y + 48, right_w, 1, with_alpha(divider, 150));
 
-                let media_tag = match lib.platform.media_type {
+                let media_tag = match plat.media_type {
                     MediaType::Cart => "卡带",
                     MediaType::Disc => "光盘",
                     MediaType::Arcade => "街机",
                 };
+                let mut tags = vec![
+                    plat.id.to_uppercase(),
+                    media_tag.to_string(),
+                    plat.core.replace("_libretro.so", ""),
+                ];
+                if let Some(m) = play_meta {
+                    let dur = format_play_duration(m.play_seconds);
+                    if !dur.is_empty() {
+                        tags.push(dur);
+                    }
+                }
                 let mut px = right_x;
                 let pill_y = meta_y + 62;
-                for tag in [
-                    lib.platform.id.to_uppercase(),
-                    media_tag.to_string(),
-                    lib.platform.core.replace("_libretro.so", ""),
-                ] {
+                for tag in tags {
                     let tw = canvas.measure_text(pill_sz, &tag);
                     let pw = tw + 22;
                     if px + pw <= right_x + right_w {
@@ -425,7 +504,8 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "B", "返回", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "主题", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "L/R", "分类", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "SEL", "收藏", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "L2/R2", "跳转", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "菜单", badge_bg, is_light, badge_bg, hairline, txt_subtle);
 
         let t_sz = theme.scaled_font(20);
@@ -467,7 +547,28 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         );
     }
 
-    // 7. Top Volume OSD (1.5s)
+    // 7. Multi-disc Selection Modal
+    if let Some(ds) = state.disc_select.as_ref() {
+        render_disc_select_modal(
+            canvas,
+            &theme,
+            ds,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+        );
+    }
+
+    // 8. Quick-Jump Initial Letter OSD (1.0s)
+    if let Some((letter, _)) = state.jump_osd.as_ref() {
+        render_jump_osd(canvas, &theme, letter, card_bg, txt_main, accent);
+    }
+
+    // 9. Top Volume OSD (1.5s)
     if let Some((vol, _)) = state.volume_osd {
         render_volume_osd(
             canvas,
@@ -918,4 +1019,80 @@ pub(crate) fn render_volume_osd(
     let pct_s = format!("{vol}%");
     let pw = canvas.measure_text(lbl_sz, &pct_s);
     canvas.draw_text(bx + bw - 20 - pw, ty, lbl_sz, txt_main, pw + 6, &pct_s);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_disc_select_modal(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    ds: &DiscSelectState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+) {
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0000_0000, 165));
+    let row_h = 54;
+    let visible = ds.options.len().clamp(1, 6);
+    let mw = 600;
+    let mh = 112 + visible as i32 * row_h;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+
+    canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, 18, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, 18, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let hint_sz = theme.scaled_font(18);
+    canvas.draw_text(mx + 28, my + 22, title_sz, txt_main, 260, "选择光盘启动");
+    let hint = "A 启动  ·  B 取消";
+    let hw = canvas.measure_text(hint_sz, hint);
+    canvas.draw_text(mx + mw - 28 - hw, my + 28, hint_sz, txt_subtle, hw + 10, hint);
+    canvas.fill_rect(mx + 26, my + 66, mw - 52, 1, with_alpha(divider, 160));
+
+    let (start, end) = visible_window(ds.options.len(), ds.selected_idx, visible);
+    let opt_sz = theme.scaled_font(22);
+    for (slot, idx) in (start..end).enumerate() {
+        let opt = &ds.options[idx];
+        let ry = my + 82 + slot as i32 * row_h;
+        let selected = idx == ds.selected_idx;
+        if selected {
+            canvas.fill_round_rect(mx + 22, ry, mw - 44, row_h - 6, 11, surface);
+            canvas.stroke_round_rect(mx + 22, ry, mw - 44, row_h - 6, 11, hairline);
+            canvas.fill_round_rect(mx + 28, ry + 10, 4, row_h - 26, 2, accent);
+        }
+        let col = if selected { txt_main } else { txt_subtle };
+        let ty = ry + (row_h - 6 - opt_sz as i32) / 2;
+        canvas.draw_text_ellipsis(mx + 44, ty, opt_sz, col, mw - 80, &opt.label);
+    }
+}
+
+fn render_jump_osd(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    letter: &str,
+    card_bg: u32,
+    txt_main: u32,
+    accent: u32,
+) {
+    let bw = 128;
+    let bh = 128;
+    let bx = (SCREEN_W as i32 - bw) / 2;
+    let by = (SCREEN_H as i32 - bh) / 2;
+    canvas.draw_drop_shadow(bx, by, bw, bh, 22, theme.shadow_strength);
+    canvas.fill_round_rect(bx, by, bw, bh, 22, with_alpha(card_bg, 238));
+    canvas.stroke_round_rect(bx, by, bw, bh, 22, with_alpha(accent, 210));
+    let sz = theme.scaled_font(60);
+    canvas.draw_text_centered(
+        bx + bw / 2,
+        by + (bh - sz as i32) / 2 - 4,
+        sz,
+        txt_main,
+        bw - 16,
+        letter,
+    );
 }

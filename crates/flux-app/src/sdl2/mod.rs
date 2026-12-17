@@ -28,10 +28,13 @@ pub enum InputAction {
     Confirm,      // A
     Back,         // B / FN
     Home,         // HOME (BTN_MODE)
-    PlatformMenu, // Y / Select
+    PlatformMenu, // Y
+    ToggleFavorite, // SELECT / F
     ToggleTheme,  // X / T
     PrevCat,      // L1
     NextCat,      // R1
+    JumpPrev,     // L2 / [
+    JumpNext,     // R2 / ]
     Exit,         // Start / Esc
     VolumeUp,     // Volume + / =
     VolumeDown,   // Volume - / -
@@ -79,6 +82,9 @@ mod unix_impl {
     const SDLK_Y: i32 = b'y' as i32;
     const SDLK_Q: i32 = b'q' as i32;
     const SDLK_T: i32 = b't' as i32;
+    const SDLK_F: i32 = b'f' as i32;
+    const SDLK_LBRACKET: i32 = b'[' as i32;
+    const SDLK_RBRACKET: i32 = b']' as i32;
     const SDLK_MINUS: i32 = b'-' as i32;
     const SDLK_EQUALS: i32 = b'=' as i32;
 
@@ -312,6 +318,9 @@ impl SdlVideo {
                         SDLK_RETURN | SDLK_SPACE => actions.push(InputAction::Confirm),
                         SDLK_BACKSPACE => actions.push(InputAction::Back),
                         SDLK_T => actions.push(InputAction::ToggleTheme),
+                        SDLK_F => actions.push(InputAction::ToggleFavorite),
+                        SDLK_LBRACKET => actions.push(InputAction::JumpPrev),
+                        SDLK_RBRACKET => actions.push(InputAction::JumpNext),
                         SDLK_Y | SDLK_TAB => actions.push(InputAction::PlatformMenu),
                         SDLK_ESCAPE | SDLK_Q => actions.push(InputAction::Exit),
                         SDLK_MINUS => actions.push(InputAction::VolumeDown),
@@ -370,7 +379,8 @@ impl SdlVideo {
                         0 => actions.push(InputAction::Back),
                         1 => actions.push(InputAction::Confirm),
                         2 => actions.push(InputAction::ToggleTheme),
-                        3 | 6 => actions.push(InputAction::PlatformMenu),
+                        3 => actions.push(InputAction::PlatformMenu),
+                        6 => actions.push(InputAction::ToggleFavorite),
                         4 => actions.push(InputAction::PrevCat),
                         5 => actions.push(InputAction::NextCat),
                         7 => actions.push(InputAction::Exit),

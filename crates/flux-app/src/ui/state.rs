@@ -3,7 +3,10 @@
 
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
-use flux_core::{GameEntry, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary, scan_library};
+use flux_core::{
+    GameEntry, PlayStatsStore, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary,
+    default_play_stats_path, now_unix_secs, scan_library,
+};
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
     DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs, default_mods_roots,
@@ -16,6 +19,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CategoryTab {
     All,
+    Recent,
+    Favorite,
     Handheld,
     CartConsole,
     DiscConsole,
@@ -23,8 +28,10 @@ pub enum CategoryTab {
 }
 
 impl CategoryTab {
-    pub const ALL: [CategoryTab; 5] = [
+    pub const ALL: [CategoryTab; 7] = [
         CategoryTab::All,
+        CategoryTab::Recent,
+        CategoryTab::Favorite,
         CategoryTab::Handheld,
         CategoryTab::CartConsole,
         CategoryTab::DiscConsole,
@@ -34,22 +41,45 @@ impl CategoryTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "全部",
+            Self::Recent => "最近",
+            Self::Favorite => "收藏",
             Self::Handheld => "掌机",
             Self::CartConsole => "卡带",
             Self::DiscConsole => "光盘",
-            Self::ArcadePorts => "街机与移植",
+            Self::ArcadePorts => "街机",
         }
     }
 
     pub fn matches(self, cat: PlatformCategory) -> bool {
         match self {
             Self::All => true,
+            Self::Recent | Self::Favorite => false,
             Self::Handheld => cat == PlatformCategory::Handheld,
             Self::CartConsole => cat == PlatformCategory::CartConsole,
             Self::DiscConsole => cat == PlatformCategory::DiscConsole,
             Self::ArcadePorts => cat == PlatformCategory::ArcadePorts,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveGameRow {
+    pub platform: PlatformDef,
+    pub game: GameEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscOption {
+    pub label: String,
+    pub rom_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscSelectState {
+    pub platform: PlatformDef,
+    pub game: GameEntry,
+    pub options: Vec<DiscOption>,
+    pub selected_idx: usize,
 }
 
 /// Non-blocking 70ms brightness pulse when switching between platforms sharing an LED color.
@@ -124,8 +154,12 @@ pub struct AppState {
     pub volume_osd: Option<(u8, Instant)>,
     pub user_prefs: UserPrefs,
     pub user_prefs_path: Option<PathBuf>,
+    pub play_stats: PlayStatsStore,
+    pub play_stats_path: Option<PathBuf>,
     pub core_mods: Vec<DiscoveredCoreMod>,
     pub suspended_game: Option<SuspendedGameBadge>,
+    pub disc_select: Option<DiscSelectState>,
+    pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
@@ -158,6 +192,11 @@ impl AppState {
             .as_deref()
             .map(UserPrefs::load)
             .unwrap_or_default();
+        let play_stats_path = Some(default_play_stats_path());
+        let play_stats = play_stats_path
+            .as_deref()
+            .map(PlayStatsStore::load)
+            .unwrap_or_default();
         let theme_idx = user_prefs
             .theme_id
             .as_deref()
@@ -183,8 +222,12 @@ impl AppState {
             volume_osd: None,
             user_prefs,
             user_prefs_path,
+            play_stats,
+            play_stats_path,
             core_mods,
             suspended_game: None,
+            disc_select: None,
+            jump_osd: None,
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
@@ -305,8 +348,12 @@ impl AppState {
             volume_osd: None,
             user_prefs: UserPrefs::default(),
             user_prefs_path: None,
+            play_stats: PlayStatsStore::default(),
+            play_stats_path: None,
             core_mods: Vec::new(),
             suspended_game: None,
+            disc_select: None,
+            jump_osd: None,
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
@@ -508,12 +555,133 @@ impl AppState {
         CategoryTab::ALL[self.cat_idx]
     }
 
+    pub fn is_virtual_tab(&self) -> bool {
+        matches!(
+            self.current_category(),
+            CategoryTab::Recent | CategoryTab::Favorite
+        )
+    }
+
     pub fn filtered_libraries(&self) -> Vec<&PlatformLibrary> {
         let cat = self.current_category();
         self.libraries
             .iter()
             .filter(|lib| cat.matches(lib.platform.category))
             .collect()
+    }
+
+    pub fn filtered_platform_count(&self) -> usize {
+        if self.is_virtual_tab() {
+            1
+        } else {
+            self.filtered_libraries().len()
+        }
+    }
+
+    pub fn active_games(&self) -> Vec<ActiveGameRow> {
+        match self.current_category() {
+            CategoryTab::Recent => {
+                let mut rows = Vec::new();
+                for meta in self.play_stats.recent_entries(64) {
+                    if let Some((lib, game)) = self.find_game_by_rom_path(&meta.rom_path) {
+                        rows.push(ActiveGameRow {
+                            platform: lib.platform.clone(),
+                            game: game.clone(),
+                        });
+                    }
+                }
+                rows
+            }
+            CategoryTab::Favorite => {
+                let mut rows = Vec::new();
+                for meta in self.play_stats.favorite_entries() {
+                    if let Some((lib, game)) = self.find_game_by_rom_path(&meta.rom_path) {
+                        rows.push(ActiveGameRow {
+                            platform: lib.platform.clone(),
+                            game: game.clone(),
+                        });
+                    }
+                }
+                rows
+            }
+            _ => self
+                .active_library()
+                .map(|lib| {
+                    lib.games
+                        .iter()
+                        .map(|g| ActiveGameRow {
+                            platform: lib.platform.clone(),
+                            game: g.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn find_game_by_rom_path(&self, rom_path: &str) -> Option<(&PlatformLibrary, &GameEntry)> {
+        for lib in &self.libraries {
+            for game in &lib.games {
+                if game.rom_path.to_string_lossy() == rom_path {
+                    return Some((lib, game));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn active_selected_row(&self) -> Option<ActiveGameRow> {
+        self.active_games().get(self.game_idx).cloned()
+    }
+
+    pub fn save_play_stats(&self) {
+        if let Some(path) = &self.play_stats_path {
+            let _ = self.play_stats.save(path);
+        }
+    }
+
+    pub fn toggle_selected_favorite(&mut self) -> Option<(String, bool)> {
+        let row = self.active_selected_row()?;
+        let rom_str = row.game.rom_path.to_string_lossy().into_owned();
+        let fav = self
+            .play_stats
+            .toggle_favorite(&row.platform.id, &rom_str, &row.game.title);
+        self.save_play_stats();
+        if self.current_category() == CategoryTab::Favorite && !fav {
+            let new_len = self.active_games().len();
+            self.game_idx = if new_len == 0 {
+                0
+            } else {
+                self.game_idx.min(new_len - 1)
+            };
+        }
+        Some((row.game.title, fav))
+    }
+
+    pub fn record_play_session(&mut self, platform_id: &str, game: &GameEntry, duration_secs: u64) {
+        if duration_secs == 0 {
+            return;
+        }
+        let rom_str = game.rom_path.to_string_lossy().into_owned();
+        self.play_stats.record_session(
+            platform_id,
+            &rom_str,
+            &game.title,
+            duration_secs,
+            now_unix_secs(),
+        );
+        self.save_play_stats();
+    }
+
+    pub fn jump_game_initial(&mut self, forward: bool) -> Option<String> {
+        let games = self.active_games();
+        let titles: Vec<&str> = games.iter().map(|r| r.game.title.as_str()).collect();
+        let (next_idx, key) = compute_initial_jump(&titles, self.game_idx, forward)?;
+        self.game_idx = next_idx;
+        self.cover_fade = 0.35;
+        self.reset_marquee();
+        self.jump_osd = Some((key.clone(), Instant::now() + Duration::from_millis(1000)));
+        Some(key)
     }
 
     pub fn grid_platforms(&self) -> Vec<&PlatformDef> {
@@ -525,11 +693,26 @@ impl AppState {
     }
 
     pub fn active_library(&self) -> Option<&PlatformLibrary> {
+        if self.is_virtual_tab() {
+            return None;
+        }
         let list = self.filtered_libraries();
         list.get(self.platform_idx).copied()
     }
 
     pub fn active_platform_color(&self) -> (&str, &str) {
+        if self.is_virtual_tab() {
+            if let Some(row) = self.active_selected_row() {
+                if let Some(lib) = self
+                    .libraries
+                    .iter()
+                    .find(|l| l.platform.id == row.platform.id)
+                {
+                    return (&lib.platform.theme_color, &lib.platform.led_color);
+                }
+            }
+            return (&self.theme().accent_color, "cyan");
+        }
         if let Some(lib) = self.active_library() {
             (&lib.platform.theme_color, &lib.platform.led_color)
         } else {
@@ -643,6 +826,10 @@ impl AppState {
         if let Some(path) = &self.user_prefs_path {
             self.user_prefs = UserPrefs::load(path);
         }
+        if let Some(path) = &self.play_stats_path {
+            self.play_stats = PlayStatsStore::load(path);
+        }
+        self.cover_cache.clear();
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -664,13 +851,13 @@ impl AppState {
         if let Ok(new_catalog) = PlatformCatalog::load_with_overlays(base_platforms_path, &overlays) {
             self.catalog = new_catalog;
             self.libraries = scan_library(&self.catalog, &self.games_dir);
-            let flen = self.filtered_libraries().len();
+            let flen = self.filtered_platform_count();
             if flen == 0 {
                 self.platform_idx = 0;
                 self.game_idx = 0;
             } else {
                 self.platform_idx = self.platform_idx.min(flen - 1);
-                let glen = self.active_library().map(|l| l.games.len()).unwrap_or(0);
+                let glen = self.active_games().len();
                 self.game_idx = if glen == 0 { 0 } else { self.game_idx.min(glen - 1) };
             }
         }
@@ -679,10 +866,78 @@ impl AppState {
 
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {
         if !self.cover_cache.contains_key(path) {
-            self.cover_cache.insert(path.to_path_buf(), load_png(path));
+            self.cover_cache.insert(path.to_path_buf(), load_image(path));
         }
         self.cover_cache.get(path).and_then(|o| o.as_ref())
     }
+}
+
+pub fn game_initial_key(title: &str) -> String {
+    let Some(ch) = title.trim().chars().next() else {
+        return "#".to_string();
+    };
+    if ch.is_ascii_alphabetic() {
+        ch.to_ascii_uppercase().to_string()
+    } else if ch.is_ascii_digit() || ch.is_ascii_punctuation() {
+        "#".to_string()
+    } else {
+        ch.to_string()
+    }
+}
+
+pub fn compute_initial_jump(
+    titles: &[&str],
+    current_idx: usize,
+    forward: bool,
+) -> Option<(usize, String)> {
+    if titles.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<(usize, String)> = Vec::new();
+    for (idx, title) in titles.iter().enumerate() {
+        let key = game_initial_key(title);
+        if groups.last().is_none_or(|(_, last_k)| *last_k != key) {
+            groups.push((idx, key));
+        }
+    }
+    let cur_g = groups
+        .iter()
+        .rposition(|(start, _)| *start <= current_idx)
+        .unwrap_or(0);
+    let next_g = if forward {
+        (cur_g + 1) % groups.len()
+    } else if cur_g == 0 {
+        groups.len() - 1
+    } else {
+        cur_g - 1
+    };
+    Some(groups[next_g].clone())
+}
+
+pub fn build_disc_options(game: &GameEntry) -> Vec<DiscOption> {
+    let mut options = Vec::new();
+    let is_m3u = game
+        .rom_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u"));
+    if is_m3u {
+        options.push(DiscOption {
+            label: "默认启动 (.m3u 自动多盘)".to_string(),
+            rom_path: game.rom_path.clone(),
+        });
+    }
+    for (idx, path) in game.disc_paths.iter().enumerate() {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Disc");
+        options.push(DiscOption {
+            label: format!("Disc {} — {}", idx + 1, fname),
+            rom_path: path.clone(),
+        });
+    }
+    options
 }
 
 pub fn visible_window(total: usize, selected: usize, visible: usize) -> (usize, usize) {
@@ -700,10 +955,64 @@ pub fn visible_window(total: usize, selected: usize, visible: usize) -> (usize, 
 
 pub fn visible_selected_row(state: &AppState) -> usize {
     let visible = state.theme().visible_rows.clamp(5, 12);
-    if let Some(lib) = state.active_library() {
-        let (start, _) = visible_window(lib.games.len(), state.game_idx, visible);
+    let total = state.active_games().len();
+    if total > 0 {
+        let (start, _) = visible_window(total, state.game_idx, visible);
         state.game_idx.saturating_sub(start)
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_jump_groups_and_wraps() {
+        let titles = [
+            "1942",
+            "Advance Wars",
+            "Aladdin",
+            "Castlevania",
+            "Zelda",
+            "塞尔达传说",
+        ];
+        assert_eq!(
+            compute_initial_jump(&titles, 0, true),
+            Some((1, "A".to_string()))
+        );
+        assert_eq!(
+            compute_initial_jump(&titles, 1, true),
+            Some((3, "C".to_string()))
+        );
+        assert_eq!(
+            compute_initial_jump(&titles, 5, true),
+            Some((0, "#".to_string()))
+        );
+        assert_eq!(
+            compute_initial_jump(&titles, 0, false),
+            Some((5, "塞".to_string()))
+        );
+    }
+
+    #[test]
+    fn multi_disc_options_include_m3u_and_discs() {
+        let game = GameEntry {
+            id: "ps1:ff7.m3u".into(),
+            title: "Final Fantasy VII".into(),
+            rom_path: PathBuf::from("/roms/PS/FF7.m3u"),
+            cover_path: None,
+            disc_paths: vec![
+                PathBuf::from("/roms/PS/FF7 (Disc 1).cue"),
+                PathBuf::from("/roms/PS/FF7 (Disc 2).cue"),
+            ],
+        };
+        let opts = build_disc_options(&game);
+        assert_eq!(opts.len(), 3);
+        assert!(opts[0].label.contains(".m3u"));
+        assert_eq!(opts[0].rom_path, PathBuf::from("/roms/PS/FF7.m3u"));
+        assert_eq!(opts[1].label, "Disc 1 — FF7 (Disc 1).cue");
+        assert_eq!(opts[2].label, "Disc 2 — FF7 (Disc 2).cue");
     }
 }

@@ -4,11 +4,11 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/m7-library-history-upload`
 - **Active Spec**: [`docs/specs/M7-library-history-upload.md`](specs/M7-library-history-upload.md)（M7：收藏夹 / 最近游玩 / 游玩时长 + 首字母快速跳转 / 多盘选盘 + Web 端流式 ROM & 封面上传）
 - **Base Commit**: `main @ 4d2e5dcc`（PR #1–#7 已全部合并）
-- **Updated By**: `Gemini-Web` (2026-12-17)
+- **Updated By**: `Antigravity` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
@@ -34,7 +34,20 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-- *(待 Antigravity 完成后回填)*
+- **改动摘要**：
+  1. **收藏夹 / 最近游玩 / 游玩时长统计（`flux-core`）**：
+     - 新增 [`crates/flux-core/src/history.rs`](../crates/flux-core/src/history.rs)（`PlayStatsStore`、`GamePlayMeta`、`default_play_stats_path`、`format_play_duration`），独立原子落盘 `$FLUXUI_INSTANCE_DIR/play_stats.toml`（回退 `/mnt/sdcard/Config/play_stats.toml`）。
+     - [`crates/flux-core/src/scanner.rs`](../crates/flux-core/src/scanner.rs) 新增 `Imgs/` / `imgs/` 封面扫描回退，支持 `.png` / `.jpg` / `.jpeg`。
+  2. **掌机 UI 交互与多盘选盘 / 首字母跳转（`flux-app`）**：
+     - [`crates/flux-app/src/sdl2/mod.rs`](../crates/flux-app/src/sdl2/mod.rs) 与 [`crates/flux-app/src/sdl2/evdev.rs`](../crates/flux-app/src/sdl2/evdev.rs) 接入 `InputAction::ToggleFavorite`（`SELECT` / `F`）与 `JumpPrev` / `JumpNext`（`L2`/`R2`，同时支持数字按键 `BTN_TL2`/`BTN_TR2` 与霍尔扳机 `ABS_Z`/`ABS_RZ` 滞后防抖）。
+     - [`crates/flux-app/src/ui/state.rs`](../crates/flux-app/src/ui/state.rs) 扩展 `CategoryTab`（`全部 / 最近 / 收藏 / 掌机 / 卡带 / 光盘 / 街机`）、跨平台虚拟视图、首字符分组跳转 `compute_initial_jump`、多盘选盘 `build_disc_options`，`get_cover` 改用 `load_image` 完整兼容 PNG/JPG 并在 `apply_hot_reload` 清空 `cover_cache` 与重载 `play_stats`。
+     - [`crates/flux-app/src/ui/render.rs`](../crates/flux-app/src/ui/render.rs) 与 [`crates/flux-app/src/ui/mod.rs`](../crates/flux-app/src/ui/mod.rs) 实现星标 `★`、跨平台 `[TAG]`、游玩时长胶囊、1.0s 首字母大字 OSD、「选择光盘启动」模态框，以及直启 libretro（仅活跃游戏时间）与外部模拟器游玩时长统计。
+  3. **Web 端流式 ROM & 封面上传（`flux-web`）**：
+     - [`crates/flux-web/src/lib.rs`](../crates/flux-web/src/lib.rs) 新增 `GET /api/library`、`POST /api/library/favorite`、`POST /api/roms/upload`（`BufWriter` + `std::io::copy` 流式写 `.uploading` 临时文件再原子 `rename`，上限 2GB 防 OOM，校验平台/后缀/路径穿越）、`DELETE /api/roms`、`POST /api/covers/upload`（≤15MB PNG/JPG 校验与替换写入 `Imgs/<rom_stem>.<ext>`）、`GET /api/covers/file`。
+     - [`crates/flux-web/src/assets/index.html`](../crates/flux-web/src/assets/index.html) 新增第 5 页签「游戏库与上传」（平台筛选、关键词搜索、拖拽上传进度条、收藏星标、更换封面、删除 ROM）。
+- **验证结果**：
+  - `RUSTFLAGS="-D warnings" cargo test --workspace`：54/54 单元测试全绿、**零警告**（含 `PlayStatsStore`、`initial_jump_groups_and_wraps`、`multi_disc_options_include_m3u_and_discs`、Web API 流式上传/后缀校验/路径穿越/封面替换/收藏/删除集成单测）。
+  - `aarch64-unknown-linux-gnu` 交叉编译与 Pocket AIS 真机闭环验收：本机 Windows 环境 `rustup target add aarch64-unknown-linux-gnu` 下载 `rust-std` 超时卡死，且当前未检测到 ADB 设备连接（`adb devices` 为空），待 GitHub Actions CI 构建 `fluxui-pocket-ais` 产物后可由 `adb-update.ps1` 下发真机完成闭环验收。
 
 ### 历史归档
 - **PR #7（已合并 @ `4d2e5dcc`，CI Run #72 全绿）**：M6 Phase 1 嵌入式局域网 Web 管理台（`tiny_http` `:8080`、零 CDN 单页、`Arc<AtomicU64>` 免重启热重载）、PNG/JPG（`zune-jpeg`）壁纸 Cover 铺满 + 压暗遮罩 + 主色调自动匹配 7 色摇杆灯（`follow_wallpaper` / `follow_platform`），以及零重编平台 Overlay（`platforms.d/*.toml`、`Mods/*/platforms.toml`、`{rom}`/`{chroot_rom}`/`{core}` 参数模板与只读 eMMC 核心探测）。
