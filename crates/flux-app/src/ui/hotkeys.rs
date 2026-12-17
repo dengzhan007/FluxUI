@@ -1,7 +1,8 @@
 //! Data-driven in-game hotkey state machine (`HotkeyConfig`).
 //!
-//! Supports `ShortPress`, `LongPress`, and `Combo` triggers without hardcoded button pairs,
-//! including `BACK` combo suppression and `START` Tap-Hold buffering.
+//! Supports `ShortPress`, `LongPress`, `ModifierCombo` (shared across all buttons in
+//! `HotkeyConfig.modifiers`, default `[Home, Select]`), and explicit `Combo` triggers,
+//! with automatic Tap-Hold buffering for any game button used as a hotkey modifier.
 
 use crate::sdl2::SystemButtons;
 use flux_libretro::JoypadState;
@@ -28,7 +29,7 @@ pub struct HotkeyUpdate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StartTapHold {
+enum TapHoldState {
     Idle,
     Pending(Instant),
     Consumed,
@@ -36,6 +37,25 @@ enum StartTapHold {
 }
 
 const BUTTON_COUNT: usize = 16;
+
+const ALL_BUTTONS: [HotkeyButton; BUTTON_COUNT] = [
+    HotkeyButton::Back,
+    HotkeyButton::Home,
+    HotkeyButton::Start,
+    HotkeyButton::Select,
+    HotkeyButton::A,
+    HotkeyButton::B,
+    HotkeyButton::X,
+    HotkeyButton::Y,
+    HotkeyButton::L1,
+    HotkeyButton::R1,
+    HotkeyButton::L2,
+    HotkeyButton::R2,
+    HotkeyButton::Up,
+    HotkeyButton::Down,
+    HotkeyButton::Left,
+    HotkeyButton::Right,
+];
 
 fn button_index(btn: HotkeyButton) -> usize {
     match btn {
@@ -56,6 +76,10 @@ fn button_index(btn: HotkeyButton) -> usize {
         HotkeyButton::Left => 14,
         HotkeyButton::Right => 15,
     }
+}
+
+fn is_game_button(btn: HotkeyButton) -> bool {
+    !matches!(btn, HotkeyButton::Back | HotkeyButton::Home)
 }
 
 fn is_button_pressed(btn: HotkeyButton, joy: &JoypadState, sys: SystemButtons) -> bool {
@@ -79,23 +103,23 @@ fn is_button_pressed(btn: HotkeyButton, joy: &JoypadState, sys: SystemButtons) -
     }
 }
 
-fn mask_joy_button(btn: HotkeyButton, joy: &mut JoypadState) {
+fn set_joy_button(btn: HotkeyButton, joy: &mut JoypadState, val: bool) {
     match btn {
         HotkeyButton::Back | HotkeyButton::Home => {}
-        HotkeyButton::Start => joy.start = false,
-        HotkeyButton::Select => joy.select = false,
-        HotkeyButton::A => joy.a = false,
-        HotkeyButton::B => joy.b = false,
-        HotkeyButton::X => joy.x = false,
-        HotkeyButton::Y => joy.y = false,
-        HotkeyButton::L1 => joy.l = false,
-        HotkeyButton::R1 => joy.r = false,
-        HotkeyButton::L2 => joy.l2 = false,
-        HotkeyButton::R2 => joy.r2 = false,
-        HotkeyButton::Up => joy.up = false,
-        HotkeyButton::Down => joy.down = false,
-        HotkeyButton::Left => joy.left = false,
-        HotkeyButton::Right => joy.right = false,
+        HotkeyButton::Start => joy.start = val,
+        HotkeyButton::Select => joy.select = val,
+        HotkeyButton::A => joy.a = val,
+        HotkeyButton::B => joy.b = val,
+        HotkeyButton::X => joy.x = val,
+        HotkeyButton::Y => joy.y = val,
+        HotkeyButton::L1 => joy.l = val,
+        HotkeyButton::R1 => joy.r = val,
+        HotkeyButton::L2 => joy.l2 = val,
+        HotkeyButton::R2 => joy.r2 = val,
+        HotkeyButton::Up => joy.up = val,
+        HotkeyButton::Down => joy.down = val,
+        HotkeyButton::Left => joy.left = val,
+        HotkeyButton::Right => joy.right = val,
     }
 }
 
@@ -105,8 +129,8 @@ pub struct HotkeyStateMachine {
     press_start: [Option<Instant>; BUTTON_COUNT],
     combo_consumed: [bool; BUTTON_COUNT],
     long_fired: [bool; BUTTON_COUNT],
-    start_state: StartTapHold,
-    start_pulse_frames: u8,
+    tap_hold: [TapHoldState; BUTTON_COUNT],
+    pulse_frames: [u8; BUTTON_COUNT],
     masked_until_release: [bool; BUTTON_COUNT],
 }
 
@@ -118,8 +142,8 @@ impl HotkeyStateMachine {
             press_start: [None; BUTTON_COUNT],
             combo_consumed: [false; BUTTON_COUNT],
             long_fired: [false; BUTTON_COUNT],
-            start_state: StartTapHold::Idle,
-            start_pulse_frames: 0,
+            tap_hold: [TapHoldState::Idle; BUTTON_COUNT],
+            pulse_frames: [0; BUTTON_COUNT],
             masked_until_release: [false; BUTTON_COUNT],
         }
     }
@@ -129,9 +153,25 @@ impl HotkeyStateMachine {
         self.press_start = [None; BUTTON_COUNT];
         self.combo_consumed = [false; BUTTON_COUNT];
         self.long_fired = [false; BUTTON_COUNT];
-        self.start_state = StartTapHold::Idle;
-        self.start_pulse_frames = 0;
+        self.tap_hold = [TapHoldState::Idle; BUTTON_COUNT];
+        self.pulse_frames = [0; BUTTON_COUNT];
         self.masked_until_release = [false; BUTTON_COUNT];
+    }
+
+    /// Reset state while masking any buttons already held at entry/resume
+    /// (e.g. physical HOME when resuming from UI, or BACK when closing pause menu)
+    /// so releasing those buttons never fires a spurious ShortPress or LongPress.
+    pub fn reset_with_held(&mut self, joy: JoypadState, sys: SystemButtons) {
+        self.reset();
+        for &btn in &ALL_BUTTONS {
+            if is_button_pressed(btn, &joy, sys) {
+                let idx = button_index(btn);
+                self.prev_pressed[idx] = true;
+                self.combo_consumed[idx] = true;
+                self.long_fired[idx] = true;
+                self.masked_until_release[idx] = true;
+            }
+        }
     }
 
     fn triggers(&self) -> [(HotkeyCommand, &HotkeyTrigger); 9] {
@@ -148,40 +188,33 @@ impl HotkeyStateMachine {
         ]
     }
 
-    fn has_start_combo(&self) -> bool {
-        self.triggers().iter().any(|(_, trig)| {
-            matches!(
-                trig,
-                HotkeyTrigger::Combo {
-                    modifier: HotkeyButton::Start,
-                    ..
+    fn active_game_modifiers(&self) -> [bool; BUTTON_COUNT] {
+        let mut active = [false; BUTTON_COUNT];
+        let mut has_shared_combo = false;
+        for (_, trig) in self.triggers() {
+            match trig {
+                HotkeyTrigger::ModifierCombo { .. } => has_shared_combo = true,
+                HotkeyTrigger::Combo { modifier, .. } => {
+                    if is_game_button(*modifier) {
+                        active[button_index(*modifier)] = true;
+                    }
                 }
-            )
-        })
+                _ => {}
+            }
+        }
+        if has_shared_combo {
+            for &m in &self.config.modifiers {
+                if is_game_button(m) {
+                    active[button_index(m)] = true;
+                }
+            }
+        }
+        active
     }
 
     pub fn update(&mut self, joy: JoypadState, sys: SystemButtons, now: Instant) -> HotkeyUpdate {
         let mut commands = Vec::new();
         let mut masked_joy = joy;
-
-        const ALL_BUTTONS: [HotkeyButton; BUTTON_COUNT] = [
-            HotkeyButton::Back,
-            HotkeyButton::Home,
-            HotkeyButton::Start,
-            HotkeyButton::Select,
-            HotkeyButton::A,
-            HotkeyButton::B,
-            HotkeyButton::X,
-            HotkeyButton::Y,
-            HotkeyButton::L1,
-            HotkeyButton::R1,
-            HotkeyButton::L2,
-            HotkeyButton::R2,
-            HotkeyButton::Up,
-            HotkeyButton::Down,
-            HotkeyButton::Left,
-            HotkeyButton::Right,
-        ];
 
         let mut curr = [false; BUTTON_COUNT];
         let mut rising = [false; BUTTON_COUNT];
@@ -204,40 +237,55 @@ impl HotkeyStateMachine {
             }
         }
 
-        // 1. Update START Tap-Hold state machine if any Start-modified combo is configured.
-        let start_idx = button_index(HotkeyButton::Start);
-        let use_start_tap_hold = self.has_start_combo();
-        if use_start_tap_hold {
-            if rising[start_idx] {
-                self.start_state = StartTapHold::Pending(now);
-            } else if curr[start_idx] {
-                if let StartTapHold::Pending(t0) = self.start_state {
-                    if now.duration_since(t0) >= Duration::from_millis(self.config.start_tap_hold_ms)
-                    {
-                        self.start_state = StartTapHold::Passthrough;
+        // 1. Update Tap-Hold state machine for any game button actively used as a modifier
+        //    (e.g. SELECT by default; START stays 0ms direct passthrough unless configured).
+        let active_game_mods = self.active_game_modifiers();
+        let tap_hold_dur = Duration::from_millis(self.config.modifier_tap_hold_ms);
+        for &btn in &ALL_BUTTONS {
+            let idx = button_index(btn);
+            if active_game_mods[idx] {
+                if rising[idx] {
+                    self.tap_hold[idx] = TapHoldState::Pending(now);
+                } else if curr[idx] {
+                    if let TapHoldState::Pending(t0) = self.tap_hold[idx] {
+                        if now.duration_since(t0) >= tap_hold_dur {
+                            self.tap_hold[idx] = TapHoldState::Passthrough;
+                        }
                     }
                 }
+            } else {
+                self.tap_hold[idx] = TapHoldState::Idle;
+                self.pulse_frames[idx] = 0;
             }
-        } else {
-            self.start_state = StartTapHold::Idle;
         }
 
-        // 2. Evaluate Combo triggers (modifier held + key rising edge).
+        // 2. Evaluate ModifierCombo (shared across config.modifiers) & explicit Combo triggers.
         let mut combo_pairs = Vec::new();
         for (cmd, trig) in self.triggers() {
-            if let HotkeyTrigger::Combo { modifier, key } = trig {
-                let mod_idx = button_index(*modifier);
-                let key_idx = button_index(*key);
-                if curr[mod_idx] && rising[key_idx] {
-                    // If modifier is Start with Tap-Hold enabled, only intercept while Pending/Consumed
-                    if *modifier == HotkeyButton::Start
-                        && use_start_tap_hold
-                        && self.start_state == StartTapHold::Passthrough
-                    {
-                        continue;
+            match trig {
+                HotkeyTrigger::ModifierCombo { key } => {
+                    let key_idx = button_index(*key);
+                    if rising[key_idx] {
+                        for &modifier in &self.config.modifiers {
+                            if modifier == *key {
+                                continue;
+                            }
+                            let mod_idx = button_index(modifier);
+                            if curr[mod_idx] {
+                                combo_pairs.push((cmd, modifier, *key));
+                                break;
+                            }
+                        }
                     }
-                    combo_pairs.push((cmd, *modifier, *key));
                 }
+                HotkeyTrigger::Combo { modifier, key } => {
+                    let mod_idx = button_index(*modifier);
+                    let key_idx = button_index(*key);
+                    if curr[mod_idx] && rising[key_idx] {
+                        combo_pairs.push((cmd, *modifier, *key));
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -248,8 +296,8 @@ impl HotkeyStateMachine {
             self.combo_consumed[mod_idx] = true;
             self.masked_until_release[mod_idx] = true;
             self.masked_until_release[key_idx] = true;
-            if modifier == HotkeyButton::Start && use_start_tap_hold {
-                self.start_state = StartTapHold::Consumed;
+            if active_game_mods[mod_idx] {
+                self.tap_hold[mod_idx] = TapHoldState::Consumed;
             }
         }
 
@@ -293,20 +341,20 @@ impl HotkeyStateMachine {
         }
         commands.extend(short_cmds);
 
-        // 5. Handle START release & 2-frame tap pulse, and mask consumed buttons.
-        if use_start_tap_hold && falling[start_idx] {
-            if matches!(self.start_state, StartTapHold::Pending(_))
-                && !self.combo_consumed[start_idx]
-            {
-                self.start_pulse_frames = 2;
-            }
-            self.start_state = StartTapHold::Idle;
-        }
-
+        // 5. Handle game-modifier release & 2-frame tap pulse, and mask consumed buttons.
         for &btn in &ALL_BUTTONS {
             let idx = button_index(btn);
+            if active_game_mods[idx] && falling[idx] {
+                if matches!(self.tap_hold[idx], TapHoldState::Pending(_))
+                    && !self.combo_consumed[idx]
+                {
+                    self.pulse_frames[idx] = 2;
+                }
+                self.tap_hold[idx] = TapHoldState::Idle;
+            }
+
             if self.masked_until_release[idx] {
-                mask_joy_button(btn, &mut masked_joy);
+                set_joy_button(btn, &mut masked_joy, false);
             }
             if falling[idx] {
                 self.press_start[idx] = None;
@@ -316,18 +364,23 @@ impl HotkeyStateMachine {
             self.prev_pressed[idx] = curr[idx];
         }
 
-        if use_start_tap_hold {
-            match self.start_state {
-                StartTapHold::Pending(_) | StartTapHold::Consumed => {
-                    masked_joy.start = false;
-                }
-                StartTapHold::Passthrough => {
-                    masked_joy.start = joy.start;
-                }
-                StartTapHold::Idle => {
-                    if self.start_pulse_frames > 0 {
-                        masked_joy.start = true;
-                        self.start_pulse_frames -= 1;
+        for &btn in &ALL_BUTTONS {
+            let idx = button_index(btn);
+            if active_game_mods[idx] {
+                match self.tap_hold[idx] {
+                    TapHoldState::Pending(_) | TapHoldState::Consumed => {
+                        set_joy_button(btn, &mut masked_joy, false);
+                    }
+                    TapHoldState::Passthrough => {
+                        if !self.masked_until_release[idx] {
+                            set_joy_button(btn, &mut masked_joy, is_button_pressed(btn, &joy, sys));
+                        }
+                    }
+                    TapHoldState::Idle => {
+                        if self.pulse_frames[idx] > 0 {
+                            set_joy_button(btn, &mut masked_joy, true);
+                            self.pulse_frames[idx] -= 1;
+                        }
                     }
                 }
             }
@@ -349,7 +402,6 @@ mod tests {
         let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
         let t0 = Instant::now();
 
-        // Short press (<600ms) -> PauseMenu on release
         let u1 = sm.update(
             JoypadState::default(),
             SystemButtons {
@@ -363,12 +415,11 @@ mod tests {
         let u2 = sm.update(
             JoypadState::default(),
             SystemButtons::default(),
-            t0 + Duration::from_millis(250),
+            t0 + Duration::from_millis(200),
         );
         assert_eq!(u2.commands, vec![HotkeyCommand::PauseMenu]);
 
-        // Long press (>=700ms) -> ExitGame immediately while still held
-        let t1 = t0 + Duration::from_secs(1);
+        let t1 = t0 + Duration::from_millis(500);
         let _ = sm.update(
             JoypadState::default(),
             SystemButtons {
@@ -383,11 +434,10 @@ mod tests {
                 back: true,
                 home: false,
             },
-            t1 + Duration::from_millis(700),
+            t1 + Duration::from_millis(710),
         );
         assert_eq!(u3.commands, vec![HotkeyCommand::ExitGame]);
 
-        // Releasing after long press must NOT also fire PauseMenu
         let u4 = sm.update(
             JoypadState::default(),
             SystemButtons::default(),
@@ -397,138 +447,166 @@ mod tests {
     }
 
     #[test]
-    fn back_combo_suppresses_short_and_long_press() {
+    fn home_and_select_share_identical_modifier_combos() {
         let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
         let t0 = Instant::now();
-
-        let _ = sm.update(
-            JoypadState::default(),
-            SystemButtons {
-                back: true,
-                home: false,
-            },
-            t0,
-        );
-        let joy_r1 = JoypadState {
-            r: true,
-            ..JoypadState::default()
+        let home_held = SystemButtons {
+            back: false,
+            home: true,
         };
-        let u_combo = sm.update(
-            joy_r1,
-            SystemButtons {
-                back: true,
-                home: false,
-            },
-            t0 + Duration::from_millis(40),
-        );
-        assert_eq!(u_combo.commands, vec![HotkeyCommand::QuickSave]);
-        assert!(!u_combo.masked_joy.r);
 
-        // Even if held past 700ms and then released, neither ExitGame nor PauseMenu fires
-        let u_hold = sm.update(
-            JoypadState::default(),
-            SystemButtons {
-                back: true,
-                home: false,
+        // HOME + L1 -> QuickLoad, and releasing HOME must NOT suspend to UI
+        let _ = sm.update(JoypadState::default(), home_held, t0);
+        let u1 = sm.update(
+            JoypadState {
+                l: true,
+                ..JoypadState::default()
             },
-            t0 + Duration::from_millis(800),
+            home_held,
+            t0 + Duration::from_millis(60),
         );
-        assert!(u_hold.commands.is_empty());
-
-        let u_rel = sm.update(
+        assert_eq!(u1.commands, vec![HotkeyCommand::QuickLoad]);
+        assert!(!u1.masked_joy.l);
+        let u2 = sm.update(
             JoypadState::default(),
             SystemButtons::default(),
-            t0 + Duration::from_millis(850),
+            t0 + Duration::from_millis(120),
         );
-        assert!(u_rel.commands.is_empty());
+        assert!(u2.commands.is_empty());
+
+        // SELECT + L1 -> identical QuickLoad, masking both SELECT and L1
+        let t1 = t0 + Duration::from_millis(200);
+        let _ = sm.update(
+            JoypadState {
+                select: true,
+                ..JoypadState::default()
+            },
+            SystemButtons::default(),
+            t1,
+        );
+        let u3 = sm.update(
+            JoypadState {
+                select: true,
+                l: true,
+                ..JoypadState::default()
+            },
+            SystemButtons::default(),
+            t1 + Duration::from_millis(50),
+        );
+        assert_eq!(u3.commands, vec![HotkeyCommand::QuickLoad]);
+        assert!(!u3.masked_joy.select);
+        assert!(!u3.masked_joy.l);
+
+        // Releasing SELECT after combo emits no tap pulse
+        let u4 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t1 + Duration::from_millis(100),
+        );
+        assert!(!u4.masked_joy.select);
     }
 
     #[test]
-    fn start_tap_hold_buffers_and_pulses_on_short_tap() {
+    fn select_tap_hold_buffers_and_pulses_on_short_tap_while_start_is_instant() {
         let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
         let t0 = Instant::now();
-        let joy_start = JoypadState {
-            start: true,
+
+        // START is not a modifier by default -> 0ms instant passthrough
+        let u0 = sm.update(
+            JoypadState {
+                start: true,
+                ..JoypadState::default()
+            },
+            SystemButtons::default(),
+            t0,
+        );
+        assert!(u0.masked_joy.start);
+
+        // SELECT tap (<150ms) is buffered then pulsed for 2 frames on release
+        let t1 = t0 + Duration::from_millis(50);
+        let u1 = sm.update(
+            JoypadState {
+                select: true,
+                ..JoypadState::default()
+            },
+            SystemButtons::default(),
+            t1,
+        );
+        assert!(!u1.masked_joy.select);
+
+        let u2 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t1 + Duration::from_millis(80),
+        );
+        assert!(u2.masked_joy.select);
+
+        let u3 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t1 + Duration::from_millis(96),
+        );
+        assert!(u3.masked_joy.select);
+
+        let u4 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t1 + Duration::from_millis(112),
+        );
+        assert!(!u4.masked_joy.select);
+    }
+
+    #[test]
+    fn select_hold_over_150ms_passes_through_to_core() {
+        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
+        let t0 = Instant::now();
+        let joy_select = JoypadState {
+            select: true,
             ..JoypadState::default()
         };
 
-        // Press START -> held back during Pending
-        let u1 = sm.update(joy_start, SystemButtons::default(), t0);
-        assert!(!u1.masked_joy.start);
+        let u1 = sm.update(joy_select, SystemButtons::default(), t0);
+        assert!(!u1.masked_joy.select);
 
-        // Release <150ms -> 2-frame pulse
+        let u2 = sm.update(
+            joy_select,
+            SystemButtons::default(),
+            t0 + Duration::from_millis(160),
+        );
+        assert!(u2.masked_joy.select);
+    }
+
+    #[test]
+    fn initially_held_home_release_does_not_fire_suspend() {
+        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
+        let t0 = Instant::now();
+        let home_held = SystemButtons {
+            back: false,
+            home: true,
+        };
+        sm.reset_with_held(JoypadState::default(), home_held);
+
+        let u1 = sm.update(JoypadState::default(), home_held, t0);
+        assert!(u1.commands.is_empty());
+
         let u2 = sm.update(
             JoypadState::default(),
             SystemButtons::default(),
             t0 + Duration::from_millis(80),
         );
-        assert!(u2.masked_joy.start);
+        assert!(u2.commands.is_empty());
 
         let u3 = sm.update(
             JoypadState::default(),
-            SystemButtons::default(),
-            t0 + Duration::from_millis(96),
+            home_held,
+            t0 + Duration::from_millis(200),
         );
-        assert!(u3.masked_joy.start);
-
+        assert!(u3.commands.is_empty());
         let u4 = sm.update(
             JoypadState::default(),
             SystemButtons::default(),
-            t0 + Duration::from_millis(112),
+            t0 + Duration::from_millis(280),
         );
-        assert!(!u4.masked_joy.start);
-    }
-
-    #[test]
-    fn start_combo_masks_start_and_key_without_pulse() {
-        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
-        let t0 = Instant::now();
-        let joy_start = JoypadState {
-            start: true,
-            ..JoypadState::default()
-        };
-
-        let _ = sm.update(joy_start, SystemButtons::default(), t0);
-        let joy_combo = JoypadState {
-            start: true,
-            l: true,
-            ..JoypadState::default()
-        };
-        let u2 = sm.update(
-            joy_combo,
-            SystemButtons::default(),
-            t0 + Duration::from_millis(50),
-        );
-        assert_eq!(u2.commands, vec![HotkeyCommand::QuickLoad]);
-        assert!(!u2.masked_joy.start);
-        assert!(!u2.masked_joy.l);
-
-        // Release START -> no pulse because it was consumed
-        let u3 = sm.update(
-            JoypadState::default(),
-            SystemButtons::default(),
-            t0 + Duration::from_millis(90),
-        );
-        assert!(!u3.masked_joy.start);
-    }
-
-    #[test]
-    fn start_hold_over_150ms_passes_through_to_core() {
-        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
-        let t0 = Instant::now();
-        let joy_start = JoypadState {
-            start: true,
-            ..JoypadState::default()
-        };
-
-        let u1 = sm.update(joy_start, SystemButtons::default(), t0);
-        assert!(!u1.masked_joy.start);
-
-        let u2 = sm.update(
-            joy_start,
-            SystemButtons::default(),
-            t0 + Duration::from_millis(160),
-        );
-        assert!(u2.masked_joy.start);
+        assert_eq!(u4.commands, vec![HotkeyCommand::SuspendHome]);
     }
 }
