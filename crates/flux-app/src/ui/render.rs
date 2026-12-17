@@ -5,10 +5,16 @@ use super::state::{AppState, BgCache, CategoryTab, visible_window};
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use flux_core::MediaType;
-use flux_mod::{ThemeScheme, ThemeVariant};
+use flux_mod::{AnimationSpeed, ThemeScheme, ThemeVariant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
+    state.marquee_active = false;
     let theme = state.effective_theme();
+    let marquee_secs = if theme.anim_speed == AnimationSpeed::Off {
+        0.0
+    } else {
+        state.marquee_start.elapsed().as_secs_f32()
+    };
     let is_light = theme.variant == ThemeVariant::Light;
 
     let bg_top = parse_hex_color(&theme.bg_color, 0xFF0D_1016);
@@ -176,7 +182,21 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
             }
             let font_sz = if selected { sel_sz } else { unsel_sz };
             let ty = ry + (row_h - 6 - font_sz as i32) / 2;
-            canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, left_w - 34, &label);
+            if selected {
+                if canvas.draw_text_marquee(
+                    left_x + 22,
+                    ty,
+                    font_sz,
+                    text_col,
+                    left_w - 34,
+                    &label,
+                    marquee_secs,
+                ) {
+                    state.marquee_active = true;
+                }
+            } else {
+                canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, left_w - 34, &label);
+            }
         }
 
         if theme.show_media_stage {
@@ -237,7 +257,9 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                 let gtitle_sz = theme.scaled_font(34);
                 let pill_sz = theme.scaled_font(21);
                 let file_sz = theme.scaled_font(20);
-                canvas.draw_text_ellipsis(right_x, meta_y, gtitle_sz, txt_main, right_w, &game.title);
+                if canvas.draw_text_marquee(right_x, meta_y, gtitle_sz, txt_main, right_w, &game.title, marquee_secs) {
+                    state.marquee_active = true;
+                }
                 canvas.fill_rect(right_x, meta_y + 48, right_w, 1, with_alpha(divider, 150));
 
                 let media_tag = match lib.platform.media_type {
@@ -267,7 +289,9 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                canvas.draw_text_ellipsis(right_x, meta_y + 112, file_sz, txt_subtle, right_w, rom_name);
+                if canvas.draw_text_marquee(right_x, meta_y + 112, file_sz, txt_subtle, right_w, rom_name, marquee_secs) {
+                    state.marquee_active = true;
+                }
             }
         }
     } else {
@@ -335,6 +359,28 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         canvas.draw_text(cx + 28, cy + 188, card_info_sz, txt_subtle, cw - 56, "1024 × 768 · Mali-G52 GLES2");
         canvas.draw_text(cx + 28, cy + 224, card_info_sz, txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
         canvas.draw_text(cx + 28, cy + 260, card_info_sz, accent, cw - 56, "支持 scheme.toml / Mod 主题扩展");
+    }
+
+    // 3.5. Suspended Background Game Dock Card (right-column lower slot: y=608..692, zero overlap)
+    if let Some(susp) = state.suspended_game.clone() {
+        render_suspended_dock_card(
+            canvas,
+            &theme,
+            state,
+            &susp,
+            right_x,
+            608,
+            right_w,
+            84,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            hairline,
+            is_light,
+            marquee_secs,
+        );
     }
 
     if let Some((msg, _)) = &state.status_msg {
@@ -418,6 +464,106 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_suspended_dock_card(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &mut AppState,
+    susp: &super::state::SuspendedGameBadge,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    hairline: u32,
+    is_light: bool,
+    marquee_secs: f32,
+) {
+    let bg = if is_light {
+        with_alpha(card_bg, 248)
+    } else {
+        with_alpha(surface, 232)
+    };
+    canvas.draw_drop_shadow(x, y, w, h, 14, theme.shadow_strength * 0.7);
+    canvas.fill_round_rect(x, y, w, h, 14, bg);
+    canvas.stroke_round_rect(x, y, w, h, 14, with_alpha(accent, 155));
+
+    // Left 64x64 cover thumbnail (or sleek platform emblem if no cover art)
+    let thumb_s = h - 20;
+    let tx = x + 10;
+    let ty = y + 10;
+    canvas.fill_round_rect(tx, ty, thumb_s, thumb_s, 10, card_bg);
+
+    let cover_ptr = susp
+        .cover_path
+        .as_ref()
+        .and_then(|p| state.get_cover(p))
+        .map(|img| img as *const DecodedImage);
+
+    if let Some(ptr) = cover_ptr {
+        let img = unsafe { &*ptr };
+        let (rx, ry, rw, rh) = canvas.draw_image_fit(img, tx + 2, ty + 2, thumb_s - 4, thumb_s - 4);
+        canvas.stroke_round_rect(rx, ry, rw, rh, 4, hairline);
+    } else {
+        let plat_tag = susp.platform_id.to_uppercase();
+        let tag_sz = theme.scaled_font(17);
+        canvas.fill_round_rect(tx, ty, thumb_s, thumb_s, 10, with_alpha(accent, 42));
+        canvas.draw_text_centered(
+            tx + thumb_s / 2,
+            ty + (thumb_s - tag_sz as i32) / 2,
+            tag_sz,
+            accent,
+            thumb_s - 8,
+            &plat_tag,
+        );
+    }
+    canvas.stroke_round_rect(tx, ty, thumb_s, thumb_s, 10, hairline);
+    // Live green indicator dot on top-right corner of thumbnail
+    canvas.fill_circle(tx + thumb_s - 4, ty + 4, 6, bg);
+    canvas.fill_circle(tx + thumb_s - 4, ty + 4, 4, 0xFF22_C55E);
+
+    // Right HOME keycap badge
+    let key_sz = theme.scaled_font(15);
+    let hint_sz = theme.scaled_font(14);
+    let key_w = canvas.measure_text(key_sz, "HOME") + 16;
+    let key_h = 26;
+    let kx = x + w - key_w - 12;
+    let ky = y + 16;
+    canvas.fill_round_rect(kx, ky, key_w, key_h, 8, with_alpha(accent, 40));
+    canvas.stroke_round_rect(kx, ky, key_w, key_h, 8, with_alpha(accent, 150));
+    canvas.draw_text_centered(
+        kx + key_w / 2,
+        ky + (key_h - key_sz as i32) / 2,
+        key_sz,
+        accent,
+        key_w - 6,
+        "HOME",
+    );
+    canvas.draw_text_centered(
+        kx + key_w / 2,
+        ky + key_h + 6,
+        hint_sz,
+        txt_subtle,
+        key_w + 8,
+        "恢复",
+    );
+
+    // Middle metadata: status line + game title
+    let mx = tx + thumb_s + 14;
+    let mw = (kx - mx - 12).max(40);
+    let sub_sz = theme.scaled_font(16);
+    let title_sz = theme.scaled_font(22);
+    let status_lbl = format!("后台运行中 · {}", susp.platform_id.to_uppercase());
+    canvas.draw_text_ellipsis(mx, y + 15, sub_sz, 0xFF22_C55E, mw, &status_lbl);
+    if canvas.draw_text_marquee(mx, y + 41, title_sz, txt_main, mw, &susp.game_title, marquee_secs) {
+        state.marquee_active = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_status_cluster(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
@@ -464,30 +610,7 @@ fn render_status_cluster(
     canvas.fill_round_rect(rx - 15, 32, 3, 7, 1, wifi_col);
     canvas.fill_round_rect(rx - 10, 27, 3, 12, 1, wifi_col);
     canvas.fill_round_rect(rx - 5, 22, 3, 17, 1, wifi_col);
-    rx -= 30;
-
-    if let Some(susp) = &state.suspended_game {
-        let pill_sz = theme.scaled_font(16);
-        let label = format!("运行中: {} · HOME", susp.game_title);
-        let text_w = canvas.measure_text(pill_sz, &label).min(210);
-        let pill_w = text_w + 32;
-        let pill_h = 30;
-        let px = rx - pill_w;
-        let py = 18;
-        if px > 540 {
-            canvas.fill_round_rect(px, py, pill_w, pill_h, 15, with_alpha(badge_bg, 235));
-            canvas.stroke_round_rect(px, py, pill_w, pill_h, 15, with_alpha(accent, 180));
-            canvas.fill_circle(px + 14, py + pill_h / 2, 4, 0xFF22_C55E);
-            canvas.draw_text_ellipsis(
-                px + 24,
-                py + (pill_h - pill_sz as i32) / 2 - 1,
-                pill_sz,
-                txt_main,
-                pill_w - 32,
-                &label,
-            );
-        }
-    }
+    let _ = (state, badge_bg);
 }
 
 #[allow(clippy::too_many_arguments)]

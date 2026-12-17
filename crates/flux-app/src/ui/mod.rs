@@ -151,6 +151,13 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
             state.cover_fade = (state.cover_fade + fade_step).min(1.0);
             animating = true;
         }
+        if !state.show_sys_menu
+            && !state.show_grid
+            && state.marquee_active
+            && state.theme().anim_speed != AnimationSpeed::Off
+        {
+            animating = true;
+        }
 
         let mut frame_started: Option<Instant> = None;
         if dirty_frames > 0 || animating {
@@ -420,6 +427,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             state.game_idx = 0;
                             state.cursor_y_anim = 0.0;
                             state.cover_fade = 0.2;
+                            state.reset_marquee();
                         } else {
                             state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
                         }
@@ -464,6 +472,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                     state.game_idx = 0;
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
+                    state.reset_marquee();
                     let lcol = state.active_platform_color().1.to_string();
                     led_state.set_color(&led, &lcol);
                 }
@@ -474,6 +483,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                     state.game_idx = 0;
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
+                    state.reset_marquee();
                     let lcol = state.active_platform_color().1.to_string();
                     led_state.set_color(&led, &lcol);
                 }
@@ -489,6 +499,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                         state.game_idx = 0;
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
+                        state.reset_marquee();
                         let lcol = state.active_platform_color().1.to_string();
                         led_state.set_color(&led, &lcol);
                     }
@@ -501,6 +512,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                         state.game_idx = 0;
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
+                        state.reset_marquee();
                         let lcol = state.active_platform_color().1.to_string();
                         led_state.set_color(&led, &lcol);
                     }
@@ -516,6 +528,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                                 state.game_idx - 1
                             };
                             state.cover_fade = 0.35;
+                            state.reset_marquee();
                         }
                     }
                 }
@@ -526,6 +539,7 @@ pub fn run_ui(catalog: PlatformCatalog, games_dir: PathBuf, audio_enabled: bool)
                             trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             state.game_idx = (state.game_idx + 1) % count;
                             state.cover_fade = 0.35;
+                            state.reset_marquee();
                         }
                     }
                 }
@@ -762,6 +776,7 @@ fn finish_ingame_return(
     let _ = sdl.poll_actions(axis_state);
     led_throttler.reset();
     *dirty_frames = 2;
+    state.reset_marquee();
     let lcol = state.active_platform_color().1.to_string();
     led_state.set_color(led, &lcol);
     match run_res {
@@ -770,6 +785,7 @@ fn finish_ingame_return(
                 platform_id: sess.platform.id.clone(),
                 game_title: sess.game.title.clone(),
                 rom_path: sess.game.rom_path.clone(),
+                cover_path: sess.game.cover_path.clone(),
             });
             *suspended_slot = Some(sess);
         }
