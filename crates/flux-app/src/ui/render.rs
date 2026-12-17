@@ -5,7 +5,7 @@ use super::state::{AppState, CategoryTab, visible_window};
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use flux_core::MediaType;
-use flux_mod::ThemeVariant;
+use flux_mod::{ThemeScheme, ThemeVariant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
     let theme = state.theme().clone();
@@ -42,37 +42,39 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
     canvas.draw_radial_glow(820, 180, 440, accent, theme.ambient_glow);
     canvas.draw_radial_glow(160, 680, 280, accent, theme.ambient_glow * 0.35);
 
-    // 2. Top Editorial Bar (54px)
+    // 2. Top Editorial Bar (62px)
     if theme.show_category_bar || theme.show_status_bar {
         if theme.show_category_bar {
-            canvas.fill_circle(42, 31, 6, accent);
-            canvas.draw_text(58, 19, 20, txt_main, 84, "Flux");
+            let brand_sz = theme.scaled_font(23);
+            let tab_sz = theme.scaled_font(20);
+            canvas.fill_circle(42, 32, 6, accent);
+            canvas.draw_text(58, 18, brand_sz, txt_main, 86, "Flux");
 
-            let mut tx = 140;
+            let mut tx = 142;
             for (idx, tab) in CategoryTab::ALL.iter().enumerate() {
                 let active = idx == state.cat_idx;
                 let label = tab.label();
-                let lw = canvas.measure_text(18, label);
+                let lw = canvas.measure_text(tab_sz, label);
                 canvas.draw_text(
                     tx,
                     20,
-                    18,
+                    tab_sz,
                     if active { txt_main } else { txt_subtle },
                     lw + 12,
                     label,
                 );
                 if active {
-                    canvas.fill_round_rect(tx, 46, lw.max(24), 3, 2, accent);
+                    canvas.fill_round_rect(tx, 50, lw.max(24), 3, 2, accent);
                 }
-                tx += lw + 26;
+                tx += lw + 22;
             }
         }
 
         if theme.show_status_bar {
-            render_status_cluster(canvas, sys, txt_main, txt_subtle, accent);
+            render_status_cluster(canvas, &theme, sys, txt_main, txt_subtle, accent);
         }
 
-        canvas.fill_rect(36, 56, SCREEN_W as i32 - 72, 1, with_alpha(divider, 160));
+        canvas.fill_rect(36, 62, SCREEN_W as i32 - 72, 1, with_alpha(divider, 160));
     }
 
     // 3. Main Borderless Split Columns
@@ -81,30 +83,33 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
     let left_w = ((SCREEN_W as f32 - 104.0) * ratio) as i32;
     let right_x = left_x + left_w + 32;
     let right_w = SCREEN_W as i32 - right_x - 36;
-    let content_y = 74;
-    let content_h = 626;
+    let content_y = 76;
+    let content_h = 620;
 
     let filtered_count = state.filtered_libraries().len();
     if let Some(lib) = state.active_library().cloned() {
-        canvas.draw_text_ellipsis(left_x, content_y, 30, txt_main, left_w - 86, &lib.platform.name);
+        let title_sz = theme.scaled_font(36);
+        let idx_sz = theme.scaled_font(18);
+        let sub_sz = theme.scaled_font(19);
+        canvas.draw_text_ellipsis(left_x, content_y, title_sz, txt_main, left_w - 92, &lib.platform.name);
         let idx_badge = format!("{:02} / {:02}", state.platform_idx + 1, filtered_count);
-        let bw = canvas.measure_text(15, &idx_badge);
+        let bw = canvas.measure_text(idx_sz, &idx_badge);
         canvas.draw_text(
             left_x + left_w - bw,
-            content_y + 11,
-            15,
+            content_y + 12,
+            idx_sz,
             txt_subtle,
             bw + 8,
             &idx_badge,
         );
 
         let sub = format!("{} 款游戏", lib.games.len());
-        canvas.draw_text(left_x, content_y + 38, 15, txt_subtle, left_w, &sub);
-        canvas.fill_rect(left_x, content_y + 64, left_w, 1, with_alpha(divider, 130));
+        canvas.draw_text(left_x, content_y + 46, sub_sz, txt_subtle, left_w, &sub);
+        canvas.fill_rect(left_x, content_y + 76, left_w, 1, with_alpha(divider, 130));
 
-        let visible = theme.visible_rows.clamp(5, 11);
-        let list_y = content_y + 78;
-        let row_h = ((content_h - 86) / visible as i32).clamp(44, 62);
+        let visible = theme.visible_rows.clamp(5, 8);
+        let list_y = content_y + 88;
+        let row_h = ((content_h - 94) / visible as i32).clamp(54, 72);
         let (start, end) = visible_window(lib.games.len(), state.game_idx, visible);
 
         if !lib.games.is_empty() {
@@ -130,6 +135,8 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
             canvas.fill_round_rect(left_x + 6, pill_y + 10, 4, pill_h - 20, 2, accent);
         }
 
+        let sel_sz = theme.scaled_font(27);
+        let unsel_sz = theme.scaled_font(25);
         for (slot, idx) in (start..end).enumerate() {
             let game = &lib.games[idx];
             let selected = idx == state.game_idx;
@@ -139,7 +146,7 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
             if game.disc_paths.len() > 1 {
                 label = format!("{}  [{}CD]", label, game.disc_paths.len());
             }
-            let font_sz = if selected { 20 } else { 18 };
+            let font_sz = if selected { sel_sz } else { unsel_sz };
             let ty = ry + (row_h - 6 - font_sz as i32) / 2;
             canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, left_w - 34, &label);
         }
@@ -148,9 +155,9 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
             if let Some(game) = lib.games.get(state.game_idx).cloned() {
                 let fade_dy = ((1.0 - state.cover_fade) * 14.0) as i32;
                 let stage_x = right_x;
-                let stage_y = content_y + 8 + fade_dy;
+                let stage_y = content_y + 6 + fade_dy;
                 let stage_w = right_w;
-                let stage_h = 418;
+                let stage_h = 396;
 
                 let cover_ptr = game
                     .cover_path
@@ -179,6 +186,7 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                 } else {
                     render_tactile_media(
                         canvas,
+                        &theme,
                         &lib.platform,
                         &game.title,
                         accent,
@@ -197,9 +205,12 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                 }
 
                 // Editorial metadata block below showcase
-                let meta_y = content_y + 456;
-                canvas.draw_text_ellipsis(right_x, meta_y, 26, txt_main, right_w, &game.title);
-                canvas.fill_rect(right_x, meta_y + 42, right_w, 1, with_alpha(divider, 150));
+                let meta_y = content_y + 422;
+                let gtitle_sz = theme.scaled_font(30);
+                let pill_sz = theme.scaled_font(17);
+                let file_sz = theme.scaled_font(16);
+                canvas.draw_text_ellipsis(right_x, meta_y, gtitle_sz, txt_main, right_w, &game.title);
+                canvas.fill_rect(right_x, meta_y + 44, right_w, 1, with_alpha(divider, 150));
 
                 let media_tag = match lib.platform.media_type {
                     MediaType::Cart => "卡带",
@@ -213,12 +224,12 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                     media_tag.to_string(),
                     lib.platform.core.replace("_libretro.so", ""),
                 ] {
-                    let tw = canvas.measure_text(14, &tag);
-                    let pw = tw + 20;
+                    let tw = canvas.measure_text(pill_sz, &tag);
+                    let pw = tw + 22;
                     if px + pw <= right_x + right_w {
-                        canvas.fill_round_rect(px, pill_y, pw, 26, 8, badge_bg);
-                        canvas.stroke_round_rect(px, pill_y, pw, 26, 8, hairline);
-                        canvas.draw_text(px + 10, pill_y + 5, 14, badge_txt, tw + 4, &tag);
+                        canvas.fill_round_rect(px, pill_y, pw, 30, 9, badge_bg);
+                        canvas.stroke_round_rect(px, pill_y, pw, 30, 9, hairline);
+                        canvas.draw_text(px + 11, pill_y + 5, pill_sz, badge_txt, tw + 4, &tag);
                         px += pw + 8;
                     }
                 }
@@ -228,45 +239,47 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                canvas.draw_text_ellipsis(right_x, meta_y + 96, 14, txt_subtle, right_w, rom_name);
+                canvas.draw_text_ellipsis(right_x, meta_y + 98, file_sz, txt_subtle, right_w, rom_name);
             }
         }
     } else {
-        canvas.draw_text(left_x, content_y + 32, 30, txt_main, left_w, "准备好装入游戏");
+        canvas.draw_text(left_x, content_y + 32, theme.scaled_font(36), txt_main, left_w, "准备好装入游戏");
         canvas.draw_text(
             left_x,
-            content_y + 84,
-            17,
+            content_y + 88,
+            theme.scaled_font(20),
             txt_subtle,
             left_w,
             "将 ROM 放入对应平台目录即可自动识别：",
         );
         let path_str = format!("{}", state.games_dir.display());
-        let pw = (canvas.measure_text(16, &path_str) + 28).min(left_w);
-        canvas.fill_round_rect(left_x, content_y + 120, pw, 36, 10, badge_bg);
-        canvas.stroke_round_rect(left_x, content_y + 120, pw, 36, 10, hairline);
-        canvas.draw_text_ellipsis(left_x + 14, content_y + 129, 16, txt_main, pw - 20, &path_str);
+        let path_sz = theme.scaled_font(19);
+        let pw = (canvas.measure_text(path_sz, &path_str) + 32).min(left_w);
+        canvas.fill_round_rect(left_x, content_y + 126, pw, 40, 10, badge_bg);
+        canvas.stroke_round_rect(left_x, content_y + 126, pw, 40, 10, hairline);
+        canvas.draw_text_ellipsis(left_x + 16, content_y + 135, path_sz, txt_main, pw - 24, &path_str);
 
+        let tip_sz = theme.scaled_font(19);
         canvas.draw_text(
             left_x,
-            content_y + 184,
-            16,
+            content_y + 194,
+            tip_sz,
             txt_subtle,
             left_w,
             "•  按 Y / Select 浏览全部 22 个平台",
         );
         canvas.draw_text(
             left_x,
-            content_y + 218,
-            16,
+            content_y + 230,
+            tip_sz,
             txt_subtle,
             left_w,
             "•  按 X 即时切换深色 / 暖白杂志主题",
         );
         canvas.draw_text(
             left_x,
-            content_y + 252,
-            16,
+            content_y + 266,
+            tip_sz,
             txt_subtle,
             left_w,
             "•  放入 themes/ 或 mods/ 目录即可扩展主题包",
@@ -280,52 +293,58 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         canvas.fill_round_rect(cx, cy, cw, ch, theme.card_radius, card_bg);
         canvas.stroke_round_rect(cx, cy, cw, ch, theme.card_radius, hairline);
         canvas.fill_round_rect(cx + 28, cy + 28, 44, 6, 3, accent);
-        canvas.draw_text(cx + 28, cy + 64, 34, txt_main, cw - 56, "FluxUI");
+        canvas.draw_text(cx + 28, cy + 64, theme.scaled_font(36), txt_main, cw - 56, "FluxUI");
         canvas.draw_text_ellipsis(
             cx + 28,
-            cy + 114,
-            17,
+            cy + 116,
+            theme.scaled_font(20),
             txt_subtle,
             cw - 56,
             &format!("当前主题 · {}", theme.name),
         );
         canvas.fill_rect(cx + 28, cy + 162, cw - 56, 1, with_alpha(divider, 140));
-        canvas.draw_text(cx + 28, cy + 188, 16, txt_subtle, cw - 56, "1024 × 768 · Mali-G52 GLES2");
-        canvas.draw_text(cx + 28, cy + 220, 16, txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
-        canvas.draw_text(cx + 28, cy + 252, 16, accent, cw - 56, "支持 scheme.toml / Mod 主题扩展");
+        let card_info_sz = theme.scaled_font(19);
+        canvas.draw_text(cx + 28, cy + 188, card_info_sz, txt_subtle, cw - 56, "1024 × 768 · Mali-G52 GLES2");
+        canvas.draw_text(cx + 28, cy + 224, card_info_sz, txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
+        canvas.draw_text(cx + 28, cy + 260, card_info_sz, accent, cw - 56, "支持 scheme.toml / Mod 主题扩展");
     }
 
     if let Some((msg, _)) = &state.status_msg {
-        let tw = canvas.measure_text(16, msg);
-        let box_w = (tw + 44).clamp(180, 560);
+        let toast_sz = theme.scaled_font(19);
+        let tw = canvas.measure_text(toast_sz, msg);
+        let box_w = (tw + 48).clamp(200, 600);
         let bx = (SCREEN_W as i32 - box_w) / 2;
-        let by = 656;
-        canvas.draw_drop_shadow(bx, by, box_w, 40, 12, theme.shadow_strength);
-        canvas.fill_round_rect(bx, by, box_w, 40, 12, card_bg);
-        canvas.stroke_round_rect(bx, by, box_w, 40, 12, with_alpha(accent, 180));
-        canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 11, 16, txt_main, box_w - 24, msg);
+        let by = 648;
+        canvas.draw_drop_shadow(bx, by, box_w, 44, 12, theme.shadow_strength);
+        canvas.fill_round_rect(bx, by, box_w, 44, 12, card_bg);
+        canvas.stroke_round_rect(bx, by, box_w, 44, 12, with_alpha(accent, 180));
+        canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 11, toast_sz, txt_main, box_w - 24, msg);
     }
 
-    // 4. Bottom Physical Keycap Bar (48px)
+    // 4. Bottom Physical Keycap Bar (60px)
     if theme.show_key_hints {
-        canvas.fill_rect(36, 718, SCREEN_W as i32 - 72, 1, with_alpha(divider, 140));
-        let mut kx = 40;
-        let ky = 743;
-        kx = draw_keycap_hint(canvas, kx, ky, "A", "启动", accent, is_light, badge_bg, hairline, txt_subtle);
-        kx = draw_keycap_hint(canvas, kx, ky, "B", "返回", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-        kx = draw_keycap_hint(canvas, kx, ky, "X", "主题", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-        kx = draw_keycap_hint(canvas, kx, ky, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-        kx = draw_keycap_hint(canvas, kx, ky, "L/R", "分类", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-        let _ = draw_keycap_hint(canvas, kx, ky, "ST", "退出", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        canvas.fill_rect(36, 708, SCREEN_W as i32 - 72, 1, with_alpha(divider, 140));
+        let key_sz = theme.scaled_font(16);
+        let lbl_sz = theme.scaled_font(18);
+        let mut kx = 36;
+        let ky = 738;
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "A", "启动", accent, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "B", "返回", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "主题", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "L/R", "分类", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "退出", badge_bg, is_light, badge_bg, hairline, txt_subtle);
 
-        let tw = canvas.measure_text(14, &theme.name);
-        canvas.draw_text(SCREEN_W as i32 - 40 - tw, 735, 14, txt_subtle, tw + 8, &theme.name);
+        let t_sz = theme.scaled_font(17);
+        let tw = canvas.measure_text(t_sz, &theme.name);
+        canvas.draw_text(SCREEN_W as i32 - 36 - tw, 728, t_sz, txt_subtle, tw + 8, &theme.name);
     }
 
     // 5. Platform Grid Overlay
     if state.show_grid {
         render_platform_grid(
             canvas,
+            &theme,
             state,
             card_bg,
             surface,
@@ -341,30 +360,33 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
 
 fn render_status_cluster(
     canvas: &mut Canvas,
+    theme: &ThemeScheme,
     sys: &SystemStatus,
     txt_main: u32,
     txt_subtle: u32,
     accent: u32,
 ) {
     let mut rx = SCREEN_W as i32 - 36;
+    let time_sz = theme.scaled_font(20);
+    let bat_sz = theme.scaled_font(18);
 
-    let tw = canvas.measure_text(17, &sys.time_str);
+    let tw = canvas.measure_text(time_sz, &sys.time_str);
     rx -= tw;
-    canvas.draw_text(rx, 21, 17, txt_main, tw + 6, &sys.time_str);
-    rx -= 20;
+    canvas.draw_text(rx, 20, time_sz, txt_main, tw + 6, &sys.time_str);
+    rx -= 18;
 
     if let Some(pct) = sys.battery_pct {
         let pct_s = format!("{pct}%");
-        let pw = canvas.measure_text(15, &pct_s);
+        let pw = canvas.measure_text(bat_sz, &pct_s);
         rx -= pw;
-        canvas.draw_text(rx, 22, 15, txt_subtle, pw + 6, &pct_s);
-        rx -= 34;
+        canvas.draw_text(rx, 21, bat_sz, txt_subtle, pw + 6, &pct_s);
+        rx -= 36;
 
         let bx = rx;
         let by = 22;
-        canvas.stroke_round_rect(bx, by, 26, 15, 3, txt_subtle);
-        canvas.fill_rect(bx + 26, by + 4, 2, 7, txt_subtle);
-        let fill_w = ((pct as i32 * 20) / 100).clamp(2, 20);
+        canvas.stroke_round_rect(bx, by, 28, 17, 3, txt_subtle);
+        canvas.fill_rect(bx + 28, by + 5, 2, 7, txt_subtle);
+        let fill_w = ((pct as i32 * 22) / 100).clamp(2, 22);
         let fill_col = if sys.charging {
             accent
         } else if pct <= 15 {
@@ -372,14 +394,14 @@ fn render_status_cluster(
         } else {
             txt_main
         };
-        canvas.fill_round_rect(bx + 3, by + 3, fill_w, 9, 2, fill_col);
+        canvas.fill_round_rect(bx + 3, by + 3, fill_w, 11, 2, fill_col);
         rx -= 18;
     }
 
     let wifi_col = if sys.wifi_up { accent } else { with_alpha(txt_subtle, 90) };
-    canvas.fill_round_rect(rx - 14, 31, 3, 6, 1, wifi_col);
-    canvas.fill_round_rect(rx - 9, 27, 3, 10, 1, wifi_col);
-    canvas.fill_round_rect(rx - 4, 22, 3, 15, 1, wifi_col);
+    canvas.fill_round_rect(rx - 15, 32, 3, 7, 1, wifi_col);
+    canvas.fill_round_rect(rx - 10, 27, 3, 12, 1, wifi_col);
+    canvas.fill_round_rect(rx - 5, 22, 3, 17, 1, wifi_col);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +409,8 @@ fn draw_keycap_hint(
     canvas: &mut Canvas,
     x: i32,
     cy: i32,
+    key_sz: u16,
+    lbl_sz: u16,
     key: &str,
     label: &str,
     cap_bg: u32,
@@ -396,7 +420,8 @@ fn draw_keycap_hint(
     txt_subtle: u32,
 ) -> i32 {
     let is_accent = cap_bg != neutral_bg;
-    let kw = if key.len() <= 1 { 24 } else { 36 };
+    let kw = if key.len() <= 1 { 30 } else { 46 };
+    let kh = 30;
     let cap_txt = if is_accent {
         0xFF0A_0D12
     } else if is_light {
@@ -404,18 +429,19 @@ fn draw_keycap_hint(
     } else {
         0xFFE6_ECF8
     };
-    canvas.fill_round_rect(x, cy - 12, kw, 24, 12, cap_bg);
-    canvas.stroke_round_rect(x, cy - 12, kw, 24, 12, hairline);
-    canvas.draw_text_centered(x + kw / 2, cy - 8, 13, cap_txt, kw, key);
+    canvas.fill_round_rect(x, cy - kh / 2, kw, kh, kh / 2, cap_bg);
+    canvas.stroke_round_rect(x, cy - kh / 2, kw, kh, kh / 2, hairline);
+    canvas.draw_text_centered(x + kw / 2, cy - key_sz as i32 / 2 - 1, key_sz, cap_txt, kw, key);
 
-    let lw = canvas.measure_text(15, label);
-    canvas.draw_text(x + kw + 8, cy - 8, 15, txt_subtle, lw + 6, label);
-    x + kw + 8 + lw + 24
+    let lw = canvas.measure_text(lbl_sz, label);
+    canvas.draw_text(x + kw + 8, cy - lbl_sz as i32 / 2 - 1, lbl_sz, txt_subtle, lw + 6, label);
+    x + kw + 8 + lw + 18
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_platform_grid(
     canvas: &mut Canvas,
+    theme: &ThemeScheme,
     state: &AppState,
     card_bg: u32,
     surface: u32,
@@ -429,15 +455,17 @@ fn render_platform_grid(
     let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD407_090E };
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
-    let mx = 56;
-    let my = 58;
-    let mw = 912;
-    let mh = 652;
+    let mx = 48;
+    let my = 46;
+    let mw = 928;
+    let mh = 676;
     canvas.draw_drop_shadow(mx, my, mw, mh, card_radius, shadow_strength);
     canvas.fill_round_rect(mx, my, mw, mh, card_radius, card_bg);
     canvas.stroke_round_rect(mx, my, mw, mh, card_radius, hairline);
 
-    canvas.draw_text(mx + 32, my + 24, 24, txt_main, 300, "选择平台");
+    let title_sz = theme.scaled_font(28);
+    let hint_sz = theme.scaled_font(18);
+    canvas.draw_text(mx + 32, my + 22, title_sz, txt_main, 260, "选择平台");
     let items = state.grid_platforms();
     let per_page = 20usize;
     let total_pages = items.len().max(1).div_ceil(per_page);
@@ -446,15 +474,18 @@ fn render_platform_grid(
         "第 {cur_page} / {total_pages} 页  ·  {} 个平台  ·  A 确认  ·  B/Y 关闭",
         items.len()
     );
-    let hw = canvas.measure_text(15, &count_hint);
-    canvas.draw_text(mx + mw - 32 - hw, my + 30, 15, txt_subtle, hw + 8, &count_hint);
+    let hw = canvas.measure_text(hint_sz, &count_hint);
+    canvas.draw_text(mx + mw - 32 - hw, my + 28, hint_sz, txt_subtle, hw + 8, &count_hint);
 
     let cols = 4;
-    let card_w = 200;
-    let card_h = 84;
+    let card_w = 204;
+    let card_h = 88;
     let gap = 16;
     let start_x = mx + 32;
     let start_y = my + 78;
+
+    let name_sz = theme.scaled_font(21);
+    let dir_sz = theme.scaled_font(17);
 
     let page_offset = (state.grid_idx / per_page) * per_page;
     for (slot, plat) in items.iter().skip(page_offset).take(per_page).enumerate() {
@@ -485,16 +516,16 @@ fn render_platform_grid(
         let short_name = grid_short_name(&plat.name);
         canvas.draw_text_ellipsis(
             cx + 22,
-            cy + 20,
-            17,
+            cy + 18,
+            name_sz,
             if selected { sel_title } else { txt_main },
             card_w - 30,
             short_name,
         );
         canvas.draw_text_ellipsis(
             cx + 22,
-            cy + 48,
-            14,
+            cy + 50,
+            dir_sz,
             if selected { sel_sub } else { txt_subtle },
             card_w - 30,
             &plat.rom_dir,
@@ -514,10 +545,10 @@ fn render_platform_grid(
         let page_footer = format!("{cur_page} / {total_pages} 页");
         canvas.draw_text_centered(
             mx + mw / 2,
-            my + mh - 36,
-            14,
+            my + mh - 38,
+            theme.scaled_font(17),
             txt_subtle,
-            160,
+            180,
             &page_footer,
         );
     }

@@ -68,6 +68,7 @@ pub struct ThemeScheme {
     // Layout geometry (Mod-customizable)
     pub list_ratio: f32,
     pub visible_rows: usize,
+    pub font_scale: f32,
     pub show_status_bar: bool,
     pub show_category_bar: bool,
     pub show_key_hints: bool,
@@ -104,7 +105,8 @@ impl ThemeScheme {
             card_radius: 18,
             item_radius: 11,
             list_ratio: 0.46,
-            visible_rows: 9,
+            visible_rows: 8,
+            font_scale: 1.0,
             show_status_bar: true,
             show_category_bar: true,
             show_key_hints: true,
@@ -139,7 +141,8 @@ impl ThemeScheme {
             card_radius: 18,
             item_radius: 11,
             list_ratio: 0.46,
-            visible_rows: 9,
+            visible_rows: 8,
+            font_scale: 1.0,
             show_status_bar: true,
             show_category_bar: true,
             show_key_hints: true,
@@ -148,6 +151,14 @@ impl ThemeScheme {
             font_file: None,
             background_image: None,
         }
+    }
+
+    pub fn clamped_font_scale(&self) -> f32 {
+        self.font_scale.clamp(0.85, 1.35)
+    }
+
+    pub fn scaled_font(&self, base: u16) -> u16 {
+        ((base as f32 * self.clamped_font_scale()).round() as u16).max(10)
     }
 
     pub fn load_file(path: &Path) -> Result<Self, String> {
@@ -312,7 +323,19 @@ list_ratio = 0.44
         let scheme: ThemeScheme = toml::from_str(raw).expect("scheme should parse");
         assert_eq!(scheme.id, "custom-mint");
         assert_eq!(scheme.variant, ThemeVariant::Light);
-        assert_eq!(scheme.visible_rows, 9);
+        assert_eq!(scheme.visible_rows, 8);
+        assert!((scheme.font_scale - 1.0).abs() < f32::EPSILON);
         assert!(scheme.show_status_bar);
+    }
+
+    #[test]
+    fn clamped_font_scale_respects_safe_bounds() {
+        let mut s = ThemeScheme::default();
+        s.font_scale = 0.5;
+        assert!((s.clamped_font_scale() - 0.85).abs() < f32::EPSILON);
+        s.font_scale = 2.0;
+        assert!((s.clamped_font_scale() - 1.35).abs() < f32::EPSILON);
+        s.font_scale = 1.1;
+        assert_eq!(s.scaled_font(20), 22);
     }
 }

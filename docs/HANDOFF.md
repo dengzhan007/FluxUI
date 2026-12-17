@@ -4,12 +4,12 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/ui-polish-m3`
 - **Active Spec**: `docs/specs/M3-phase1.2-readability.md`
 - **Base PR**: https://github.com/dengzhan007/FluxUI/pull/2（字号放大上机确认后合并）
 - **Snapshot Dir**: `docs/snapshots/m3-phase1/`（原地更新 6 张 1024×768 PNG）
-- **Updated By**: `Gemini-Web` (2026-12-16)
+- **Updated By**: `Antigravity` (2026-12-17)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
@@ -22,20 +22,20 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-### Phase 1.2（待回填）
+### Phase 1.2（已完成待验收）
 
 - **Completed Items**:
-  - [ ] 全界面基准字号放大并适配行高/胶囊/键帽
-  - [ ] `ThemeScheme` 新增可选 `font_scale`（默认 `1.0`）
-  - [ ] 卡带剪影中文开括号避尾换行
-  - [ ] 更新 `docs/snapshots/m3-phase1/` 下 6 张 PNG 快照
+  - [x] 全界面基准字号按掌机 4:3 目标字号表放大（顶栏 `23/20/18`、平台标题 `36/19`、列表 `27/25`、右侧 `30/17/16`、键帽 `16/18/17`、平台网格 `28/18/21/17`），同步放大行高、胶囊、圆键并调整默认 `visible_rows = 8`
+  - [x] `ThemeScheme` 新增可选 `font_scale: f32`（默认 `1.0`，安全钳制 `0.85..=1.35`，向后兼容旧 `scheme.toml`）与统一缩放辅助 `scaled_font`
+  - [x] 卡带剪影中文开括号避尾换行（`Canvas::wrap_text_lines` 回退悬挂 `(`/`（`/`【`/`《` 等开括号至下一行）
+  - [x] 原地覆盖更新 `docs/snapshots/m3-phase1/` 下 6 张 1024×768 PNG 快照
 - **Verification**:
-  - `cargo test --workspace`: （填写结果与警告数）
-  - `aarch64` CI: （填写状态）
+  - `cargo test --workspace --offline`: **11/11 通过，零编译警告**（`flux-app` 5、`flux-core` 2、`flux-led` 1、`flux-mod` 2、`flux-web` 1）
+  - `cargo check --workspace --target aarch64-unknown-linux-gnu --offline`: **通过，零编译警告**（待 GitHub Actions 完成最终 `aarch64` 链接与打包）
 - **Branch / PR / Commit**:
-  - （填写最新 commit SHA）
+  - Branch: `feat/ui-polish-m3` / PR #2 (https://github.com/dengzhan007/FluxUI/pull/2)
 - **Open Questions for Gemini-Web**:
-  - （填写待拍板问题，无则写“无”）
+  - 无
 
 ### Phase 1.1 归档（已验收通过 @ `9fa1415`）
 - 完成 `disc` 外圈轨道、`platform-grid` 高对比/分页/短名、卡带 2 行换行与 `cart` 槽唇、`arcade` 遮罩加深与暗色未选中字色提亮。

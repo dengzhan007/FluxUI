@@ -2,10 +2,12 @@
 
 use crate::canvas::{Canvas, with_alpha};
 use flux_core::{MediaType, PlatformDef};
+use flux_mod::ThemeScheme;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_tactile_media(
     canvas: &mut Canvas,
+    theme: &ThemeScheme,
     platform: &PlatformDef,
     title: &str,
     accent: u32,
@@ -53,8 +55,24 @@ pub fn render_tactile_media(
             canvas.fill_round_rect(lx, ly, lw, lh, 12, surface);
             canvas.fill_round_rect(lx, ly, lw, 6, 3, accent);
             canvas.stroke_round_rect(lx, ly, lw, lh, 12, hairline);
-            canvas.draw_text_centered_wrapped(cx, ly + 56, 20, 8, txt_main, lw - 36, 2, title);
-            canvas.draw_text_centered(cx, ly + 132, 15, txt_muted, lw - 36, &platform.name);
+            canvas.draw_text_centered_wrapped(
+                cx,
+                ly + 50,
+                theme.scaled_font(23),
+                8,
+                txt_main,
+                lw - 32,
+                2,
+                title,
+            );
+            canvas.draw_text_centered(
+                cx,
+                ly + 136,
+                theme.scaled_font(17),
+                txt_muted,
+                lw - 32,
+                &platform.name,
+            );
 
             // Bottom subtle alignment notch
             canvas.fill_round_rect(cx - 26, oy + ch - 26, 52, 8, 4, with_alpha(accent, 170));
@@ -75,8 +93,8 @@ pub fn render_tactile_media(
             );
             canvas.stroke_circle(cx, cy, 22, hairline);
 
-            canvas.draw_text_centered(cx, cy - 108, 17, accent, 220, &platform.name);
-            canvas.draw_text_centered(cx, cy + 78, 20, txt_main, 230, title);
+            canvas.draw_text_centered(cx, cy - 110, theme.scaled_font(20), accent, 224, &platform.name);
+            canvas.draw_text_centered(cx, cy + 78, theme.scaled_font(23), txt_main, 236, title);
         }
         MediaType::Arcade => {
             let cw = 368;
@@ -88,17 +106,33 @@ pub fn render_tactile_media(
             canvas.stroke_round_rect(ox, oy, cw, ch, 18, hairline);
 
             // Top marquee stripe
-            canvas.fill_round_rect(ox + 20, oy + 18, cw - 40, 26, 8, with_alpha(accent, 210));
-            canvas.draw_text_centered(cx, oy + 23, 14, 0xFF0A_0D12, cw - 60, &platform.name);
+            canvas.fill_round_rect(ox + 20, oy + 18, cw - 40, 30, 8, with_alpha(accent, 210));
+            canvas.draw_text_centered(
+                cx,
+                oy + 23,
+                theme.scaled_font(17),
+                0xFF0A_0D12,
+                cw - 60,
+                &platform.name,
+            );
 
             // Recessed CRT screen frame
             let sx = ox + 24;
-            let sy = oy + 58;
+            let sy = oy + 62;
             let sw = cw - 48;
-            let sh = 198;
+            let sh = 194;
             canvas.fill_round_rect(sx, sy, sw, sh, 12, surface);
             canvas.stroke_round_rect(sx, sy, sw, sh, 12, hairline);
-            canvas.draw_text_centered(cx, sy + 82, 22, txt_main, sw - 32, title);
+            canvas.draw_text_centered_wrapped(
+                cx,
+                sy + 68,
+                theme.scaled_font(25),
+                8,
+                txt_main,
+                sw - 32,
+                2,
+                title,
+            );
         }
     }
 }

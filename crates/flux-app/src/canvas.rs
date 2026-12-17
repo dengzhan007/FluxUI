@@ -424,6 +424,13 @@ impl Canvas {
                     split_idx = idx + ch.len_utf8();
                 }
             }
+            // Avoid leaving opening brackets hanging at the end of a wrapped line
+            let candidate = remaining[..split_idx].trim_end();
+            if let Some((last_idx, last_ch)) = candidate.char_indices().last() {
+                if last_idx > 0 && matches!(last_ch, '(' | '（' | '[' | '【' | '《' | '{' | '「' | '『') {
+                    split_idx = last_idx;
+                }
+            }
             let chunk = remaining[..split_idx].trim_end();
             lines.push(chunk.to_string());
             remaining = remaining[split_idx..].trim_start();
@@ -667,11 +674,13 @@ mod tests {
     }
 
     #[test]
-    fn wrap_text_lines_splits_long_title_into_two_lines() {
+    fn wrap_text_lines_avoids_hanging_opening_bracket() {
         let mut canvas = Canvas::new();
-        let lines = canvas.wrap_text_lines(20, 180, 2, "恶魔城：晓月圆舞曲 (中文典藏版)");
+        let lines = canvas.wrap_text_lines(22, 200, 2, "恶魔城：晓月圆舞曲 (中文典藏版)");
         assert_eq!(lines.len(), 2);
-        assert!(!lines[0].is_empty());
-        assert!(!lines[1].is_empty());
+        assert!(!lines[0].ends_with('(') && !lines[0].ends_with('（'));
+        let lines_cn = canvas.wrap_text_lines(22, 200, 2, "恶魔城：晓月圆舞曲（中文典藏版）");
+        assert_eq!(lines_cn.len(), 2);
+        assert!(!lines_cn[0].ends_with('(') && !lines_cn[0].ends_with('（'));
     }
 }

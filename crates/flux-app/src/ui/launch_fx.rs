@@ -51,15 +51,16 @@ pub fn render_launch_fx(
 
     match platform.media_type {
         MediaType::Cart => render_cart_fx(
-            canvas, platform, game_title, cover, accent, card_bg, surface, txt_main, txt_muted,
-            hairline, is_light, p,
+            canvas, theme, platform, game_title, cover, accent, card_bg, surface, txt_main,
+            txt_muted, hairline, is_light, p,
         ),
         MediaType::Disc => render_disc_fx(
-            canvas, platform, game_title, cover, accent, card_bg, surface, txt_main, txt_muted,
-            hairline, is_light, p,
+            canvas, theme, platform, game_title, cover, accent, card_bg, surface, txt_main,
+            txt_muted, hairline, is_light, p,
         ),
         MediaType::Arcade => render_arcade_fx(
-            canvas, platform, game_title, accent, card_bg, surface, txt_main, txt_muted, hairline, p,
+            canvas, theme, platform, game_title, accent, card_bg, surface, txt_main, txt_muted,
+            hairline, p,
         ),
     }
 }
@@ -67,6 +68,7 @@ pub fn render_launch_fx(
 #[allow(clippy::too_many_arguments)]
 fn render_cart_fx(
     canvas: &mut Canvas,
+    theme: &ThemeScheme,
     platform: &PlatformDef,
     title: &str,
     cover: Option<&DecodedImage>,
@@ -119,6 +121,7 @@ fn render_cart_fx(
     } else {
         render_tactile_media(
             canvas,
+            theme,
             platform,
             title,
             accent,
@@ -165,6 +168,7 @@ fn render_cart_fx(
 #[allow(clippy::too_many_arguments)]
 fn render_disc_fx(
     canvas: &mut Canvas,
+    theme: &ThemeScheme,
     platform: &PlatformDef,
     title: &str,
     cover: Option<&DecodedImage>,
@@ -201,6 +205,7 @@ fn render_disc_fx(
     } else {
         render_tactile_media(
             canvas,
+            theme,
             platform,
             title,
             accent,
@@ -256,6 +261,7 @@ fn render_disc_fx(
 #[allow(clippy::too_many_arguments)]
 fn render_arcade_fx(
     canvas: &mut Canvas,
+    theme: &ThemeScheme,
     platform: &PlatformDef,
     title: &str,
     accent: u32,
@@ -317,12 +323,26 @@ fn render_arcade_fx(
     canvas.fill_round_rect(fx, fy, fw, fh, 18, card_bg);
     canvas.stroke_round_rect(fx, fy, fw, fh, 18, with_alpha(accent, 190));
 
-    canvas.fill_round_rect(fx + 24, fy + 22, fw - 48, 32, 8, with_alpha(accent, 210));
-    canvas.draw_text_centered(cx, fy + 29, 16, 0xFF0A_0D12, fw - 64, &platform.name);
+    canvas.fill_round_rect(fx + 24, fy + 22, fw - 48, 36, 8, with_alpha(accent, 210));
+    canvas.draw_text_centered(
+        cx,
+        fy + 29,
+        theme.scaled_font(19),
+        0xFF0A_0D12,
+        fw - 64,
+        &platform.name,
+    );
 
-    canvas.fill_round_rect(fx + 24, fy + 70, fw - 48, 134, 12, surface);
-    canvas.stroke_round_rect(fx + 24, fy + 70, fw - 48, 134, 12, hairline);
-    canvas.draw_text_centered(cx, fy + 120, 26, txt_main, fw - 80, title);
+    canvas.fill_round_rect(fx + 24, fy + 74, fw - 48, 130, 12, surface);
+    canvas.stroke_round_rect(fx + 24, fy + 74, fw - 48, 130, 12, hairline);
+    canvas.draw_text_centered(
+        cx,
+        fy + 122,
+        theme.scaled_font(29),
+        txt_main,
+        fw - 64,
+        title,
+    );
 
     // Two gentle geometric pulses between p = 0.29 and 0.73
     let pulse_on = if p < 0.29 {
@@ -337,8 +357,8 @@ fn render_arcade_fx(
         with_alpha(txt_muted, 80)
     };
     let pill_txt = if pulse_on { 0xFF0A_0D12 } else { txt_muted };
-    canvas.fill_round_rect(cx - 110, fy + 224, 220, 38, 19, pill_col);
-    canvas.draw_text_centered(cx, fy + 234, 16, pill_txt, 200, "COIN  ·  START");
+    canvas.fill_round_rect(cx - 120, fy + 222, 240, 42, 21, pill_col);
+    canvas.draw_text_centered(cx, fy + 232, theme.scaled_font(19), pill_txt, 220, "COIN  ·  START");
 }
 
 #[cfg(test)]
