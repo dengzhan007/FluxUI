@@ -203,6 +203,8 @@ pub fn run_ingame_loop(
     let mut pause_dirty: u8 = 0;
     let mut axis_state = (0i8, 0i8);
     let mut hotkeys = HotkeyStateMachine::new(state.user_prefs.hotkeys.clone());
+    let (init_joy, _, init_sys) = sdl.poll_ingame(&mut axis_state);
+    hotkeys.reset_with_held(init_joy, init_sys);
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
 
@@ -265,7 +267,7 @@ pub fn run_ingame_loop(
                         trigger_sfx(state, audio, SfxKind::Back);
                         paused = false;
                         resume_mask = true;
-                        hotkeys.reset();
+                        hotkeys.reset_with_held(joy, sys_btns);
                         next_frame = Instant::now();
                         break;
                     }
@@ -332,7 +334,7 @@ pub fn run_ingame_loop(
                             trigger_sfx(state, audio, SfxKind::Confirm);
                             paused = false;
                             resume_mask = true;
-                            hotkeys.reset();
+                            hotkeys.reset_with_held(joy, sys_btns);
                             next_frame = Instant::now();
                             break;
                         }
@@ -377,7 +379,7 @@ pub fn run_ingame_loop(
                                     ));
                                     paused = false;
                                     resume_mask = true;
-                                    hotkeys.reset();
+                                    hotkeys.reset_with_held(joy, sys_btns);
                                     next_frame = Instant::now();
                                     break;
                                 }
