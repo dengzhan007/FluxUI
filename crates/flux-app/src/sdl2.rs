@@ -39,6 +39,7 @@ pub const SDLK_DOWN: i32 = 0x4000_0051;
 pub const SDLK_UP: i32 = 0x4000_0052;
 pub const SDLK_Y: i32 = b'y' as i32;
 pub const SDLK_Q: i32 = b'q' as i32;
+pub const SDLK_T: i32 = b't' as i32;
 
 pub const SDL_HAT_UP: u8 = 0x01;
 pub const SDL_HAT_RIGHT: u8 = 0x02;
@@ -111,6 +112,7 @@ pub enum InputAction {
     Confirm,      // A
     Back,         // B / FN
     PlatformMenu, // Y / Select
+    ToggleTheme,  // X / T
     PrevCat,      // L1
     NextCat,      // R1
     Exit,         // Start / Esc
@@ -284,6 +286,7 @@ impl EvdevDevice {
                     BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
                         out.push(InputAction::Back)
                     }
+                    BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
                     BTN_WEST | BTN_SELECT if ev.value == 1 => out.push(InputAction::PlatformMenu),
                     BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
                     BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
@@ -901,6 +904,7 @@ impl SdlVideo {
                         SDLK_RIGHT => actions.push(InputAction::Right),
                         SDLK_RETURN | SDLK_SPACE => actions.push(InputAction::Confirm),
                         SDLK_BACKSPACE => actions.push(InputAction::Back),
+                        SDLK_T => actions.push(InputAction::ToggleTheme),
                         SDLK_Y | SDLK_TAB => actions.push(InputAction::PlatformMenu),
                         SDLK_ESCAPE | SDLK_Q => actions.push(InputAction::Exit),
                         _ => {}
@@ -956,7 +960,8 @@ impl SdlVideo {
                     SDL_JOYBUTTONDOWN if !use_evdev => match ev.joy_button() {
                         0 => actions.push(InputAction::Back),
                         1 => actions.push(InputAction::Confirm),
-                        2 | 3 | 6 => actions.push(InputAction::PlatformMenu),
+                        2 => actions.push(InputAction::ToggleTheme),
+                        3 | 6 => actions.push(InputAction::PlatformMenu),
                         4 => actions.push(InputAction::PrevCat),
                         5 => actions.push(InputAction::NextCat),
                         7 => actions.push(InputAction::Exit),
