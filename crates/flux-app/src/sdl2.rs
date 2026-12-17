@@ -1,24 +1,25 @@
-//! Minimal runtime loader for `libSDL2-2.0.so.0` via libloading.
-//! Compiles cleanly without target sysroot dev packages and runs on
-//! Pocket AIS `usr-lib.sqfs` (KMSDRM) as well as desktop Linux.
+//! Hardware-verified SDL2 KMSDRM + Mali-G52 GLES2 video & joystick backend.
+//! Mirrors `baseos-hwtest.c` using `libSDL2-2.0.so.0` + `libGLESv2.so.2` via libloading
+//! so it compiles without target sysroot `-dev` headers and flips cleanly on RK3562 KMSDRM.
 
-use libc::{c_char, c_int, c_void};
+use libc::{c_char, c_int, c_uint, c_void};
 use libloading::{Library, Symbol};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::ptr;
 
 pub const SDL_INIT_VIDEO: u32 = 0x0000_0020;
 pub const SDL_INIT_JOYSTICK: u32 = 0x0000_0200;
 
-pub const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x0000_1001;
+pub const SDL_WINDOW_OPENGL: u32 = 0x0000_0002;
 pub const SDL_WINDOW_SHOWN: u32 = 0x0000_0004;
+pub const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x0000_1001;
 pub const SDL_WINDOWPOS_CENTERED: c_int = 0x2FFF_0000;
 
-pub const SDL_RENDERER_ACCELERATED: u32 = 0x0000_0002;
-pub const SDL_RENDERER_PRESENTVSYNC: u32 = 0x0000_0004;
-
-pub const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
-pub const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
+pub const SDL_GL_DOUBLEBUFFER: c_int = 5;
+pub const SDL_GL_CONTEXT_MAJOR_VERSION: c_int = 17;
+pub const SDL_GL_CONTEXT_MINOR_VERSION: c_int = 18;
+pub const SDL_GL_CONTEXT_PROFILE_MASK: c_int = 21;
+pub const SDL_GL_CONTEXT_PROFILE_ES: c_int = 0x0004;
 
 pub const SDL_QUIT: u32 = 0x100;
 pub const SDL_KEYDOWN: u32 = 0x300;
@@ -26,7 +27,6 @@ pub const SDL_JOYAXISMOTION: u32 = 0x600;
 pub const SDL_JOYHATMOTION: u32 = 0x602;
 pub const SDL_JOYBUTTONDOWN: u32 = 0x603;
 
-// SDLK_* constants (from SDL_keycode.h)
 pub const SDLK_RETURN: i32 = 13;
 pub const SDLK_ESCAPE: i32 = 27;
 pub const SDLK_SPACE: i32 = 32;
@@ -44,18 +44,39 @@ pub const SDL_HAT_RIGHT: u8 = 0x02;
 pub const SDL_HAT_DOWN: u8 = 0x04;
 pub const SDL_HAT_LEFT: u8 = 0x08;
 
+// GLES2 constants
+const GL_VENDOR: c_uint = 0x1F00;
+const GL_RENDERER: c_uint = 0x1F01;
+const GL_COLOR_BUFFER_BIT: c_uint = 0x0000_4000;
+const GL_TRIANGLE_STRIP: c_uint = 0x0005;
+const GL_UNSIGNED_BYTE: c_uint = 0x1401;
+const GL_FLOAT: c_uint = 0x1406;
+const GL_RGBA: c_uint = 0x1908;
+const GL_TEXTURE_2D: c_uint = 0x0DE1;
+const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
+const GL_TEXTURE_MIN_FILTER: c_uint = 0x2801;
+const GL_TEXTURE_WRAP_S: c_uint = 0x2802;
+const GL_TEXTURE_WRAP_T: c_uint = 0x2803;
+const GL_LINEAR: c_int = 0x2601;
+const GL_CLAMP_TO_EDGE: c_int = 0x812F;
+const GL_TEXTURE0: c_uint = 0x84C0;
+const GL_FRAGMENT_SHADER: c_uint = 0x8B30;
+const GL_VERTEX_SHADER: c_uint = 0x8B31;
+const GL_COMPILE_STATUS: c_uint = 0x8B81;
+const GL_LINK_STATUS: c_uint = 0x8B82;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAction {
     Up,
     Down,
     Left,
     Right,
-    Confirm, // A
-    Back,    // B
+    Confirm,      // A
+    Back,         // B
     PlatformMenu, // Y / Select
-    PrevCat, // L1
-    NextCat, // R1
-    Exit,    // Start / Esc
+    PrevCat,      // L1
+    NextCat,      // R1
+    Exit,         // Start / Esc
 }
 
 #[repr(C)]
@@ -92,36 +113,49 @@ impl SdlEventRaw {
 }
 
 pub struct SdlVideo {
-    lib: Library,
+    sdl: Library,
+    gles: Library,
     window: *mut c_void,
-    renderer: *mut c_void,
-    texture: *mut c_void,
+    gl_ctx: *mut c_void,
     joysticks: Vec<*mut c_void>,
+    tex_id: c_uint,
+    program: c_uint,
+    loc_pos: c_int,
+    loc_uv: c_int,
+    loc_tex: c_int,
     width: i32,
     height: i32,
+    win_w: i32,
+    win_h: i32,
 }
 
 impl SdlVideo {
     pub fn open(title: &str, width: i32, height: i32) -> Result<Self, String> {
-        let lib = unsafe {
+        let sdl = unsafe {
             Library::new("libSDL2-2.0.so.0")
                 .or_else(|_| Library::new("libSDL2-2.0.so"))
                 .map_err(|e| format!("failed to load libSDL2-2.0.so.0: {e}"))?
+        };
+        let gles = unsafe {
+            Library::new("libGLESv2.so.2")
+                .or_else(|_| Library::new("libGLESv2.so"))
+                .map_err(|e| format!("failed to load libGLESv2.so.2: {e}"))?
         };
 
         unsafe {
             type SetHintFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
             type InitFn = unsafe extern "C" fn(u32) -> c_int;
+            type GlSetAttrFn = unsafe extern "C" fn(c_int, c_int) -> c_int;
             type CreateWindowFn =
                 unsafe extern "C" fn(*const c_char, c_int, c_int, c_int, c_int, u32) -> *mut c_void;
-            type CreateRendererFn = unsafe extern "C" fn(*mut c_void, c_int, u32) -> *mut c_void;
-            type CreateTextureFn =
-                unsafe extern "C" fn(*mut c_void, u32, c_int, c_int, c_int) -> *mut c_void;
+            type GlCreateCtxFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+            type GlSetSwapIntervalFn = unsafe extern "C" fn(c_int) -> c_int;
+            type GetWinSizeFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int);
             type ShowCursorFn = unsafe extern "C" fn(c_int) -> c_int;
             type NumJoysticksFn = unsafe extern "C" fn() -> c_int;
             type JoystickOpenFn = unsafe extern "C" fn(c_int) -> *mut c_void;
 
-            if let Ok(set_hint) = lib.get::<SetHintFn>(b"SDL_SetHint\0") {
+            if let Ok(set_hint) = sdl.get::<SetHintFn>(b"SDL_SetHint\0") {
                 if std::env::var_os("SDL_VIDEODRIVER").is_none()
                     && std::env::var_os("DISPLAY").is_none()
                     && std::env::var_os("WAYLAND_DISPLAY").is_none()
@@ -132,29 +166,36 @@ impl SdlVideo {
                 }
             }
 
-            let init: Symbol<InitFn> = lib
+            let init: Symbol<InitFn> = sdl
                 .get(b"SDL_Init\0")
                 .map_err(|e| format!("SDL_Init missing: {e}"))?;
             if init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0 {
-                return Err(format!("SDL_Init failed: {}", Self::get_error(&lib)));
+                return Err(format!("SDL_Init failed: {}", Self::get_error(&sdl)));
             }
 
-            if let Ok(show_cursor) = lib.get::<ShowCursorFn>(b"SDL_ShowCursor\0") {
+            if let Ok(show_cursor) = sdl.get::<ShowCursorFn>(b"SDL_ShowCursor\0") {
                 show_cursor(0);
             }
 
+            if let Ok(set_attr) = sdl.get::<GlSetAttrFn>(b"SDL_GL_SetAttribute\0") {
+                set_attr(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+                set_attr(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+                set_attr(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+                set_attr(SDL_GL_DOUBLEBUFFER, 1);
+            }
+
             let c_title = CString::new(title).unwrap();
-            let create_win: Symbol<CreateWindowFn> = lib
+            let create_win: Symbol<CreateWindowFn> = sdl
                 .get(b"SDL_CreateWindow\0")
                 .map_err(|e| format!("SDL_CreateWindow missing: {e}"))?;
 
             let mut window = create_win(
                 c_title.as_ptr(),
-                SDL_WINDOWPOS_CENTERED,
-                SDL_WINDOWPOS_CENTERED,
+                0,
+                0,
                 width,
                 height,
-                SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP,
+                SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP,
             );
             if window.is_null() {
                 window = create_win(
@@ -163,49 +204,41 @@ impl SdlVideo {
                     SDL_WINDOWPOS_CENTERED,
                     width,
                     height,
-                    SDL_WINDOW_SHOWN,
+                    SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN,
                 );
             }
             if window.is_null() {
-                return Err(format!("SDL_CreateWindow failed: {}", Self::get_error(&lib)));
+                return Err(format!("SDL_CreateWindow failed: {}", Self::get_error(&sdl)));
             }
 
-            let create_ren: Symbol<CreateRendererFn> = lib
-                .get(b"SDL_CreateRenderer\0")
-                .map_err(|e| format!("SDL_CreateRenderer missing: {e}"))?;
-            let mut renderer =
-                create_ren(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-            if renderer.is_null() {
-                renderer = create_ren(window, -1, 0);
-            }
-            if renderer.is_null() {
+            let create_ctx: Symbol<GlCreateCtxFn> = sdl
+                .get(b"SDL_GL_CreateContext\0")
+                .map_err(|e| format!("SDL_GL_CreateContext missing: {e}"))?;
+            let gl_ctx = create_ctx(window);
+            if gl_ctx.is_null() {
                 return Err(format!(
-                    "SDL_CreateRenderer failed: {}",
-                    Self::get_error(&lib)
+                    "SDL_GL_CreateContext failed: {}",
+                    Self::get_error(&sdl)
                 ));
             }
 
-            let create_tex: Symbol<CreateTextureFn> = lib
-                .get(b"SDL_CreateTexture\0")
-                .map_err(|e| format!("SDL_CreateTexture missing: {e}"))?;
-            let texture = create_tex(
-                renderer,
-                SDL_PIXELFORMAT_ARGB8888,
-                SDL_TEXTUREACCESS_STREAMING,
-                width,
-                height,
-            );
-            if texture.is_null() {
-                return Err(format!(
-                    "SDL_CreateTexture failed: {}",
-                    Self::get_error(&lib)
-                ));
+            if let Ok(set_swap) = sdl.get::<GlSetSwapIntervalFn>(b"SDL_GL_SetSwapInterval\0") {
+                set_swap(1);
             }
+
+            let mut win_w = width;
+            let mut win_h = height;
+            if let Ok(get_size) = sdl.get::<GetWinSizeFn>(b"SDL_GetWindowSize\0") {
+                get_size(window, &mut win_w, &mut win_h);
+            }
+
+            let (program, loc_pos, loc_uv, loc_tex, tex_id) =
+                Self::init_gles(&gles, width, height, win_w, win_h)?;
 
             let mut joysticks = Vec::new();
             if let (Ok(num_joy), Ok(open_joy)) = (
-                lib.get::<NumJoysticksFn>(b"SDL_NumJoysticks\0"),
-                lib.get::<JoystickOpenFn>(b"SDL_JoystickOpen\0"),
+                sdl.get::<NumJoysticksFn>(b"SDL_NumJoysticks\0"),
+                sdl.get::<JoystickOpenFn>(b"SDL_JoystickOpen\0"),
             ) {
                 let count = num_joy();
                 for idx in 0..count {
@@ -216,24 +249,197 @@ impl SdlVideo {
                 }
             }
 
-            Ok(Self {
-                lib,
-                window,
-                renderer,
-                texture,
-                joysticks,
+            eprintln!(
+                "FluxUI GLES2 ready: {}x{} (canvas {}x{}), joysticks={}",
+                win_w,
+                win_h,
                 width,
                 height,
+                joysticks.len()
+            );
+
+            Ok(Self {
+                sdl,
+                gles,
+                window,
+                gl_ctx,
+                joysticks,
+                tex_id,
+                program,
+                loc_pos,
+                loc_uv,
+                loc_tex,
+                width,
+                height,
+                win_w,
+                win_h,
             })
         }
     }
 
-    unsafe fn get_error(lib: &Library) -> String {
+    unsafe fn init_gles(
+        gles: &Library,
+        width: i32,
+        height: i32,
+        win_w: i32,
+        win_h: i32,
+    ) -> Result<(c_uint, c_int, c_int, c_int, c_uint), String> {
+        type GlGetStringFn = unsafe extern "C" fn(c_uint) -> *const c_char;
+        type GlViewportFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int);
+        type GlCreateShaderFn = unsafe extern "C" fn(c_uint) -> c_uint;
+        type GlShaderSourceFn =
+            unsafe extern "C" fn(c_uint, c_int, *const *const c_char, *const c_int);
+        type GlCompileShaderFn = unsafe extern "C" fn(c_uint);
+        type GlGetShaderivFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_int);
+        type GlCreateProgramFn = unsafe extern "C" fn() -> c_uint;
+        type GlAttachShaderFn = unsafe extern "C" fn(c_uint, c_uint);
+        type GlLinkProgramFn = unsafe extern "C" fn(c_uint);
+        type GlGetProgramivFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_int);
+        type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+        type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+        type GlGenTexturesFn = unsafe extern "C" fn(c_int, *mut c_uint);
+        type GlBindTextureFn = unsafe extern "C" fn(c_uint, c_uint);
+        type GlTexParameteriFn = unsafe extern "C" fn(c_uint, c_uint, c_int);
+        type GlTexImage2DFn = unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            *const c_void,
+        );
+
+        if let Ok(get_str) = gles.get::<GlGetStringFn>(b"glGetString\0") {
+            let v = get_str(GL_VENDOR);
+            let r = get_str(GL_RENDERER);
+            if !v.is_null() && !r.is_null() {
+                eprintln!(
+                    "FluxUI GPU: {} / {}",
+                    CStr::from_ptr(v).to_string_lossy(),
+                    CStr::from_ptr(r).to_string_lossy()
+                );
+            }
+        }
+
+        let viewport: Symbol<GlViewportFn> = gles.get(b"glViewport\0").map_err(|e| e.to_string())?;
+        viewport(0, 0, win_w, win_h);
+
+        let create_shader: Symbol<GlCreateShaderFn> =
+            gles.get(b"glCreateShader\0").map_err(|e| e.to_string())?;
+        let shader_src: Symbol<GlShaderSourceFn> =
+            gles.get(b"glShaderSource\0").map_err(|e| e.to_string())?;
+        let compile_shader: Symbol<GlCompileShaderFn> =
+            gles.get(b"glCompileShader\0").map_err(|e| e.to_string())?;
+        let get_shaderiv: Symbol<GlGetShaderivFn> =
+            gles.get(b"glGetShaderiv\0").map_err(|e| e.to_string())?;
+        let create_prog: Symbol<GlCreateProgramFn> =
+            gles.get(b"glCreateProgram\0").map_err(|e| e.to_string())?;
+        let attach: Symbol<GlAttachShaderFn> =
+            gles.get(b"glAttachShader\0").map_err(|e| e.to_string())?;
+        let link: Symbol<GlLinkProgramFn> =
+            gles.get(b"glLinkProgram\0").map_err(|e| e.to_string())?;
+        let get_progiv: Symbol<GlGetProgramivFn> =
+            gles.get(b"glGetProgramiv\0").map_err(|e| e.to_string())?;
+        let get_attrib: Symbol<GlGetAttribLocFn> =
+            gles.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
+        let get_unif: Symbol<GlGetUniformLocFn> = gles
+            .get(b"glGetUniformLocation\0")
+            .map_err(|e| e.to_string())?;
+
+        // Canvas stores little-endian 0xAARRGGBB ([B, G, R, A]); swizzle c.bgr -> RGB in shader.
+        let vsrc = CString::new(
+            "attribute vec2 a_pos;\n\
+             attribute vec2 a_uv;\n\
+             varying vec2 v_uv;\n\
+             void main() {\n\
+               gl_Position = vec4(a_pos, 0.0, 1.0);\n\
+               v_uv = a_uv;\n\
+             }\n",
+        )
+        .unwrap();
+        let fsrc = CString::new(
+            "precision mediump float;\n\
+             uniform sampler2D u_tex;\n\
+             varying vec2 v_uv;\n\
+             void main() {\n\
+               vec4 c = texture2D(u_tex, v_uv);\n\
+               gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n\
+             }\n",
+        )
+        .unwrap();
+
+        let vs = create_shader(GL_VERTEX_SHADER);
+        let vs_ptr = vsrc.as_ptr();
+        shader_src(vs, 1, &vs_ptr, ptr::null());
+        compile_shader(vs);
+        let mut ok = 0;
+        get_shaderiv(vs, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            return Err("GLES2 vertex shader compile failed".into());
+        }
+
+        let fs = create_shader(GL_FRAGMENT_SHADER);
+        let fs_ptr = fsrc.as_ptr();
+        shader_src(fs, 1, &fs_ptr, ptr::null());
+        compile_shader(fs);
+        get_shaderiv(fs, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            return Err("GLES2 fragment shader compile failed".into());
+        }
+
+        let prog = create_prog();
+        attach(prog, vs);
+        attach(prog, fs);
+        link(prog);
+        get_progiv(prog, GL_LINK_STATUS, &mut ok);
+        if ok == 0 {
+            return Err("GLES2 program link failed".into());
+        }
+
+        let loc_pos = get_attrib(prog, b"a_pos\0".as_ptr() as *const c_char);
+        let loc_uv = get_attrib(prog, b"a_uv\0".as_ptr() as *const c_char);
+        let loc_tex = get_unif(prog, b"u_tex\0".as_ptr() as *const c_char);
+
+        let gen_tex: Symbol<GlGenTexturesFn> =
+            gles.get(b"glGenTextures\0").map_err(|e| e.to_string())?;
+        let bind_tex: Symbol<GlBindTextureFn> =
+            gles.get(b"glBindTexture\0").map_err(|e| e.to_string())?;
+        let tex_param: Symbol<GlTexParameteriFn> =
+            gles.get(b"glTexParameteri\0").map_err(|e| e.to_string())?;
+        let tex_img: Symbol<GlTexImage2DFn> =
+            gles.get(b"glTexImage2D\0").map_err(|e| e.to_string())?;
+
+        let mut tex_id: c_uint = 0;
+        gen_tex(1, &mut tex_id);
+        bind_tex(GL_TEXTURE_2D, tex_id);
+        tex_param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        tex_param(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        tex_param(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        tex_param(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        tex_img(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as c_int,
+            width,
+            height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            ptr::null(),
+        );
+
+        Ok((prog, loc_pos, loc_uv, loc_tex, tex_id))
+    }
+
+    unsafe fn get_error(sdl: &Library) -> String {
         type GetErrorFn = unsafe extern "C" fn() -> *const c_char;
-        if let Ok(f) = lib.get::<GetErrorFn>(b"SDL_GetError\0") {
+        if let Ok(f) = sdl.get::<GetErrorFn>(b"SDL_GetError\0") {
             let p = f();
             if !p.is_null() {
-                return std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                return CStr::from_ptr(p).to_string_lossy().into_owned();
             }
         }
         "unknown SDL error".to_string()
@@ -244,28 +450,100 @@ impl SdlVideo {
             return Err("framebuffer smaller than texture dimensions".into());
         }
         unsafe {
-            type UpdateTexFn =
-                unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, c_int) -> c_int;
-            type RenderClearFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-            type RenderCopyFn =
-                unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, *const c_void) -> c_int;
-            type RenderPresentFn = unsafe extern "C" fn(*mut c_void);
-
-            let update: Symbol<UpdateTexFn> = self.lib.get(b"SDL_UpdateTexture\0").unwrap();
-            let clear: Symbol<RenderClearFn> = self.lib.get(b"SDL_RenderClear\0").unwrap();
-            let copy: Symbol<RenderCopyFn> = self.lib.get(b"SDL_RenderCopy\0").unwrap();
-            let present: Symbol<RenderPresentFn> = self.lib.get(b"SDL_RenderPresent\0").unwrap();
-
-            let pitch = self.width * 4;
-            update(
-                self.texture,
-                ptr::null(),
-                argb.as_ptr() as *const c_void,
-                pitch,
+            type GlViewportFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int);
+            type GlClearColorFn = unsafe extern "C" fn(f32, f32, f32, f32);
+            type GlClearFn = unsafe extern "C" fn(c_uint);
+            type GlUseProgramFn = unsafe extern "C" fn(c_uint);
+            type GlActiveTextureFn = unsafe extern "C" fn(c_uint);
+            type GlBindTextureFn = unsafe extern "C" fn(c_uint, c_uint);
+            type GlTexSubImage2DFn = unsafe extern "C" fn(
+                c_uint,
+                c_int,
+                c_int,
+                c_int,
+                c_int,
+                c_int,
+                c_uint,
+                c_uint,
+                *const c_void,
             );
-            clear(self.renderer);
-            copy(self.renderer, self.texture, ptr::null(), ptr::null());
-            present(self.renderer);
+            type GlUniform1iFn = unsafe extern "C" fn(c_int, c_int);
+            type GlEnableAttribFn = unsafe extern "C" fn(c_uint);
+            type GlAttribPtrFn =
+                unsafe extern "C" fn(c_uint, c_int, c_uint, u8, c_int, *const c_void);
+            type GlDrawArraysFn = unsafe extern "C" fn(c_uint, c_int, c_int);
+            type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
+
+            let viewport: Symbol<GlViewportFn> = self.gles.get(b"glViewport\0").unwrap();
+            let clear_col: Symbol<GlClearColorFn> = self.gles.get(b"glClearColor\0").unwrap();
+            let clear: Symbol<GlClearFn> = self.gles.get(b"glClear\0").unwrap();
+            let use_prog: Symbol<GlUseProgramFn> = self.gles.get(b"glUseProgram\0").unwrap();
+            let active_tex: Symbol<GlActiveTextureFn> =
+                self.gles.get(b"glActiveTexture\0").unwrap();
+            let bind_tex: Symbol<GlBindTextureFn> = self.gles.get(b"glBindTexture\0").unwrap();
+            let tex_sub: Symbol<GlTexSubImage2DFn> = self.gles.get(b"glTexSubImage2D\0").unwrap();
+            let unif1i: Symbol<GlUniform1iFn> = self.gles.get(b"glUniform1i\0").unwrap();
+            let enable_attr: Symbol<GlEnableAttribFn> =
+                self.gles.get(b"glEnableVertexAttribArray\0").unwrap();
+            let attr_ptr: Symbol<GlAttribPtrFn> =
+                self.gles.get(b"glVertexAttribPointer\0").unwrap();
+            let draw: Symbol<GlDrawArraysFn> = self.gles.get(b"glDrawArrays\0").unwrap();
+            let swap: Symbol<SwapWindowFn> = self.sdl.get(b"SDL_GL_SwapWindow\0").unwrap();
+
+            // Fullscreen quad (x, y, u, v) with top-left UV = (0, 0).
+            static VERTS: [f32; 16] = [
+                -1.0,  1.0, 0.0, 0.0,
+                -1.0, -1.0, 0.0, 1.0,
+                 1.0,  1.0, 1.0, 0.0,
+                 1.0, -1.0, 1.0, 1.0,
+            ];
+
+            viewport(0, 0, self.win_w, self.win_h);
+            clear_col(0.05, 0.07, 0.10, 1.0);
+            clear(GL_COLOR_BUFFER_BIT);
+
+            use_prog(self.program);
+            active_tex(GL_TEXTURE0);
+            bind_tex(GL_TEXTURE_2D, self.tex_id);
+            tex_sub(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                argb.as_ptr() as *const c_void,
+            );
+            if self.loc_tex >= 0 {
+                unif1i(self.loc_tex, 0);
+            }
+            let stride = (4 * std::mem::size_of::<f32>()) as c_int;
+            if self.loc_pos >= 0 {
+                enable_attr(self.loc_pos as c_uint);
+                attr_ptr(
+                    self.loc_pos as c_uint,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    stride,
+                    VERTS.as_ptr() as *const c_void,
+                );
+            }
+            if self.loc_uv >= 0 {
+                enable_attr(self.loc_uv as c_uint);
+                attr_ptr(
+                    self.loc_uv as c_uint,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    stride,
+                    VERTS.as_ptr().add(2) as *const c_void,
+                );
+            }
+            draw(GL_TRIANGLE_STRIP, 0, 4);
+            swap(self.window);
         }
         Ok(())
     }
@@ -275,7 +553,7 @@ impl SdlVideo {
         let mut ev = SdlEventRaw::zeroed();
         unsafe {
             type PollEventFn = unsafe extern "C" fn(*mut SdlEventRaw) -> c_int;
-            let Ok(poll) = self.lib.get::<PollEventFn>(b"SDL_PollEvent\0") else {
+            let Ok(poll) = self.sdl.get::<PollEventFn>(b"SDL_PollEvent\0") else {
                 return actions;
             };
             while poll(&mut ev) != 0 {
@@ -341,15 +619,11 @@ impl SdlVideo {
                         }
                     }
                     SDL_JOYBUTTONDOWN => match ev.joy_button() {
-                        // Pocket AIS play_joystick button order:
-                        // 0=B(SOUTH), 1=A(EAST), 2=X(NORTH), 3=Y(WEST), 4=L1, 5=R1, 6=SELECT, 7=START
                         0 => actions.push(InputAction::Back),
                         1 => actions.push(InputAction::Confirm),
-                        2 => actions.push(InputAction::PlatformMenu),
-                        3 => actions.push(InputAction::PlatformMenu),
+                        2 | 3 | 6 => actions.push(InputAction::PlatformMenu),
                         4 => actions.push(InputAction::PrevCat),
                         5 => actions.push(InputAction::NextCat),
-                        6 => actions.push(InputAction::PlatformMenu),
                         7 => actions.push(InputAction::Exit),
                         _ => {}
                     },
@@ -363,7 +637,7 @@ impl SdlVideo {
     pub fn delay(&self, ms: u32) {
         unsafe {
             type DelayFn = unsafe extern "C" fn(u32);
-            if let Ok(delay) = self.lib.get::<DelayFn>(b"SDL_Delay\0") {
+            if let Ok(delay) = self.sdl.get::<DelayFn>(b"SDL_Delay\0") {
                 delay(ms);
             }
         }
@@ -377,21 +651,18 @@ impl Drop for SdlVideo {
             type DestroyFn = unsafe extern "C" fn(*mut c_void);
             type QuitFn = unsafe extern "C" fn();
 
-            if let Ok(close_joy) = self.lib.get::<JoystickCloseFn>(b"SDL_JoystickClose\0") {
+            if let Ok(close_joy) = self.sdl.get::<JoystickCloseFn>(b"SDL_JoystickClose\0") {
                 for j in &self.joysticks {
                     close_joy(*j);
                 }
             }
-            if let Ok(d_tex) = self.lib.get::<DestroyFn>(b"SDL_DestroyTexture\0") {
-                d_tex(self.texture);
+            if let Ok(d_ctx) = self.sdl.get::<DestroyFn>(b"SDL_GL_DeleteContext\0") {
+                d_ctx(self.gl_ctx);
             }
-            if let Ok(d_ren) = self.lib.get::<DestroyFn>(b"SDL_DestroyRenderer\0") {
-                d_ren(self.renderer);
-            }
-            if let Ok(d_win) = self.lib.get::<DestroyFn>(b"SDL_DestroyWindow\0") {
+            if let Ok(d_win) = self.sdl.get::<DestroyFn>(b"SDL_DestroyWindow\0") {
                 d_win(self.window);
             }
-            if let Ok(quit) = self.lib.get::<QuitFn>(b"SDL_Quit\0") {
+            if let Ok(quit) = self.sdl.get::<QuitFn>(b"SDL_Quit\0") {
                 quit();
             }
         }
