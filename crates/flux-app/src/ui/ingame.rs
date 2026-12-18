@@ -555,6 +555,7 @@ pub fn run_ingame_loop(
             audio.end_game_stream();
             let _ = core.save_sram(&sram_path);
             super::hwctrl::set_backlight_off();
+            let led = flux_led::LedClient::from_env();
             led.brightness(0);
             loop {
                 sdl.delay(50);

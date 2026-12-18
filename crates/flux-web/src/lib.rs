@@ -1396,7 +1396,7 @@ mod tests {
         // 2b. GET & POST /api/system/hardware
         let (code, hw_body) = http_call(port, "GET", "/api/system/hardware", &[], &[]);
         assert_eq!(code, 200);
-        let hw_v: serde_json::Value = serde_json::from_slice(&hw_body).unwrap();
+        let hw_v: serde_json::Value = serde_json::from_str(&hw_body).unwrap();
         assert_eq!(hw_v["brightness_pct"], 80);
 
         let hw_patch = serde_json::to_vec(&json!({
@@ -1416,7 +1416,7 @@ mod tests {
             &hw_patch,
         );
         assert_eq!(code, 200);
-        let hw_post_v: serde_json::Value = serde_json::from_slice(&hw_post).unwrap();
+        let hw_post_v: serde_json::Value = serde_json::from_str(&hw_post).unwrap();
         assert_eq!(hw_post_v["brightness_pct"], 65);
         assert_eq!(hw_post_v["led_enabled"], false);
         assert_eq!(hw_post_v["led_brightness"], 2);

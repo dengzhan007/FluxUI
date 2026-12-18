@@ -1081,7 +1081,7 @@ pub fn run_ui(
                 InputAction::Back => {
                     trigger_sfx(&state, &mut audio, SfxKind::Back);
                 }
-                InputAction::VolumeUp | InputAction::VolumeDown => {}
+                InputAction::VolumeUp | InputAction::VolumeDown | InputAction::PowerButton => {}
             }
         }
 
