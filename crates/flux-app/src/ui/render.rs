@@ -1,13 +1,25 @@
 //! Editorial Dark / Paper magazine renderer, status cluster, keycap bar, and platform grid.
 
+use super::network::NetworkSnapshot;
 use super::silhouettes::render_tactile_media;
-use super::state::{AppState, BgCache, CategoryTab, DiscSelectState, visible_window};
+use super::state::{
+    AppState, BgCache, CategoryTab, DiscSelectState, NetworkPage, visible_window,
+};
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use flux_core::{MediaType, format_play_duration};
 use flux_mod::{AnimationSpeed, ThemeScheme, ThemeVariant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
+    render_frame_with_net(canvas, state, sys, None);
+}
+
+pub fn render_frame_with_net(
+    canvas: &mut Canvas,
+    state: &mut AppState,
+    sys: &SystemStatus,
+    net: Option<&NetworkSnapshot>,
+) {
     state.marquee_active = false;
     let theme = state.effective_theme();
     let marquee_secs = if theme.anim_speed == AnimationSpeed::Off {
@@ -530,8 +542,23 @@ pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatu
         );
     }
 
-    // 6. START System Menu Overlay
-    if state.show_sys_menu {
+    // 6. START System Menu & Network Subpages
+    if state.network_page != NetworkPage::None {
+        render_network_modal(
+            canvas,
+            &theme,
+            state,
+            net,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+            is_light,
+        );
+    } else if state.show_sys_menu {
         render_system_menu(
             canvas,
             &theme,
@@ -932,6 +959,7 @@ fn render_system_menu(
     canvas.fill_rect(mx + 28, my + 64, mw - 56, 1, with_alpha(divider, 160));
 
     let sfx_label = if state.effective_ui_sfx() { "开" } else { "关" };
+    let led_on_label = if state.user_prefs.led_enabled { "开" } else { "关" };
     let core_label = if let Some(lib) = state.active_library() {
         let active = state.active_core_label(&lib.platform);
         if state.platform_core_mods(&lib.platform.id).is_empty() {
@@ -942,14 +970,34 @@ fn render_system_menu(
     } else {
         "无激活平台".to_string()
     };
-    let rows: [(&str, String); 10] = [
+    let rows: [(&str, String); 18] = [
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
+        (
+            "屏幕亮度",
+            format!("◀  {}%  ▶", state.user_prefs.effective_brightness_pct()),
+        ),
+        ("自动息屏", format!("◀  {}  ▶", state.sleep_timeout_label())),
+        (
+            "性能模式",
+            format!("◀  {}  ▶", state.user_prefs.perf_profile.label()),
+        ),
         ("界面字号", format!("◀  {}  ▶", state.font_scale_label())),
         ("界面音效", format!("◀  {sfx_label}  ▶")),
         ("切换主题", format!("◀  {}  ▶", theme.name)),
         ("背景壁纸", format!("◀  {}  ▶", state.wallpaper_label())),
+        ("摇杆灯开关", format!("◀  {led_on_label}  ▶")),
+        (
+            "摇杆灯亮度",
+            format!("◀  {} / 4  ▶", state.user_prefs.effective_led_brightness()),
+        ),
         ("摇杆灯效", format!("◀  {}  ▶", state.led_source_label())),
+        (
+            "十字键防抖",
+            format!("◀  {}  ▶", state.user_prefs.dpad_debounce.label()),
+        ),
         ("当前平台核心", core_label),
+        ("Wi-Fi 网络", "A 进入管理".to_string()),
+        ("蓝牙设备", "A 进入管理".to_string()),
         ("退出到 BaseOS", "返回系统".to_string()),
         ("重启掌机", "baseos-reboot".to_string()),
         ("安全关机", "baseos-poweroff".to_string()),
@@ -959,19 +1007,21 @@ fn render_system_menu(
     let start_y = my + 76;
     let lbl_sz = theme.scaled_font(22);
     let val_sz = theme.scaled_font(19);
+    let (win_start, win_end) = visible_window(rows.len(), state.sys_menu_idx, 10);
 
-    for (idx, (label, value)) in rows.iter().enumerate() {
-        let ry = start_y + idx as i32 * row_h;
+    for (vis_i, idx) in (win_start..win_end).enumerate() {
+        let (label, value) = &rows[idx];
+        let ry = start_y + vis_i as i32 * row_h;
         let selected = idx == state.sys_menu_idx;
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 8 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 16 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 8 { 0xFFEF_4444 } else { accent }
+            if idx >= 16 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };
@@ -980,6 +1030,214 @@ fn render_system_menu(
         let vw = canvas.measure_text(val_sz, value).min(300);
         let vy = ry + (row_h - 6 - val_sz as i32) / 2;
         canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 300, value);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_network_modal(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &AppState,
+    net: Option<&NetworkSnapshot>,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD407_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 740;
+    let mh = 590;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let hint_sz = theme.scaled_font(16);
+    let lbl_sz = theme.scaled_font(20);
+    let val_sz = theme.scaled_font(17);
+
+    if state.network_page == NetworkPage::WifiOsk {
+        if let Some(osk) = &state.wifi_osk {
+            canvas.draw_text_ellipsis(
+                mx + 28,
+                my + 20,
+                title_sz,
+                txt_main,
+                mw - 56,
+                &format!("输入密码: {}", osk.target_ssid),
+            );
+            let box_y = my + 66;
+            canvas.fill_round_rect(mx + 28, box_y, mw - 56, 48, 10, surface);
+            canvas.stroke_round_rect(mx + 28, box_y, mw - 56, 48, 10, with_alpha(accent, 180));
+            let masked: String = if osk.input.is_empty() {
+                "使用方向键选字 · A 输入 · X 退格 · Y 切页 · START 确认".to_string()
+            } else {
+                osk.input.clone()
+            };
+            let col = if osk.input.is_empty() { txt_subtle } else { txt_main };
+            canvas.draw_text_ellipsis(mx + 42, box_y + 13, lbl_sz, col, mw - 84, &masked);
+
+            let rows = osk.rows();
+            let grid_y = my + 134;
+            for (r_idx, keys) in rows.iter().enumerate() {
+                let cols = keys.len() as i32;
+                let key_gap = 8;
+                let key_w = (mw - 56 - key_gap * (cols - 1)) / cols;
+                let key_h = 68;
+                let ky = grid_y + r_idx as i32 * (key_h + 10);
+                for (c_idx, &k_lbl) in keys.iter().enumerate() {
+                    let kx = mx + 28 + c_idx as i32 * (key_w + key_gap);
+                    let sel = r_idx == osk.row && c_idx == osk.col;
+                    let bg = if sel { with_alpha(accent, 220) } else { surface };
+                    let fg = if sel { 0xFF0B_0E14 } else { txt_main };
+                    canvas.fill_round_rect(kx, ky, key_w, key_h, 10, bg);
+                    canvas.stroke_round_rect(kx, ky, key_w, key_h, 10, hairline);
+                    canvas.draw_text_centered(
+                        kx + key_w / 2,
+                        ky + (key_h - lbl_sz as i32) / 2,
+                        lbl_sz,
+                        fg,
+                        key_w - 8,
+                        k_lbl,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(snap) = net else {
+        return;
+    };
+
+    if state.network_page == NetworkPage::Wifi {
+        canvas.draw_text(mx + 28, my + 20, title_sz, txt_main, 240, "Wi-Fi 网络");
+        let status_txt = if let Some(busy) = &snap.busy_msg {
+            busy.clone()
+        } else if let Some(ssid) = &snap.wifi_ssid {
+            match &snap.wifi_ip {
+                Some(ip) => format!("已连 {ssid} ({ip})"),
+                None => format!("已连 {ssid}"),
+            }
+        } else if !snap.wifi_available {
+            "未检测到 Wi-Fi 工具".to_string()
+        } else if !snap.wifi_enabled {
+            "Wi-Fi 已关闭".to_string()
+        } else {
+            "未连接".to_string()
+        };
+        let sw = canvas.measure_text(hint_sz, &status_txt).min(380);
+        canvas.draw_text_ellipsis(mx + mw - 28 - sw, my + 26, hint_sz, accent, 380, &status_txt);
+        canvas.fill_rect(mx + 28, my + 62, mw - 56, 1, with_alpha(divider, 160));
+
+        // Row 0: Toggle Wi-Fi, Row 1: Rescan, Row 2..: Networks
+        let total = 2 + snap.wifi_networks.len();
+        let (ws, we) = visible_window(total, state.wifi_idx, 9);
+        let row_h = 48;
+        let start_y = my + 74;
+        for (vis_i, idx) in (ws..we).enumerate() {
+            let ry = start_y + vis_i as i32 * row_h;
+            let sel = idx == state.wifi_idx;
+            if sel {
+                canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, surface);
+                canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, hairline);
+            }
+            let (left, right) = match idx {
+                0 => (
+                    "Wi-Fi 开关".to_string(),
+                    if snap.wifi_enabled { "开启 (A 切换)" } else { "关闭 (A 切换)" }.to_string(),
+                ),
+                1 => ("重新扫描附近网络".to_string(), "A 扫描".to_string()),
+                _ => {
+                    let net_item = &snap.wifi_networks[idx - 2];
+                    let lock = if net_item.is_secured() { "🔒 " } else { "" };
+                    let tag = if net_item.connected {
+                        "✓ 已连接 (Y 断开)"
+                    } else if net_item.saved {
+                        "已保存 (A 连接 / X 忘记)"
+                    } else {
+                        "A 连接"
+                    };
+                    (
+                        format!("{lock}{}", net_item.ssid),
+                        format!("{}% · {tag}", net_item.signal),
+                    )
+                }
+            };
+            let lcol = if sel { txt_main } else { txt_subtle };
+            let rcol = if sel { accent } else { txt_subtle };
+            canvas.draw_text_ellipsis(mx + 42, ry + 11, lbl_sz, lcol, 340, &left);
+            let rw = canvas.measure_text(val_sz, &right).min(280);
+            canvas.draw_text_ellipsis(mx + mw - 42 - rw, ry + 13, val_sz, rcol, 280, &right);
+        }
+        let foot = snap
+            .last_result
+            .as_deref()
+            .unwrap_or("A 确认  ·  X 忘记已保存  ·  Y 断开  ·  B 返回");
+        canvas.draw_text_ellipsis(mx + 28, my + mh - 36, hint_sz, txt_subtle, mw - 56, foot);
+    } else if state.network_page == NetworkPage::Bluetooth {
+        canvas.draw_text(mx + 28, my + 20, title_sz, txt_main, 240, "蓝牙设备");
+        let status_txt = if let Some(busy) = &snap.busy_msg {
+            busy.clone()
+        } else if !snap.bt_available {
+            "蓝牙控制器不可用".to_string()
+        } else if snap.bt_powered {
+            "蓝牙已开启".to_string()
+        } else {
+            "蓝牙已关闭".to_string()
+        };
+        let sw = canvas.measure_text(hint_sz, &status_txt).min(340);
+        canvas.draw_text_ellipsis(mx + mw - 28 - sw, my + 26, hint_sz, accent, 340, &status_txt);
+        canvas.fill_rect(mx + 28, my + 62, mw - 56, 1, with_alpha(divider, 160));
+
+        let total = 2 + snap.bt_devices.len();
+        let (ws, we) = visible_window(total, state.bt_idx, 9);
+        let row_h = 48;
+        let start_y = my + 74;
+        for (vis_i, idx) in (ws..we).enumerate() {
+            let ry = start_y + vis_i as i32 * row_h;
+            let sel = idx == state.bt_idx;
+            if sel {
+                canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, surface);
+                canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, hairline);
+            }
+            let (left, right) = match idx {
+                0 => (
+                    "蓝牙电源".to_string(),
+                    if snap.bt_powered { "开启 (A 切换)" } else { "关闭 (A 切换)" }.to_string(),
+                ),
+                1 => ("扫描附近蓝牙设备".to_string(), "A 扫描".to_string()),
+                _ => {
+                    let dev = &snap.bt_devices[idx - 2];
+                    let state_str = if dev.connected {
+                        "✓ 已连接 (A 断开)"
+                    } else if dev.paired {
+                        "已配对 (A 连接 / X 移除)"
+                    } else {
+                        "未配对 (A 配对连接)"
+                    };
+                    (dev.name.clone(), state_str.to_string())
+                }
+            };
+            let lcol = if sel { txt_main } else { txt_subtle };
+            let rcol = if sel { accent } else { txt_subtle };
+            canvas.draw_text_ellipsis(mx + 42, ry + 11, lbl_sz, lcol, 340, &left);
+            let rw = canvas.measure_text(val_sz, &right).min(280);
+            canvas.draw_text_ellipsis(mx + mw - 42 - rw, ry + 13, val_sz, rcol, 280, &right);
+        }
+        let foot = snap
+            .last_result
+            .as_deref()
+            .unwrap_or("A 配对/连接/断开  ·  X 移除设备  ·  B 返回");
+        canvas.draw_text_ellipsis(mx + 28, my + mh - 36, hint_sz, txt_subtle, mw - 56, foot);
     }
 }
 

@@ -2,8 +2,10 @@
 //! and headless `--dump-frame` PNG snapshot exporter.
 
 pub mod hotkeys;
+pub mod hwctrl;
 pub mod ingame;
 pub mod launch_fx;
+pub mod network;
 pub mod render;
 pub mod silhouettes;
 pub mod state;
@@ -25,10 +27,11 @@ use ingame::{
     try_load_direct_core,
 };
 use launch_fx::{launch_duration_ms, render_launch_fx};
-use render::render_frame;
+use network::{NetworkCommand, NetworkManager};
+use render::{render_frame, render_frame_with_net};
 use state::{
-    AppState, CategoryTab, DiscSelectState, LedPulseState, SuspendedGameBadge,
-    build_disc_options, visible_selected_row,
+    AppState, CategoryTab, DiscSelectState, LedPulseState, NetworkPage, SuspendedGameBadge,
+    WifiOskState, build_disc_options, visible_selected_row,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,6 +151,15 @@ pub fn run_ui(
     };
 
     let mut led_state = LedPulseState::new(&led, state.active_led_color());
+    hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+    hwctrl::apply_perf_profile(state.user_prefs.perf_profile);
+    led.set_user_brightness(state.user_prefs.effective_led_brightness());
+    led.set_enabled(state.user_prefs.led_enabled);
+    sdl_slot
+        .as_mut()
+        .unwrap()
+        .set_dpad_debounce(state.user_prefs.dpad_debounce);
+    let mut net_mgr = NetworkManager::new();
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
     let mut suspended_session: Option<SuspendedSession> = None;
@@ -158,11 +170,40 @@ pub fn run_ui(
     let mut bench_window_start = Instant::now();
 
     loop {
+        if state.sleeping {
+            let wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
+            if !wake_actions.is_empty() {
+                state.sleeping = false;
+                state.last_activity = Instant::now();
+                hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+                if state.user_prefs.led_enabled {
+                    led.brightness(state.user_prefs.effective_led_brightness());
+                    let lcol = state.active_led_color().to_string();
+                    led_state.set_color(&led, &lcol);
+                }
+                dirty_frames = 2;
+                // Swallow the wakeup input so we don't accidentally launch a game.
+            } else {
+                sdl_slot.as_ref().unwrap().delay(50);
+            }
+            continue;
+        }
+
+        if net_mgr.poll() {
+            dirty_frames = dirty_frames.max(2);
+        }
+
         let cur_seq = reload_seq.load(Ordering::Acquire);
         if cur_seq != last_reload_seq {
             last_reload_seq = cur_seq;
             state.apply_hot_reload(&base_platforms_path, &mut canvas);
             sync_theme_bgm(&state, &mut audio);
+            led.set_user_brightness(state.user_prefs.effective_led_brightness());
+            led.set_enabled(state.user_prefs.led_enabled);
+            sdl_slot
+                .as_mut()
+                .unwrap()
+                .set_dpad_debounce(state.user_prefs.dpad_debounce);
             let lcol = state.active_led_color().to_string();
             led_state.set_color(&led, &lcol);
             dirty_frames = dirty_frames.max(2);
@@ -242,7 +283,7 @@ pub fn run_ui(
             let frame_t0 = Instant::now();
             frame_started = Some(frame_t0);
             let t0 = if bench_fps { Some(frame_t0) } else { None };
-            render_frame(&mut canvas, &mut state, &sys);
+            render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
             let t1 = if bench_fps { Some(Instant::now()) } else { None };
             sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
             if let (Some(s0), Some(s1)) = (t0, t1) {
@@ -270,10 +311,29 @@ pub fn run_ui(
         }
 
         let actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
+        if !actions.is_empty() {
+            state.last_activity = Instant::now();
+        } else if state.user_prefs.sleep_timeout_secs > 0
+            && state.last_activity.elapsed()
+                >= std::time::Duration::from_secs(state.user_prefs.sleep_timeout_secs as u64)
+        {
+            hwctrl::set_backlight_off();
+            led.brightness(0);
+            audio.pause_and_release();
+            state.sleeping = true;
+            continue;
+        }
         for action in actions {
             dirty_frames = 2;
 
             match action {
+                InputAction::PowerButton => {
+                    hwctrl::set_backlight_off();
+                    led.brightness(0);
+                    audio.pause_and_release();
+                    state.sleeping = true;
+                    break;
+                }
                 InputAction::VolumeUp => {
                     state.adjust_volume(5);
                     continue;
@@ -353,7 +413,197 @@ pub fn run_ui(
                 continue;
             }
 
+            if state.network_page != NetworkPage::None {
+                match state.network_page {
+                    NetworkPage::WifiOsk => {
+                        let mut submit: Option<(String, String)> = None;
+                        let mut cancel = false;
+                        if let Some(osk) = state.wifi_osk.as_mut() {
+                            let rows = osk.rows();
+                            match action {
+                                InputAction::Back => cancel = true,
+                                InputAction::Up => {
+                                    osk.row = if osk.row == 0 { rows.len() - 1 } else { osk.row - 1 };
+                                    osk.col = osk.col.min(rows[osk.row].len() - 1);
+                                }
+                                InputAction::Down => {
+                                    osk.row = (osk.row + 1) % rows.len();
+                                    osk.col = osk.col.min(rows[osk.row].len() - 1);
+                                }
+                                InputAction::Left => {
+                                    let len = rows[osk.row].len();
+                                    osk.col = if osk.col == 0 { len - 1 } else { osk.col - 1 };
+                                }
+                                InputAction::Right => {
+                                    let len = rows[osk.row].len();
+                                    osk.col = (osk.col + 1) % len;
+                                }
+                                InputAction::ToggleTheme => {
+                                    osk.input.pop();
+                                }
+                                InputAction::PlatformMenu => {
+                                    osk.page = (osk.page + 1) % 3;
+                                }
+                                InputAction::Exit => {
+                                    submit = Some((osk.target_ssid.clone(), osk.input.clone()));
+                                }
+                                InputAction::Confirm => {
+                                    let key = rows[osk.row][osk.col];
+                                    match key {
+                                        "a/A" => osk.page = if osk.page == 1 { 0 } else { 1 },
+                                        "符" => osk.page = if osk.page == 2 { 0 } else { 2 },
+                                        "空格" => osk.input.push(' '),
+                                        "退格" => {
+                                            osk.input.pop();
+                                        }
+                                        "确认" => {
+                                            submit = Some((osk.target_ssid.clone(), osk.input.clone()));
+                                        }
+                                        "取消" => cancel = true,
+                                        ch => osk.input.push_str(ch),
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if cancel {
+                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                            state.wifi_osk = None;
+                            state.network_page = NetworkPage::Wifi;
+                        } else if let Some((ssid, pw)) = submit {
+                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                            state.wifi_osk = None;
+                            state.network_page = NetworkPage::Wifi;
+                            net_mgr.send(NetworkCommand::ConnectWifi {
+                                ssid,
+                                password: Some(pw),
+                            });
+                        } else {
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                    }
+                    NetworkPage::Wifi => {
+                        let total = 2 + net_mgr.snapshot.wifi_networks.len();
+                        match action {
+                            InputAction::Back | InputAction::Exit => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                state.network_page = NetworkPage::None;
+                            }
+                            InputAction::Up => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                state.wifi_idx = if state.wifi_idx == 0 {
+                                    total.saturating_sub(1)
+                                } else {
+                                    state.wifi_idx - 1
+                                };
+                            }
+                            InputAction::Down => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                state.wifi_idx = (state.wifi_idx + 1) % total.max(1);
+                            }
+                            InputAction::Confirm => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                match state.wifi_idx {
+                                    0 => net_mgr.send(NetworkCommand::ToggleWifi(
+                                        !net_mgr.snapshot.wifi_enabled,
+                                    )),
+                                    1 => net_mgr.send(NetworkCommand::RefreshWifi),
+                                    idx => {
+                                        if let Some(net) = net_mgr.snapshot.wifi_networks.get(idx - 2) {
+                                            if net.connected {
+                                                net_mgr.send(NetworkCommand::DisconnectWifi);
+                                            } else if net.saved || !net.is_secured() {
+                                                net_mgr.send(NetworkCommand::ConnectWifi {
+                                                    ssid: net.ssid.clone(),
+                                                    password: None,
+                                                });
+                                            } else {
+                                                state.wifi_osk =
+                                                    Some(WifiOskState::new(net.ssid.clone()));
+                                                state.network_page = NetworkPage::WifiOsk;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            InputAction::ToggleTheme => {
+                                if state.wifi_idx >= 2 {
+                                    if let Some(net) =
+                                        net_mgr.snapshot.wifi_networks.get(state.wifi_idx - 2)
+                                    {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                        net_mgr.send(NetworkCommand::ForgetWifi(net.ssid.clone()));
+                                    }
+                                }
+                            }
+                            InputAction::PlatformMenu => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                net_mgr.send(NetworkCommand::DisconnectWifi);
+                            }
+                            _ => {}
+                        }
+                    }
+                    NetworkPage::Bluetooth => {
+                        let total = 2 + net_mgr.snapshot.bt_devices.len();
+                        match action {
+                            InputAction::Back | InputAction::Exit => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                state.network_page = NetworkPage::None;
+                            }
+                            InputAction::Up => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                state.bt_idx = if state.bt_idx == 0 {
+                                    total.saturating_sub(1)
+                                } else {
+                                    state.bt_idx - 1
+                                };
+                            }
+                            InputAction::Down => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                state.bt_idx = (state.bt_idx + 1) % total.max(1);
+                            }
+                            InputAction::Confirm => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                match state.bt_idx {
+                                    0 => net_mgr.send(NetworkCommand::ToggleBt(
+                                        !net_mgr.snapshot.bt_powered,
+                                    )),
+                                    1 => net_mgr.send(NetworkCommand::RefreshBt),
+                                    idx => {
+                                        if let Some(dev) = net_mgr.snapshot.bt_devices.get(idx - 2) {
+                                            if dev.connected {
+                                                net_mgr.send(NetworkCommand::DisconnectBt(
+                                                    dev.mac.clone(),
+                                                ));
+                                            } else {
+                                                net_mgr.send(NetworkCommand::ConnectBt(
+                                                    dev.mac.clone(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            InputAction::ToggleTheme => {
+                                if state.bt_idx >= 2 {
+                                    if let Some(dev) =
+                                        net_mgr.snapshot.bt_devices.get(state.bt_idx - 2)
+                                    {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                        net_mgr.send(NetworkCommand::RemoveBt(dev.mac.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    NetworkPage::None => {}
+                }
+                continue;
+            }
+
             if state.show_sys_menu {
+                const SYS_MENU_COUNT: usize = 18;
                 match action {
                     InputAction::Back | InputAction::Exit => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -362,14 +612,14 @@ pub fn run_ui(
                     InputAction::Up => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.sys_menu_idx = if state.sys_menu_idx == 0 {
-                            9
+                            SYS_MENU_COUNT - 1
                         } else {
                             state.sys_menu_idx - 1
                         };
                     }
                     InputAction::Down => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.sys_menu_idx = (state.sys_menu_idx + 1) % 10;
+                        state.sys_menu_idx = (state.sys_menu_idx + 1) % SYS_MENU_COUNT;
                     }
                     InputAction::Left | InputAction::Right | InputAction::Confirm => {
                         let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
@@ -379,14 +629,30 @@ pub fn run_ui(
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
                             1 => {
-                                state.cycle_font_scale(dir);
+                                state.adjust_brightness(dir * 5);
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
                             2 => {
-                                state.toggle_ui_sfx();
+                                state.cycle_sleep_timeout(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
                             3 => {
+                                state.cycle_perf_profile(dir);
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                state.set_toast(format!(
+                                    "性能模式: {}",
+                                    state.user_prefs.perf_profile.label()
+                                ));
+                            }
+                            4 => {
+                                state.cycle_font_scale(dir);
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                            5 => {
+                                state.toggle_ui_sfx();
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                            }
+                            6 => {
                                 let len = state.themes.len().max(1);
                                 let next = if dir < 0 {
                                     if state.theme_idx == 0 { len - 1 } else { state.theme_idx - 1 }
@@ -397,21 +663,43 @@ pub fn run_ui(
                                 sync_theme_bgm(&state, &mut audio);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            4 => {
+                            7 => {
                                 let lbl = state.cycle_wallpaper(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 let lcol = state.active_led_color().to_string();
                                 led_state.set_color(&led, &lcol);
                                 state.set_toast(format!("壁纸: {lbl}"));
                             }
-                            5 => {
+                            8 => {
+                                state.toggle_led_enabled();
+                                led.set_enabled(state.user_prefs.led_enabled);
+                                if state.user_prefs.led_enabled {
+                                    let lcol = state.active_led_color().to_string();
+                                    led_state.set_color(&led, &lcol);
+                                }
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                            }
+                            9 => {
+                                state.adjust_led_brightness(dir);
+                                led.set_user_brightness(state.user_prefs.effective_led_brightness());
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                            10 => {
                                 state.toggle_led_color_source();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 let lcol = state.active_led_color().to_string();
                                 led_state.set_color(&led, &lcol);
                                 state.set_toast(format!("摇杆灯: {}", state.led_source_label()));
                             }
-                            6 => {
+                            11 => {
+                                state.cycle_dpad_debounce(dir);
+                                sdl_slot
+                                    .as_mut()
+                                    .unwrap()
+                                    .set_dpad_debounce(state.user_prefs.dpad_debounce);
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                            }
+                            12 => {
                                 if let Some(lib) = state.active_library() {
                                     let pid = lib.platform.id.clone();
                                     if let Some(lbl) = state.cycle_platform_core(&pid, dir) {
@@ -420,7 +708,19 @@ pub fn run_ui(
                                     }
                                 }
                             }
-                            7 if action == InputAction::Confirm => {
+                            13 if action == InputAction::Confirm => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                state.wifi_idx = 0;
+                                state.network_page = NetworkPage::Wifi;
+                                net_mgr.send(NetworkCommand::RefreshWifi);
+                            }
+                            14 if action == InputAction::Confirm => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                state.bt_idx = 0;
+                                state.network_page = NetworkPage::Bluetooth;
+                                net_mgr.send(NetworkCommand::RefreshBt);
+                            }
+                            15 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -430,7 +730,7 @@ pub fn run_ui(
                                 led.restore();
                                 return Ok(());
                             }
-                            8 if action == InputAction::Confirm => {
+                            16 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -445,7 +745,7 @@ pub fn run_ui(
                                 }
                                 return Ok(());
                             }
-                            9 if action == InputAction::Confirm => {
+                            17 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -781,7 +1081,7 @@ pub fn run_ui(
                 InputAction::Back => {
                     trigger_sfx(&state, &mut audio, SfxKind::Back);
                 }
-                InputAction::VolumeUp | InputAction::VolumeDown => {}
+                InputAction::VolumeUp | InputAction::VolumeDown | InputAction::PowerButton => {}
             }
         }
 
@@ -821,6 +1121,7 @@ fn launch_game_now(
 
     trigger_sfx(state, audio, SfxKind::Confirm);
     let core_mod = state.resolved_core_mod(&platform.id).cloned();
+    hwctrl::apply_perf_profile(state.user_prefs.effective_perf_profile(&platform.id));
     let mut launch_platform = platform.clone();
     if let Some(ref m) = core_mod {
         if m.entry.runner == CoreRunnerPreference::Retroarch {
@@ -977,6 +1278,8 @@ fn finish_ingame_return(
     dirty_frames: &mut u8,
 ) {
     let _ = sdl.poll_actions(axis_state);
+    hwctrl::apply_perf_profile(state.user_prefs.perf_profile);
+    state.last_activity = Instant::now();
     led_throttler.reset();
     *dirty_frames = 2;
     state.reset_marquee();

@@ -479,6 +479,11 @@ pub fn run_ingame_loop(
         &platform.id,
         &game.rom_path,
     );
+    if let Some(bez) = &bezel_pixels {
+        sdl.upload_bezel(bez, SCREEN_W as i32, SCREEN_H as i32)?;
+    } else {
+        sdl.clear_bezel();
+    }
 
     // Cheats (.cht) discovery + initial apply
     let cheat_path = find_cheat_file(&default_cheats_dir(), &platform.id, &game.rom_path);
@@ -507,6 +512,11 @@ pub fn run_ingame_loop(
     hotkeys.reset_with_held(init_joy, init_sys);
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
+    let mut overlay_dirty = true;
+    let mut prev_has_overlay = false;
+    let mut prev_rewinding = false;
+    let mut prev_toast_text: Option<String> = None;
+    let mut prev_vol_val: Option<u8> = None;
 
     let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
     let mut bench_frames: u32 = 0;
@@ -517,6 +527,7 @@ pub fn run_ingame_loop(
 
     let mut next_frame = Instant::now();
     let mut last_flip_start = Instant::now() - frame_dur;
+    sdl.set_swap_interval(0);
 
     loop {
         let now = Instant::now();
@@ -539,7 +550,36 @@ pub fn run_ingame_loop(
 
         let (joy, actions, sys_btns) = sdl.poll_ingame(&mut axis_state);
 
-        // Hardware Vol+ / Vol- work seamlessly in both gameplay and pause menu
+        // Hardware Vol+ / Vol- & PowerButton work seamlessly in both gameplay and pause menu
+        if actions.contains(&InputAction::PowerButton) {
+            audio.clear_game_stream();
+            audio.end_game_stream();
+            let _ = core.save_sram(&sram_path);
+            super::hwctrl::set_backlight_off();
+            let led = flux_led::LedClient::from_env();
+            led.brightness(0);
+            loop {
+                sdl.delay(50);
+                let wake_actions = sdl.poll_actions(&mut axis_state);
+                if !wake_actions.is_empty() {
+                    break;
+                }
+            }
+            super::hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+            if state.user_prefs.led_enabled {
+                led.brightness(state.user_prefs.effective_led_brightness());
+                let lcol = state.active_led_color().to_string();
+                led.mode(&lcol);
+            }
+            let (w_joy, _, w_sys) = sdl.poll_ingame(&mut axis_state);
+            hotkeys.reset_with_held(w_joy, w_sys);
+            next_frame = Instant::now();
+            last_flip_start = next_frame - frame_dur;
+            if paused {
+                pause_dirty = pause_dirty.max(2);
+            }
+            continue;
+        }
         for &action in &actions {
             match action {
                 InputAction::VolumeUp => {
@@ -1115,18 +1155,6 @@ pub fn run_ingame_loop(
         let t1 = Instant::now();
 
         let active_filter = state.user_prefs.effective_video_filter(&platform.id);
-        core.blit_to_canvas_filtered(
-            &mut canvas.pixels,
-            SCREEN_W,
-            SCREEN_H,
-            session.aspect_mode,
-            active_filter,
-        );
-        if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
-            if let Some(bez) = &bezel_pixels {
-                blend_bezel_overlay(&mut canvas.pixels, bez);
-            }
-        }
 
         // Update 250ms rolling FPS counter
         fps_window_frames += if session.fast_forward && !rewinding { 2 } else { 1 };
@@ -1135,13 +1163,31 @@ pub fn run_ingame_loop(
             fps_display_val = fps_window_frames as f32 / fps_elapsed.as_secs_f32().max(0.001);
             fps_window_frames = 0;
             fps_window_start = now;
+            if state.user_prefs.show_fps {
+                overlay_dirty = true;
+            }
         }
 
         let has_overlay = ingame_toast.is_some()
             || state.volume_osd.is_some()
             || state.user_prefs.show_fps
             || rewinding;
-        if has_overlay {
+        let cur_toast_text = ingame_toast.as_ref().map(|(m, _)| m.as_str());
+        let cur_vol_val = state.volume_osd.map(|(v, _)| v);
+        if has_overlay != prev_has_overlay
+            || rewinding != prev_rewinding
+            || cur_toast_text != prev_toast_text.as_deref()
+            || cur_vol_val != prev_vol_val
+        {
+            overlay_dirty = true;
+            prev_has_overlay = has_overlay;
+            prev_rewinding = rewinding;
+            prev_toast_text = cur_toast_text.map(str::to_string);
+            prev_vol_val = cur_vol_val;
+        }
+
+        if has_overlay && overlay_dirty {
+            canvas.pixels.fill(0);
             let theme = state.effective_theme();
             let accent = parse_hex_color(&platform.theme_color, 0xFF38_BDF8);
             if state.user_prefs.show_fps {
@@ -1162,6 +1208,8 @@ pub fn run_ingame_loop(
             if let Some((vol, _)) = state.volume_osd {
                 render_ingame_volume_osd(canvas, &theme, vol, accent);
             }
+            sdl.upload_overlay(&canvas.pixels, SCREEN_W as i32, SCREEN_H as i32)?;
+            overlay_dirty = false;
         }
         let t2 = Instant::now();
 
@@ -1175,7 +1223,17 @@ pub fn run_ingame_loop(
         }
 
         last_flip_start = Instant::now();
-        sdl.present(&canvas.pixels)?;
+        let (src_w, src_h) = core.frame_size();
+        sdl.present_game_frame(
+            core.frame_pixels(),
+            src_w,
+            src_h,
+            core.aspect_ratio(),
+            session.aspect_mode,
+            active_filter,
+            state.user_prefs.bezel_enabled,
+            has_overlay,
+        )?;
         let t3 = Instant::now();
 
         if bench_fps {
@@ -1273,7 +1331,6 @@ fn render_ingame_toast(canvas: &mut Canvas, theme: &ThemeScheme, msg: &str, acce
     let box_w = (tw + 48).clamp(220, 620);
     let bx = (SCREEN_W as i32 - box_w) / 2;
     let by = SCREEN_H as i32 - 74;
-    canvas.draw_drop_shadow(bx, by, box_w, 46, 12, theme.shadow_strength);
     canvas.fill_round_rect(bx, by, box_w, 46, 12, with_alpha(card_bg, 240));
     canvas.stroke_round_rect(bx, by, box_w, 46, 12, with_alpha(accent, 195));
     canvas.draw_text_centered(

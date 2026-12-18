@@ -544,6 +544,85 @@ fn default_rewind_buffer_mb() -> u32 {
     32
 }
 
+fn default_sleep_timeout_secs() -> u32 {
+    180
+}
+
+fn default_led_brightness() -> u8 {
+    3
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DpadDebounceTier {
+    #[default]
+    Off,
+    Light,
+    Medium,
+    Strong,
+}
+
+impl DpadDebounceTier {
+    pub fn window_ms(self) -> u64 {
+        match self {
+            Self::Off => 0,
+            Self::Light => 12,
+            Self::Medium => 20,
+            Self::Strong => 30,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭 (0ms)",
+            Self::Light => "轻度 (12ms)",
+            Self::Medium => "标准 (20ms)",
+            Self::Strong => "强力 (30ms)",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let all = [Self::Off, Self::Light, Self::Medium, Self::Strong];
+        let idx = all.iter().position(|&t| t == self).unwrap_or(0);
+        let next = if dir < 0 {
+            if idx == 0 { all.len() - 1 } else { idx - 1 }
+        } else {
+            (idx + 1) % all.len()
+        };
+        all[next]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerfProfile {
+    PowerSave,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+impl PerfProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerSave => "省电",
+            Self::Balanced => "均衡",
+            Self::Performance => "性能",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let all = [Self::PowerSave, Self::Balanced, Self::Performance];
+        let idx = all.iter().position(|&p| p == self).unwrap_or(1);
+        let next = if dir < 0 {
+            if idx == 0 { all.len() - 1 } else { idx - 1 }
+        } else {
+            (idx + 1) % all.len()
+        };
+        all[next]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPrefs {
@@ -563,6 +642,19 @@ pub struct UserPrefs {
     pub rewind_enabled: bool,
     #[serde(default = "default_rewind_buffer_mb")]
     pub rewind_buffer_mb: u32,
+    pub brightness_pct: Option<u8>,
+    #[serde(default = "default_sleep_timeout_secs")]
+    pub sleep_timeout_secs: u32,
+    #[serde(default = "default_enabled")]
+    pub led_enabled: bool,
+    #[serde(default = "default_led_brightness")]
+    pub led_brightness: u8,
+    #[serde(default)]
+    pub dpad_debounce: DpadDebounceTier,
+    #[serde(default)]
+    pub perf_profile: PerfProfile,
+    #[serde(default)]
+    pub platform_perf: BTreeMap<String, PerfProfile>,
 }
 
 impl Default for UserPrefs {
@@ -582,12 +674,20 @@ impl Default for UserPrefs {
             show_fps: false,
             rewind_enabled: false,
             rewind_buffer_mb: 32,
+            brightness_pct: None,
+            sleep_timeout_secs: 180,
+            led_enabled: true,
+            led_brightness: 3,
+            dpad_debounce: DpadDebounceTier::Off,
+            perf_profile: PerfProfile::Balanced,
+            platform_perf: BTreeMap::new(),
         }
     }
 }
 
 impl UserPrefs {
     pub const FONT_SCALE_PRESETS: [f32; 4] = [0.85, 1.00, 1.15, 1.30];
+    pub const SLEEP_TIMEOUT_PRESETS: [u32; 5] = [0, 60, 180, 300, 600];
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
         self.wallpaper_dim.unwrap_or(0.45).clamp(0.0, 0.85)
@@ -602,6 +702,21 @@ impl UserPrefs {
 
     pub fn effective_rewind_buffer_mb(&self) -> u32 {
         self.rewind_buffer_mb.clamp(16, 64)
+    }
+
+    pub fn effective_brightness_pct(&self) -> u8 {
+        self.brightness_pct.unwrap_or(80).clamp(5, 100)
+    }
+
+    pub fn effective_led_brightness(&self) -> u8 {
+        self.led_brightness.clamp(1, 4)
+    }
+
+    pub fn effective_perf_profile(&self, platform_id: &str) -> PerfProfile {
+        self.platform_perf
+            .get(platform_id)
+            .copied()
+            .unwrap_or(self.perf_profile)
     }
 
     pub fn load(path: &Path) -> Self {

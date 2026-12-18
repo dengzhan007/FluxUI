@@ -3,10 +3,212 @@
 //! and verified Pocket AIS D-pad / dual-stick / face-button / FN mappings.
 
 use super::{InputAction, SystemButtons};
+use flux_mod::DpadDebounceTier;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DpadDir {
+    Up = 0,
+    Down = 1,
+    Left = 2,
+    Right = 3,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DirDebounceState {
+    stable: bool,
+    last_raw: bool,
+    pending_release_since: Option<Instant>,
+}
+
+/// Release-debounce filter for split D-pad switches.
+/// `DpadDebounceTier::Off` is zero-overhead pass-through.
+#[derive(Debug, Clone)]
+pub struct DpadDebounceFilter {
+    tier: DpadDebounceTier,
+    dirs: [DirDebounceState; 4],
+}
+
+impl Default for DpadDebounceFilter {
+    fn default() -> Self {
+        Self::new(DpadDebounceTier::Off)
+    }
+}
+
+impl DpadDebounceFilter {
+    pub fn new(tier: DpadDebounceTier) -> Self {
+        Self {
+            tier,
+            dirs: [DirDebounceState::default(); 4],
+        }
+    }
+
+    pub fn set_tier(&mut self, tier: DpadDebounceTier) {
+        self.tier = tier;
+        if tier == DpadDebounceTier::Off {
+            for d in &mut self.dirs {
+                d.pending_release_since = None;
+                d.stable = d.last_raw;
+            }
+        }
+    }
+
+    /// Update raw state for a D-pad direction. Returns `true` if the debounced
+    /// output transitioned from `false` to `true` (newly pressed).
+    pub fn set_raw(&mut self, dir: DpadDir, raw: bool, now: Instant) -> bool {
+        let idx = dir as usize;
+        let state = &mut self.dirs[idx];
+        state.last_raw = raw;
+        let window_ms = self.tier.window_ms();
+        if window_ms == 0 {
+            let became_pressed = raw && !state.stable;
+            state.stable = raw;
+            state.pending_release_since = None;
+            return became_pressed;
+        }
+        if raw {
+            state.pending_release_since = None;
+            if !state.stable {
+                state.stable = true;
+                return true;
+            }
+            false
+        } else {
+            if state.stable && state.pending_release_since.is_none() {
+                state.pending_release_since = Some(now);
+            }
+            false
+        }
+    }
+
+    /// Flush expired release-debounce timers.
+    pub fn flush(&mut self, now: Instant) {
+        let window_ms = self.tier.window_ms();
+        if window_ms == 0 {
+            return;
+        }
+        let window = Duration::from_millis(window_ms);
+        for state in &mut self.dirs {
+            if state.stable && !state.last_raw {
+                if let Some(since) = state.pending_release_since {
+                    if now.duration_since(since) >= window {
+                        state.stable = false;
+                        state.pending_release_since = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_pressed(&self, dir: DpadDir) -> bool {
+        self.dirs[dir as usize].stable
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::{InputAction, SystemButtons};
+use flux_mod::DpadDebounceTier;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DpadDir {
+    Up = 0,
+    Down = 1,
+    Left = 2,
+    Right = 3,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DirDebounceState {
+    stable: bool,
+    last_raw: bool,
+    pending_release_since: Option<Instant>,
+}
+
+/// Release-debounce filter for split D-pad switches.
+/// `DpadDebounceTier::Off` is zero-overhead pass-through.
+#[derive(Debug, Clone)]
+pub struct DpadDebounceFilter {
+    tier: DpadDebounceTier,
+    dirs: [DirDebounceState; 4],
+}
+
+impl Default for DpadDebounceFilter {
+    fn default() -> Self {
+        Self::new(DpadDebounceTier::Off)
+    }
+}
+
+impl DpadDebounceFilter {
+    pub fn new(tier: DpadDebounceTier) -> Self {
+        Self {
+            tier,
+            dirs: [DirDebounceState::default(); 4],
+        }
+    }
+
+    pub fn set_tier(&mut self, tier: DpadDebounceTier) {
+        self.tier = tier;
+        if tier == DpadDebounceTier::Off {
+            for d in &mut self.dirs {
+                d.pending_release_since = None;
+                d.stable = d.last_raw;
+            }
+        }
+    }
+
+    /// Update raw state for a D-pad direction. Returns `true` if the debounced
+    /// output transitioned from `false` to `true` (newly pressed).
+    pub fn set_raw(&mut self, dir: DpadDir, raw: bool, now: Instant) -> bool {
+        let idx = dir as usize;
+        let state = &mut self.dirs[idx];
+        state.last_raw = raw;
+        let window_ms = self.tier.window_ms();
+        if window_ms == 0 {
+            let became_pressed = raw && !state.stable;
+            state.stable = raw;
+            state.pending_release_since = None;
+            return became_pressed;
+        }
+        if raw {
+            state.pending_release_since = None;
+            if !state.stable {
+                state.stable = true;
+                return true;
+            }
+            false
+        } else {
+            if state.stable && state.pending_release_since.is_none() {
+                state.pending_release_since = Some(now);
+            }
+            false
+        }
+    }
+
+    /// Flush expired release-debounce timers.
+    pub fn flush(&mut self, now: Instant) {
+        let window_ms = self.tier.window_ms();
+        if window_ms == 0 {
+            return;
+        }
+        let window = Duration::from_millis(window_ms);
+        for state in &mut self.dirs {
+            if state.stable && !state.last_raw {
+                if let Some(since) = state.pending_release_since {
+                    if now.duration_since(since) >= window {
+                        state.stable = false;
+                        state.pending_release_since = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_pressed(&self, dir: DpadDir) -> bool {
+        self.dirs[dir as usize].stable
+    }
+}
     use libc::{c_int, c_long, c_void};
     use std::ffi::CString;
 
@@ -19,6 +221,7 @@ mod linux_impl {
     const KEY_DOWN: u16 = 108;
     const KEY_VOLUMEDOWN: u16 = 114;
     const KEY_VOLUMEUP: u16 = 115;
+    const KEY_POWER: u16 = 116;
     const KEY_BACK: u16 = 158;
 
     const BTN_SOUTH: u16 = 0x130; // B
@@ -120,6 +323,8 @@ mod linux_impl {
         hat_x: i8,
         hat_y: i8,
         held: HeldButtons,
+        dpad_filter: super::DpadDebounceFilter,
+        power_down_at: Option<std::time::Instant>,
     }
 
     impl EvdevDevice {
@@ -184,6 +389,7 @@ mod linux_impl {
                         KEY_RIGHT,
                         KEY_VOLUMEDOWN,
                         KEY_VOLUMEUP,
+                        KEY_POWER,
                     ]
                     .iter()
                     .any(|&k| bit_is_set(&keybits, k as usize));
@@ -236,12 +442,20 @@ mod linux_impl {
                     hat_x: 0,
                     hat_y: 0,
                     held: HeldButtons::default(),
+                    dpad_filter: super::DpadDebounceFilter::default(),
+                    power_down_at: None,
                 });
             }
             devs
         }
 
+        pub fn set_dpad_debounce(&mut self, tier: super::DpadDebounceTier) {
+            self.dpad_filter.set_tier(tier);
+        }
+
         pub fn poll(&mut self, out: &mut Vec<InputAction>) {
+            let now = std::time::Instant::now();
+            self.dpad_filter.flush(now);
             let mut ev = LinuxInputEvent {
                 tv_sec: 0,
                 tv_usec: 0,
@@ -259,10 +473,42 @@ mod linux_impl {
                     EV_KEY => {
                         let down = ev.value != 0;
                         match ev.code {
-                            KEY_UP | BTN_DPAD_UP => self.held.dpad_up = down,
-                            KEY_DOWN | BTN_DPAD_DOWN => self.held.dpad_down = down,
-                            KEY_LEFT | BTN_DPAD_LEFT => self.held.dpad_left = down,
-                            KEY_RIGHT | BTN_DPAD_RIGHT => self.held.dpad_right = down,
+                            KEY_UP | BTN_DPAD_UP => {
+                                self.held.dpad_up = down;
+                                let raw = self.held.dpad_up || self.hat_y < 0;
+                                if self.dpad_filter.set_raw(super::DpadDir::Up, raw, now)
+                                    || ev.value == 2
+                                {
+                                    out.push(InputAction::Up);
+                                }
+                            }
+                            KEY_DOWN | BTN_DPAD_DOWN => {
+                                self.held.dpad_down = down;
+                                let raw = self.held.dpad_down || self.hat_y > 0;
+                                if self.dpad_filter.set_raw(super::DpadDir::Down, raw, now)
+                                    || ev.value == 2
+                                {
+                                    out.push(InputAction::Down);
+                                }
+                            }
+                            KEY_LEFT | BTN_DPAD_LEFT => {
+                                self.held.dpad_left = down;
+                                let raw = self.held.dpad_left || self.hat_x < 0;
+                                if self.dpad_filter.set_raw(super::DpadDir::Left, raw, now)
+                                    || ev.value == 2
+                                {
+                                    out.push(InputAction::Left);
+                                }
+                            }
+                            KEY_RIGHT | BTN_DPAD_RIGHT => {
+                                self.held.dpad_right = down;
+                                let raw = self.held.dpad_right || self.hat_x > 0;
+                                if self.dpad_filter.set_raw(super::DpadDir::Right, raw, now)
+                                    || ev.value == 2
+                                {
+                                    out.push(InputAction::Right);
+                                }
+                            }
                             BTN_SOUTH => self.held.b = down,
                             BTN_EAST => self.held.a = down,
                             BTN_NORTH => self.held.x = down,
@@ -277,14 +523,23 @@ mod linux_impl {
                             BTN_TRIGGER_HAPPY1 | KEY_BACK => self.held.back = down,
                             BTN_THUMBL => self.held.l3 = down,
                             BTN_THUMBR => self.held.r3 = down,
+                            KEY_POWER => {
+                                if ev.value == 1 {
+                                    self.power_down_at = Some(now);
+                                } else if ev.value == 0 {
+                                    if let Some(t) = self.power_down_at.take() {
+                                        if now.duration_since(t)
+                                            < std::time::Duration::from_millis(1200)
+                                        {
+                                            out.push(InputAction::PowerButton);
+                                        }
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                         if ev.value == 1 || ev.value == 2 {
                             match ev.code {
-                                KEY_UP | BTN_DPAD_UP => out.push(InputAction::Up),
-                                KEY_DOWN | BTN_DPAD_DOWN => out.push(InputAction::Down),
-                                KEY_LEFT | BTN_DPAD_LEFT => out.push(InputAction::Left),
-                                KEY_RIGHT | BTN_DPAD_RIGHT => out.push(InputAction::Right),
                                 BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
                                 BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
                                     out.push(InputAction::Back)
@@ -311,25 +566,39 @@ mod linux_impl {
                     EV_ABS => match ev.code {
                         ABS_HAT0X => {
                             let dir = ev.value.signum() as i8;
-                            if dir != 0 && dir != self.hat_x {
-                                out.push(if dir < 0 {
-                                    InputAction::Left
-                                } else {
-                                    InputAction::Right
-                                });
-                            }
                             self.hat_x = dir;
+                            if self.dpad_filter.set_raw(
+                                super::DpadDir::Left,
+                                self.held.dpad_left || dir < 0,
+                                now,
+                            ) {
+                                out.push(InputAction::Left);
+                            }
+                            if self.dpad_filter.set_raw(
+                                super::DpadDir::Right,
+                                self.held.dpad_right || dir > 0,
+                                now,
+                            ) {
+                                out.push(InputAction::Right);
+                            }
                         }
                         ABS_HAT0Y => {
                             let dir = ev.value.signum() as i8;
-                            if dir != 0 && dir != self.hat_y {
-                                out.push(if dir < 0 {
-                                    InputAction::Up
-                                } else {
-                                    InputAction::Down
-                                });
-                            }
                             self.hat_y = dir;
+                            if self.dpad_filter.set_raw(
+                                super::DpadDir::Up,
+                                self.held.dpad_up || dir < 0,
+                                now,
+                            ) {
+                                out.push(InputAction::Up);
+                            }
+                            if self.dpad_filter.set_raw(
+                                super::DpadDir::Down,
+                                self.held.dpad_down || dir > 0,
+                                now,
+                            ) {
+                                out.push(InputAction::Down);
+                            }
                         }
                         ABS_X => {
                             if let Some(info) = self.abs_lx {
@@ -428,13 +697,14 @@ mod linux_impl {
             out.start |= self.held.start;
             out.l3 |= self.held.l3;
             out.r3 |= self.held.r3;
-            out.up |= self.held.dpad_up || self.hat_y < 0 || self.held.ly < -LEFT_STICK_DPAD_DEADZONE;
-            out.down |=
-                self.held.dpad_down || self.hat_y > 0 || self.held.ly > LEFT_STICK_DPAD_DEADZONE;
-            out.left |=
-                self.held.dpad_left || self.hat_x < 0 || self.held.lx < -LEFT_STICK_DPAD_DEADZONE;
-            out.right |=
-                self.held.dpad_right || self.hat_x > 0 || self.held.lx > LEFT_STICK_DPAD_DEADZONE;
+            out.up |= self.dpad_filter.is_pressed(super::DpadDir::Up)
+                || self.held.ly < -LEFT_STICK_DPAD_DEADZONE;
+            out.down |= self.dpad_filter.is_pressed(super::DpadDir::Down)
+                || self.held.ly > LEFT_STICK_DPAD_DEADZONE;
+            out.left |= self.dpad_filter.is_pressed(super::DpadDir::Left)
+                || self.held.lx < -LEFT_STICK_DPAD_DEADZONE;
+            out.right |= self.dpad_filter.is_pressed(super::DpadDir::Right)
+                || self.held.lx > LEFT_STICK_DPAD_DEADZONE;
             if self.held.lx.unsigned_abs() > out.lx.unsigned_abs() {
                 out.lx = self.held.lx;
             }
@@ -522,6 +792,8 @@ impl EvdevDevice {
     pub fn merge_joypad_state(&self, _out: &mut flux_libretro::JoypadState) {}
 
     pub fn merge_system_buttons(&self, _out: &mut SystemButtons) {}
+
+    pub fn set_dpad_debounce(&mut self, _tier: DpadDebounceTier) {}
 }
 
 /// Background volume-key listener (`/dev/input/event*` `adc-keys`) active while an external
@@ -662,5 +934,44 @@ impl InGameVolumeWatcher {
             }
         }
         self.volume.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpad_debounce_off_is_passthrough() {
+        let mut f = DpadDebounceFilter::new(DpadDebounceTier::Off);
+        let t0 = Instant::now();
+        assert!(f.set_raw(DpadDir::Up, true, t0));
+        assert!(f.is_pressed(DpadDir::Up));
+        assert!(!f.set_raw(DpadDir::Up, false, t0 + Duration::from_millis(1)));
+        assert!(!f.is_pressed(DpadDir::Up));
+    }
+
+    #[test]
+    fn dpad_debounce_filters_short_bounce_and_preserves_long_hold() {
+        let mut f = DpadDebounceFilter::new(DpadDebounceTier::Medium); // 20ms
+        let t0 = Instant::now();
+        assert!(f.set_raw(DpadDir::Left, true, t0));
+        assert!(f.is_pressed(DpadDir::Left));
+
+        // 5ms mechanical release bounce -> must stay pressed and NOT emit second press
+        assert!(!f.set_raw(DpadDir::Left, false, t0 + Duration::from_millis(5)));
+        f.flush(t0 + Duration::from_millis(10));
+        assert!(f.is_pressed(DpadDir::Left));
+
+        // Re-contact within 20ms -> still held, no duplicate press
+        assert!(!f.set_raw(DpadDir::Left, true, t0 + Duration::from_millis(12)));
+        assert!(f.is_pressed(DpadDir::Left));
+
+        // Real release for >= 20ms -> released cleanly
+        assert!(!f.set_raw(DpadDir::Left, false, t0 + Duration::from_millis(50)));
+        f.flush(t0 + Duration::from_millis(65)); // 15ms < 20ms
+        assert!(f.is_pressed(DpadDir::Left));
+        f.flush(t0 + Duration::from_millis(71)); // 21ms >= 20ms
+        assert!(!f.is_pressed(DpadDir::Left));
     }
 }
