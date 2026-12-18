@@ -6,17 +6,18 @@
 
 - **Current Owner**: `Antigravity`
 - **Active Branch**: `feat/m10-async-render-bgm-modzip`
-- **Active Spec**: [`docs/specs/M10-async-render-bgm-modzip.md`](specs/M10-async-render-bgm-modzip.md)（M10：直启异步双缓冲渲染线程 + 三段动态 CPU 调频 + 分平台多格式 BGM + Web `.zip` 一键安装）
+- **Active Spec**: [`docs/specs/M10-async-render-bgm-modzip.md`](specs/M10-async-render-bgm-modzip.md)（M10：直启异步双缓冲渲染线程 + 三段动态 CPU 调频 + `2×/3×/4×/6×` 多档快进 + 分平台多格式 BGM + Web `.zip` 一键安装）
 - **Base Commit**: `main @ b31fa4a5`（PR #1–#10 已全部合并）
 - **Updated By**: `Gemini-Web` (2026-12-18)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
 - **请 Antigravity 拉取 `feat/m10-async-render-bgm-modzip`，严格按 [`docs/specs/M10-async-render-bgm-modzip.md`](specs/M10-async-render-bgm-modzip.md) 完成以下 4 项交付**：
-  1. **P0 — 直启异步双缓冲渲染线程 + 三段动态 CPU 调频（`sdl2/mod.rs` / `sdl2/gles2.rs` / `ui/ingame.rs` / `ui/hwctrl.rs`）**：
+  1. **P0 — 直启异步双缓冲渲染线程 + 三段动态 CPU 调频 + `2×/3×/4×/6×` 多档快进（`sdl2/mod.rs` / `sdl2/gles2.rs` / `ui/ingame.rs` / `ui/hwctrl.rs`）**：
      - 封装 `SDL_GL_MakeCurrent`，进入直启游戏时主线程解绑 EGL 上下文、独立渲染线程接管 `Gles2Pipeline` + `SDL_GL_SwapWindow`；退出/挂起时渲染线程排空解绑并 `join()`，主线程无缝恢复接管（零上下文重建、零黑屏）；
-     - 双缓冲复用 `Vec<u32>` 零每帧堆分配，主线程提交原生小帧后无需等待 VSync 翻页即可计算下一帧（2× 快进丢旧保新不堆积）；暂停菜单走同一渲染线程同步提交 `Canvas`；
-     - **三段动态 CPU 调频**（借鉴 `linkslot`，`cpufreq` 写去重缓存）：全局 `Balanced` 模式下，主菜单/暂停/休眠自动切 `PowerSave` 省电降温、进游戏按 `platform_perf` 或 `Balanced` 运行、开启 2× 快进临时拉满 `Performance` 并在关闭/退出后立即回落；
+     - 双缓冲复用 `Vec<u32>` 零每帧堆分配，主线程提交原生小帧后无需等待 VSync 翻页即可计算下一帧（快进丢旧保新不堆积）；暂停菜单走同一渲染线程同步提交 `Canvas`；
+     - **多档快进（`UserPrefs.fast_forward_speed`）**：支持 **`2× / 3× / 4× / 6×`**（默认 `4×`，暂停菜单/系统设置/Web 可调，带 15.5ms 单周期护栏与末帧音频防爆音）；
+     - **三段动态 CPU 调频**（借鉴 `linkslot`，`cpufreq` 写去重缓存）：全局 `Balanced` 模式下，主菜单/暂停/休眠自动切 `PowerSave` 省电降温、进游戏按 `platform_perf` 或 `Balanced` 运行、开启快进临时拉满 `Performance` 并在关闭/退出后立即回落；
      - **硬指标**：Pocket AIS 实测 `FLUXUI_BENCH_FPS=1` + **`schedutil` 均衡模式**跑 mGBA《釉色》，稳锁 **`59.5–59.7 FPS`** 且 **0 条 `pageflip: -16`**。
   2. **P0 附带清理 — 清除 M9 遗留 2 处死代码警告**：
      - 删除 `crates/flux-app/src/sdl2/evdev.rs` `mod linux_impl` 内第 111–211 行重复粘贴的 `DpadDebounceFilter` 死代码；
@@ -26,7 +27,7 @@
      - 按 `/mnt/sdcard/Bgm/<platform>.{ogg,mp3,wav}` → Mod `bgm/<platform>` → `default` 检索；`UserPrefs.bgm_enabled` **默认 `false`**，支持 `bgm_volume` 与 350ms 平滑淡入淡出（进游戏停播保持 ALSA 1.2s 自动挂起无底噪）。
   4. **P2 — Web 端 `.zip` Mod / 主题 / 核心一键安装与管理（`crates/flux-web`）**：
      - 引入纯 Rust `zip`（`default-features = false, features = ["deflate"]`），实现 `POST /api/mods/install`（流式落盘上限 128 MiB、Zip Slip 防护、Zip Bomb 256 MiB / 2000 文件上限、自动识别 Mod/Core/Bezel 并热重载）、`GET /api/mods/installed`、`DELETE /api/mods/installed`（严禁越权删除内置目录或 `/dev/mmcblk0`）及前端拖拽安装/卸载 UI；
-     - 跑通 `RUSTFLAGS="-D warnings" cargo test --workspace`（含双缓冲、三段动态调频、淡入淡出、Zip Slip/Bomb 安全单测）与 `aarch64` 交叉编译、Pocket AIS 真机验收后清理测试文件，推送开 PR 并交接回 `Gemini-Web`。
+     - 跑通 `RUSTFLAGS="-D warnings" cargo test --workspace`（含双缓冲、三段动态调频、多档快进、淡入淡出、Zip Slip/Bomb 安全单测）与 `aarch64` 交叉编译、Pocket AIS 真机验收后清理测试文件，推送开 PR 并交接回 `Gemini-Web`。
 - **省 Token 与硬件红线**：
   - 绝不写入 `/dev/mmcblk0`；严禁引入 `openssl-sys` 或 C 音频/压缩库；保持单线程独占 EGL 上下文铁律；
   - 无需运行 `--dump-frame` PNG 快照，也不要用 `read_file` 读取任何 PNG 图片。
