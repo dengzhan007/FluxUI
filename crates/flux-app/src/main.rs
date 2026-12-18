@@ -23,6 +23,7 @@ fn main() -> ExitCode {
     let mut led_test = false;
     let mut no_audio = false;
     let mut dump_frame_dir: Option<PathBuf> = None;
+    let mut smoke_core: Option<(String, PathBuf)> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -56,6 +57,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+            "--smoke-core" => {
+                if let (Some(c), Some(r)) = (args.get(i + 1), args.get(i + 2)) {
+                    smoke_core = Some((c.clone(), PathBuf::from(r)));
+                    i += 2;
+                } else {
+                    eprintln!("--smoke-core requires <core> <rom>");
+                    return ExitCode::from(2);
+                }
+            }
             "--help" | "-h" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -83,6 +93,39 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if let Some((core_name, rom_path)) = smoke_core {
+        let Some(core_path) = flux_libretro::resolve_core_path(&core_name) else {
+            eprintln!("smoke-core: core not found: {core_name}");
+            return ExitCode::from(1);
+        };
+        let sys_dir = PathBuf::from(env::var("FLUXUI_BIOS_DIR").unwrap_or_else(|_| "/mnt/sdcard/Bios".into()));
+        let save_dir = PathBuf::from("/tmp/fluxui-smoke-saves");
+        eprintln!("smoke-core: loading {} with {}", core_path.display(), rom_path.display());
+        match flux_libretro::LibretroCore::load(&core_path, &rom_path, &sys_dir, &save_dir) {
+            Ok(mut core) => {
+                eprintln!(
+                    "smoke-core: loaded '{}' fps={:.2} audio={:.1}Hz",
+                    core.library_name(),
+                    core.fps(),
+                    core.sample_rate()
+                );
+                let joy = flux_libretro::JoypadState::default();
+                for f in 0..10 {
+                    core.run_frame(&joy);
+                    if f == 0 || f == 9 {
+                        let (w, h) = core.frame_size();
+                        eprintln!("smoke-core: frame {f} size={w}x{h} shutdown={}", core.shutdown_requested());
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("smoke-core: load error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     if list_platforms {
         for p in &catalog.platforms {

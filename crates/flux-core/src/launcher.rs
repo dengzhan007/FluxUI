@@ -44,11 +44,9 @@ pub fn map_host_rom_to_chroot(rom_path: &Path) -> String {
     let raw = rom_path.to_string_lossy();
     let normalized = raw.replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
-    for prefix in ["/mnt/sdcard/games/ports/", "/mnt/sdcard/roms/ports/"] {
-        if lower.starts_with(prefix) {
-            let rel = &normalized[prefix.len()..];
-            return format!("/storage/roms/ports/{rel}");
-        }
+    if lower.starts_with("/mnt/sdcard/games/ports/") {
+        let rel = &normalized["/mnt/sdcard/games/ports/".len()..];
+        return format!("/storage/roms/ports/{rel}");
     }
     for prefix in ["/mnt/sdcard/games/", "/mnt/sdcard/roms/"] {
         if lower.starts_with(prefix) {
@@ -264,6 +262,29 @@ pub fn execute_launch_plan_cancellable(
                 let _ = Command::new("cp").args(["-rf"]).arg(src).arg(dst).status();
             }
         }
+        if plan.platform_id == "ports" {
+            let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
+            let cfg_dst = Path::new("/run/emmc-storage/.config/PortMaster");
+            let cfg_src = Path::new("/run/emmc-sys/usr/config/PortMaster");
+            if !cfg_dst.join("mapper.txt").exists() && cfg_src.is_dir() {
+                let _ = std::fs::create_dir_all("/run/emmc-storage/.config");
+                let _ = Command::new("cp").args(["-rf"]).arg(cfg_src).arg(cfg_dst).status();
+            }
+            let pm_dir = Path::new("/run/emmc-storage/roms/Ports/PortMaster");
+            if !pm_dir.join("control.txt").exists() {
+                let zip_src = cfg_src.join("release/PortMaster.zip");
+                if zip_src.is_file() {
+                    let _ = Command::new("unzip")
+                        .args(["-oq"])
+                        .arg(&zip_src)
+                        .args(["-d", "/run/emmc-storage/roms/Ports/"])
+                        .status();
+                }
+                let _ = std::fs::create_dir_all(pm_dir);
+                let _ = std::fs::copy(cfg_src.join("control.txt"), pm_dir.join("control.txt"));
+                let _ = std::fs::copy(cfg_src.join("mapper.txt"), pm_dir.join("mapper.txt"));
+            }
+        }
     }
     let mut cmd = Command::new(&plan.command.program);
     cmd.args(&plan.command.args);
@@ -379,7 +400,7 @@ mod tests {
         );
         assert_eq!(
             map_host_rom_to_chroot(Path::new("/mnt/sdcard/Roms/Ports/Celeste64.sh")),
-            "/storage/roms/ports/Celeste64.sh"
+            "/storage/roms/Ports/Celeste64.sh"
         );
         assert!(build_chroot_retroarch_cfg("ps1").contains("system_directory = \"/storage/roms/bios\""));
         assert_eq!(
