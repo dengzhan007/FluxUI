@@ -8,6 +8,8 @@ pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
 pub const CHROOT_RETROARCH_BIN: &str = "/usr/bin/retroarch";
 pub const CHROOT_RETROARCH_APPEND_CFG: &str = "/tmp/fluxui-ra.cfg";
 pub const CHROOT_LIBRETRO_DIR: &str = "/usr/lib/libretro";
+pub const CHROOT_WAYLAND_RUN_SCRIPT: &str = "/storage/.config/fluxui/flux-wayland-run.sh";
+pub const HOST_WAYLAND_RUN_SCRIPT: &str = "/run/emmc-storage/.config/fluxui/flux-wayland-run.sh";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchCommand {
@@ -115,6 +117,9 @@ pub fn build_launch_plan_with_bridge(
         }
         RunnerKind::EmmcBridge => {
             let mut args = vec!["exec".to_string()];
+            if platform.wayland {
+                args.push(CHROOT_WAYLAND_RUN_SCRIPT.to_string());
+            }
             if !platform.env.is_empty() {
                 args.push("/usr/bin/env".to_string());
                 for (k, v) in &platform.env {
@@ -268,6 +273,62 @@ pub fn upsert_retroarch_core_options(raw: &str, pairs: &[(&str, &str)]) -> Strin
     out
 }
 
+pub fn build_wayland_sandbox_script() -> &'static str {
+    "\
+#!/bin/sh
+set -u
+if [ \"${FLUX_WAYLAND_INNER:-0}\" = \"1\" ]; then
+  unset LD_PRELOAD FLUX_WAYLAND_INNER
+  if [ -d /tmp/mali-wayland ]; then
+    export LD_LIBRARY_PATH=\"/tmp/mali-wayland${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"
+  fi
+  export SDL_VIDEODRIVER=wayland
+  export SDL_AUDIODRIVER=alsa
+  export AUDIODEV=plughw:0,0
+  exec \"$@\"
+fi
+if [ \"$#\" -eq 0 ]; then
+  echo \"flux-wayland-run: missing target command\" >&2
+  exit 2
+fi
+export XDG_RUNTIME_DIR=\"/tmp/flux-xdg\"
+mkdir -p \"$XDG_RUNTIME_DIR\"
+chmod 700 \"$XDG_RUNTIME_DIR\"
+rm -f /run/seatd.sock
+MALI_WAYLAND_SO=\"/usr/lib/libmali-bifrost-g52-g24p0-wayland-aarch64.so\"
+if [ -f \"$MALI_WAYLAND_SO\" ]; then
+  mkdir -p /tmp/mali-wayland
+  ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libmali.so
+  ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libmali.so.1
+  ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libEGL.so
+  ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libEGL.so.1
+  ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libGLESv2.so
+  ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libGLESv2.so.2
+fi
+WESTON_PID=\"\"
+cleanup() {
+  killall -15 gptokeyb drastic_sense.sh 2>/dev/null || :
+  killall -9 gptokeyb drastic_sense.sh 2>/dev/null || :
+  if [ -n \"$WESTON_PID\" ]; then
+    kill -15 \"$WESTON_PID\" 2>/dev/null || :
+    wait \"$WESTON_PID\" 2>/dev/null || :
+  fi
+  killall -15 weston seatd 2>/dev/null || :
+  rm -f /run/seatd.sock
+}
+trap cleanup EXIT INT TERM
+export FLUX_WAYLAND_INNER=1
+/usr/bin/seatd-launch -- /usr/bin/env LD_PRELOAD=/usr/lib/libmali.so.1 /usr/bin/weston \\
+  --shell=kiosk --no-config --backend=drm --idle-time=0 --continue-without-input \\
+  --log=/tmp/flux-weston.log -- \"$0\" \"$@\" &
+WESTON_PID=$!
+wait \"$WESTON_PID\"
+RC=$?
+WESTON_PID=\"\"
+exit \"$RC\"
+"
+}
+
 #[cfg(unix)]
 fn write_exec_script_if_changed(path: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -303,10 +364,24 @@ pub fn execute_launch_plan_cancellable(
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<i32, String> {
     hook.pre_launch(plan)?;
+    let is_wayland_sandbox = plan
+        .command
+        .args
+        .iter()
+        .any(|a| a == CHROOT_WAYLAND_RUN_SCRIPT);
     if plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
         // Prevent baseos-emmc-bridge from creating /mnt/sdcard/Roms/PORTS when Games/Ports is absent.
         if Path::new("/mnt/sdcard/Games").is_dir() && !Path::new("/mnt/sdcard/Games/Ports").exists() {
             let _ = std::fs::create_dir_all("/mnt/sdcard/Games/Ports");
+        }
+        if is_wayland_sandbox {
+            let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
+            let _ = std::fs::create_dir_all("/run/emmc-storage/.config/fluxui");
+            #[cfg(unix)]
+            write_exec_script_if_changed(
+                Path::new(HOST_WAYLAND_RUN_SCRIPT),
+                build_wayland_sandbox_script(),
+            );
         }
         if plan
             .command
@@ -340,6 +415,18 @@ pub fn execute_launch_plan_cancellable(
                 }
             }
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/bios/dc");
+            #[cfg(unix)]
+            {
+                let bios_src = Path::new("/storage/roms/bios/dc/dc_boot.bin");
+                let flycast_data = Path::new("/run/emmc-storage/.local/share/flycast");
+                if Path::new("/run/emmc-storage/roms/bios/dc/dc_boot.bin").exists() {
+                    let _ = std::fs::create_dir_all(flycast_data);
+                    let link = flycast_data.join("dc_boot.bin");
+                    if !link.exists() {
+                        let _ = std::os::unix::fs::symlink(bios_src, link);
+                    }
+                }
+            }
         }
         if plan.platform_id == "ss" {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
@@ -405,7 +492,7 @@ pub fn execute_launch_plan_cancellable(
                         dst.join("savestates"),
                     );
                 }
-                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=/storage/.config/drastic/lib\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
+                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=\"/storage/.config/drastic/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
                 write_exec_script_if_changed(&dst.join("flux-launch.sh"), script);
             }
         }
@@ -492,6 +579,23 @@ pub fn execute_launch_plan_cancellable(
                             let _ = child.kill();
                             let _ = child.wait();
                         }
+                        if is_wayland_sandbox {
+                            #[cfg(unix)]
+                            {
+                                let targets = [
+                                    "gptokeyb",
+                                    "drastic_sense.sh",
+                                    "drastic",
+                                    "yabasanshiro",
+                                    "flycast",
+                                    "weston",
+                                    "seatd",
+                                ];
+                                let _ = Command::new("killall").arg("-15").args(targets).status();
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                let _ = Command::new("killall").arg("-9").args(targets).status();
+                            }
+                        }
                         break -1;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -528,6 +632,7 @@ mod tests {
             core: core.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            wayland: false,
             save_rule: None,
         }
     }
@@ -659,5 +764,40 @@ mod tests {
         assert_eq!(dplan.command.program, PathBuf::from("/usr/bin/pico8"));
         assert_eq!(dplan.command.args, vec!["-run", "/mnt/sdcard/Games/PSP/ridge.iso"]);
         assert_eq!(dplan.command.env.get("HOME").map(String::as_str), Some("/mnt/sdcard"));
+    }
+
+    #[test]
+    fn builds_wayland_sandbox_launch_plan_and_script() {
+        let mut nds = sample_platform(
+            "nds",
+            RunnerKind::EmmcBridge,
+            "/storage/.config/drastic/flux-launch.sh",
+        );
+        nds.wayland = true;
+        nds.args = vec!["{chroot_rom}".into()];
+        nds.env.insert("SDL_AUDIODRIVER".into(), "alsa".into());
+        let game = sample_game("/mnt/sdcard/Roms/NDS/MarioKart.nds");
+        let plan = build_launch_plan_with_bridge(&nds, &game, true);
+        assert_eq!(plan.command.program, PathBuf::from(EMMC_BRIDGE_BIN));
+        assert_eq!(
+            plan.command.args,
+            vec![
+                "exec",
+                CHROOT_WAYLAND_RUN_SCRIPT,
+                "/usr/bin/env",
+                "SDL_AUDIODRIVER=alsa",
+                "/storage/.config/drastic/flux-launch.sh",
+                "/storage/roms/NDS/MarioKart.nds",
+            ]
+        );
+
+        let script = build_wayland_sandbox_script();
+        assert!(script.contains("rm -f /run/seatd.sock"));
+        assert!(script.contains("/usr/bin/seatd-launch"));
+        assert!(script.contains("/usr/bin/weston"));
+        assert!(script.contains("--shell=kiosk"));
+        assert!(script.contains("SDL_VIDEODRIVER=wayland"));
+        assert!(script.contains("AUDIODEV=plughw:0,0"));
+        assert!(script.contains("trap cleanup EXIT INT TERM"));
     }
 }

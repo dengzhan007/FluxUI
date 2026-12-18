@@ -1,82 +1,69 @@
-# FluxUI Handoff — M11.5 (NDS DraStic & Saturn 实机修复)
+# FluxUI Handoff — M12 (按需 Wayland 沙箱打通 NDS / Saturn / DC)
 
 - **Active Owner**: `Gemini-Web`
-- **Branch**: `fix/m11.5-nds-drastic-saturn` (based on `main` @ `95f72497`)
+- **Branch**: `feat/m12-wayland-sandbox` (based on `main` @ `9ad7a5e9`, head @ `8a21bc8`)
+- **PR**: https://github.com/dengzhan007/FluxUI/pull/16
+- **CI Run**: https://github.com/dengzhan007/FluxUI/actions/runs/50321926645 (`Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿)
+- **Spec**: `docs/specs/M12-wayland-sandbox.md`
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
 
 ## 硬性约束（必须遵守）
-1. **编译一律在 GitHub Actions CI 完成**：本地禁止执行任何 `aarch64` 交叉编译（不要跑 `cargo zigbuild` / `cross` / `aarch64-linux-gnu-gcc`）。本地只跑 host `cargo check --workspace` 与 `cargo test --workspace`；改完代码推送到当前分支 → 等待 GitHub Actions CI 绿灯 → 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS 实机验证。
+1. **编译一律在 GitHub Actions CI 完成**：本地禁止执行任何 `aarch64` 交叉编译（不要跑 `cargo zigbuild` / `cross` / `aarch64-linux-gnu-gcc`）。本地只跑 host `cargo check` / `cargo test`；改完代码推送到当前分支 → 等待 GitHub Actions CI 绿灯 → 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS 实机验证。
 2. **安全边界**：绝不写入内部 eMMC `/dev/mmcblk0`；不运行 `--dump-frame`、不读取 PNG 截图；不直接 push `main` 或自行合并 PR。
-3. **回归保护**：已验证正常的 18+ 平台（包括刚修好的 Sega CD、PS1、N64、PSP、Ports）不可回退；只针对 `nds` 与 `ss` 精准修复。
+3. **零常驻 & 零回归**：仅 `nds`、`ss`、`dc` 走按需 Wayland 沙箱，其他 18 个平台与 FluxUI 菜单保持纯 KMSDRM 零变动；退出游戏后必须彻底清理 `sway` / `gptokeyb` / 辅助进程并恢复 FluxUI 画面与手柄响应。
 
-## 实机反馈（PR #14 合并后现状）
-- **Sega CD**：已可正常游玩。
-- **NDS（DraStic）**：进入游戏后黑屏，按下任意按键即闪退回 FluxUI。
-- **Saturn（`yabasanshiro_libretro.so`）**：进游戏白闪一下后全程黑屏无画面，声音极其卡顿。
+## 执行步骤
 
-## 任务清单
+### Step 1 — 实机只读摸底原厂 Sway 与启动脚本
+在 Pocket AIS 上只读检查：
+1. `/run/emmc-sys/usr/bin/` 下 `sway`、`swaymsg`、`seatd`、`cage` 等二进制，以及原厂 Sway 配置（`/run/emmc-sys/usr/config/sway/`、`/run/emmc-sys/etc/sway/` 或原厂启动脚本）。
+2. `/run/emmc-sys/usr/bin/start_yabasanshiro.sh` 与 `/run/emmc-sys/usr/bin/start_flycast.sh`（或 `es_systems.cfg` 中 `nds / saturn / dreamcast` 的启动命令）。
+3. 停掉 FluxUI 后，在 `adb shell` 中手动测试在 `baseos-emmc-bridge exec` 内拉起最小 `sway -c /tmp/flux-sway.conf`，确认：
+   - 需要哪些环境变量（`XDG_RUNTIME_DIR`、`WLR_BACKENDS`、`LIBSEAT_BACKEND`、`LD_PRELOAD` 等）；
+   - 模拟器退出后 `swaymsg exit` 是否自动退出且释放 `/dev/dri/card0`（随后重启 FluxUI 能正常点亮屏幕）。
 
-### Task 1 — 修复 NDS（DraStic）黑屏 & 按键闪退
-1. 先在 Pocket AIS 实机只读排查原厂 DraStic 环境：
-   - 查看 `/run/emmc-sys/usr/config/drastic/lib/` 内含哪些 `.so`（重点看是否自带定制版 `libSDL2`）、查看 `config/drastic.cfg` 与 `drastic.gptk`、`ldd /run/emmc-sys/usr/config/drastic/drastic`。
-   - 对比原厂 `/run/emmc-sys/usr/bin/start_drastic.sh`（设置 `LD_LIBRARY_PATH=/storage/.config/drastic/lib` 并启动 `gptokeyb -k "drastic" -c "drastic.gptk" --killsignal 15 &`，未强制 `LD_PRELOAD=/usr/lib/libmali.so.1`）与当前 `config/platforms.toml` + `flux-launch.sh`。
-2. 临时停掉 FluxUI，在 `adb shell` 下通过 `baseos-emmc-bridge exec` 直接运行 DraStic 并捕获完整 `stdout/stderr` 与退出码，逐项定位：
-   - `LD_PRELOAD=/usr/lib/libmali.so.1` 是否与 DraStic 自带 `lib/` 冲突；
-   - `SDL_VIDEODRIVER=kmsdrm` / `SDL_AUDIODRIVER=alsa` / `AUDIODEV=plughw:0,0` 在 chroot 下是否导致 EGL/Surface 或音频初始化失败；
-   - `drastic.cfg` / `gptokeyb` 映射是否导致按键触发退出或 SDL 输入崩溃。
-3. 修复 `crates/flux-core/src/launcher.rs`（注意 `/storage/.config/drastic/flux-launch.sh` 若已存在则更新而非跳过覆盖！）与 `config/platforms.toml`，确保：
-   - DraStic 正常出双屏画面且有声音；
-   - 手柄按键正常响应不闪退，可正常退出并清理 `gptokeyb`（若启用）返回 FluxUI。
+### Step 2 — 实现通用按需 Wayland 沙箱（`launcher.rs` + `config/platforms.toml`）
+按 `docs/specs/M12-wayland-sandbox.md` 落地：
+1. 新增/更新沙箱包装脚本生成逻辑（`/run/emmc-storage/.config/fluxui/flux-wayland-run.sh`），每次启动按内容变更更新，内置 `trap` 清理所有子进程（`sway`、`gptokeyb`、`drastic_sense.sh`、临时 `seatd` 等）。
+2. 逐个接入并实机打通：
+   - **P0 NDS（DraStic）**：双屏正常显示（不再白屏）、有声、手柄与退出热键正常、返回 FluxUI 正常。
+   - **P1 Saturn（独立版 `yabasanshiro`）**：3D 画面正常（无 `DATA_INVALID_FAULT`）、声音流畅、手柄与退出正常、返回 FluxUI 正常。
+   - **P2 DC（独立版 `flycast`）**：实测 Wayland 沙箱下是否正常启动出画与出声；若成功则切到 Wayland 沙箱，若仍失败则如实记录日志并保留现状。
+3. 补充 `flux-core` 单元测试（覆盖 Wayland 沙箱脚本与启动计划生成）。
 
-### Task 2 — 修复 Saturn（`yabasanshiro_libretro.so`）黑屏无画面 & 声音卡顿
-1. 在 Pocket AIS 实机停掉 FluxUI 后，用 `retroarch -v` 抓取 `yabasanshiro_libretro.so` 在以下配置下的完整日志（重点关注 GL/GLES3 上下文创建、framebuffer/shader 错误与 FPS）：
-   - `video_driver = "gl"`（当前 `CHROOT_RETROARCH_CFG_CONTENT` 默认值）vs `video_driver = "glcore"`；
-   - `yabasanshiro_videocoretype` / `yabasanshiro_frameskip` / `yabasanshiro_resolution_mode` / `yabasanshiro_sh2coretype` 组合；
-   - 顺便检查 `/run/emmc-sys/usr/lib/libretro/` 与 `/run/emmc-sys/usr/bin/` 是否有备选 Saturn 核心或独立模拟器（例如 `kronos`、`beetle_saturn`、`yabasanshiro` standalone）。
-2. 根据实测结果在 `crates/flux-core/src/launcher.rs`（如在 `build_chroot_retroarch_cfg(platform_id)` 对 `ss` 单独覆写 `video_driver = "glcore"` 及经实测有效的 core options，避免影响其他平台）和/或 `config/platforms.toml` 落地修复。
-3. 若所有原厂 Saturn 核心在 RK3562 + Mali-G52 上均有硬伤，如实记录实测日志、FPS 与根因，不要盲目猜测。
+### Step 3 — CI 构建、实机验收与交接
+1. 本地跑通 `cargo test -p flux-core -p flux-led -p flux-mod`（0 warning）。
+2. 推送 `feat/m12-wayland-sandbox` 到 GitHub，等待 GitHub Actions CI（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿。
+3. 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS，实机逐个验证：
+   - NDS（DraStic）进游戏 → 操作 → 退出回 FluxUI；
+   - Saturn（`yabasanshiro-sa`）进游戏 → 操作 → 退出回 FluxUI；
+   - DC（`flycast`）实测结果；
+   - 抽测 1 个 KMSDRM 平台（如 GBA 或 Sega CD）确认退出 Wayland 沙箱后 KMSDRM 渲染与手柄完全无回退；
+   - 确认退回 FluxUI 后 `ps` 无残留 `sway` / `gptokeyb` / 模拟器进程。
+4. 更新本文件 `docs/HANDOFF.md`（写明实机验收日志、CI Run 链接、提交 SHA，将 `Active Owner` 切回 `Gemini-Web`），打开指向 `main` 的 PR。
 
-## 交付与验收
-1. 本地通过 `cargo check --workspace` 与 `cargo test --workspace`（0 warning）。
-2. 推送 `fix/m11.5-nds-drastic-saturn` 到 GitHub，等待 GitHub Actions CI（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全部绿灯。
-3. 使用 `tools/adb-update.ps1` 拉取 CI 产物部署到 Pocket AIS，实机验证 NDS 与 Saturn 修复效果，并抽测 Sega CD 无回退。
-4. 更新本文件 `docs/HANDOFF.md`（写明实机验证结果、CI Run 链接、提交 SHA，并将 `Active Owner` 切回 `Gemini-Web`），打开指向 `main` 的 PR。
+## Execution Report & Open Questions (Antigravity)
 
-## Execution Report & Open Questions (`Antigravity`)
+### 1. 实机摸底发现（Step 1）
+- Pocket AIS 原厂 eMMC（`/run/emmc-sys`）内**无 `sway` 二进制**，实际预装合成器为 **`/usr/bin/weston`（14.0.1）+ `kiosk-shell.so` + `/usr/bin/seatd` / `/usr/bin/seatd-launch`**。
+- 使用 `seatd-launch -- /usr/bin/env LD_PRELOAD=/usr/lib/libmali.so.1 /usr/bin/weston --shell=kiosk --no-config --backend=drm --idle-time=0 --continue-without-input` 可在 `baseos-emmc-bridge` chroot 内拉起 Mali-G52 硬件加速的按需 Wayland 沙箱（`Output DSI-1 1024x768@59.9`），且子进程退出后 `weston` 与 `seatd` 自动退出并完整归还 DRM master。
 
-- **PR**: https://github.com/dengzhan007/FluxUI/pull/15
-- **CI Runs**:
-  - `50311505899` (`4a269a3`) — `Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿通过
-  - `50313983699` (`4c172e5`) — `Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿通过
-  - 本次最终移除 `SDL_RENDER_DRIVER=software` 后将触发新一轮 CI，待绿灯后可供审阅。
-- **本地验证**：
-  - `cargo test -p flux-core -p flux-led -p flux-mod` 全量通过（20 passed, 0 failed, 0 warning）。
-  - 注：Windows 宿主默认 `stable-x86_64-pc-windows-gnu` 工具链缺少 `gcc.exe`，编译 `flux-app` 依赖 `ring` 的 C 构建在 CI `ubuntu-latest` 上完成并全绿通过。
+### 2. 改动摘要（Step 2）
+- [platform.rs](file:///f:/Antigravity/FluxUI-github/crates/flux-core/src/platform.rs)：`PlatformDef` 新增 `#[serde(default)] pub wayland: bool`（默认 `false`，零影响其余平台）。
+- [launcher.rs](file:///f:/Antigravity/FluxUI-github/crates/flux-core/src/launcher.rs)：
+  - 新增 `build_wayland_sandbox_script()` 生成 `/run/emmc-storage/.config/fluxui/flux-wayland-run.sh`（chroot 内 `/storage/.config/fluxui/flux-wayland-run.sh`），负责清理残留 `/run/seatd.sock`、准备 `/tmp/flux-xdg` 与 `/tmp/mali-wayland`（`libmali/libEGL/libGLESv2` 指向 `libmali-bifrost-g52-g24p0-wayland-aarch64.so`）、拉起 `seatd-launch + weston --shell=kiosk`，并在内层 `unset LD_PRELOAD`、导出 `SDL_VIDEODRIVER=wayland`、`SDL_AUDIODRIVER=alsa`、`AUDIODEV=plughw:0,0`。
+  - `flux-launch.sh` 改为追加 `LD_LIBRARY_PATH`（`/storage/.config/drastic/lib:$LD_LIBRARY_PATH`），避免覆盖 `/tmp/mali-wayland`。
+  - `dc` 启动前自动软链 `/storage/roms/bios/dc/dc_boot.bin` 至 `/storage/.local/share/flycast/dc_boot.bin`（若存在）。
+  - `execute_launch_plan_cancellable` 在触发 `cancel_flag`（`HOME+START` 长按 1.5s）时额外清理 `weston`/`seatd`/`gptokeyb`/`drastic_sense.sh` 与目标模拟器进程，确保无 DRM master 泄漏。
+  - 新增单元测试 `builds_wayland_sandbox_launch_plan_and_script`。
+- [platforms.toml](file:///f:/Antigravity/FluxUI-github/config/platforms.toml)：`nds` 与 `dc` 启用 `wayland = true`；`ss` 保持 `retroarch`（`yabasanshiro_libretro.so`）。
 
-### Task 1 实机排查与修复结果（NDS DraStic）
-1. **定位到的根因**：
-   - `/run/emmc-storage/.config/drastic/system/` 为空：`launcher.rs` 原先调用 BusyBox `cp -rn` 未能将 `/run/emmc-sys/usr/config/drastic/system/` 下的 `drastic_bios_arm7.bin`、`drastic_bios_arm9.bin`、`drastic_bios_readme.txt` 拷入，导致 DraStic 启动即报 `FATAL: Could not load system files.`（黑屏并按键退出）。
-   - `config/platforms.toml` 中 `LD_PRELOAD = "/usr/lib/libmali.so.1"` 与 DraStic 自带 `libSDL2-2.0.so.0.3200.8`（2,281,824 bytes，区别于系统 `/usr/lib/libSDL2-2.0.so.0.3200.8` 2,259,344 bytes）冲突，实测触发 `Illegal instruction`（`exit=132`）。
-2. **代码修复（`config/platforms.toml` & `crates/flux-core/src/launcher.rs`）**：
-   - 移除 `nds` 的 `LD_PRELOAD`，`LD_LIBRARY_PATH` 设为 `/storage/.config/drastic/lib`。
-   - `launcher.rs` 改用纯 Rust `copy_missing_files` 拷贝 `system/` 与 `config/` 文件，并新增 `write_exec_script_if_changed` 在每次启动时按内容变更更新 `flux-launch.sh`（支持自动拉起/清理 `gptokeyb`）。
-3. **实机验证现状与遗留问题**：
-   - 刷入 `50311505899` 后实测：DraStic 不再黑屏闪退，能够加载 `1024x768` 遮罩（`vertical_2.0x_2.0x.png`），按 `SELECT+START` 可退出回 FluxUI（`code=137`），**但中间双屏区域仍呈白屏且长按 `BACK` 无法退出**；补充测试 `SDL_RENDER_DRIVER=software`（`50313983699`）导致 `SIGSEGV`（`code=139`），已回退该变量。
-   - 根因判断：`/run/emmc-sys/usr/config/drastic/drastic`（r2.5.2.0 `drastic_adv`）使用 `SDL_CreateRenderer` + `SDL_CreateTexture` 并为原厂 Sway/Wayland 环境构建（日志可见 `swaymsg: command not found`、`show_splash.sh: command not found`、`Got output device -1, frequency 44100`）；在 KMSDRM 下无 `libmali` 时动态纹理无法呈像（仅静态 PNG 遮罩出画），加 `libmali` 则 `Illegal instruction`。原厂 `melonds_libretro.so` 在 RK3562 上实测 15 秒内无法跑完 120 帧且无声。
+### 3. 本地测试与 CI 验证（Step 3）
+- Host 单元测试：`cargo test -p flux-core -p flux-led -p flux-mod` 全量通过（21 passed, 0 failed, 0 warnings）。
+- GitHub Actions CI：Run [#50321926645](https://github.com/dengzhan007/FluxUI/actions/runs/50321926645)（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿；通过 `tools/adb-update.ps1 -RunId 50321926645` 刷入 Pocket AIS（SHA256 `341e27bdf0db13046840ffda238f949da734d84800206eaed24d38d0533e35d5`）。
 
-### Task 2 实机排查结果（Saturn）
-对 `/run/emmc-sys` 内所有 Saturn 核心/独立程序进行了实机测试（测试 ROM：`/mnt/sdcard/Roms/SATURN/Panzer Dragoon II Zwei (USA).chd`，BIOS `saturn_bios.bin` MD5 `af5828fdff51384f99b3c4926be27762` 校验一致）：
-1. **`yabasanshiro_libretro.so`（v2.6.8）+ `video_driver = "gl"`**（`video_threaded = "false"` 与 `"true"` 均测试）：
-   - 成功初始化 GLES 3.2（`ARM / Mali-G52`），但进入渲染后每帧触发内核 `dmesg` 报错：
-     `mali ff320000.gpu: error detected from slot 0, job status 0x00000058 (DATA_INVALID_FAULT)`
-   - 每次 GPU 故障阻塞约 130ms，导致实际帧率降至 ~7.7 FPS，画面全黑且音频严重卡顿。
-2. **`yabasanshiro_libretro.so`（v2.6.8）+ `video_driver = "glcore"`**：
-   - 未触发 `DATA_INVALID_FAULT`，成功创建 EGL 共享上下文与 Slang 着色器后端，但在约 13s（`[INFO] [Environ] SET_GEOMETRY: 320x224, Aspect: 1.333`）处稳定触发 `SIGSEGV`（signal 11）崩溃。
-3. **独立版 `/usr/bin/yabasanshiro`（`yabasanshiro-sa`，原厂 `es_systems.cfg` 默认核心）**：
-   - 原厂 `start_yabasanshiro.sh` 强制使用 `SDL_VIDEODRIVER=wayland` 与 `libmali-bifrost-g52-g24p0-wayland-aarch64.so`。
-   - 在 FluxUI 的 KMSDRM 环境下（无论是否加 `LD_PRELOAD=/usr/lib/libmali.so.1`），实机启动后主线程阻塞于 `do_wait`（`/proc/<pid>/task/*/wchan`），不断输出 `Running in chroot, ignoring request.`，表现为黑屏无画面且无法正常退出。
-4. **其他 Saturn 核心**：`/run/emmc-sys/usr/lib/libretro/` 下仅存在 `beetle_saturn_libretro.info`、`kronos_libretro.info`、`yabause_libretro.info`，均无对应 `.so` 文件。
-- **结论**：原厂 eMMC 预装的所有 Saturn 核心在 RK3562 + Mali-G52 KMSDRM 环境下均有底层驱动/上下文硬伤，`config/platforms.toml` 保持 `retroarch` + `yabasanshiro_libretro.so` 未强行切走。
-
-### 回归抽测
-- **Sega CD**（`Sonic CD (USA).chd` + `genesis_plus_gx_libretro.so`）：实机直连 libretro 运行正常（`fps=59.9227Hz`、`audio=44100.0Hz`、`first frame 256x192`），无回退。
+### 4. Pocket AIS 实机验收结果
+- **Dreamcast（`dc`，独立版 `/usr/bin/flycast` + Wayland 沙箱）**：**通过**。实机日志确认 `Vendor 'ARM' Renderer 'Mali-G52' OpenGL ES 3.2`，画面、声音、手柄均正常；支持 `SELECT -> Exit` 或 `HOME+START`（长按 1.5s）退出，退出后 `weston`/`seatd` 彻底销毁，FluxUI 1024×768 GLES2 正常恢复。
+- **NDS（`nds`，`/storage/.config/drastic/flux-launch.sh` + Wayland 沙箱）**：**画面/声音已打通，存在特定位置闪退**。修复 `LD_LIBRARY_PATH` 后已消除白屏，实机出现双屏画面、遮罩与声音，支持 `SELECT+START` 退出回 FluxUI；但在《马力欧卡丁车DS》特定位置仍会出现 `./drastic` 段错误（`Segmentation fault`，使用 DraStic 内置免费 HLE BIOS 场景，非 Wayland 沙箱或 DRM 泄漏问题）。
+- **Saturn（`ss`）**：**独立版在 chroot 下阻塞，保留 RetroArch 现状**。实测独立版 `/usr/bin/yabasanshiro` 在 `baseos-emmc-bridge` chroot 中会持续输出 `Running in chroot, ignoring request.` 并阻塞于 `do_wait`（未建立 Wayland 连接即黑屏），故 `platforms.toml` 保留 `yabasanshiro_libretro.so`。
+- **KMSDRM 回归与进程清理**：实机抽测 `segacd` 画面/声音/手柄正常；退出 Wayland 沙箱后 `ps` 确认无残留 `weston`、`seatd`、`gptokeyb` 或模拟器进程。
