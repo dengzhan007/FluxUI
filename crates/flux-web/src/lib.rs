@@ -9,8 +9,8 @@ use flux_core::{
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_mod::{
-    HotkeyConfig, LedColorSource, UserPrefs, discover_core_mods, discover_themes,
-    discover_wallpapers, is_supported_wallpaper_ext,
+    DpadDebounceTier, HotkeyConfig, LedColorSource, PerfProfile, UserPrefs, discover_core_mods,
+    discover_themes, discover_wallpapers, is_supported_wallpaper_ext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -366,6 +366,42 @@ fn analyze_wallpaper_file(path: &Path) -> (String, &'static str) {
     ("#F8FAFC".to_string(), "white")
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct HardwarePrefsPatch {
+    brightness_pct: Option<u8>,
+    sleep_timeout_secs: Option<u32>,
+    led_enabled: Option<bool>,
+    led_brightness: Option<u8>,
+    dpad_debounce: Option<DpadDebounceTier>,
+    perf_profile: Option<PerfProfile>,
+}
+
+fn read_cpufreq_summary() -> (String, Option<u32>) {
+    let pol = Path::new("/sys/devices/system/cpu/cpufreq/policy0");
+    let gov = fs::read_to_string(pol.join("scaling_governor"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let mhz = fs::read_to_string(pol.join("scaling_cur_freq"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|khz| khz / 1000);
+    (gov, mhz)
+}
+
+fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
+    let (cpu_governor, cpu_freq_mhz) = read_cpufreq_summary();
+    json!({
+        "brightness_pct": prefs.effective_brightness_pct(),
+        "sleep_timeout_secs": prefs.sleep_timeout_secs,
+        "led_enabled": prefs.led_enabled,
+        "led_brightness": prefs.effective_led_brightness(),
+        "dpad_debounce": prefs.dpad_debounce,
+        "perf_profile": prefs.perf_profile,
+        "cpu_governor": cpu_governor,
+        "cpu_freq_mhz": cpu_freq_mhz,
+    })
+}
+
 fn save_prefs_atomic(prefs: &UserPrefs, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -470,6 +506,43 @@ fn handle_request(
                 }),
             )
         }
+        (Method::Get, "/api/system/hardware") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            json_response(200, hardware_json(&prefs))
+        }
+        (Method::Post, "/api/system/hardware") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(body) => match serde_json::from_slice::<HardwarePrefsPatch>(&body) {
+                Ok(patch) => {
+                    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                    if let Some(b) = patch.brightness_pct {
+                        prefs.brightness_pct = Some(b.clamp(5, 100));
+                    }
+                    if let Some(s) = patch.sleep_timeout_secs {
+                        prefs.sleep_timeout_secs = s;
+                    }
+                    if let Some(on) = patch.led_enabled {
+                        prefs.led_enabled = on;
+                    }
+                    if let Some(lb) = patch.led_brightness {
+                        prefs.led_brightness = lb.clamp(1, 4);
+                    }
+                    if let Some(dd) = patch.dpad_debounce {
+                        prefs.dpad_debounce = dd;
+                    }
+                    if let Some(pp) = patch.perf_profile {
+                        prefs.perf_profile = pp;
+                    }
+                    if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                        err_response(500, &e)
+                    } else {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(200, hardware_json(&prefs))
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid hardware json: {e}")),
+            },
+            Err(e) => err_response(400, &e),
+        },
         (Method::Get, "/api/prefs") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
             json_response(200, serde_json::to_value(prefs).unwrap_or_default())
@@ -1319,6 +1392,37 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert_eq!(reload_seq.load(Ordering::Acquire), 1);
+
+        // 2b. GET & POST /api/system/hardware
+        let (code, hw_body) = http_call(port, "GET", "/api/system/hardware", &[], &[]);
+        assert_eq!(code, 200);
+        let hw_v: serde_json::Value = serde_json::from_slice(&hw_body).unwrap();
+        assert_eq!(hw_v["brightness_pct"], 80);
+
+        let hw_patch = serde_json::to_vec(&json!({
+            "brightness_pct": 65,
+            "led_enabled": false,
+            "led_brightness": 2,
+            "dpad_debounce": "medium",
+            "perf_profile": "performance",
+            "sleep_timeout_secs": 300
+        }))
+        .unwrap();
+        let (code, hw_post) = http_call(
+            port,
+            "POST",
+            "/api/system/hardware",
+            &[("Content-Type", "application/json")],
+            &hw_patch,
+        );
+        assert_eq!(code, 200);
+        let hw_post_v: serde_json::Value = serde_json::from_slice(&hw_post).unwrap();
+        assert_eq!(hw_post_v["brightness_pct"], 65);
+        assert_eq!(hw_post_v["led_enabled"], false);
+        assert_eq!(hw_post_v["led_brightness"], 2);
+        assert_eq!(hw_post_v["dpad_debounce"], "medium");
+        assert_eq!(hw_post_v["perf_profile"], "performance");
+        assert_eq!(hw_post_v["sleep_timeout_secs"], 300);
 
         // 3. POST /api/wallpapers/upload -> returns dominant color & led_color
         let png_bytes = make_solid_png(34, 197, 94);

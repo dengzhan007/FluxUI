@@ -171,10 +171,69 @@ pub struct AppState {
     pub wallpaper_version: u64,
     pub web_listen_addr: Option<String>,
     pub status_msg: Option<(String, Instant)>,
+    pub network_page: NetworkPage,
+    pub wifi_idx: usize,
+    pub bt_idx: usize,
+    pub wifi_osk: Option<WifiOskState>,
+    pub sleeping: bool,
+    pub last_activity: Instant,
     pub cursor_y_anim: f32,
     pub cover_fade: f32,
     pub marquee_start: Instant,
     pub marquee_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkPage {
+    #[default]
+    None,
+    Wifi,
+    WifiOsk,
+    Bluetooth,
+}
+
+#[derive(Debug, Clone)]
+pub struct WifiOskState {
+    pub target_ssid: String,
+    pub input: String,
+    pub row: usize,
+    pub col: usize,
+    pub page: u8,
+}
+
+impl WifiOskState {
+    pub fn new(ssid: String) -> Self {
+        Self {
+            target_ssid: ssid,
+            input: String::new(),
+            row: 0,
+            col: 0,
+            page: 0,
+        }
+    }
+
+    pub fn rows(&self) -> [&'static [&'static str]; 4] {
+        match self.page {
+            1 => [
+                &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+                &["A", "S", "D", "F", "G", "H", "J", "K", "L", "_"],
+                &["Z", "X", "C", "V", "B", "N", "M", "-", ".", "@"],
+                &["a/A", "符", "空格", "退格", "确认", "取消"],
+            ],
+            2 => [
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
+                &["-", "_", "=", "+", "[", "]", "{", "}", "/", "?"],
+                &["a/A", "符", "空格", "退格", "确认", "取消"],
+            ],
+            _ => [
+                &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+                &["a", "s", "d", "f", "g", "h", "j", "k", "l", "_"],
+                &["z", "x", "c", "v", "b", "n", "m", "-", ".", "@"],
+                &["a/A", "符", "空格", "退格", "确认", "取消"],
+            ],
+        }
+    }
 }
 
 impl AppState {
@@ -239,6 +298,12 @@ impl AppState {
             wallpaper_version: 0,
             web_listen_addr: None,
             status_msg: None,
+            network_page: NetworkPage::None,
+            wifi_idx: 0,
+            bt_idx: 0,
+            wifi_osk: None,
+            sleeping: false,
+            last_activity: Instant::now(),
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
             marquee_start: Instant::now(),
@@ -365,6 +430,12 @@ impl AppState {
             wallpaper_version: 0,
             web_listen_addr: None,
             status_msg: None,
+            network_page: NetworkPage::None,
+            wifi_idx: 0,
+            bt_idx: 0,
+            wifi_osk: None,
+            sleeping: false,
+            last_activity: Instant::now(),
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
             marquee_start: Instant::now(),
@@ -528,6 +599,63 @@ impl AppState {
             .insert(platform_id.to_string(), next_id);
         self.save_user_prefs();
         Some(next_label)
+    }
+
+    pub fn adjust_brightness(&mut self, delta: i8) {
+        let cur = self.user_prefs.effective_brightness_pct() as i16;
+        let next = (cur + delta as i16).clamp(5, 100) as u8;
+        self.user_prefs.brightness_pct = Some(next);
+        super::hwctrl::apply_backlight_pct(next);
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_sleep_timeout(&mut self, dir: i8) {
+        let presets = UserPrefs::SLEEP_TIMEOUT_PRESETS;
+        let idx = presets
+            .iter()
+            .position(|&s| s == self.user_prefs.sleep_timeout_secs)
+            .unwrap_or(2);
+        let next = if dir < 0 {
+            if idx == 0 { presets.len() - 1 } else { idx - 1 }
+        } else {
+            (idx + 1) % presets.len()
+        };
+        self.user_prefs.sleep_timeout_secs = presets[next];
+        self.save_user_prefs();
+    }
+
+    pub fn sleep_timeout_label(&self) -> &'static str {
+        match self.user_prefs.sleep_timeout_secs {
+            0 => "关闭",
+            60 => "1 分钟",
+            180 => "3 分钟",
+            300 => "5 分钟",
+            600 => "10 分钟",
+            _ => "3 分钟",
+        }
+    }
+
+    pub fn toggle_led_enabled(&mut self) {
+        self.user_prefs.led_enabled = !self.user_prefs.led_enabled;
+        self.save_user_prefs();
+    }
+
+    pub fn adjust_led_brightness(&mut self, dir: i8) {
+        let cur = self.user_prefs.effective_led_brightness() as i8;
+        let next = (cur + dir).clamp(1, 4) as u8;
+        self.user_prefs.led_brightness = next;
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_dpad_debounce(&mut self, dir: i8) {
+        self.user_prefs.dpad_debounce = self.user_prefs.dpad_debounce.cycle(dir);
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_perf_profile(&mut self, dir: i8) {
+        self.user_prefs.perf_profile = self.user_prefs.perf_profile.cycle(dir);
+        super::hwctrl::apply_perf_profile(self.user_prefs.perf_profile);
+        self.save_user_prefs();
     }
 
     pub fn adjust_volume(&mut self, delta: i8) {
@@ -845,6 +973,8 @@ impl AppState {
         self.theme_idx = self.theme_idx.min(self.themes.len().saturating_sub(1));
         self.apply_theme_assets(canvas);
         self.refresh_wallpaper();
+        super::hwctrl::apply_backlight_pct(self.user_prefs.effective_brightness_pct());
+        super::hwctrl::apply_perf_profile(self.user_prefs.perf_profile);
 
         let mut overlays = vec![flux_core::default_platforms_overlay_dir()];
         overlays.extend(mods_roots);

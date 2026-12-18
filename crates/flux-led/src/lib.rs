@@ -1,6 +1,7 @@
 //! Non-blocking Unix datagram client for BaseOS `/run/baseos-led.sock`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixDatagram;
@@ -9,6 +10,8 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/baseos-led.sock";
 
 pub struct LedClient {
     socket_path: PathBuf,
+    enabled: AtomicBool,
+    user_brightness: AtomicU8,
     #[cfg(unix)]
     sock: Option<UnixDatagram>,
 }
@@ -21,6 +24,8 @@ impl LedClient {
             .and_then(|s| s.set_nonblocking(true).ok().map(|_| s));
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
+            enabled: AtomicBool::new(true),
+            user_brightness: AtomicU8::new(3),
             #[cfg(unix)]
             sock,
         }
@@ -41,30 +46,66 @@ impl LedClient {
         let _ = (&self.socket_path, cmd);
     }
 
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if enabled {
+            let bri = self.user_brightness.load(Ordering::Relaxed).clamp(1, 4);
+            self.send_raw(&format!("bri {bri}"));
+        } else {
+            self.send_raw("bri 0");
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_user_brightness(&self, level_1_to_4: u8) {
+        let bri = level_1_to_4.clamp(1, 4);
+        self.user_brightness.store(bri, Ordering::Relaxed);
+        if self.is_enabled() {
+            self.send_raw(&format!("bri {bri}"));
+        }
+    }
+
+    pub fn user_brightness(&self) -> u8 {
+        self.user_brightness.load(Ordering::Relaxed)
+    }
+
     pub fn mode(&self, name: &str) {
-        self.send_raw(&format!("mode {name}"));
+        if self.is_enabled() {
+            self.send_raw(&format!("mode {name}"));
+        }
     }
 
     pub fn brightness(&self, level_1_to_4: u8) {
-        self.send_raw(&format!("bri {}", level_1_to_4.min(4)));
+        if level_1_to_4 == 0 || self.is_enabled() {
+            self.send_raw(&format!("bri {}", level_1_to_4.min(4)));
+        }
     }
 
     pub fn beat(&self, level_1_to_4: u8, color: &str) {
-        self.send_raw(&format!("beat {} {color}", level_1_to_4.clamp(1, 4)));
+        if self.is_enabled() {
+            self.send_raw(&format!("beat {} {color}", level_1_to_4.clamp(1, 4)));
+        }
     }
 
     pub fn audio(&self, level: u8, bass: u8, mid: u8, treble: u8) {
-        self.send_raw(&format!(
-            "audio {} {} {} {}",
-            level.min(100),
-            bass.min(100),
-            mid.min(100),
-            treble.min(100)
-        ));
+        if self.is_enabled() {
+            self.send_raw(&format!(
+                "audio {} {} {} {}",
+                level.min(100),
+                bass.min(100),
+                mid.min(100),
+                treble.min(100)
+            ));
+        }
     }
 
     pub fn restore(&self) {
-        self.send_raw("restore");
+        if self.is_enabled() {
+            self.send_raw("restore");
+        }
     }
 }
 

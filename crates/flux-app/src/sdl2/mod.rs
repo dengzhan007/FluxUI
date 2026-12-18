@@ -4,7 +4,6 @@
 //! and reads D-pad, both analog sticks, SELECT, START, and face buttons accurately.
 
 pub mod evdev;
-#[cfg(unix)]
 mod gles2;
 
 #[cfg(unix)]
@@ -38,6 +37,7 @@ pub enum InputAction {
     Exit,         // Start / Esc
     VolumeUp,     // Volume + / =
     VolumeDown,   // Volume - / -
+    PowerButton,  // Short-press KEY_POWER (116)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -131,6 +131,9 @@ pub struct SdlVideo {
     gles: Gles2Pipeline,
     window: *mut c_void,
     gl_ctx: *mut c_void,
+    swap_window: unsafe extern "C" fn(*mut c_void),
+    poll_event: Option<unsafe extern "C" fn(*mut SdlEventRaw) -> c_int>,
+    sdl_delay: Option<unsafe extern "C" fn(u32)>,
     joysticks: Vec<*mut c_void>,
     evdevs: Vec<EvdevDevice>,
 }
@@ -252,6 +255,16 @@ impl SdlVideo {
                 }
             }
 
+            type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
+            type PollEventFn = unsafe extern "C" fn(*mut SdlEventRaw) -> c_int;
+            type DelayFn = unsafe extern "C" fn(u32);
+
+            let swap_window = *sdl
+                .get::<SwapWindowFn>(b"SDL_GL_SwapWindow\0")
+                .map_err(|e| format!("SDL_GL_SwapWindow missing: {e}"))?;
+            let poll_event = sdl.get::<PollEventFn>(b"SDL_PollEvent\0").ok().map(|s| *s);
+            let sdl_delay = sdl.get::<DelayFn>(b"SDL_Delay\0").ok().map(|s| *s);
+
             eprintln!(
                 "FluxUI GLES2 ready: {}x{} (canvas {}x{}), evdev={}, sdl_joy={}",
                 win_w,
@@ -267,6 +280,9 @@ impl SdlVideo {
                 gles,
                 window,
                 gl_ctx,
+                swap_window,
+                poll_event,
+                sdl_delay,
                 joysticks,
                 evdevs,
             })
@@ -287,9 +303,52 @@ impl SdlVideo {
     pub fn present(&self, argb: &[u32]) -> Result<(), String> {
         unsafe {
             self.gles.draw_argb(argb)?;
-            type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
-            let swap: Symbol<SwapWindowFn> = self.sdl.get(b"SDL_GL_SwapWindow\0").unwrap();
-            swap(self.window);
+            (self.swap_window)(self.window);
+        }
+        Ok(())
+    }
+
+    pub fn upload_bezel(&mut self, pixels: &[u32], width: i32, height: i32) -> Result<(), String> {
+        unsafe { self.gles.upload_bezel(pixels, width, height) }
+    }
+
+    pub fn clear_bezel(&mut self) {
+        self.gles.clear_bezel();
+    }
+
+    pub fn upload_overlay(
+        &mut self,
+        pixels: &[u32],
+        width: i32,
+        height: i32,
+    ) -> Result<(), String> {
+        unsafe { self.gles.upload_overlay(pixels, width, height) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_game_frame(
+        &mut self,
+        src_pixels: &[u32],
+        src_w: usize,
+        src_h: usize,
+        aspect_ratio: f32,
+        aspect_mode: flux_libretro::AspectMode,
+        filter: flux_libretro::VideoFilter,
+        draw_bezel: bool,
+        draw_overlay: bool,
+    ) -> Result<(), String> {
+        unsafe {
+            self.gles.draw_game_frame(
+                src_pixels,
+                src_w,
+                src_h,
+                aspect_ratio,
+                aspect_mode,
+                filter,
+                draw_bezel,
+                draw_overlay,
+            )?;
+            (self.swap_window)(self.window);
         }
         Ok(())
     }
@@ -303,8 +362,7 @@ impl SdlVideo {
 
         let mut ev = SdlEventRaw::zeroed();
         unsafe {
-            type PollEventFn = unsafe extern "C" fn(*mut SdlEventRaw) -> c_int;
-            let Ok(poll) = self.sdl.get::<PollEventFn>(b"SDL_PollEvent\0") else {
+            let Some(poll) = self.poll_event else {
                 return actions;
             };
             while poll(&mut ev) != 0 {
@@ -408,11 +466,16 @@ impl SdlVideo {
     }
 
     pub fn delay(&self, ms: u32) {
-        unsafe {
-            type DelayFn = unsafe extern "C" fn(u32);
-            if let Ok(delay) = self.sdl.get::<DelayFn>(b"SDL_Delay\0") {
+        if let Some(delay) = self.sdl_delay {
+            unsafe {
                 delay(ms);
             }
+        }
+    }
+
+    pub fn set_dpad_debounce(&mut self, tier: flux_mod::DpadDebounceTier) {
+        for dev in &mut self.evdevs {
+            dev.set_dpad_debounce(tier);
         }
     }
 }
@@ -460,6 +523,36 @@ impl SdlVideo {
         Ok(())
     }
 
+    pub fn upload_bezel(&mut self, _pixels: &[u32], _width: i32, _height: i32) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn clear_bezel(&mut self) {}
+
+    pub fn upload_overlay(
+        &mut self,
+        _pixels: &[u32],
+        _width: i32,
+        _height: i32,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_game_frame(
+        &mut self,
+        _src_pixels: &[u32],
+        _src_w: usize,
+        _src_h: usize,
+        _aspect_ratio: f32,
+        _aspect_mode: flux_libretro::AspectMode,
+        _filter: flux_libretro::VideoFilter,
+        _draw_bezel: bool,
+        _draw_overlay: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn poll_actions(&mut self, _axis_state: &mut (i8, i8)) -> Vec<InputAction> {
         Vec::new()
     }
@@ -478,4 +571,6 @@ impl SdlVideo {
     pub fn delay(&self, ms: u32) {
         std::thread::sleep(std::time::Duration::from_millis(ms as u64));
     }
+
+    pub fn set_dpad_debounce(&mut self, _tier: flux_mod::DpadDebounceTier) {}
 }
