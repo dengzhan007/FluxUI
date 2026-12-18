@@ -2,6 +2,20 @@
 
 记录已确认但暂未排入当前迭代的功能想法与后续里程碑。
 
+## 待办 / P0 性能与显示进阶项（M11 候选）
+
+- [ ] **CPU 动态读取 OPP 频点表与甜点定频 / 保底频模式（借鉴 H700 固定频率方案）**：
+  - 背景：当前 `hwctrl.rs` 仅切换内核 `scaling_governor`（`powersave` / `schedutil` / `performance`），虽然跨内核安全、无需硬编码频点，但 `schedutil` 在复杂场景瞬时负载突增时存在升频滞后与帧时间微抖动，且缺少针对各平台的中间“甜点频率”档位。
+  - 目标：动态读取 `/sys/devices/system/cpu/cpufreq/policy*/scaling_available_frequencies`，支持按合法 OPP 频点设置甜点定频或保底最低频（`scaling_min_freq` / `scaling_max_freq` 或 `userspace` + `scaling_setspeed`），兼顾稳帧、低发热与续航。
+- [ ] **Mali-G52 GPU `devfreq` 调频联动**：
+  - 背景：当前性能模式仅控制 CPU `cpufreq`，未触碰 `/sys/class/devfreq/*gpu*`（默认内核 `simple_ondemand`）。2D 轻量着色器下影响极小，但运行 3D 平台（PSP / DC / SS / N64 / PS1 高倍内部分辨率）或后续重型多 Pass 着色器时，GPU 动态降频容易引入帧时间波动。
+  - 目标：在 `hwctrl.rs` 探测并纳入 Mali-G52 GPU `devfreq` governor（及可选最低频保底），与 `PowerSave` / `Balanced` / `Performance` 及快进/3D 平台上下文自动联动。
+- [ ] **21 平台实测基线与分平台默认性能档位表**：
+  - 目标：基于 Pocket AIS 真机 21 个可运行平台的压测结果，内置合理的分平台默认性能档位与默认缩放策略（能点对点整数缩放的优先整数缩放，否则按比例全屏），用户仍可在设置或 Web 端按平台覆盖。
+- [ ] **动态环境光反射边框（Mega Bezel 风格）与进阶 GLES2 着色器**：
+  - 背景：当前直启管线已支持 4 档 GPU 滤镜与静态 Alpha PNG Bezel 遮罩。
+  - 目标：在异步 GLES2 渲染线程中补充边缘采样实时反光遮罩（模拟屏幕光晕映在边框上的反射效果）及可选 CRT 曲率/辉光着色器，并结合 GPU `devfreq` 保持 60 FPS 稳帧。
+
 ## 待办 / P1 体验项
 
 - [ ] **界面内自由调整字号设置（`font_scale`）**：
@@ -13,6 +27,10 @@
 ## 里程碑路线图
 
 - **M1 / M2（已合入 `main` @ `75d1ef11`）**：Mali-G52 GLES2 KMSDRM 显示、Linux `evdev` 全按键、`boot-cjk.ttc` 中文字体、22 平台目录、UART1 摇杆灯 7 色 + 彩虹 + 同色亮度脉冲。
-- **M3 Phase 1 / 1.1 / 1.2 / 1.3（已合入 `main` @ `1f3536a7`）**：极简杂志 × `linkSlot` UI、`Editorial Dark` / `Editorial Paper` 主题、`cart`/`disc`/`arcade` 启动动效、`sdl2/*` 与 `ui/*` 模块拆分、`--dump-frame` 快照闭环、掌机大字号基线与 3×4 大卡网格。
-- **M3 Phase 2（进行中 → `feat/m3-phase2-audio-led`）**：轻量音频（UI 音效 + 可选 BGM）与 `/run/baseos-led.sock` 20–30 Hz 摇杆灯律动联动。
-- **M4（规划中）**：`flux-web` 局域网管理端（`linkSlot` 风格）与 `LinkSave` / WebDAV 云存档 `LaunchHook` 集成。
+- **M3（已合入 `main` @ `1f3536a7` / `9e348002`）**：极简杂志 × `linkSlot` UI、Mod 主题、启动动效、`flux-audio` 懒打开/1.2s 自动挂起消底噪与摇杆灯律动、RetroArch chroot 真机闭环。
+- **M4 / M5（已合入 `main` @ `d1b85665` / `933b6316` / `3d1204f7`）**：进程内直启 `flux-libretro`、`HotkeyConfig`、`HOME` 0ms 内存挂起/瞬切恢复、Core Mods 四级扩展、后台挂起卡片与跑马灯。
+- **M6 / M7（已合入 `main` @ `4d2e5dcc` / `d1d19afc`）**：嵌入式局域网 Web 管理台（`:8080`）、壁纸/摇杆灯主色同步、零重编平台 Overlay、收藏夹/最近游玩/游玩时长、`L2`/`R2` 首字母快跳、多盘选盘与 2GB 流式 ROM/封面上传。
+- **M8（已合入 `main` @ `1c8bf04f`）**：即时存档缩略图、全平台 WebDAV 云存档（`flux-cloud`）、4 档滤镜/Bezel/金手指、FPS 浮层与 32 MiB 熔断回溯、`launch.sh` 单实例防重。
+- **M9（已合入 `main` @ `b31fa4a5`）**：GLES2 原生小纹理 + Mali-G52 4 档 GPU 滤镜直出、背光与软休眠、异步 Wi-Fi/蓝牙 UI + 软键盘、摇杆灯/分体十字键防抖、RK3562 `cpufreq` 与 `/api/system/hardware`。
+- **M10（已合入 `main` @ `9e01ae77`）**：直启异步双缓冲 GLES2 渲染线程（`schedutil` 稳锁 `59.5–59.8 FPS`）、三段动态 CPU 调频、`2×/3×/4×/6×` 可配快进与 15.5ms 护栏、纯 Rust `symphonia` 分平台 BGM、纯 Rust `zip` Web Mod/核心一键安装与安全校验。
+- **M11（规划中）**：CPU 动态 OPP 甜点定频/保底频、Mali-G52 GPU `devfreq` 联动、21 平台默认性能档位表、动态反射边框与进阶着色器。
