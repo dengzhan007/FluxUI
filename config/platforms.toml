@@ -54,8 +54,7 @@ core = "/storage/.config/drastic/flux-launch.sh"
 args = ["{chroot_rom}"]
 
 [platforms.env]
-LD_LIBRARY_PATH = "/storage/.config/drastic/lib:/usr/lib"
-LD_PRELOAD = "/usr/lib/libmali.so.1"
+LD_LIBRARY_PATH = "/storage/.config/drastic/lib"
 SDL_VIDEODRIVER = "kmsdrm"
 SDL_AUDIODRIVER = "alsa"
 

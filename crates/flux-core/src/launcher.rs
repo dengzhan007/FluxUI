@@ -268,6 +268,31 @@ pub fn upsert_retroarch_core_options(raw: &str, pairs: &[(&str, &str)]) -> Strin
     out
 }
 
+#[cfg(unix)]
+fn write_exec_script_if_changed(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let needs_write = std::fs::read_to_string(path).ok().as_deref() != Some(script);
+    if needs_write && std::fs::write(path, script).is_ok() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn copy_missing_files(src_dir: &Path, dst_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst_dir);
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if src_path.is_file() {
+            let dst_path = dst_dir.join(entry.file_name());
+            if !dst_path.exists() {
+                let _ = std::fs::copy(&src_path, &dst_path);
+            }
+        }
+    }
+}
+
 pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i32, String> {
     execute_launch_plan_cancellable(plan, hook, None)
 }
@@ -345,22 +370,13 @@ pub fn execute_launch_plan_cancellable(
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/savestates/nds");
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/nds");
             if !dst.join("config/drastic.cfg").exists() && src.join("config").is_dir() {
-                let _ = Command::new("cp")
-                    .args(["-rf"])
-                    .arg(format!("{}/config/.", src.display()))
-                    .arg(dst.join("config"))
-                    .status();
+                copy_missing_files(&src.join("config"), &dst.join("config"));
             }
             if src.join("system").is_dir() {
-                let _ = Command::new("cp")
-                    .args(["-rn"])
-                    .arg(format!("{}/system/.", src.display()))
-                    .arg(dst.join("system"))
-                    .status();
+                copy_missing_files(&src.join("system"), &dst.join("system"));
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
                 for name in [
                     "drastic",
                     "drastic.gptk",
@@ -389,16 +405,8 @@ pub fn execute_launch_plan_cancellable(
                         dst.join("savestates"),
                     );
                 }
-                let launcher = dst.join("flux-launch.sh");
-                if !launcher.exists() {
-                    let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexec ./drastic \"$@\"\n";
-                    if std::fs::write(&launcher, script).is_ok() {
-                        let _ = std::fs::set_permissions(
-                            &launcher,
-                            std::fs::Permissions::from_mode(0o755),
-                        );
-                    }
-                }
+                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=/storage/.config/drastic/lib\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
+                write_exec_script_if_changed(&dst.join("flux-launch.sh"), script);
             }
         }
         if plan.platform_id == "psp" {
