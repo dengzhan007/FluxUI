@@ -654,7 +654,27 @@ impl AppState {
 
     pub fn cycle_perf_profile(&mut self, dir: i8) {
         self.user_prefs.perf_profile = self.user_prefs.perf_profile.cycle(dir);
-        super::hwctrl::apply_perf_profile(self.user_prefs.perf_profile);
+        super::hwctrl::apply_perf_profile_for_context(
+            self.user_prefs.perf_profile,
+            None,
+            super::hwctrl::PerfContext::Menu,
+        );
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_fast_forward_speed(&mut self, dir: i8) {
+        self.user_prefs.cycle_fast_forward_speed(dir as i32);
+        self.save_user_prefs();
+    }
+
+    pub fn toggle_bgm_enabled(&mut self) {
+        self.user_prefs.bgm_enabled = !self.user_prefs.bgm_enabled;
+        self.save_user_prefs();
+    }
+
+    pub fn adjust_bgm_volume(&mut self, delta: i8) {
+        let cur = self.user_prefs.effective_bgm_volume() as i16;
+        self.user_prefs.bgm_volume = (cur + delta as i16).clamp(0, 100) as u8;
         self.save_user_prefs();
     }
 
@@ -974,7 +994,11 @@ impl AppState {
         self.apply_theme_assets(canvas);
         self.refresh_wallpaper();
         super::hwctrl::apply_backlight_pct(self.user_prefs.effective_brightness_pct());
-        super::hwctrl::apply_perf_profile(self.user_prefs.perf_profile);
+        super::hwctrl::apply_perf_profile_for_context(
+            self.user_prefs.perf_profile,
+            None,
+            super::hwctrl::PerfContext::Menu,
+        );
 
         let mut overlays = vec![flux_core::default_platforms_overlay_dir()];
         overlays.extend(mods_roots);

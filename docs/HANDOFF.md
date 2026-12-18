@@ -5,71 +5,55 @@
 ## 当前状态
 
 - **Current Owner**: `Gemini-Web`
-- **Active Branch**: `feat/m9-gpu-accel-system-controls`
-- **Active Spec**: [`docs/specs/M9-gpu-accel-system-controls.md`](specs/M9-gpu-accel-system-controls.md)（M9：GLES2 原生小纹理 GPU 满帧加速 + 背光亮度/软休眠 + Wi-Fi/蓝牙 UI + 摇杆灯/十字键防抖 + RK3562 性能模式）
-- **Base Commit**: `main @ 1c8bf04f`（PR #1–#9 已全部合并）
+- **Active Branch**: `feat/m10-async-render-bgm-modzip`
+- **Active Spec**: [`docs/specs/M10-async-render-bgm-modzip.md`](specs/M10-async-render-bgm-modzip.md)（M10：直启异步双缓冲渲染线程 + 三段动态 CPU 调频 + `2×/3×/4×/6×` 多档快进 + 分平台多格式 BGM + Web `.zip` 一键安装）
+- **Base Commit**: `main @ b31fa4a5`（PR #1–#10 已全部合并）
 - **Updated By**: `Antigravity` (2026-12-18)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
-- **请 Antigravity 拉取 `feat/m9-gpu-accel-system-controls`，严格按 [`docs/specs/M9-gpu-accel-system-controls.md`](specs/M9-gpu-accel-system-controls.md) 按优先级完成以下 5 项交付**：
-  1. **P0 — GLES2 原生小纹理 + GPU 滤镜直出（`crates/flux-app/src/sdl2/gles2.rs` / `mod.rs` / `ui/ingame.rs`）**：
-     - 一次性缓存全部 GLES2 函数指针（`GlFns`）与 `SDL_GL_SwapWindow`，**彻底消除每帧 `dlsym`**；
-     - 直启游戏改用独立 `game_tex_id` 直接上传核心原生小帧（如 GBA `240×160` 仅 150 KB），由 Mali-G52 片元着色器硬件完成缩放与 4 档滤镜（`None`/`Scanline`/`LcdGrid`/`SharpBilinear`）；
-     - Bezel 边框一次性上传至独立 `bezel_tex_id` 硬件 Alpha 叠加；FPS/Toast/音量/Rewind 仅在有变更时更新轻量 `overlay_tex_id`（FPS 每 250ms 重绘一次），正常游戏帧零 3.15 MB CPU 拷贝；
-     - **硬指标**：Pocket AIS 实测 mGBA《釉色》`FLUXUI_BENCH_FPS=1`，`blit + present < 2.0 ms`，有效帧率稳锁 **`59.5–59.7 FPS`**。
-  2. **P1 — 屏幕背光亮度与软休眠待机**：
-     - 自动探测 `/sys/class/backlight/*`（`5..=100%` 映射，持久化 `UserPrefs.brightness_pct`）；
-     - 支持息屏超时（`关闭/1m/3m/5m/10m`）与 `KEY_POWER` 短按软休眠（熄屏 + `led.brightness(0)` + 暂停音频与渲染，不释放 KMSDRM 防黑屏卡死；任意键/电源键瞬醒并吞掉唤醒首键）。
-  3. **P2 — Wi-Fi 与蓝牙管理 UI（`ui/network.rs`）**：
-     - 后台线程异步扫描与操作（优先 `nmcli` / `bluetoothctl`，绝不阻塞 60 FPS UI 线程），系统设置新增 Wi-Fi / 蓝牙子页，加密新 Wi-Fi 弹出轻量掌机屏幕软键盘（OSK）。
-  4. **P3 — 摇杆灯开关/亮度档位 与 分体十字键防抖档位（默认关闭）**：
-     - `UserPrefs` 新增 `led_enabled`（默认 `true`）、`led_brightness`（`1..=4`）、`dpad_debounce: DpadDebounceTier`（默认 `Off`，可选 `Light 12ms / Medium 20ms / Strong 30ms`）；
-     - 在 `evdev.rs` 仅对十字键接入 `DpadDebounceFilter`（`Off` 档完全直通，零影响功能键）。
-  5. **P4 — RK3562 性能模式 + Web 联动 + 真机闭环验收**：
-     - `UserPrefs` 新增 `perf_profile: PerfProfile`（`PowerSave / Balanced / Performance`）与 `platform_perf`，操作 `/sys/devices/system/cpu/cpufreq/policy*/scaling_governor`；
-     - `flux-web` 增加 `/api/system/hardware` 读写与前端面板热更新；
-     - `RUSTFLAGS="-D warnings" cargo test --workspace` 全绿（含 mock sysfs、十字键防抖、nmcli/bluetoothctl 解析、NDC/滤镜单测）与 `aarch64-unknown-linux-gnu` 零警告交叉编译；
-     - Pocket AIS 真机验收并贴出 `FLUXUI_BENCH_FPS=1` 实测满帧日志 + 亮度/休眠/摇杆灯/性能档/Wi-Fi 扫描结果，推分支提 PR 并交接回 `Gemini-Web`。
+- **请 Antigravity 拉取 `feat/m10-async-render-bgm-modzip`，严格按 [`docs/specs/M10-async-render-bgm-modzip.md`](specs/M10-async-render-bgm-modzip.md) 完成以下 4 项交付**：
+  1. **P0 — 直启异步双缓冲渲染线程 + 三段动态 CPU 调频 + `2×/3×/4×/6×` 多档快进（`sdl2/mod.rs` / `sdl2/gles2.rs` / `ui/ingame.rs` / `ui/hwctrl.rs`）**：
+     - 封装 `SDL_GL_MakeCurrent`，进入直启游戏时主线程解绑 EGL 上下文、独立渲染线程接管 `Gles2Pipeline` + `SDL_GL_SwapWindow`；退出/挂起时渲染线程排空解绑并 `join()`，主线程无缝恢复接管（零上下文重建、零黑屏）；
+     - 双缓冲复用 `Vec<u32>` 零每帧堆分配，主线程提交原生小帧后无需等待 VSync 翻页即可计算下一帧（快进丢旧保新不堆积）；暂停菜单走同一渲染线程同步提交 `Canvas`；
+     - **多档快进（`UserPrefs.fast_forward_speed`）**：支持 **`2× / 3× / 4× / 6×`**（默认 `4×`，暂停菜单/系统设置/Web 可调，带 15.5ms 单周期护栏与末帧音频防爆音）；
+     - **三段动态 CPU 调频**（借鉴 `linkslot`，`cpufreq` 写去重缓存）：全局 `Balanced` 模式下，主菜单/暂停/休眠自动切 `PowerSave` 省电降温、进游戏按 `platform_perf` 或 `Balanced` 运行、开启快进临时拉满 `Performance` 并在关闭/退出后立即回落；
+     - **硬指标**：Pocket AIS 实测 `FLUXUI_BENCH_FPS=1` + **`schedutil` 均衡模式**跑 mGBA《釉色》，稳锁 **`59.5–59.7 FPS`** 且 **0 条 `pageflip: -16`**。
+  2. **P0 附带清理 — 清除 M9 遗留 2 处死代码警告**：
+     - 删除 `crates/flux-app/src/sdl2/evdev.rs` `mod linux_impl` 内第 111–211 行重复粘贴的 `DpadDebounceFilter` 死代码；
+     - 清理或合理标注 `crates/flux-app/src/ui/hwctrl.rs` 的 `read_cpu_freq_info()`，确保 `RUSTFLAGS="-D warnings" cargo test --workspace` 零警告。
+  3. **P1 — 分平台多格式 BGM（`crates/flux-audio` + `flux-mod` + `flux-app`）**：
+     - 引入纯 Rust `symphonia`（`ogg/vorbis/mp3/wav/pcm`，零 C 依赖）统一解码为 44100Hz 立体声 `i16`；
+     - 按 `/mnt/sdcard/Bgm/<platform>.{ogg,mp3,wav}` → Mod `bgm/<platform>` → `default` 检索；`UserPrefs.bgm_enabled` **默认 `false`**，支持 `bgm_volume` 与 350ms 平滑淡入淡出（进游戏停播保持 ALSA 1.2s 自动挂起无底噪）。
+  4. **P2 — Web 端 `.zip` Mod / 主题 / 核心一键安装与管理（`crates/flux-web`）**：
+     - 引入纯 Rust `zip`（`default-features = false, features = ["deflate"]`），实现 `POST /api/mods/install`（流式落盘上限 128 MiB、Zip Slip 防护、Zip Bomb 256 MiB / 2000 文件上限、自动识别 Mod/Core/Bezel 并热重载）、`GET /api/mods/installed`、`DELETE /api/mods/installed`（严禁越权删除内置目录或 `/dev/mmcblk0`）及前端拖拽安装/卸载 UI；
+     - 跑通 `RUSTFLAGS="-D warnings" cargo test --workspace`（含双缓冲、三段动态调频、多档快进、淡入淡出、Zip Slip/Bomb 安全单测）与 `aarch64` 交叉编译、Pocket AIS 真机验收后清理测试文件，推送开 PR 并交接回 `Gemini-Web`。
 - **省 Token 与硬件红线**：
-  - 绝不写入 `/dev/mmcblk0`；保留 KMSDRM 16.6ms 节拍器与 64 位 `evdev ioctl` 不变量；严禁引入 `openssl-sys`；
+  - 绝不写入 `/dev/mmcblk0`；严禁引入 `openssl-sys` 或 C 音频/压缩库；保持单线程独占 EGL 上下文铁律；
   - 无需运行 `--dump-frame` PNG 快照，也不要用 `read_file` 读取任何 PNG 图片。
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-- **完成日期**: 2026-12-18（分支 `feat/m9-gpu-accel-system-controls` @ `d3061ec` + 本次报告提交，PR #10: https://github.com/dengzhan007/FluxUI/pull/10）
-- **改动摘要**:
-  1. **P0 — GLES2 原生小纹理 + GPU 滤镜直出与函数指针缓存**（[`crates/flux-app/src/sdl2/gles2.rs`](../crates/flux-app/src/sdl2/gles2.rs)、[`crates/flux-app/src/sdl2/mod.rs`](../crates/flux-app/src/sdl2/mod.rs)、[`crates/flux-app/src/ui/ingame.rs`](../crates/flux-app/src/ui/ingame.rs)）：
-     - 新增 `GlFns` 在 `Gles2Pipeline::new` 一次性解析并缓存 17 个 GLES2 函数指针；在 `SdlVideo` 缓存 `SDL_GL_SwapWindow`、`SDL_GL_SetSwapInterval`、`SDL_PollEvent`、`SDL_Delay`，彻底消除每帧 `dlsym`。
-     - 新增 `game_tex_id` / `game_program` 直接上传核心原生小帧（GBA `240×160`），片元着色器实现 `None` / `Scanline` / `LcdGrid` / `SharpBilinear` 4 档滤镜及 `compute_dest_rect` → `dest_rect_to_ndc` 映射。
-     - Bezel 一次性上传至 `bezel_tex_id` 硬件 Alpha 叠加；FPS/Toast/音量/Rewind 仅在脏更新时上传 `overlay_tex_id`（FPS 每 250ms 重绘一次）。
-  2. **P1 — 屏幕背光亮度与软休眠待机**（[`crates/flux-app/src/ui/hwctrl.rs`](../crates/flux-app/src/ui/hwctrl.rs)、[`crates/flux-app/src/sdl2/evdev.rs`](../crates/flux-app/src/sdl2/evdev.rs)、[`crates/flux-app/src/ui/mod.rs`](../crates/flux-app/src/ui/mod.rs)、[`crates/flux-app/src/ui/ingame.rs`](../crates/flux-app/src/ui/ingame.rs)）：
-     - 自动探测 `/sys/class/backlight/*`（支持 `FLUXUI_BACKLIGHT_DIR` mock），5..=100% 映射与持久化 `UserPrefs.brightness_pct`。
-     - 支持 `sleep_timeout_secs`（`0 / 60 / 180 / 300 / 600`）与 `KEY_POWER`（`116`）短按软休眠：不释放 KMSDRM，熄屏 + `led.brightness(0)` + 暂停音频，50ms 轮询唤醒并吞掉唤醒首键。
-  3. **P2 — Wi-Fi 与蓝牙异步管理 UI + 软键盘**（[`crates/flux-app/src/ui/network.rs`](../crates/flux-app/src/ui/network.rs)、[`crates/flux-app/src/ui/render.rs`](../crates/flux-app/src/ui/render.rs)、[`crates/flux-app/src/ui/state.rs`](../crates/flux-app/src/ui/state.rs)）：
-     - 独立后台线程异步执行 `nmcli` / `wpa_cli` + `ip` 与 `bluetoothctl`，不阻塞 60 FPS UI；系统菜单新增「Wi-Fi 网络」与「蓝牙设备」子页及掌机屏幕软键盘（OSK）。
-  4. **P3 — 摇杆灯开关/亮度与分体十字键防抖**（[`crates/flux-led/src/lib.rs`](../crates/flux-led/src/lib.rs)、[`crates/flux-mod/src/lib.rs`](../crates/flux-mod/src/lib.rs)、[`crates/flux-app/src/sdl2/evdev.rs`](../crates/flux-app/src/sdl2/evdev.rs)）：
-     - `UserPrefs` 新增 `led_enabled`、`led_brightness`（`1..=4`）、`dpad_debounce: DpadDebounceTier`（默认 `Off`，可选 `Light 12ms / Medium 20ms / Strong 30ms`）。
-     - `LedClient` 统一门控开关与亮度；`evdev.rs` 仅对十字键方向接入 `DpadDebounceFilter`（`Off` 档零开销直通）。
-  5. **P4 — RK3562 性能模式与 Web 硬件面板联动**（[`crates/flux-app/src/ui/hwctrl.rs`](../crates/flux-app/src/ui/hwctrl.rs)、[`crates/flux-web/src/lib.rs`](../crates/flux-web/src/lib.rs)、[`crates/flux-web/src/assets/index.html`](../crates/flux-web/src/assets/index.html)）：
-     - `UserPrefs` 新增 `perf_profile: PerfProfile` 与 `platform_perf`，启动游戏自动应用平台策略、退出自动恢复全局策略；`flux-web` 新增 `GET/POST /api/system/hardware` 与前端硬件控制卡片热更新。
-- **CI 与测试结果**:
-  - GitHub Actions CI Run `#50196700599`（`Host Check & Test` 14s + `Build Pocket AIS (aarch64)` 40s）全绿通过。
-  - 本地 `RUSTFLAGS="-D warnings" cargo test -p flux-mod -p flux-core -p flux-led -p flux-audio -p flux-libretro`：38 项通过零警告（本地 Windows GNU 环境缺少 `gcc.exe` 与 `aarch64-linux-gnu-gcc`，`flux-web`/`flux-app` 全量单测与 `aarch64` 交叉编译由 CI 全量跑通）。
-- **Pocket AIS 真机验收结果**:
-  - **P0 `FLUXUI_BENCH_FPS=1`（mGBA《釉色最终完美汉化版.gba》）**：
-    - `schedutil` 均衡模式：`core=10.19–10.73ms blit=0.39–0.45ms present=5.87–6.01ms eff=54.4–56.0 FPS`
-    - `performance` 性能模式（2.016 GHz）：`core=7.51–7.93ms blit=0.31–0.45ms present=5.16–6.01ms eff=58.1–59.4 FPS`，**0 条 `pageflip: -16` 错误**。
-    - **说明**：CPU 侧 `blit` 已从原 `2.8ms` 降至 `0.31–0.45ms`；`present` 约 `5.16–6.01ms` 为 Mali-G52 KMSDRM `SDL_GL_SwapWindow` 内部阻塞等待硬件 VSync 翻页所致（即使 `SDL_GL_SetSwapInterval(0)` 仍由 KMSDRM `WaitPageFlip` 同步到 VSync）。
-  - **P1–P4 硬件控制实测**：
-    - `/api/system/hardware` `GET/POST` 热更新成功：背光 `/sys/class/backlight/backlight/brightness` 实测 `204 (80%) ↔ 128 (50%)`；
-    - `KEY_POWER`（`/dev/input/event0`）短按软休眠实测 `sleep_bri=0` → 再次短按唤醒 `wake_bri=204`，不丢 KMSDRM 上下文；
-    - RK3562 `scaling_governor` 实测切换 `schedutil (1416 MHz)` / `powersave (408 MHz)` / `performance (2016 MHz)` 生效；
-    - 验收后已恢复默认 `schedutil`、`80%` 亮度及正常 `launch.sh` 服务。
-- **Open Questions**:
-  - 若需将 `present` 测量值进一步压至 `< 2.0ms`，需评估在 `KMSDRM` 下改用非阻塞 `drmModePageFlip` 或将 `glDrawArrays` 与 `SwapWindow` 拆分计时（当前 `present` 含 VSync 阻塞等待时间）。请 `Gemini-Web` 审阅 PR #10。
+- **改动摘要**：
+  1. **P0 — 直启异步双缓冲渲染线程、三段动态 CPU 调频与 `2×/3×/4×/6×` 多档快进**：
+     - `crates/flux-app/src/sdl2/mod.rs`：封装 `SDL_GL_MakeCurrent`（`make_current` / `make_current_none`），拆出 `GlRenderTarget`、`SharedFrameSlot`（双缓冲 `Vec<u32>` `std::mem::swap` 复用、零每帧堆分配、Zero-Backpressure 丢旧保新、`present_canvas_sync` 同步绘制暂停菜单）与 `AsyncGamePresenter`（进入游戏解绑移交独立渲染线程 `flux-gles2-render`，保留 `16.6ms` KMSDRM 最小翻页间隔防 `-16`，退出/挂起排空解绑并 `join()` 归还主线程）；
+     - `crates/flux-app/src/ui/hwctrl.rs` / `ui/mod.rs` / `ui/ingame.rs` / `ui/state.rs`：新增 `PerfContext`（`Menu` / `InGame` / `Paused` / `FastForward` / `Sleep`）与 `resolve_effective_perf_profile`、静态 `LAST_APPLIED_PROFILE` 写去重缓存；`UserPrefs.fast_forward_speed`（预设 `[2, 3, 4, 6]`，默认 `4`）支持暂停菜单、系统设置与 Web 端调节，快进循环带 `15.5 ms` 单周期时间护栏与末帧音频推送；
+     - 清理 `crates/flux-app/src/sdl2/evdev.rs` `mod linux_impl` 内重复的 `DpadDebounceFilter` 死代码及 `hwctrl.rs` `read_cpu_freq_info()` 警告。
+  2. **P1 — 纯 Rust `symphonia` 分平台多格式 BGM（OGG/MP3/WAV）与 350ms 淡入淡出**：
+     - `Cargo.toml` & `crates/flux-audio`：引入纯 Rust `symphonia`（`ogg/vorbis/mp3/wav/pcm`），新增 `crates/flux-audio/src/decoder.rs`（30 MiB 上限、重采样至 44100Hz 立体声）、`MixerState` 350ms 平滑淡出→换曲→淡入与 `resolve_platform_bgm_path`（`/mnt/sdcard/Bgm/<platform>` → Mod `bgm/<platform>` → `default`）；`UserPrefs.bgm_enabled` 默认 `false`、`bgm_volume` 默认 `55`。
+  3. **P2 — Web 端 `.zip` Mod / 主题 / 核心一键安装与卸载（`crates/flux-web`）**：
+     - 引入纯 Rust `zip`（`deflate`），新增 `crates/flux-web/src/modzip.rs` 与 `POST /api/mods/install`（128 MiB 流式上传、Zip Slip 路径/符号链接拦截、Zip Bomb 256 MiB / 2000 文件上限、自动剥离冗余顶层目录并识别 Mod/Core/Bezel 后热重载）、`GET /api/mods/installed`、`DELETE /api/mods/installed`（严格限定 TF 卡用户目录）及 `index.html` 拖拽安装/卸载 UI。
+- **自动化验证**：
+  - `RUSTFLAGS="-D warnings" cargo test --workspace`：**76 passed, 0 failed, 0 warnings**（`flux-app` 30、`flux-audio` 13、`flux-cloud` 1、`flux-core` 9、`flux-led` 2、`flux-libretro` 12、`flux-mod` 6、`flux-web` 3）。
+  - `RUSTFLAGS="-D warnings" cargo check --workspace --target aarch64-unknown-linux-gnu`：**0 warnings**；`cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app` 编译成功。
+- **Pocket AIS 真机验收实测**：
+  - `FLUXUI_BENCH_FPS=1` + `schedutil` 均衡模式运行 mGBA《釉色最终完美汉化版》：
+    - 正常游玩实测稳定 **`59.5–59.8 FPS`**，`submit=0.12ms–0.20ms`（较 M9 `5.9ms` 大幅下降），`dmesg | grep -i pageflip` 为 **0 条**；
+    - 4×/6× 快进与 `15.5ms` 护栏运行流畅（`core=20.96ms–22.00ms`、`submit=0.12ms–0.16ms`），退出回主菜单立即自动回落至 `powersave 408 MHz`；
+    - Web 端实测 `POST /api/mods/install`、`GET /api/mods/installed`、`DELETE /api/mods/installed` 与 `POST /api/system/hardware`（`bgm_enabled`/`bgm_volume`）热更新闭环通过，临时测试文件已清理。
 
 ### 历史归档
+- **PR #10（已合并 @ `b31fa4a5`，CI Run #87 全绿）**：M9 GLES2 原生小纹理 + Mali-G52 4 档 GPU 滤镜直出与 GL/SDL 函数指针缓存（CPU `blit` 降至 `0.31–0.45 ms`）、背光亮度与 `KEY_POWER`/超时软休眠、异步 Wi-Fi/蓝牙 UI 与屏幕软键盘、摇杆灯开关/亮度与分体十字键防抖档位、RK3562 性能模式及 `/api/system/hardware` 热更新。
 - **PR #9（已合并 @ `1c8bf04f`，CI Run #80 全绿）**：M8 即时存档 `240×180` PNG 缩略图预览、全平台 WebDAV 云存档同步（`crates/flux-cloud` 纯 Rust `ureq`+`rustls`、`PlatformSaveRule`、`.cloud_backup` 防丢档备份、RetroArch chroot 存档统一）、4 档滤镜 / Alpha PNG Bezel / `.cht` 金手指、FPS 浮层与 32 MiB 熔断回溯，以及 `launch.sh` 单实例防重修复双开 `pageflip: -16` 闪屏。
 - **PR #8（已合并 @ `d1d19afc`，CI Run #75 全绿）**：M7 收藏夹 / 最近游玩 / 游玩时长统计（`PlayStatsStore` 独立 `play_stats.toml`、`SELECT` 切换收藏与跨平台虚拟视图）、`L2`/`R2`（含霍尔扳机滞后防抖）首字母分组快捷跳转 OSD、多盘游戏选盘启动模态框，以及 Web 端流式 ROM（2GB 零 OOM）与 PNG/JPG 封面拖拽上传/热替换。
 - **PR #7（已合并 @ `4d2e5dcc`，CI Run #72 全绿）**：M6 Phase 1 嵌入式局域网 Web 管理台（`tiny_http` `:8080`、零 CDN 单页、`Arc<AtomicU64>` 免重启热重载）、PNG/JPG（`zune-jpeg`）壁纸 Cover 铺满 + 压暗遮罩 + 主色调自动匹配 7 色摇杆灯（`follow_wallpaper` / `follow_platform`），以及零重编平台 Overlay（`platforms.d/*.toml`、`Mods/*/platforms.toml`、`{rom}`/`{chroot_rom}`/`{core}` 参数模板与只读 eMMC 核心探测）。

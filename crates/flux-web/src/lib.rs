@@ -1,5 +1,7 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
+pub mod modzip;
+
 use flux_cloud::{
     CloudSyncConfig as RealCloudSyncConfig, CloudSyncConfigUpdate, CloudSyncConfigView,
     sync_all_platforms, sync_platform, test_webdav_connection, SyncDirection,
@@ -374,6 +376,9 @@ struct HardwarePrefsPatch {
     led_brightness: Option<u8>,
     dpad_debounce: Option<DpadDebounceTier>,
     perf_profile: Option<PerfProfile>,
+    fast_forward_speed: Option<u8>,
+    bgm_enabled: Option<bool>,
+    bgm_volume: Option<u8>,
 }
 
 fn read_cpufreq_summary() -> (String, Option<u32>) {
@@ -397,6 +402,9 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "led_brightness": prefs.effective_led_brightness(),
         "dpad_debounce": prefs.dpad_debounce,
         "perf_profile": prefs.perf_profile,
+        "fast_forward_speed": prefs.effective_fast_forward_speed(),
+        "bgm_enabled": prefs.bgm_enabled,
+        "bgm_volume": prefs.effective_bgm_volume(),
         "cpu_governor": cpu_governor,
         "cpu_freq_mhz": cpu_freq_mhz,
     })
@@ -531,6 +539,15 @@ fn handle_request(
                     }
                     if let Some(pp) = patch.perf_profile {
                         prefs.perf_profile = pp;
+                    }
+                    if let Some(ff) = patch.fast_forward_speed {
+                        prefs.fast_forward_speed = UserPrefs::clamp_fast_forward_speed(ff);
+                    }
+                    if let Some(bgm) = patch.bgm_enabled {
+                        prefs.bgm_enabled = bgm;
+                    }
+                    if let Some(bvol) = patch.bgm_volume {
+                        prefs.bgm_volume = bvol.min(100);
                     }
                     if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
                         err_response(500, &e)
@@ -1192,6 +1209,118 @@ fn handle_request(
                 Err(e) => err_response(400, e),
             }
         }
+        (Method::Post, "/api/mods/install") => {
+            let raw_name = header_val(&req, "X-Filename")
+                .or_else(|| query_param(&raw_url, "filename"))
+                .unwrap_or_else(|| "package.zip".to_string());
+            let user_mods_dir = ctx
+                .mods_roots
+                .last()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Mods"));
+            let user_cores_dir = modzip::default_user_cores_dir();
+            if let Err(e) = fs::create_dir_all(&user_mods_dir) {
+                let _ = req.respond(err_response(500, &format!("mkdir failed: {e}")));
+                return;
+            }
+            let tmp_zip = user_mods_dir.join(format!(
+                ".upload_{}.zip.tmp",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let write_res = (|| -> Result<u64, String> {
+                let file = fs::File::create(&tmp_zip)
+                    .map_err(|e| format!("create temp zip failed: {e}"))?;
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                let mut limited = req.as_reader().take(modzip::MAX_ZIP_UPLOAD_BYTES + 1);
+                let written = std::io::copy(&mut limited, &mut writer)
+                    .map_err(|e| format!("stream copy failed: {e}"))?;
+                use std::io::Write;
+                writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                if written > modzip::MAX_ZIP_UPLOAD_BYTES {
+                    return Err("zip upload exceeds 128 MiB limit".into());
+                }
+                Ok(written)
+            })();
+            let resp = match write_res {
+                Ok(_) => match modzip::install_zip_package(
+                    &tmp_zip,
+                    &raw_name,
+                    &user_mods_dir,
+                    &user_cores_dir,
+                    &ctx.bezels_dir,
+                ) {
+                    Ok(res) => {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(
+                            200,
+                            json!({
+                                "ok": true,
+                                "kind": res.kind.as_str(),
+                                "name": res.name,
+                                "files_installed": res.files_installed,
+                                "path": res.target_path.to_string_lossy(),
+                            }),
+                        )
+                    }
+                    Err(e) => err_response(400, &e),
+                },
+                Err(e) => err_response(400, &e),
+            };
+            let _ = fs::remove_file(&tmp_zip);
+            resp
+        }
+        (Method::Get, "/api/mods/installed") => {
+            let user_mods_dir = ctx
+                .mods_roots
+                .last()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Mods"));
+            let user_cores_dir = modzip::default_user_cores_dir();
+            let items = modzip::list_installed_packages(&user_mods_dir, &user_cores_dir);
+            json_response(200, json!({ "items": items }))
+        }
+        (Method::Delete, "/api/mods/installed") => {
+            #[derive(Deserialize)]
+            struct DelModReq {
+                kind: String,
+                name: String,
+            }
+            let parsed = match read_body_limited(&mut req, 16 * 1024) {
+                Ok(body) if !body.is_empty() => serde_json::from_slice::<DelModReq>(&body)
+                    .map_err(|e| format!("invalid delete json: {e}")),
+                _ => {
+                    let kind = query_param(&raw_url, "kind").unwrap_or_default();
+                    let name = query_param(&raw_url, "name").unwrap_or_default();
+                    Ok(DelModReq { kind, name })
+                }
+            };
+            match parsed {
+                Ok(info) => {
+                    let user_mods_dir = ctx
+                        .mods_roots
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Mods"));
+                    let user_cores_dir = modzip::default_user_cores_dir();
+                    match modzip::delete_installed_package(
+                        &info.kind,
+                        &info.name,
+                        &user_mods_dir,
+                        &user_cores_dir,
+                    ) {
+                        Ok(()) => {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(200, json!({ "ok": true }))
+                        }
+                        Err(e) => err_response(400, &e),
+                    }
+                }
+                Err(e) => err_response(400, &e),
+            }
+        }
         (Method::Get, "/api/covers/file") => {
             let plat_id = query_param(&raw_url, "platform").unwrap_or_default();
             let raw_stem = query_param(&raw_url, "stem").unwrap_or_default();
@@ -1558,6 +1687,97 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert!(!root.join("Games/GBA/Metroid Fusion.gba").exists());
+
+        // 9. M10: Zip Mod install / list / uninstall + Zip Slip / Zip Bomb security
+        let cores_dir = root.join("Cores");
+        fs::create_dir_all(&cores_dir).unwrap();
+        let make_zip = |files: &[(&str, &[u8])]| -> Vec<u8> {
+            use std::io::Write;
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut buf);
+                let opts = zip::write::SimpleFileOptions::default();
+                for (name, data) in files {
+                    zw.start_file(*name, opts).unwrap();
+                    zw.write_all(data).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        // 9a. Valid Mod zip with redundant top-level folder -> stripped and installed
+        let mod_zip = make_zip(&[
+            ("cool-theme/theme.toml", b"id = \"cool\"\nname = \"Cool\"\n"),
+            ("cool-theme/readme.txt", b"hello"),
+        ]);
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/mods/install",
+            &[("X-Filename", "cool-theme.zip")],
+            &mod_zip,
+        );
+        assert_eq!(code, 200, "mod install failed: {body}");
+        assert!(body.contains("\"kind\":\"mod\""));
+        assert!(root.join("Mods/cool-theme/theme.toml").is_file());
+
+        // 9b. GET /api/mods/installed lists cool-theme
+        let (code, body) = http_call(port, "GET", "/api/mods/installed", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(body.contains("cool-theme"));
+
+        // 9c. DELETE /api/mods/installed removes cool-theme
+        let (code, _) = http_call(
+            port,
+            "DELETE",
+            "/api/mods/installed",
+            &[("Content-Type", "application/json")],
+            br#"{"kind":"mod","name":"cool-theme"}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(!root.join("Mods/cool-theme").exists());
+
+        // 9d. Zip Slip (../evil.txt) blocked with 400
+        let slip_zip = make_zip(&[("../evil.txt", b"pwned")]);
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/mods/install",
+            &[("X-Filename", "slip.zip")],
+            &slip_zip,
+        );
+        assert_eq!(code, 400, "expected 400 for zip slip, got {code}: {body}");
+
+        // 9e. Zip Bomb (> 2000 entries) blocked with 400
+        let many_names: Vec<String> = (0..2005).map(|i| format!("f{i}.png")).collect();
+        let many_files: Vec<(&str, &[u8])> = many_names.iter().map(|s| (s.as_str(), &b"x"[..])).collect();
+        let bomb_zip = make_zip(&many_files);
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/mods/install",
+            &[("X-Filename", "bomb.zip")],
+            &bomb_zip,
+        );
+        assert_eq!(code, 400, "expected 400 for zip bomb, got {code}: {body}");
+
+        // 9f. Core zip unit test directly with isolated cores_dir
+        let core_zip_bytes = make_zip(&[("custom_libretro.so", b"ELF")]);
+        let core_zip_path = root.join("core_test.zip");
+        fs::write(&core_zip_path, core_zip_bytes).unwrap();
+        let inst = modzip::install_zip_package(
+            &core_zip_path,
+            "core_test.zip",
+            &root.join("Mods"),
+            &cores_dir,
+            &root.join("Bezels"),
+        )
+        .unwrap();
+        assert_eq!(inst.kind, modzip::ZipPackageKind::Core);
+        assert!(cores_dir.join("custom_libretro.so").is_file());
+        modzip::delete_installed_package("core", "custom_libretro.so", &root.join("Mods"), &cores_dir).unwrap();
+        assert!(!cores_dir.join("custom_libretro.so").exists());
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);

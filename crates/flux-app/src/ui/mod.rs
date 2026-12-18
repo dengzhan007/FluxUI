@@ -46,13 +46,26 @@ fn trigger_sfx(state: &AppState, audio: &mut AudioEngine, kind: SfxKind) {
 }
 
 fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
-    if let Some(theme) = state.themes.get(state.theme_idx) {
-        if let Some(rel) = &theme.scheme.bgm_file {
-            let base = theme.root_dir.as_deref().unwrap_or_else(|| Path::new("."));
-            let candidate = base.join(rel);
-            if audio.start_bgm(&candidate) {
-                return;
-            }
+    audio.set_bgm_volume(state.user_prefs.effective_bgm_volume());
+    if !state.user_prefs.bgm_enabled {
+        audio.stop_bgm();
+        return;
+    }
+    let platform_id = state
+        .active_library()
+        .map(|l| l.platform.id.as_str())
+        .unwrap_or("");
+    let theme = state.themes.get(state.theme_idx);
+    let mod_root = theme.and_then(|t| t.root_dir.as_deref());
+    let scheme_bgm = theme.and_then(|t| t.scheme.bgm_file.as_deref());
+    if let Some(candidate) = flux_audio::resolve_platform_bgm_path(
+        &flux_audio::default_bgm_dir(),
+        mod_root,
+        platform_id,
+        scheme_bgm,
+    ) {
+        if audio.start_bgm(&candidate) {
+            return;
         }
     }
     let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
@@ -152,7 +165,7 @@ pub fn run_ui(
 
     let mut led_state = LedPulseState::new(&led, state.active_led_color());
     hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
-    hwctrl::apply_perf_profile(state.user_prefs.perf_profile);
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     led.set_user_brightness(state.user_prefs.effective_led_brightness());
     led.set_enabled(state.user_prefs.led_enabled);
     sdl_slot
@@ -176,11 +189,13 @@ pub fn run_ui(
                 state.sleeping = false;
                 state.last_activity = Instant::now();
                 hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+                hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
                 if state.user_prefs.led_enabled {
                     led.brightness(state.user_prefs.effective_led_brightness());
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                 }
+                sync_theme_bgm(&state, &mut audio);
                 dirty_frames = 2;
                 // Swallow the wakeup input so we don't accidentally launch a game.
             } else {
@@ -318,6 +333,7 @@ pub fn run_ui(
                 >= std::time::Duration::from_secs(state.user_prefs.sleep_timeout_secs as u64)
         {
             hwctrl::set_backlight_off();
+            hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Sleep);
             led.brightness(0);
             audio.pause_and_release();
             state.sleeping = true;
@@ -329,6 +345,7 @@ pub fn run_ui(
             match action {
                 InputAction::PowerButton => {
                     hwctrl::set_backlight_off();
+                    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Sleep);
                     led.brightness(0);
                     audio.pause_and_release();
                     state.sleeping = true;
@@ -603,7 +620,7 @@ pub fn run_ui(
             }
 
             if state.show_sys_menu {
-                const SYS_MENU_COUNT: usize = 18;
+                const SYS_MENU_COUNT: usize = 21;
                 match action {
                     InputAction::Back | InputAction::Exit => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -645,14 +662,37 @@ pub fn run_ui(
                                 ));
                             }
                             4 => {
+                                state.cycle_fast_forward_speed(dir);
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                state.set_toast(format!(
+                                    "快进倍率: {}×",
+                                    state.user_prefs.effective_fast_forward_speed()
+                                ));
+                            }
+                            5 => {
                                 state.cycle_font_scale(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
-                            5 => {
+                            6 => {
                                 state.toggle_ui_sfx();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            6 => {
+                            7 => {
+                                state.toggle_bgm_enabled();
+                                sync_theme_bgm(&state, &mut audio);
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                state.set_toast(if state.user_prefs.bgm_enabled {
+                                    "背景音乐: 开启".to_string()
+                                } else {
+                                    "背景音乐: 关闭".to_string()
+                                });
+                            }
+                            8 => {
+                                state.adjust_bgm_volume(dir * 5);
+                                audio.set_bgm_volume(state.user_prefs.effective_bgm_volume());
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                            9 => {
                                 let len = state.themes.len().max(1);
                                 let next = if dir < 0 {
                                     if state.theme_idx == 0 { len - 1 } else { state.theme_idx - 1 }
@@ -663,14 +703,14 @@ pub fn run_ui(
                                 sync_theme_bgm(&state, &mut audio);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            7 => {
+                            10 => {
                                 let lbl = state.cycle_wallpaper(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 let lcol = state.active_led_color().to_string();
                                 led_state.set_color(&led, &lcol);
                                 state.set_toast(format!("壁纸: {lbl}"));
                             }
-                            8 => {
+                            11 => {
                                 state.toggle_led_enabled();
                                 led.set_enabled(state.user_prefs.led_enabled);
                                 if state.user_prefs.led_enabled {
@@ -679,19 +719,19 @@ pub fn run_ui(
                                 }
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            9 => {
+                            12 => {
                                 state.adjust_led_brightness(dir);
                                 led.set_user_brightness(state.user_prefs.effective_led_brightness());
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
-                            10 => {
+                            13 => {
                                 state.toggle_led_color_source();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 let lcol = state.active_led_color().to_string();
                                 led_state.set_color(&led, &lcol);
                                 state.set_toast(format!("摇杆灯: {}", state.led_source_label()));
                             }
-                            11 => {
+                            14 => {
                                 state.cycle_dpad_debounce(dir);
                                 sdl_slot
                                     .as_mut()
@@ -699,7 +739,7 @@ pub fn run_ui(
                                     .set_dpad_debounce(state.user_prefs.dpad_debounce);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            12 => {
+                            15 => {
                                 if let Some(lib) = state.active_library() {
                                     let pid = lib.platform.id.clone();
                                     if let Some(lbl) = state.cycle_platform_core(&pid, dir) {
@@ -708,19 +748,19 @@ pub fn run_ui(
                                     }
                                 }
                             }
-                            13 if action == InputAction::Confirm => {
+                            16 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.wifi_idx = 0;
                                 state.network_page = NetworkPage::Wifi;
                                 net_mgr.send(NetworkCommand::RefreshWifi);
                             }
-                            14 if action == InputAction::Confirm => {
+                            17 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.bt_idx = 0;
                                 state.network_page = NetworkPage::Bluetooth;
                                 net_mgr.send(NetworkCommand::RefreshBt);
                             }
-                            15 if action == InputAction::Confirm => {
+                            18 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -730,7 +770,7 @@ pub fn run_ui(
                                 led.restore();
                                 return Ok(());
                             }
-                            16 if action == InputAction::Confirm => {
+                            19 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -745,7 +785,7 @@ pub fn run_ui(
                                 }
                                 return Ok(());
                             }
-                            17 if action == InputAction::Confirm => {
+                            20 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -905,6 +945,7 @@ pub fn run_ui(
                     state.reset_marquee();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
+                    sync_theme_bgm(&state, &mut audio);
                 }
                 InputAction::NextCat => {
                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
@@ -916,6 +957,7 @@ pub fn run_ui(
                     state.reset_marquee();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
+                    sync_theme_bgm(&state, &mut audio);
                 }
                 InputAction::Left => {
                     let count = state.filtered_libraries().len();
@@ -932,6 +974,7 @@ pub fn run_ui(
                         state.reset_marquee();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
+                        sync_theme_bgm(&state, &mut audio);
                     }
                 }
                 InputAction::Right => {
@@ -945,6 +988,7 @@ pub fn run_ui(
                         state.reset_marquee();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
+                        sync_theme_bgm(&state, &mut audio);
                     }
                 }
                 InputAction::Up => {
@@ -1120,8 +1164,13 @@ fn launch_game_now(
     }
 
     trigger_sfx(state, audio, SfxKind::Confirm);
+    audio.stop_bgm();
     let core_mod = state.resolved_core_mod(&platform.id).cloned();
-    hwctrl::apply_perf_profile(state.user_prefs.effective_perf_profile(&platform.id));
+    hwctrl::apply_perf_profile_for_context(
+        state.user_prefs.perf_profile,
+        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        hwctrl::PerfContext::InGame,
+    );
     let mut launch_platform = platform.clone();
     if let Some(ref m) = core_mod {
         if m.entry.runner == CoreRunnerPreference::Retroarch {
@@ -1206,6 +1255,7 @@ fn launch_game_now(
                     led,
                     dirty_frames,
                 );
+                sync_theme_bgm(state, audio);
                 if is_exited {
                     let _ = cloud_hook.post_exit(&plan, 0);
                     if let Some(msg) = cloud_hook.take_last_notice() {
@@ -1240,7 +1290,9 @@ fn launch_game_now(
     std::thread::sleep(std::time::Duration::from_millis(60));
     clear_linux_fb0();
     *sdl_slot = Some(SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?);
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     audio.resume();
+    sync_theme_bgm(state, audio);
     led_throttler.reset();
     *dirty_frames = 2;
     let lcol = state.active_led_color().to_string();
@@ -1278,7 +1330,7 @@ fn finish_ingame_return(
     dirty_frames: &mut u8,
 ) {
     let _ = sdl.poll_actions(axis_state);
-    hwctrl::apply_perf_profile(state.user_prefs.perf_profile);
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     state.last_activity = Instant::now();
     led_throttler.reset();
     *dirty_frames = 2;

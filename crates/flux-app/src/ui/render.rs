@@ -959,6 +959,7 @@ fn render_system_menu(
     canvas.fill_rect(mx + 28, my + 64, mw - 56, 1, with_alpha(divider, 160));
 
     let sfx_label = if state.effective_ui_sfx() { "开" } else { "关" };
+    let bgm_on_label = if state.user_prefs.bgm_enabled { "开" } else { "关" };
     let led_on_label = if state.user_prefs.led_enabled { "开" } else { "关" };
     let core_label = if let Some(lib) = state.active_library() {
         let active = state.active_core_label(&lib.platform);
@@ -970,7 +971,7 @@ fn render_system_menu(
     } else {
         "无激活平台".to_string()
     };
-    let rows: [(&str, String); 18] = [
+    let rows: [(&str, String); 21] = [
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         (
             "屏幕亮度",
@@ -981,8 +982,17 @@ fn render_system_menu(
             "性能模式",
             format!("◀  {}  ▶", state.user_prefs.perf_profile.label()),
         ),
+        (
+            "快进倍率",
+            format!("◀  {}×  ▶", state.user_prefs.effective_fast_forward_speed()),
+        ),
         ("界面字号", format!("◀  {}  ▶", state.font_scale_label())),
         ("界面音效", format!("◀  {sfx_label}  ▶")),
+        ("背景音乐", format!("◀  {bgm_on_label}  ▶")),
+        (
+            "BGM 音量",
+            format!("◀  {}%  ▶", state.user_prefs.effective_bgm_volume()),
+        ),
         ("切换主题", format!("◀  {}  ▶", theme.name)),
         ("背景壁纸", format!("◀  {}  ▶", state.wallpaper_label())),
         ("摇杆灯开关", format!("◀  {led_on_label}  ▶")),

@@ -16,6 +16,196 @@ use libc::{c_char, c_int, c_void};
 use libloading::{Library, Symbol};
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const MIN_KMSDRM_FRAME_US: u64 = 16_600;
+
+#[derive(Debug, Clone, Copy)]
+pub struct GameFrameMeta {
+    pub src_w: usize,
+    pub src_h: usize,
+    pub aspect_ratio: f32,
+    pub aspect_mode: flux_libretro::AspectMode,
+    pub filter: flux_libretro::VideoFilter,
+    pub draw_bezel: bool,
+    pub draw_overlay: bool,
+}
+
+#[derive(Default)]
+pub struct SharedFrameState {
+    pub pending_pixels: Vec<u32>,
+    pub pending_meta: Option<GameFrameMeta>,
+    pub pending_bezel: Option<Option<(Vec<u32>, i32, i32)>>,
+    pub pending_overlay: Option<(Vec<u32>, i32, i32)>,
+    pub pending_canvas: Option<Vec<u32>>,
+    pub canvas_seq: u64,
+    pub canvas_done_seq: u64,
+    pub last_error: Option<String>,
+    pub shutdown: bool,
+    pub submitted_frames: u64,
+    pub consumed_frames: u64,
+}
+
+pub enum RenderWork {
+    Shutdown,
+    GameFrame {
+        bezel: Option<Option<(Vec<u32>, i32, i32)>>,
+        overlay: Option<(Vec<u32>, i32, i32)>,
+        meta: GameFrameMeta,
+    },
+    Canvas {
+        bezel: Option<Option<(Vec<u32>, i32, i32)>>,
+        overlay: Option<(Vec<u32>, i32, i32)>,
+        pixels: Vec<u32>,
+        seq: u64,
+    },
+    UploadOnly {
+        bezel: Option<Option<(Vec<u32>, i32, i32)>>,
+        overlay: Option<(Vec<u32>, i32, i32)>,
+    },
+}
+
+#[derive(Clone)]
+pub struct SharedFrameSlot {
+    inner: Arc<(Mutex<SharedFrameState>, Condvar, Condvar)>,
+}
+
+impl SharedFrameSlot {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(SharedFrameState::default()), Condvar::new(), Condvar::new())),
+        }
+    }
+
+    pub fn submit_game_frame(
+        &self,
+        staging: &mut Vec<u32>,
+        src_pixels: &[u32],
+        meta: GameFrameMeta,
+    ) {
+        let needed = meta.src_w.saturating_mul(meta.src_h);
+        staging.clear();
+        if needed > 0 && src_pixels.len() >= needed {
+            staging.extend_from_slice(&src_pixels[..needed]);
+        }
+        let (lock, work_cv, _) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut st.pending_pixels, staging);
+        st.pending_meta = Some(meta);
+        st.submitted_frames += 1;
+        work_cv.notify_one();
+    }
+
+    #[allow(dead_code)]
+    pub fn upload_bezel(&self, pixels: Vec<u32>, width: i32, height: i32) {
+        let (lock, work_cv, _) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_bezel = Some(Some((pixels, width, height)));
+        work_cv.notify_one();
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_bezel(&self) {
+        let (lock, work_cv, _) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_bezel = Some(None);
+        work_cv.notify_one();
+    }
+
+    pub fn upload_overlay(&self, pixels: Vec<u32>, width: i32, height: i32) {
+        let (lock, work_cv, _) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_overlay = Some((pixels, width, height));
+        work_cv.notify_one();
+    }
+
+    pub fn present_canvas_sync(&self, pixels: &[u32]) -> Result<(), String> {
+        let (lock, work_cv, done_cv) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return Ok(());
+        }
+        st.canvas_seq += 1;
+        let seq = st.canvas_seq;
+        st.pending_canvas = Some(pixels.to_vec());
+        work_cv.notify_one();
+        while !st.shutdown && st.canvas_done_seq < seq {
+            st = done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(err) = st.last_error.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn mark_canvas_done(&self, seq: u64, res: Result<(), String>) {
+        let (lock, _, done_cv) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.canvas_done_seq = seq;
+        if let Err(err) = res {
+            st.last_error = Some(err);
+        }
+        done_cv.notify_all();
+    }
+
+    pub fn consume_next_work(&self, render_pixels: &mut Vec<u32>) -> RenderWork {
+        let (lock, work_cv, _) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.shutdown
+            && st.pending_meta.is_none()
+            && st.pending_canvas.is_none()
+            && st.pending_bezel.is_none()
+            && st.pending_overlay.is_none()
+        {
+            st = work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.shutdown {
+            return RenderWork::Shutdown;
+        }
+        let bezel = st.pending_bezel.take();
+        let overlay = st.pending_overlay.take();
+        if let Some(pixels) = st.pending_canvas.take() {
+            return RenderWork::Canvas {
+                bezel,
+                overlay,
+                pixels,
+                seq: st.canvas_seq,
+            };
+        }
+        if let Some(meta) = st.pending_meta.take() {
+            std::mem::swap(&mut st.pending_pixels, render_pixels);
+            st.consumed_frames += 1;
+            return RenderWork::GameFrame {
+                bezel,
+                overlay,
+                meta,
+            };
+        }
+        RenderWork::UploadOnly { bezel, overlay }
+    }
+
+    pub fn request_shutdown(&self) {
+        let (lock, work_cv, done_cv) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown = true;
+        work_cv.notify_all();
+        done_cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub fn stats(&self) -> (u64, u64) {
+        let (lock, _, _) = &*self.inner;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (st.submitted_frames, st.consumed_frames)
+    }
+}
+
+impl Default for SharedFrameSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,12 +316,43 @@ impl SdlEventRaw {
     }
 }
 
+pub struct GlRenderTarget {
+    pub(super) gles: Gles2Pipeline,
+    pub(super) window: *mut c_void,
+    pub(super) gl_ctx: *mut c_void,
+    pub(super) swap_window: unsafe extern "C" fn(*mut c_void),
+    pub(super) gl_make_current: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+}
+
+// Safety: GlRenderTarget is only ever owned by one thread at a time; EGL context ownership
+// is explicitly unbound (`make_current_none`) before transfer and rebound (`make_current`) after.
+unsafe impl Send for GlRenderTarget {}
+
+impl GlRenderTarget {
+    pub fn make_current(&self) -> Result<(), String> {
+        if let Some(f) = self.gl_make_current {
+            let rc = unsafe { f(self.window, self.gl_ctx) };
+            if rc != 0 {
+                return Err(format!("SDL_GL_MakeCurrent failed (rc={rc})"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn make_current_none(&self) -> Result<(), String> {
+        if let Some(f) = self.gl_make_current {
+            let rc = unsafe { f(self.window, std::ptr::null_mut()) };
+            if rc != 0 {
+                return Err(format!("SDL_GL_MakeCurrent(NULL) failed (rc={rc})"));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct SdlVideo {
     sdl: Library,
-    gles: Gles2Pipeline,
-    window: *mut c_void,
-    gl_ctx: *mut c_void,
-    swap_window: unsafe extern "C" fn(*mut c_void),
+    gl_target: Option<GlRenderTarget>,
     set_swap_interval: Option<unsafe extern "C" fn(c_int) -> c_int>,
     poll_event: Option<unsafe extern "C" fn(*mut SdlEventRaw) -> c_int>,
     sdl_delay: Option<unsafe extern "C" fn(u32)>,
@@ -261,12 +482,17 @@ impl SdlVideo {
             }
 
             type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
+            type GlMakeCurrentFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
             type PollEventFn = unsafe extern "C" fn(*mut SdlEventRaw) -> c_int;
             type DelayFn = unsafe extern "C" fn(u32);
 
             let swap_window = *sdl
                 .get::<SwapWindowFn>(b"SDL_GL_SwapWindow\0")
                 .map_err(|e| format!("SDL_GL_SwapWindow missing: {e}"))?;
+            let gl_make_current = sdl
+                .get::<GlMakeCurrentFn>(b"SDL_GL_MakeCurrent\0")
+                .ok()
+                .map(|s| *s);
             let poll_event = sdl.get::<PollEventFn>(b"SDL_PollEvent\0").ok().map(|s| *s);
             let sdl_delay = sdl.get::<DelayFn>(b"SDL_Delay\0").ok().map(|s| *s);
 
@@ -282,10 +508,13 @@ impl SdlVideo {
 
             Ok(Self {
                 sdl,
-                gles,
-                window,
-                gl_ctx,
-                swap_window,
+                gl_target: Some(GlRenderTarget {
+                    gles,
+                    window,
+                    gl_ctx,
+                    swap_window,
+                    gl_make_current,
+                }),
                 set_swap_interval,
                 poll_event,
                 sdl_delay,
@@ -315,31 +544,70 @@ impl SdlVideo {
     }
 
     pub fn present(&self, argb: &[u32]) -> Result<(), String> {
+        let target = self
+            .gl_target
+            .as_ref()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
         unsafe {
-            self.gles.draw_argb(argb)?;
-            (self.swap_window)(self.window);
+            target.gles.draw_argb(argb)?;
+            (target.swap_window)(target.window);
         }
         Ok(())
     }
 
+    pub fn make_current(&self) -> Result<(), String> {
+        if let Some(ref target) = self.gl_target {
+            target.make_current()?;
+        }
+        Ok(())
+    }
+
+    pub fn make_current_none(&self) -> Result<(), String> {
+        if let Some(ref target) = self.gl_target {
+            target.make_current_none()?;
+        }
+        Ok(())
+    }
+
+    pub fn take_gl_target(&mut self) -> Result<GlRenderTarget, String> {
+        self.gl_target
+            .take()
+            .ok_or_else(|| "GL render target already detached".to_string())
+    }
+
+    pub fn restore_gl_target(&mut self, target: GlRenderTarget) {
+        self.gl_target = Some(target);
+    }
+
     pub fn upload_bezel(&mut self, pixels: &[u32], width: i32, height: i32) -> Result<(), String> {
-        unsafe { self.gles.upload_bezel(pixels, width, height) }
+        let target = self
+            .gl_target
+            .as_mut()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        unsafe { target.gles.upload_bezel(pixels, width, height) }
     }
 
     pub fn clear_bezel(&mut self) {
-        self.gles.clear_bezel();
+        if let Some(ref mut target) = self.gl_target {
+            target.gles.clear_bezel();
+        }
     }
 
+    #[allow(dead_code)]
     pub fn upload_overlay(
         &mut self,
         pixels: &[u32],
         width: i32,
         height: i32,
     ) -> Result<(), String> {
-        unsafe { self.gles.upload_overlay(pixels, width, height) }
+        let target = self
+            .gl_target
+            .as_mut()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        unsafe { target.gles.upload_overlay(pixels, width, height) }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn present_game_frame(
         &mut self,
         src_pixels: &[u32],
@@ -351,8 +619,12 @@ impl SdlVideo {
         draw_bezel: bool,
         draw_overlay: bool,
     ) -> Result<(), String> {
+        let target = self
+            .gl_target
+            .as_mut()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
         unsafe {
-            self.gles.draw_game_frame(
+            target.gles.draw_game_frame(
                 src_pixels,
                 src_w,
                 src_h,
@@ -362,7 +634,7 @@ impl SdlVideo {
                 draw_bezel,
                 draw_overlay,
             )?;
-            (self.swap_window)(self.window);
+            (target.swap_window)(target.window);
         }
         Ok(())
     }
@@ -507,11 +779,20 @@ impl Drop for SdlVideo {
                     close_joy(*j);
                 }
             }
-            if let Ok(d_ctx) = self.sdl.get::<DestroyFn>(b"SDL_GL_DeleteContext\0") {
-                d_ctx(self.gl_ctx);
-            }
-            if let Ok(d_win) = self.sdl.get::<DestroyFn>(b"SDL_DestroyWindow\0") {
-                d_win(self.window);
+            if let Some(target) = self.gl_target.take() {
+                let GlRenderTarget {
+                    gles,
+                    window,
+                    gl_ctx,
+                    ..
+                } = target;
+                drop(gles);
+                if let Ok(d_ctx) = self.sdl.get::<DestroyFn>(b"SDL_GL_DeleteContext\0") {
+                    d_ctx(gl_ctx);
+                }
+                if let Ok(d_win) = self.sdl.get::<DestroyFn>(b"SDL_DestroyWindow\0") {
+                    d_win(window);
+                }
             }
             if let Ok(quit) = self.sdl.get::<QuitFn>(b"SDL_Quit\0") {
                 quit();
@@ -523,6 +804,162 @@ impl Drop for SdlVideo {
 
 #[cfg(unix)]
 pub use unix_impl::SdlVideo;
+
+#[cfg(unix)]
+pub struct AsyncGamePresenter {
+    slot: SharedFrameSlot,
+    staging_pixels: Vec<u32>,
+    handle: Option<std::thread::JoinHandle<unix_impl::GlRenderTarget>>,
+}
+
+#[cfg(unix)]
+impl AsyncGamePresenter {
+    pub fn start(sdl: &mut SdlVideo) -> Result<Self, String> {
+        sdl.make_current_none()?;
+        let mut target = sdl.take_gl_target()?;
+        let slot = SharedFrameSlot::new();
+        let thread_slot = slot.clone();
+        let handle = std::thread::Builder::new()
+            .name("flux-gles2-render".into())
+            .spawn(move || {
+                if let Err(err) = target.make_current() {
+                    eprintln!("FluxUI render thread make_current warning: {err}");
+                }
+                let mut render_pixels = Vec::with_capacity(240 * 160);
+                let mut last_flip_start: Option<Instant> = None;
+
+                let pace_kmsdrm = |last: &mut Option<Instant>| {
+                    if let Some(prev) = *last {
+                        let min_next = prev + Duration::from_micros(MIN_KMSDRM_FRAME_US);
+                        let now = Instant::now();
+                        if min_next > now {
+                            std::thread::sleep(min_next - now);
+                        }
+                    }
+                    *last = Some(Instant::now());
+                };
+
+                let apply_uploads = |t: &mut unix_impl::GlRenderTarget,
+                                     bezel: Option<Option<(Vec<u32>, i32, i32)>>,
+                                     overlay: Option<(Vec<u32>, i32, i32)>| {
+                    if let Some(b) = bezel {
+                        match b {
+                            Some((px, w, h)) => {
+                                let _ = unsafe { t.gles.upload_bezel(&px, w, h) };
+                            }
+                            None => t.gles.clear_bezel(),
+                        }
+                    }
+                    if let Some((px, w, h)) = overlay {
+                        let _ = unsafe { t.gles.upload_overlay(&px, w, h) };
+                    }
+                };
+
+                loop {
+                    match thread_slot.consume_next_work(&mut render_pixels) {
+                        RenderWork::Shutdown => break,
+                        RenderWork::UploadOnly { bezel, overlay } => {
+                            apply_uploads(&mut target, bezel, overlay);
+                        }
+                        RenderWork::Canvas {
+                            bezel,
+                            overlay,
+                            pixels,
+                            seq,
+                        } => {
+                            apply_uploads(&mut target, bezel, overlay);
+                            pace_kmsdrm(&mut last_flip_start);
+                            let res = unsafe {
+                                target.gles.draw_argb(&pixels).map(|()| {
+                                    (target.swap_window)(target.window);
+                                })
+                            };
+                            thread_slot.mark_canvas_done(seq, res);
+                        }
+                        RenderWork::GameFrame {
+                            bezel,
+                            overlay,
+                            meta,
+                        } => {
+                            apply_uploads(&mut target, bezel, overlay);
+                            pace_kmsdrm(&mut last_flip_start);
+                            unsafe {
+                                if let Err(err) = target.gles.draw_game_frame(
+                                    &render_pixels,
+                                    meta.src_w,
+                                    meta.src_h,
+                                    meta.aspect_ratio,
+                                    meta.aspect_mode,
+                                    meta.filter,
+                                    meta.draw_bezel,
+                                    meta.draw_overlay,
+                                ) {
+                                    eprintln!("FluxUI render thread draw_game_frame error: {err}");
+                                } else {
+                                    (target.swap_window)(target.window);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let _ = target.make_current_none();
+                target
+            })
+            .map_err(|e| format!("failed to spawn render thread: {e}"))?;
+
+        Ok(Self {
+            slot,
+            staging_pixels: Vec::with_capacity(240 * 160),
+            handle: Some(handle),
+        })
+    }
+
+    pub fn submit_game_frame(&mut self, src_pixels: &[u32], meta: GameFrameMeta) {
+        self.slot
+            .submit_game_frame(&mut self.staging_pixels, src_pixels, meta);
+    }
+
+    #[allow(dead_code)]
+    pub fn upload_bezel(&self, pixels: Vec<u32>, width: i32, height: i32) {
+        self.slot.upload_bezel(pixels, width, height);
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_bezel(&self) {
+        self.slot.clear_bezel();
+    }
+
+    pub fn upload_overlay(&self, pixels: Vec<u32>, width: i32, height: i32) {
+        self.slot.upload_overlay(pixels, width, height);
+    }
+
+    pub fn present_canvas_sync(&self, pixels: &[u32]) -> Result<(), String> {
+        self.slot.present_canvas_sync(pixels)
+    }
+
+    pub fn finish(mut self, sdl: &mut SdlVideo) {
+        self.slot.request_shutdown();
+        if let Some(handle) = self.handle.take() {
+            if let Ok(target) = handle.join() {
+                sdl.restore_gl_target(target);
+                if let Err(err) = sdl.make_current() {
+                    eprintln!("FluxUI main thread make_current warning: {err}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AsyncGamePresenter {
+    fn drop(&mut self) {
+        self.slot.request_shutdown();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 #[cfg(not(unix))]
 pub struct SdlVideo;
@@ -589,4 +1026,100 @@ impl SdlVideo {
     }
 
     pub fn set_dpad_debounce(&mut self, _tier: flux_mod::DpadDebounceTier) {}
+}
+
+#[cfg(not(unix))]
+pub struct AsyncGamePresenter {
+    slot: SharedFrameSlot,
+    staging_pixels: Vec<u32>,
+}
+
+#[cfg(not(unix))]
+impl AsyncGamePresenter {
+    pub fn start(_sdl: &mut SdlVideo) -> Result<Self, String> {
+        Ok(Self {
+            slot: SharedFrameSlot::new(),
+            staging_pixels: Vec::new(),
+        })
+    }
+
+    pub fn submit_game_frame(&mut self, src_pixels: &[u32], meta: GameFrameMeta) {
+        self.slot
+            .submit_game_frame(&mut self.staging_pixels, src_pixels, meta);
+    }
+
+    #[allow(dead_code)]
+    pub fn upload_bezel(&self, pixels: Vec<u32>, width: i32, height: i32) {
+        self.slot.upload_bezel(pixels, width, height);
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_bezel(&self) {
+        self.slot.clear_bezel();
+    }
+
+    pub fn upload_overlay(&self, pixels: Vec<u32>, width: i32, height: i32) {
+        self.slot.upload_overlay(pixels, width, height);
+    }
+
+    pub fn present_canvas_sync(&self, _pixels: &[u32]) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn finish(self, _sdl: &mut SdlVideo) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_frame_slot_swaps_buffers_drops_stale_frames_and_shuts_down_cleanly() {
+        let slot = SharedFrameSlot::new();
+        let mut staging = Vec::with_capacity(4);
+        let mut render_buf = Vec::with_capacity(4);
+
+        let meta1 = GameFrameMeta {
+            src_w: 2,
+            src_h: 2,
+            aspect_ratio: 1.0,
+            aspect_mode: flux_libretro::AspectMode::AspectFit,
+            filter: flux_libretro::VideoFilter::None,
+            draw_bezel: false,
+            draw_overlay: false,
+        };
+        let meta2 = GameFrameMeta {
+            src_w: 2,
+            src_h: 2,
+            aspect_ratio: 1.5,
+            aspect_mode: flux_libretro::AspectMode::Full,
+            filter: flux_libretro::VideoFilter::SharpBilinear,
+            draw_bezel: true,
+            draw_overlay: true,
+        };
+
+        // Submit two frames before consumer wakes up -> old frame is overwritten (Zero-Backpressure)
+        slot.submit_game_frame(&mut staging, &[1, 2, 3, 4], meta1);
+        slot.submit_game_frame(&mut staging, &[5, 6, 7, 8], meta2);
+        assert_eq!(slot.stats(), (2, 0));
+
+        match slot.consume_next_work(&mut render_buf) {
+            RenderWork::GameFrame { meta, .. } => {
+                assert_eq!(render_buf, vec![5, 6, 7, 8]);
+                assert_eq!(meta.filter, flux_libretro::VideoFilter::SharpBilinear);
+            }
+            _ => panic!("expected GameFrame"),
+        }
+        assert_eq!(slot.stats(), (2, 1));
+
+        // Shutdown wakes a blocked consumer thread without deadlock
+        let slot_bg = slot.clone();
+        let jh = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            matches!(slot_bg.consume_next_work(&mut buf), RenderWork::Shutdown)
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        slot.request_shutdown();
+        assert!(jh.join().unwrap());
+    }
 }

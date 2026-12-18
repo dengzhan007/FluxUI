@@ -10,7 +10,7 @@ use super::state::AppState;
 use crate::canvas::{
     Canvas, DecodedImage, SCREEN_H, SCREEN_W, load_image, parse_hex_color, with_alpha,
 };
-use crate::sdl2::{InputAction, SdlVideo};
+use crate::sdl2::{AsyncGamePresenter, GameFrameMeta, InputAction, SdlVideo};
 use flux_audio::{AudioEngine, SfxKind};
 use flux_core::{GameEntry, PlatformDef};
 use flux_libretro::{
@@ -22,8 +22,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 12;
+const PAUSE_MENU_COUNT: usize = 13;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
+const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InGameExit {
@@ -529,6 +530,19 @@ pub fn run_ingame_loop(
     let mut last_flip_start = Instant::now() - frame_dur;
     sdl.set_swap_interval(0);
 
+    let init_perf_ctx = if session.fast_forward {
+        super::hwctrl::PerfContext::FastForward
+    } else {
+        super::hwctrl::PerfContext::InGame
+    };
+    super::hwctrl::apply_perf_profile_for_context(
+        state.user_prefs.perf_profile,
+        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        init_perf_ctx,
+    );
+
+    let mut presenter = AsyncGamePresenter::start(sdl)?;
+    let res = (|| -> Result<InGameExit, String> {
     loop {
         let now = Instant::now();
         if let Some((_, until)) = &state.volume_osd {
@@ -555,6 +569,11 @@ pub fn run_ingame_loop(
             audio.clear_game_stream();
             audio.end_game_stream();
             let _ = core.save_sram(&sram_path);
+            super::hwctrl::apply_perf_profile_for_context(
+                state.user_prefs.perf_profile,
+                state.user_prefs.platform_perf.get(&platform.id).copied(),
+                super::hwctrl::PerfContext::Sleep,
+            );
             super::hwctrl::set_backlight_off();
             let led = flux_led::LedClient::from_env();
             led.brightness(0);
@@ -566,6 +585,18 @@ pub fn run_ingame_loop(
                 }
             }
             super::hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+            let wake_ctx = if paused {
+                super::hwctrl::PerfContext::Paused
+            } else if session.fast_forward {
+                super::hwctrl::PerfContext::FastForward
+            } else {
+                super::hwctrl::PerfContext::InGame
+            };
+            super::hwctrl::apply_perf_profile_for_context(
+                state.user_prefs.perf_profile,
+                state.user_prefs.platform_perf.get(&platform.id).copied(),
+                wake_ctx,
+            );
             if state.user_prefs.led_enabled {
                 led.brightness(state.user_prefs.effective_led_brightness());
                 let lcol = state.active_led_color().to_string();
@@ -651,6 +682,16 @@ pub fn run_ingame_loop(
                             paused = false;
                             resume_mask = true;
                             hotkeys.reset_with_held(joy, sys_btns);
+                            let resume_ctx = if session.fast_forward {
+                                super::hwctrl::PerfContext::FastForward
+                            } else {
+                                super::hwctrl::PerfContext::InGame
+                            };
+                            super::hwctrl::apply_perf_profile_for_context(
+                                state.user_prefs.perf_profile,
+                                state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                resume_ctx,
+                            );
                             next_frame = Instant::now();
                             break;
                         }
@@ -717,6 +758,12 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             9 => {
+                                state.user_prefs.cycle_fast_forward_speed(-1);
+                                state.save_user_prefs();
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            10 => {
                                 state.adjust_volume(-5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -764,6 +811,12 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             9 => {
+                                state.user_prefs.cycle_fast_forward_speed(1);
+                                state.save_user_prefs();
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            10 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -776,6 +829,16 @@ pub fn run_ingame_loop(
                                 paused = false;
                                 resume_mask = true;
                                 hotkeys.reset_with_held(joy, sys_btns);
+                                let resume_ctx = if session.fast_forward {
+                                    super::hwctrl::PerfContext::FastForward
+                                } else {
+                                    super::hwctrl::PerfContext::InGame
+                                };
+                                super::hwctrl::apply_perf_profile_for_context(
+                                    state.user_prefs.perf_profile,
+                                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                    resume_ctx,
+                                );
                                 next_frame = Instant::now();
                                 break;
                             }
@@ -885,16 +948,22 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             9 => {
-                                state.adjust_volume(5);
+                                state.user_prefs.cycle_fast_forward_speed(1);
+                                state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
                             10 => {
+                                state.adjust_volume(5);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            11 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 suspend_session(core, audio, &sram_path);
                                 return Ok(InGameExit::Suspended);
                             }
-                            11 => {
+                            12 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 persist_sram_and_finish(core, audio, state, &sram_path);
                                 return Ok(InGameExit::Exited);
@@ -951,6 +1020,7 @@ pub fn run_ingame_loop(
                         state.user_prefs.show_fps,
                         state.user_prefs.rewind_enabled,
                         rewind_buf.is_disabled(),
+                        state.user_prefs.effective_fast_forward_speed(),
                         state.system_volume,
                         &preview,
                         accent,
@@ -963,7 +1033,7 @@ pub fn run_ingame_loop(
                     render_ingame_volume_osd(canvas, &theme, vol, accent);
                 }
                 last_flip_start = Instant::now();
-                sdl.present(&canvas.pixels)?;
+                presenter.present_canvas_sync(&canvas.pixels)?;
                 pause_dirty -= 1;
             } else if paused {
                 sdl.delay(16);
@@ -978,6 +1048,11 @@ pub fn run_ingame_loop(
                 HotkeyCommand::PauseMenu => {
                     paused = true;
                     audio.clear_game_stream();
+                    super::hwctrl::apply_perf_profile_for_context(
+                        state.user_prefs.perf_profile,
+                        state.user_prefs.platform_perf.get(&platform.id).copied(),
+                        super::hwctrl::PerfContext::Paused,
+                    );
                     trigger_sfx(state, audio, SfxKind::Toggle);
                     pause_idx = 0;
                     pause_dirty = 2;
@@ -1069,13 +1144,24 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::FastForward => {
                     session.fast_forward = !session.fast_forward;
-                    let label = if session.fast_forward {
-                        "2× 快进: 开启"
+                    let ff_speed = state.user_prefs.effective_fast_forward_speed();
+                    let perf_ctx = if session.fast_forward {
+                        super::hwctrl::PerfContext::FastForward
                     } else {
-                        "2× 快进: 关闭"
+                        super::hwctrl::PerfContext::InGame
+                    };
+                    super::hwctrl::apply_perf_profile_for_context(
+                        state.user_prefs.perf_profile,
+                        state.user_prefs.platform_perf.get(&platform.id).copied(),
+                        perf_ctx,
+                    );
+                    let label = if session.fast_forward {
+                        format!("{ff_speed}× 快进: 开启")
+                    } else {
+                        format!("{ff_speed}× 快进: 关闭")
                     };
                     ingame_toast = Some((
-                        label.to_string(),
+                        label,
                         Instant::now() + Duration::from_millis(1200),
                     ));
                 }
@@ -1105,6 +1191,8 @@ pub fn run_ingame_loop(
             && !rewind_buf.is_disabled();
 
         let t0 = Instant::now();
+        let ff_speed = state.user_prefs.effective_fast_forward_speed();
+        let mut frames_advanced: u32 = 1;
         if rewinding {
             if now.duration_since(last_rewind_pop) >= Duration::from_millis(100) {
                 last_rewind_pop = now;
@@ -1119,17 +1207,23 @@ pub fn run_ingame_loop(
                 }
             }
         } else {
-            if session.fast_forward {
+            let steps = if session.fast_forward { ff_speed.max(1) } else { 1 };
+            frames_advanced = 0;
+            let mut last_pcm: &[i16] = &[];
+            for step in 0..steps {
                 core.run_frame(&core_joy);
+                frames_advanced += 1;
+                last_pcm = core.audio_samples_44100();
                 if core.shutdown_requested() {
                     break;
                 }
+                if step + 1 < steps && t0.elapsed() >= Duration::from_micros(FAST_FORWARD_GUARD_US) {
+                    break;
+                }
             }
-            core.run_frame(&core_joy);
 
-            let pcm = core.audio_samples_44100();
-            if !pcm.is_empty() {
-                audio.push_pcm_i16(pcm);
+            if !last_pcm.is_empty() {
+                audio.push_pcm_i16(last_pcm);
             }
 
             if core.shutdown_requested() {
@@ -1157,7 +1251,7 @@ pub fn run_ingame_loop(
         let active_filter = state.user_prefs.effective_video_filter(&platform.id);
 
         // Update 250ms rolling FPS counter
-        fps_window_frames += if session.fast_forward && !rewinding { 2 } else { 1 };
+        fps_window_frames += if rewinding { 1 } else { frames_advanced };
         let fps_elapsed = now.duration_since(fps_window_start);
         if fps_elapsed >= Duration::from_millis(250) {
             fps_display_val = fps_window_frames as f32 / fps_elapsed.as_secs_f32().max(0.001);
@@ -1196,6 +1290,7 @@ pub fn run_ingame_loop(
                     &theme,
                     fps_display_val,
                     session.fast_forward,
+                    ff_speed,
                     rewinding,
                 );
             }
@@ -1208,44 +1303,36 @@ pub fn run_ingame_loop(
             if let Some((vol, _)) = state.volume_osd {
                 render_ingame_volume_osd(canvas, &theme, vol, accent);
             }
-            sdl.upload_overlay(&canvas.pixels, SCREEN_W as i32, SCREEN_H as i32)?;
+            presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
             overlay_dirty = false;
         }
         let t2 = Instant::now();
 
-        // Pace flip-to-flip cadence to >= 16.6ms so RK3562 KMSDRM never hits -16 (-EBUSY),
-        // while aligning to the core's native frame rate (e.g. GBA 59.7275 Hz = 16.74ms).
-        let min_flip_time = last_flip_start + Duration::from_micros(MIN_KMSDRM_FRAME_US);
-        let target_flip_time = next_frame.max(min_flip_time);
-        let now_before_flip = Instant::now();
-        if target_flip_time > now_before_flip {
-            std::thread::sleep(target_flip_time - now_before_flip);
-        }
-
-        last_flip_start = Instant::now();
         let (src_w, src_h) = core.frame_size();
-        sdl.present_game_frame(
+        presenter.submit_game_frame(
             core.frame_pixels(),
-            src_w,
-            src_h,
-            core.aspect_ratio(),
-            session.aspect_mode,
-            active_filter,
-            state.user_prefs.bezel_enabled,
-            has_overlay,
-        )?;
+            GameFrameMeta {
+                src_w,
+                src_h,
+                aspect_ratio: core.aspect_ratio(),
+                aspect_mode: session.aspect_mode,
+                filter: active_filter,
+                draw_bezel: state.user_prefs.bezel_enabled,
+                draw_overlay: has_overlay,
+            },
+        );
         let t3 = Instant::now();
 
         if bench_fps {
             bench_core_us += t1.duration_since(t0).as_micros() as u64;
             bench_blit_us += t2.duration_since(t1).as_micros() as u64;
-            bench_present_us += t3.duration_since(last_flip_start).as_micros() as u64;
+            bench_present_us += t3.duration_since(t2).as_micros() as u64;
             bench_frames += 1;
             if bench_frames >= 60 {
                 let wall_s = bench_window.elapsed().as_secs_f32().max(0.001);
                 let eff_fps = bench_frames as f32 / wall_s;
                 eprintln!(
-                    "FluxUI ingame perf ({bench_frames}f): core={:.2}ms blit={:.2}ms present={:.2}ms eff={:.1} FPS",
+                    "FluxUI ingame perf ({bench_frames}f): core={:.2}ms blit={:.2}ms submit={:.2}ms eff={:.1} FPS",
                     bench_core_us as f32 / bench_frames as f32 / 1000.0,
                     bench_blit_us as f32 / bench_frames as f32 / 1000.0,
                     bench_present_us as f32 / bench_frames as f32 / 1000.0,
@@ -1259,12 +1346,24 @@ pub fn run_ingame_loop(
             }
         }
 
-        let proposed_next = target_flip_time + frame_dur;
-        next_frame = if proposed_next < t3 { t3 } else { proposed_next };
+        // Pace core simulation to the core's native frame rate (e.g. GBA 59.7275 Hz = 16.74ms)
+        // without blocking on KMSDRM SwapWindow!
+        let proposed_next = next_frame + frame_dur;
+        let now_after = Instant::now();
+        if proposed_next > now_after {
+            std::thread::sleep(proposed_next - now_after);
+            next_frame = proposed_next;
+        } else {
+            next_frame = now_after;
+        }
     }
 
     persist_sram_and_finish(core, audio, state, &sram_path);
     Ok(InGameExit::Exited)
+    })();
+
+    presenter.finish(sdl);
+    res
 }
 
 fn suspend_session(core: &LibretroCore, audio: &mut AudioEngine, sram_path: &Path) {
@@ -1348,12 +1447,13 @@ fn render_fps_capsule(
     theme: &ThemeScheme,
     fps_val: f32,
     fast_forward: bool,
+    ff_speed: u8,
     rewinding: bool,
 ) {
     let label = if rewinding {
         "REWIND".to_string()
     } else if fast_forward {
-        format!("FF {:.0} FPS", fps_val)
+        format!("FF {ff_speed}× {:.0} FPS", fps_val)
     } else {
         format!("{:.1} FPS", fps_val)
     };
@@ -1466,6 +1566,7 @@ fn render_pause_menu(
     show_fps: bool,
     rewind_enabled: bool,
     rewind_tripped: bool,
+    ff_speed: u8,
     volume: u8,
     preview: &SlotPreviewInfo,
     accent: u32,
@@ -1485,7 +1586,7 @@ fn render_pause_menu(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 860;
-    let mh = 560;
+    let mh = 588;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
 
@@ -1533,13 +1634,14 @@ fn render_pause_menu(
         ("金手指", cheat_tag),
         ("FPS 显示", if show_fps { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
         ("实时回溯", rewind_tag),
+        ("快进倍率", format!("◀ {ff_speed}× ▶")),
         ("系统音量", format!("◀ {}% ▶", volume)),
         ("挂起回主界面", "HOME · 0ms".to_string()),
         ("退出回游戏列表", "保存 .srm".to_string()),
     ];
 
     let list_w = 530;
-    let row_h = 37;
+    let row_h = 36;
     let start_y = my + 94;
     let lbl_sz = theme.scaled_font(19);
     let val_sz = theme.scaled_font(17);
@@ -1681,11 +1783,12 @@ mod tests {
             true,
             false,
             false,
+            4,
             75,
             &preview,
             0xFF4B_5EAA,
         );
-        render_fps_capsule(&mut canvas, &theme, 59.7, false, false);
+        render_fps_capsule(&mut canvas, &theme, 59.7, false, 4, false);
         render_rewind_indicator(&mut canvas, &theme, 0xFF4B_5EAA);
         render_ingame_volume_osd(&mut canvas, &theme, 75, 0xFF4B_5EAA);
         render_ingame_toast(&mut canvas, &theme, "即时存档已保存 (槽位 0)", 0xFF4B_5EAA);

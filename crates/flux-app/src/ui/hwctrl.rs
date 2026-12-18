@@ -6,6 +6,56 @@
 use flux_mod::PerfProfile;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static LAST_APPLIED_PROFILE: Mutex<Option<PerfProfile>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfContext {
+    Menu,
+    InGame,
+    Paused,
+    FastForward,
+    Sleep,
+}
+
+/// Resolve the effective CPU performance profile for the current context.
+pub fn resolve_effective_perf_profile(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    context: PerfContext,
+) -> PerfProfile {
+    match context {
+        PerfContext::Sleep => PerfProfile::PowerSave,
+        PerfContext::Menu | PerfContext::Paused => {
+            if global == PerfProfile::Balanced {
+                PerfProfile::PowerSave
+            } else {
+                global
+            }
+        }
+        PerfContext::InGame => platform_override.unwrap_or(global),
+        PerfContext::FastForward => PerfProfile::Performance,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct PerfGovernorCache {
+    last_applied: Option<PerfProfile>,
+}
+
+impl PerfGovernorCache {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_if_changed_in(&mut self, root: &Path, profile: PerfProfile) -> Option<usize> {
+        if self.last_applied == Some(profile) {
+            return None;
+        }
+        let applied = apply_perf_profile_in(root, profile);
+        self.last_applied = Some(profile);
+        Some(applied)
+    }
+}
 
 const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 const DEFAULT_CPUFREQ_ROOT: &str = "/sys/devices/system/cpu/cpufreq";
@@ -145,9 +195,25 @@ pub fn apply_perf_profile_in(root: &Path, profile: PerfProfile) -> usize {
 }
 
 pub fn apply_perf_profile(profile: PerfProfile) -> usize {
-    apply_perf_profile_in(&cpufreq_root(), profile)
+    let mut guard = LAST_APPLIED_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == Some(profile) {
+        return 0;
+    }
+    let applied = apply_perf_profile_in(&cpufreq_root(), profile);
+    *guard = Some(profile);
+    applied
 }
 
+pub fn apply_perf_profile_for_context(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    context: PerfContext,
+) -> usize {
+    let target = resolve_effective_perf_profile(global, platform_override, context);
+    apply_perf_profile(target)
+}
+
+#[allow(dead_code)]
 pub fn read_cpu_freq_info_in(root: &Path) -> (String, Option<u32>) {
     let policies = discover_cpufreq_policies_in(root);
     let Some(first) = policies.first() else {
@@ -163,6 +229,7 @@ pub fn read_cpu_freq_info_in(root: &Path) -> (String, Option<u32>) {
     (gov, mhz)
 }
 
+#[allow(dead_code)]
 pub fn read_cpu_freq_info() -> (String, Option<u32>) {
     read_cpu_freq_info_in(&cpufreq_root())
 }
@@ -242,6 +309,74 @@ mod tests {
         let (gov, mhz) = read_cpu_freq_info_in(&root);
         assert_eq!(gov, "performance");
         assert_eq!(mhz, Some(1416));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_effective_perf_profile_covers_all_five_contexts() {
+        // Balanced global: Menu/Paused/Sleep drop to PowerSave; InGame uses Balanced or override; FastForward -> Performance
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Menu),
+            PerfProfile::PowerSave
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Paused),
+            PerfProfile::PowerSave
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Sleep),
+            PerfProfile::PowerSave
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::InGame),
+            PerfProfile::Balanced
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(
+                PerfProfile::Balanced,
+                Some(PerfProfile::Performance),
+                PerfContext::InGame
+            ),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::FastForward),
+            PerfProfile::Performance
+        );
+
+        // User-locked Performance: Menu/Paused stay Performance, Sleep still PowerSave
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::Menu),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::Paused),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::Sleep),
+            PerfProfile::PowerSave
+        );
+    }
+
+    #[test]
+    fn perf_governor_cache_deduplicates_identical_profile_writes() {
+        let root = make_tmp_dir("cpufreq_cache");
+        let pol0 = root.join("policy0");
+        fs::create_dir_all(&pol0).unwrap();
+        fs::write(
+            pol0.join("scaling_available_governors"),
+            "powersave schedutil performance\n",
+        )
+        .unwrap();
+        fs::write(pol0.join("scaling_governor"), "schedutil\n").unwrap();
+
+        let mut cache = PerfGovernorCache::default();
+        assert_eq!(cache.apply_if_changed_in(&root, PerfProfile::PowerSave), Some(1));
+        assert_eq!(cache.apply_if_changed_in(&root, PerfProfile::PowerSave), None);
+        assert_eq!(cache.apply_if_changed_in(&root, PerfProfile::Balanced), Some(1));
+        assert_eq!(cache.apply_if_changed_in(&root, PerfProfile::Balanced), None);
 
         let _ = fs::remove_dir_all(&root);
     }
