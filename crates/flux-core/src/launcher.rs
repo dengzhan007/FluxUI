@@ -169,6 +169,8 @@ pub fn build_launch_plan_with_bridge(
 /// - Full `rk3562-joystick` button/axis map + hotkeys (`SELECT+START` exit, `SELECT+X` menu)
 pub const CHROOT_RETROARCH_CFG_CONTENT: &str = "\
 system_directory = \"/storage/roms/bios\"
+global_core_options = \"true\"
+core_options_path = \"/storage/.config/retroarch/retroarch-core-options.cfg\"
 video_driver = \"gl\"
 video_context_driver = \"kms\"
 input_driver = \"linuxraw\"
@@ -222,6 +224,50 @@ pub fn build_chroot_retroarch_cfg(platform_id: &str) -> String {
     cfg
 }
 
+pub fn patch_flycast_emu_cfg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut replaced_backend = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("backend") && trimmed.contains('=') {
+            out.push_str("backend = alsa\n");
+            replaced_backend = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced_backend {
+        out.push_str("\n[audio]\nbackend = alsa\n");
+    }
+    out
+}
+
+pub fn upsert_retroarch_core_options(raw: &str, pairs: &[(&str, &str)]) -> String {
+    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+    for &(key, val) in pairs {
+        let formatted = format!("{key} = \"{val}\"");
+        let mut found = false;
+        for line in &mut lines {
+            if let Some((lhs, _)) = line.split_once('=') {
+                if lhs.trim() == key {
+                    *line = formatted.clone();
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            lines.push(formatted);
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i32, String> {
     execute_launch_plan_cancellable(plan, hook, None)
 }
@@ -252,6 +298,108 @@ pub fn execute_launch_plan_cancellable(
                 CHROOT_RETROARCH_APPEND_CFG,
                 build_chroot_retroarch_cfg(&plan.platform_id),
             );
+        }
+        if plan.platform_id == "dc" {
+            let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
+            let dst = Path::new("/run/emmc-storage/.config/flycast");
+            let src = Path::new("/run/emmc-sys/usr/config/flycast");
+            if !dst.join("emu.cfg").exists() && src.is_dir() {
+                let _ = std::fs::create_dir_all("/run/emmc-storage/.config");
+                let _ = Command::new("cp").args(["-rf"]).arg(src).arg(dst).status();
+            }
+            let emu_cfg = dst.join("emu.cfg");
+            if let Ok(raw) = std::fs::read_to_string(&emu_cfg) {
+                let patched = patch_flycast_emu_cfg(&raw);
+                if patched != raw {
+                    let _ = std::fs::write(&emu_cfg, patched);
+                }
+            }
+            let _ = std::fs::create_dir_all("/run/emmc-storage/roms/bios/dc");
+        }
+        if plan.platform_id == "ss" {
+            let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
+            let core_opts = Path::new("/run/emmc-storage/.config/retroarch/retroarch-core-options.cfg");
+            if let Some(parent) = core_opts.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let existing = std::fs::read_to_string(core_opts).unwrap_or_default();
+            let patched = upsert_retroarch_core_options(
+                &existing,
+                &[
+                    ("yabasanshiro_frameskip", "enabled"),
+                    ("yabasanshiro_resolution_mode", "original"),
+                    ("yabasanshiro_rbg_resolution_mode", "original"),
+                    ("yabasanshiro_sh2coretype", "dynarec"),
+                ],
+            );
+            if patched != existing {
+                let _ = std::fs::write(core_opts, patched);
+            }
+        }
+        if plan.platform_id == "nds" {
+            let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
+            let dst = Path::new("/run/emmc-storage/.config/drastic");
+            let src = Path::new("/run/emmc-sys/usr/config/drastic");
+            let _ = std::fs::create_dir_all(dst.join("config"));
+            let _ = std::fs::create_dir_all(dst.join("system"));
+            let _ = std::fs::create_dir_all("/run/emmc-storage/roms/savestates/nds");
+            let _ = std::fs::create_dir_all("/run/emmc-storage/roms/nds");
+            if !dst.join("config/drastic.cfg").exists() && src.join("config").is_dir() {
+                let _ = Command::new("cp")
+                    .args(["-rf"])
+                    .arg(format!("{}/config/.", src.display()))
+                    .arg(dst.join("config"))
+                    .status();
+            }
+            if src.join("system").is_dir() {
+                let _ = Command::new("cp")
+                    .args(["-rn"])
+                    .arg(format!("{}/system/.", src.display()))
+                    .arg(dst.join("system"))
+                    .status();
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for name in [
+                    "drastic",
+                    "drastic.gptk",
+                    "drastic_logo_0.raw",
+                    "drastic_logo_1.raw",
+                    "game_database.xml",
+                    "lib",
+                    "resources",
+                    "usrcheat.dat",
+                    "usrcheat_chs.dat",
+                ] {
+                    let link_path = dst.join(name);
+                    if !link_path.exists() {
+                        let _ = std::os::unix::fs::symlink(
+                            format!("/usr/config/drastic/{name}"),
+                            &link_path,
+                        );
+                    }
+                }
+                if !dst.join("backup").exists() {
+                    let _ = std::os::unix::fs::symlink("/storage/roms/nds", dst.join("backup"));
+                }
+                if !dst.join("savestates").exists() {
+                    let _ = std::os::unix::fs::symlink(
+                        "/storage/roms/savestates/nds",
+                        dst.join("savestates"),
+                    );
+                }
+                let launcher = dst.join("flux-launch.sh");
+                if !launcher.exists() {
+                    let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexec ./drastic \"$@\"\n";
+                    if std::fs::write(&launcher, script).is_ok() {
+                        let _ = std::fs::set_permissions(
+                            &launcher,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                }
+            }
         }
         if plan.platform_id == "psp" {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
@@ -409,6 +557,28 @@ mod tests {
             map_host_rom_to_chroot(Path::new("/custom/roms/demo.nes")),
             "/custom/roms/demo.nes"
         );
+    }
+
+    #[test]
+    fn patches_flycast_emu_cfg_to_alsa_and_upserts_core_options() {
+        let raw = "[audio]\nbackend = pulse\n\n[config]\npvr.AutoSkipFrame = 1\nrend.Resolution = 240\n";
+        let patched = patch_flycast_emu_cfg(raw);
+        assert!(patched.contains("backend = alsa"));
+        assert!(!patched.contains("backend = pulse"));
+        assert!(patched.contains("pvr.AutoSkipFrame = 1"));
+        assert!(patched.contains("rend.Resolution = 240"));
+
+        let opts = "yabasanshiro_frameskip = \"disabled\"\nother_opt = \"foo\"\n";
+        let updated = upsert_retroarch_core_options(
+            opts,
+            &[
+                ("yabasanshiro_frameskip", "enabled"),
+                ("yabasanshiro_resolution_mode", "original"),
+            ],
+        );
+        assert!(updated.contains("yabasanshiro_frameskip = \"enabled\""));
+        assert!(updated.contains("yabasanshiro_resolution_mode = \"original\""));
+        assert!(updated.contains("other_opt = \"foo\""));
     }
 
     #[test]

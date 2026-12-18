@@ -1166,9 +1166,10 @@ fn launch_game_now(
     trigger_sfx(state, audio, SfxKind::Confirm);
     audio.stop_bgm();
     let core_mod = state.resolved_core_mod(&platform.id).cloned();
-    hwctrl::apply_perf_profile_for_context(
+    hwctrl::apply_perf_profile_for_platform(
         state.user_prefs.perf_profile,
         state.user_prefs.platform_perf.get(&platform.id).copied(),
+        &platform.id,
         hwctrl::PerfContext::InGame,
     );
     let mut launch_platform = platform.clone();

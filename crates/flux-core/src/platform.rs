@@ -204,7 +204,8 @@ mod tests {
         assert_eq!(dc.runner, RunnerKind::Retroarch);
         assert_eq!(dc.core, "flycast_libretro.so");
         let nds = catalog.by_id("nds").expect("nds present");
-        assert_eq!(nds.core, "melonds_libretro.so");
+        assert_eq!(nds.runner, RunnerKind::EmmcBridge);
+        assert_eq!(nds.core, "/storage/.config/drastic/flux-launch.sh");
         let psp = catalog.by_id("psp").expect("psp present");
         assert_eq!(psp.runner, RunnerKind::EmmcBridge);
         assert_eq!(psp.args, vec!["--pause-menu-exit", "{chroot_rom}"]);

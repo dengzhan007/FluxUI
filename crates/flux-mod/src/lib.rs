@@ -712,6 +712,15 @@ impl Default for UserPrefs {
     }
 }
 
+/// Built-in per-platform default performance profile when global mode is `Balanced`
+/// and the user has not set a manual `user_prefs.platform_perf[platform_id]` override.
+pub fn default_platform_perf(platform_id: &str) -> PerfProfile {
+    match platform_id.trim().to_ascii_lowercase().as_str() {
+        "psp" | "dc" | "ss" | "n64" | "nds" => PerfProfile::Performance,
+        _ => PerfProfile::Balanced,
+    }
+}
+
 impl UserPrefs {
     pub const FONT_SCALE_PRESETS: [f32; 4] = [0.85, 1.00, 1.15, 1.30];
     pub const SLEEP_TIMEOUT_PRESETS: [u32; 5] = [0, 60, 180, 300, 600];
@@ -748,10 +757,14 @@ impl UserPrefs {
     }
 
     pub fn effective_perf_profile(&self, platform_id: &str) -> PerfProfile {
-        self.platform_perf
-            .get(platform_id)
-            .copied()
-            .unwrap_or(self.perf_profile)
+        if let Some(&override_prof) = self.platform_perf.get(platform_id) {
+            return override_prof;
+        }
+        if self.perf_profile == PerfProfile::Balanced {
+            default_platform_perf(platform_id)
+        } else {
+            self.perf_profile
+        }
     }
 
     pub fn clamp_fast_forward_speed(speed: u8) -> u8 {
@@ -988,5 +1001,31 @@ priority = 200
 
         prefs.bgm_volume = 150;
         assert_eq!(prefs.effective_bgm_volume(), 100);
+    }
+
+    #[test]
+    fn default_platform_perf_and_override_precedence() {
+        for id in ["psp", "dc", "ss", "n64", "nds"] {
+            assert_eq!(default_platform_perf(id), PerfProfile::Performance, "{id}");
+        }
+        for id in ["gb", "gbc", "gba", "fc", "sfc", "md", "segacd", "ps1", "ports"] {
+            assert_eq!(default_platform_perf(id), PerfProfile::Balanced, "{id}");
+        }
+
+        let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.perf_profile, PerfProfile::Balanced);
+        assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Performance);
+        assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Balanced);
+
+        // User manual override takes precedence over built-in table
+        prefs.platform_perf.insert("dc".into(), PerfProfile::Balanced);
+        prefs.platform_perf.insert("gba".into(), PerfProfile::Performance);
+        assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Balanced);
+        assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Performance);
+
+        // Explicit global PowerSave applies when no per-platform override exists
+        prefs.platform_perf.clear();
+        prefs.perf_profile = PerfProfile::PowerSave;
+        assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::PowerSave);
     }
 }

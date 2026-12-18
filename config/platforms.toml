@@ -48,9 +48,16 @@ theme_color = "#54A0FF"
 led_color = "cyan"
 rom_dir = "NDS"
 extensions = ["nds", "zip", "7z"]
-runner = "retroarch"
-# Stock eMMC SYSTEM pre-installs melonds_libretro.so (built-in FreeBIOS; melondsds segfaults on KMS/GLES)
-core = "melonds_libretro.so"
+runner = "emmc_bridge"
+# Stock eMMC SYSTEM pre-installs standalone DraStic (BIOS-free, full-speed); melonds_libretro.so remains available via Core Mods
+core = "/storage/.config/drastic/flux-launch.sh"
+args = ["{chroot_rom}"]
+
+[platforms.env]
+LD_LIBRARY_PATH = "/storage/.config/drastic/lib:/usr/lib"
+LD_PRELOAD = "/usr/lib/libmali.so.1"
+SDL_VIDEODRIVER = "kmsdrm"
+SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
 id = "psp"
