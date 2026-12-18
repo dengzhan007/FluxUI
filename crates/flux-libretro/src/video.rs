@@ -57,25 +57,51 @@ impl PixelFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AspectMode {
     #[default]
-    AspectFit,
+    SmartInteger,
     Integer,
+    AspectFit,
     Full,
 }
 
 impl AspectMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SmartInteger => "smart_integer",
+            Self::Integer => "integer",
+            Self::AspectFit => "aspect_fit",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "integer" => Self::Integer,
+            "aspect_fit" | "fit" => Self::AspectFit,
+            "full" => Self::Full,
+            _ => Self::SmartInteger,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::AspectFit => "保持比例",
+            Self::SmartInteger => "智能点对点",
             Self::Integer => "整数缩放",
+            Self::AspectFit => "保持比例",
             Self::Full => "满屏",
         }
     }
 
     pub fn cycle(self, dir: i8) -> Self {
-        let all = [Self::AspectFit, Self::Integer, Self::Full];
+        let all = [
+            Self::SmartInteger,
+            Self::Integer,
+            Self::AspectFit,
+            Self::Full,
+        ];
         let idx = all.iter().position(|&m| m == self).unwrap_or(0);
         let next = if dir < 0 {
             if idx == 0 { all.len() - 1 } else { idx - 1 }
@@ -199,6 +225,42 @@ pub fn convert_slice_to_argb8888(
     true
 }
 
+fn compute_integer_rect(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> (usize, usize, usize, usize) {
+    let scale = (dst_w / src_w).min(dst_h / src_h).max(1);
+    let w = (src_w * scale).min(dst_w);
+    let h = (src_h * scale).min(dst_h);
+    let x = (dst_w - w) / 2;
+    let y = (dst_h - h) / 2;
+    (x, y, w, h)
+}
+
+fn compute_aspect_fit_rect(
+    src_w: usize,
+    src_h: usize,
+    aspect_ratio: f32,
+    dst_w: usize,
+    dst_h: usize,
+) -> (usize, usize, usize, usize) {
+    let dar = if aspect_ratio.is_finite() && aspect_ratio > 0.05 {
+        aspect_ratio
+    } else {
+        src_w as f32 / src_h as f32
+    };
+    let dst_ar = dst_w as f32 / dst_h as f32;
+    let (w, h) = if dar >= dst_ar {
+        let w = dst_w;
+        let h = ((dst_w as f32 / dar).round() as usize).clamp(1, dst_h);
+        (w, h)
+    } else {
+        let h = dst_h;
+        let w = ((dst_h as f32 * dar).round() as usize).clamp(1, dst_w);
+        (w, h)
+    };
+    let x = (dst_w - w) / 2;
+    let y = (dst_h - h) / 2;
+    (x, y, w, h)
+}
+
 /// Compute destination rectangle `(x, y, w, h)` inside `(dst_w, dst_h)` for the chosen aspect mode.
 pub fn compute_dest_rect(
     src_w: usize,
@@ -213,33 +275,15 @@ pub fn compute_dest_rect(
     }
     match mode {
         AspectMode::Full => (0, 0, dst_w, dst_h),
-        AspectMode::Integer => {
-            let scale = (dst_w / src_w).min(dst_h / src_h).max(1);
-            let w = (src_w * scale).min(dst_w);
-            let h = (src_h * scale).min(dst_h);
-            let x = (dst_w - w) / 2;
-            let y = (dst_h - h) / 2;
-            (x, y, w, h)
-        }
-        AspectMode::AspectFit => {
-            let dar = if aspect_ratio.is_finite() && aspect_ratio > 0.05 {
-                aspect_ratio
+        AspectMode::Integer => compute_integer_rect(src_w, src_h, dst_w, dst_h),
+        AspectMode::AspectFit => compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h),
+        AspectMode::SmartInteger => {
+            let scale = (dst_w / src_w).min(dst_h / src_h);
+            if scale >= 2 && (src_w * scale * 4 >= dst_w * 3 || src_h * scale * 4 >= dst_h * 3) {
+                compute_integer_rect(src_w, src_h, dst_w, dst_h)
             } else {
-                src_w as f32 / src_h as f32
-            };
-            let dst_ar = dst_w as f32 / dst_h as f32;
-            let (w, h) = if dar >= dst_ar {
-                let w = dst_w;
-                let h = ((dst_w as f32 / dar).round() as usize).clamp(1, dst_h);
-                (w, h)
-            } else {
-                let h = dst_h;
-                let w = ((dst_h as f32 * dar).round() as usize).clamp(1, dst_w);
-                (w, h)
-            };
-            let x = (dst_w - w) / 2;
-            let y = (dst_h - h) / 2;
-            (x, y, w, h)
+                compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h)
+            }
         }
     }
 }
@@ -567,6 +611,35 @@ mod tests {
 
         let full = compute_dest_rect(240, 160, 1.5, 1024, 768, AspectMode::Full);
         assert_eq!(full, (0, 0, 1024, 768));
+    }
+
+    #[test]
+    fn smart_integer_uses_integer_when_coverage_sufficient_and_falls_back_to_aspect_fit() {
+        // GBA 240x160 -> 4x = 960x640 (>= 75% of 1024x768) -> Integer
+        assert_eq!(
+            compute_dest_rect(240, 160, 1.5, 1024, 768, AspectMode::SmartInteger),
+            (32, 64, 960, 640)
+        );
+        // GB 160x144 -> 5x = 800x720 (>= 75% height) -> Integer
+        assert_eq!(
+            compute_dest_rect(160, 144, 160.0 / 144.0, 1024, 768, AspectMode::SmartInteger),
+            (112, 24, 800, 720)
+        );
+        // SFC 256x224 -> 3x = 768x672 (>= 75% width and height) -> Integer
+        assert_eq!(
+            compute_dest_rect(256, 224, 256.0 / 224.0, 1024, 768, AspectMode::SmartInteger),
+            (128, 48, 768, 672)
+        );
+        // CPS3 384x224 -> 2x = 768x448 (height 448 < 576 = 75% of 768, width 768 == 75% of 1024 -> wait: 384*2*4 = 3072 == 1024*3!)
+        // Use 400x224 or 640x480 (scale=1 < 2) to test AspectFit fallback!
+        assert_eq!(
+            compute_dest_rect(640, 480, 4.0 / 3.0, 1024, 768, AspectMode::SmartInteger),
+            (0, 0, 1024, 768)
+        );
+        assert_eq!(
+            compute_dest_rect(320, 400, 4.0 / 3.0, 1024, 768, AspectMode::SmartInteger),
+            (0, 0, 1024, 768)
+        );
     }
 
     #[test]

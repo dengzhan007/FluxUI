@@ -17,7 +17,7 @@ use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
 use flux_cloud::{CloudLaunchHook, default_cloud_config_path};
 use flux_core::{
     LaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, default_platforms_overlay_dir,
-    execute_launch_plan,
+    execute_launch_plan_cancellable,
 };
 use flux_led::LedClient;
 use flux_mod::{AnimationSpeed, CoreRunnerPreference, default_mods_roots, default_wallpapers_dir};
@@ -1227,7 +1227,12 @@ fn launch_game_now(
                     platform: platform.clone(),
                     game: game.clone(),
                     core,
-                    session: InGameSessionState::default(),
+                    session: InGameSessionState {
+                        aspect_mode: flux_libretro::AspectMode::from_str_lossy(
+                            state.user_prefs.effective_aspect_mode_str(&platform.id),
+                        ),
+                        ..InGameSessionState::default()
+                    },
                 };
                 let play_start = Instant::now();
                 let run_res = run_ingame_loop(
@@ -1283,8 +1288,9 @@ fn launch_game_now(
         plan.command.args.join(" ")
     );
     let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
+    let force_exit = vol_watcher.force_exit_flag();
     let play_start = Instant::now();
-    let res = execute_launch_plan(&plan, &cloud_hook);
+    let res = execute_launch_plan_cancellable(&plan, &cloud_hook, Some(&force_exit));
     let play_secs = play_start.elapsed().as_secs();
     state.system_volume = vol_watcher.stop();
     std::thread::sleep(std::time::Duration::from_millis(60));

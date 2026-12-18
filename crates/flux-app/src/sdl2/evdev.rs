@@ -701,22 +701,29 @@ pub struct InGameVolumeWatcher {
     #[cfg(target_os = "linux")]
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    force_exit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl InGameVolumeWatcher {
+    pub fn force_exit_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.force_exit)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn start(initial_ui_vol: u8) -> Self {
         use std::ffi::CString;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         const EV_KEY: u16 = 0x01;
         const KEY_VOLUMEDOWN: u16 = 114;
         const KEY_VOLUMEUP: u16 = 115;
         const BTN_SOUTH: u16 = 0x130;
+        const BTN_START: u16 = 0x13b;
+        const BTN_MODE: u16 = 0x13c;
         const EVIOCGBIT_KEY_96: libc::c_ulong = 0x8060_4521;
 
         #[repr(C)]
@@ -731,8 +738,10 @@ impl InGameVolumeWatcher {
 
         let stop = Arc::new(AtomicBool::new(false));
         let volume = Arc::new(AtomicU8::new(initial_ui_vol.min(100)));
+        let force_exit = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let vol_bg = Arc::clone(&volume);
+        let force_bg = Arc::clone(&force_exit);
 
         let handle = std::thread::spawn(move || {
             let mut fds = Vec::new();
@@ -762,7 +771,7 @@ impl InGameVolumeWatcher {
                     let bit = |b: usize| (b / 8) < keybits.len() && (keybits[b / 8] & (1 << (b % 8))) != 0;
                     let has_vol = has_keys && (bit(KEY_VOLUMEDOWN as usize) || bit(KEY_VOLUMEUP as usize));
                     let is_gamepad = has_keys && bit(BTN_SOUTH as usize);
-                    if has_vol && !is_gamepad {
+                    if has_vol || is_gamepad {
                         fds.push(fd);
                     } else {
                         unsafe { libc::close(fd); }
@@ -778,6 +787,9 @@ impl InGameVolumeWatcher {
                 code: 0,
                 value: 0,
             };
+            let mut home_held = false;
+            let mut start_held = false;
+            let mut combo_since: Option<Instant> = None;
 
             while !stop_bg.load(Ordering::Relaxed) {
                 for &fd in &fds {
@@ -786,20 +798,29 @@ impl InGameVolumeWatcher {
                         if n != sz as isize {
                             break;
                         }
-                        if ev.ev_type == EV_KEY && (ev.value == 1 || ev.value == 2) {
-                            let delta: i16 = match ev.code {
-                                KEY_VOLUMEUP => 5,
-                                KEY_VOLUMEDOWN => -5,
-                                _ => 0,
-                            };
-                            if delta != 0 {
-                                let cur = vol_bg.load(Ordering::Relaxed) as i16;
-                                let next = (cur + delta).clamp(0, 100) as u8;
-                                vol_bg.store(next, Ordering::Relaxed);
-                                crate::ui::sysinfo::apply_rk817_volume_async(next);
+                        if ev.ev_type == EV_KEY {
+                            match ev.code {
+                                BTN_MODE => home_held = ev.value != 0,
+                                BTN_START => start_held = ev.value != 0,
+                                KEY_VOLUMEUP | KEY_VOLUMEDOWN if ev.value == 1 || ev.value == 2 => {
+                                    let delta: i16 = if ev.code == KEY_VOLUMEUP { 5 } else { -5 };
+                                    let cur = vol_bg.load(Ordering::Relaxed) as i16;
+                                    let next = (cur + delta).clamp(0, 100) as u8;
+                                    vol_bg.store(next, Ordering::Relaxed);
+                                    crate::ui::sysinfo::apply_rk817_volume_async(next);
+                                }
+                                _ => {}
                             }
                         }
                     }
+                }
+                if home_held && start_held {
+                    let t0 = combo_since.get_or_insert_with(Instant::now);
+                    if t0.elapsed() >= Duration::from_millis(1500) {
+                        force_bg.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    combo_since = None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -812,6 +833,7 @@ impl InGameVolumeWatcher {
         Self {
             stop,
             volume,
+            force_exit,
             handle: Some(handle),
         }
     }
@@ -820,6 +842,7 @@ impl InGameVolumeWatcher {
     pub fn start(initial_ui_vol: u8) -> Self {
         Self {
             volume: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial_ui_vol.min(100))),
+            force_exit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

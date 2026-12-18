@@ -49,7 +49,7 @@ led_color = "cyan"
 rom_dir = "NDS"
 extensions = ["nds", "zip", "7z"]
 runner = "retroarch"
-# Stock eMMC SYSTEM pre-installs melonds_libretro.so; standalone drastic requires user files in /storage/.config/drastic
+# Stock eMMC SYSTEM pre-installs melonds_libretro.so (built-in FreeBIOS; melondsds segfaults on KMS/GLES)
 core = "melonds_libretro.so"
 
 [[platforms]]
@@ -63,6 +63,12 @@ rom_dir = "PSP"
 extensions = ["iso", "cso", "chd", "pbp"]
 runner = "emmc_bridge"
 core = "ppsspp"
+args = ["--pause-menu-exit", "{chroot_rom}"]
+
+[platforms.env]
+LD_PRELOAD = "/usr/lib/libmali.so.1"
+SDL_VIDEODRIVER = "kmsdrm"
+SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
 id = "gg"
@@ -110,7 +116,8 @@ led_color = "magenta"
 rom_dir = "SFC"
 extensions = ["sfc", "smc", "zip", "7z"]
 runner = "retroarch"
-core = "snes9x_libretro.so"
+# snes9x2010_libretro.so renders SuperFX/SFC cleanly in-process (stock snes9x_libretro.so outputs black frames)
+core = "snes9x2010_libretro.so"
 
 [[platforms]]
 id = "md"
@@ -145,8 +152,8 @@ theme_color = "#10AC84"
 led_color = "green"
 rom_dir = "N64"
 extensions = ["z64", "n64", "v64", "zip"]
-runner = "emmc_bridge"
-core = "mupen64plus"
+runner = "retroarch"
+core = "mupen64plus_next_libretro.so"
 
 [[platforms]]
 id = "ps1"
@@ -157,8 +164,8 @@ theme_color = "#0984E3"
 led_color = "white"
 rom_dir = "PS"
 extensions = ["chd", "m3u", "cue", "pbp", "iso", "bin"]
-runner = "emmc_bridge"
-core = "duckstation-sa"
+runner = "retroarch"
+core = "pcsx_rearmed_libretro.so"
 
 [[platforms]]
 id = "ss"
@@ -169,8 +176,8 @@ theme_color = "#1E3799"
 led_color = "blue"
 rom_dir = "SATURN"
 extensions = ["chd", "m3u", "cue", "iso", "bin"]
-runner = "emmc_bridge"
-core = "yabasanshiro"
+runner = "retroarch"
+core = "yabasanshiro_libretro.so"
 
 [[platforms]]
 id = "dc"
@@ -181,8 +188,8 @@ theme_color = "#E67E22"
 led_color = "yellow"
 rom_dir = "DC"
 extensions = ["chd", "cdi", "gdi", "m3u"]
-runner = "emmc_bridge"
-core = "flycast"
+runner = "retroarch"
+core = "flycast_libretro.so"
 
 [[platforms]]
 id = "pcecd"
@@ -254,7 +261,8 @@ led_color = "rainbow"
 rom_dir = "Ports"
 extensions = ["sh"]
 runner = "emmc_bridge"
-core = "start_portmaster.sh"
+core = "/bin/bash"
+args = ["{chroot_rom}"]
 
 [[platforms]]
 id = "flash"

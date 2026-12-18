@@ -8,6 +8,7 @@ pub use history::{
 };
 pub use launcher::{
     LaunchCommand, LaunchHook, LaunchPlan, NoopLaunchHook, build_launch_plan, execute_launch_plan,
+    execute_launch_plan_cancellable,
 };
 pub use platform::{
     MediaType, PlatformCatalog, PlatformCategory, PlatformDef, PlatformSaveRule, RunnerKind,

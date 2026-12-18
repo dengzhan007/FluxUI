@@ -23,6 +23,7 @@ fn main() -> ExitCode {
     let mut led_test = false;
     let mut no_audio = false;
     let mut dump_frame_dir: Option<PathBuf> = None;
+    let mut smoke_core: Option<(String, PathBuf)> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -56,6 +57,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+            "--smoke-core" => {
+                if let (Some(c), Some(r)) = (args.get(i + 1), args.get(i + 2)) {
+                    smoke_core = Some((c.clone(), PathBuf::from(r)));
+                    i += 2;
+                } else {
+                    eprintln!("--smoke-core requires <core> <rom>");
+                    return ExitCode::from(2);
+                }
+            }
             "--help" | "-h" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -83,6 +93,66 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if let Some((core_name, rom_path)) = smoke_core {
+        let Some(core_path) = flux_libretro::resolve_core_path(&core_name) else {
+            eprintln!("smoke-core: core not found: {core_name}");
+            return ExitCode::from(1);
+        };
+        let sys_dir = PathBuf::from(env::var("FLUXUI_BIOS_DIR").unwrap_or_else(|_| "/mnt/sdcard/Bios".into()));
+        let save_dir = PathBuf::from("/tmp/fluxui-smoke-saves");
+        eprintln!("smoke-core: loading {} with {}", core_path.display(), rom_path.display());
+        match flux_libretro::LibretroCore::load(&core_path, &rom_path, &sys_dir, &save_dir) {
+            Ok(mut core) => {
+                eprintln!(
+                    "smoke-core: loaded '{}' fps={:.2} audio={:.1}Hz",
+                    core.library_name(),
+                    core.fps(),
+                    core.sample_rate()
+                );
+                let joy = flux_libretro::JoypadState::default();
+                for f in 0..180 {
+                    core.run_frame(&joy);
+                    if f == 0 || f == 59 || f == 179 {
+                        let (w, h) = core.frame_size();
+                        let pixels = core.frame_pixels();
+                        let mut non_black = 0usize;
+                        let mut non_white = 0usize;
+                        let mut colors = std::collections::HashSet::new();
+                        for &px in pixels {
+                            let rgb = px & 0x00FF_FFFF;
+                            if rgb != 0 {
+                                non_black += 1;
+                            }
+                            if rgb != 0x00FF_FFFF {
+                                non_white += 1;
+                            }
+                            colors.insert(rgb);
+                        }
+                        let unique_colors = colors.len();
+                        let verdict = if unique_colors >= 8 && non_black > 0 && non_white > 0 {
+                            "REAL_OUTPUT"
+                        } else if non_black == 0 {
+                            "BLACK_SCREEN"
+                        } else if non_white == 0 {
+                            "WHITE_SCREEN"
+                        } else {
+                            "LOW_COLOR_SCREEN"
+                        };
+                        eprintln!(
+                            "smoke-core: frame {f} size={w}x{h} unique_colors={unique_colors} non_black={non_black} non_white={non_white} verdict={verdict} shutdown={}",
+                            core.shutdown_requested()
+                        );
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("smoke-core: load error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     if list_platforms {
         for p in &catalog.platforms {

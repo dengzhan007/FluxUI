@@ -361,6 +361,17 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
 /// 2. `/mnt/sdcard/Cores/<core>.so`
 /// 3. Multi-path eMMC probe (with optional read-only `baseos-emmc-bridge mount`)
 /// 4. Return `Err(LoadError)` so caller falls back cleanly to RetroArch.
+/// Cores known to crash on host `dlopen` (e.g. BaseOS vs eMMC AISOS glibc/ABI mismatch)
+/// or requiring 3D `HW_RENDER` contexts better handled by chroot RetroArch.
+const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
+    "beetle_pce_fast_libretro.so",
+    "mame2003_plus_libretro.so",
+    "fbneo_libretro.so",
+    "mupen64plus_next_libretro.so",
+    "yabasanshiro_libretro.so",
+    "flycast_libretro.so",
+];
+
 pub fn try_load_direct_core(
     platform: &PlatformDef,
     game: &GameEntry,
@@ -370,6 +381,12 @@ pub fn try_load_direct_core(
         return Err(LoadError::CoreNotFound(
             "disabled via FLUXUI_DIRECT_LIBRETRO=0".into(),
         ));
+    }
+    if core_mod.is_none() && DIRECT_LIBRETRO_DENYLIST.contains(&platform.core.as_str()) {
+        return Err(LoadError::CoreNotFound(format!(
+            "{} routed to RetroArch (direct-libretro denylist)",
+            platform.core
+        )));
     }
     let core_path = if let Some(m) = core_mod {
         if m.entry.runner == CoreRunnerPreference::Retroarch {
@@ -725,6 +742,11 @@ pub fn run_ingame_loop(
                             }
                             3 => {
                                 session.aspect_mode = session.aspect_mode.cycle(-1);
+                                state.user_prefs.platform_aspect.insert(
+                                    platform.id.clone(),
+                                    session.aspect_mode.as_str().to_string(),
+                                );
+                                state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
@@ -778,6 +800,11 @@ pub fn run_ingame_loop(
                             }
                             3 => {
                                 session.aspect_mode = session.aspect_mode.cycle(1);
+                                state.user_prefs.platform_aspect.insert(
+                                    platform.id.clone(),
+                                    session.aspect_mode.as_str().to_string(),
+                                );
+                                state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
@@ -901,6 +928,11 @@ pub fn run_ingame_loop(
                             }
                             3 => {
                                 session.aspect_mode = session.aspect_mode.cycle(1);
+                                state.user_prefs.platform_aspect.insert(
+                                    platform.id.clone(),
+                                    session.aspect_mode.as_str().to_string(),
+                                );
+                                state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
@@ -1041,6 +1073,27 @@ pub fn run_ingame_loop(
             continue;
         }
 
+        // Unconditional emergency exit (SELECT + START) and menu (SELECT + X) so
+        // core error screens or unusual frame rates never trap the user.
+        if !resume_mask && joy.select && joy.start {
+            trigger_sfx(state, audio, SfxKind::Confirm);
+            persist_sram_and_finish(core, audio, state, &sram_path);
+            return Ok(InGameExit::Exited);
+        }
+        if !resume_mask && joy.select && joy.x {
+            paused = true;
+            audio.clear_game_stream();
+            super::hwctrl::apply_perf_profile_for_context(
+                state.user_prefs.perf_profile,
+                state.user_prefs.platform_perf.get(&platform.id).copied(),
+                super::hwctrl::PerfContext::Paused,
+            );
+            trigger_sfx(state, audio, SfxKind::Toggle);
+            pause_idx = 0;
+            pause_dirty = 2;
+            continue;
+        }
+
         // Data-driven hotkey evaluation
         let hk = hotkeys.update(joy, sys_btns, now);
         for cmd in hk.commands {
@@ -1137,6 +1190,11 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::AspectCycle => {
                     session.aspect_mode = session.aspect_mode.cycle(1);
+                    state.user_prefs.platform_aspect.insert(
+                        platform.id.clone(),
+                        session.aspect_mode.as_str().to_string(),
+                    );
+                    state.save_user_prefs();
                     ingame_toast = Some((
                         format!("画面比例: {}", session.aspect_mode.label()),
                         Instant::now() + Duration::from_millis(1200),
