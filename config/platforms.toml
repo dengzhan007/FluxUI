@@ -56,6 +56,7 @@ args = ["{chroot_rom}"]
 [platforms.env]
 LD_LIBRARY_PATH = "/storage/.config/drastic/lib"
 SDL_VIDEODRIVER = "kmsdrm"
+SDL_RENDER_DRIVER = "software"
 SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
@@ -182,14 +183,8 @@ theme_color = "#1E3799"
 led_color = "blue"
 rom_dir = "SATURN"
 extensions = ["chd", "m3u", "cue", "iso", "bin"]
-runner = "emmc_bridge"
-# Stock eMMC SYSTEM defaults to standalone yabasanshiro-sa; yabasanshiro_libretro.so triggers Mali-G52 DATA_INVALID_FAULT under KMSDRM gl and SIGSEGV under glcore
-core = "/storage/.config/yabasanshiro/flux-launch.sh"
-args = ["{chroot_rom}"]
-
-[platforms.env]
-SDL_VIDEODRIVER = "kmsdrm"
-SDL_AUDIODRIVER = "alsa"
+runner = "retroarch"
+core = "yabasanshiro_libretro.so"
 
 [[platforms]]
 id = "dc"

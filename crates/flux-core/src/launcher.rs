@@ -360,17 +360,6 @@ pub fn execute_launch_plan_cancellable(
             if patched != existing {
                 let _ = std::fs::write(core_opts, patched);
             }
-            let dst = Path::new("/run/emmc-storage/.config/yabasanshiro");
-            let src = Path::new("/run/emmc-sys/usr/config/yabasanshiro");
-            let _ = std::fs::create_dir_all(dst);
-            if !dst.join(".config").exists() && src.join(".config").is_file() {
-                let _ = std::fs::copy(src.join(".config"), dst.join(".config"));
-            }
-            #[cfg(unix)]
-            {
-                let script = "#!/bin/sh\nif [ -f /storage/roms/bios/saturn_bios.bin ]; then\n  exec /usr/bin/yabasanshiro -r 2 -i \"$1\" -b /storage/roms/bios/saturn_bios.bin\nfi\nexec /usr/bin/yabasanshiro -r 2 -i \"$1\"\n";
-                write_exec_script_if_changed(&dst.join("flux-launch.sh"), script);
-            }
         }
         if plan.platform_id == "nds" {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();

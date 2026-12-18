@@ -198,8 +198,8 @@ mod tests {
         assert_eq!(n64.runner, RunnerKind::Retroarch);
         assert_eq!(n64.core, "mupen64plus_next_libretro.so");
         let ss = catalog.by_id("ss").expect("ss present");
-        assert_eq!(ss.runner, RunnerKind::EmmcBridge);
-        assert_eq!(ss.core, "/storage/.config/yabasanshiro/flux-launch.sh");
+        assert_eq!(ss.runner, RunnerKind::Retroarch);
+        assert_eq!(ss.core, "yabasanshiro_libretro.so");
         let dc = catalog.by_id("dc").expect("dc present");
         assert_eq!(dc.runner, RunnerKind::Retroarch);
         assert_eq!(dc.core, "flycast_libretro.so");
