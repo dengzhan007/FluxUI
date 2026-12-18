@@ -43,9 +43,38 @@ pub fn scan_library(catalog: &PlatformCatalog, games_root: &Path) -> Vec<Platfor
         .collect()
 }
 
-/// Scan one platform directory with multi-disc folding and optional gamelist.xml metadata.
+fn find_platform_dir(games_root: &Path, rom_dir: &str) -> Option<PathBuf> {
+    let exact = games_root.join(rom_dir);
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    let entries = fs::read_dir(games_root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.eq_ignore_ascii_case(rom_dir) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn should_skip_subdir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "images" | "imgs" | "media" | "videos" | "manuals" | "bezels" | "saves" | "bios"
+        )
+}
+
+/// Scan one platform directory (up to 1 subdirectory deep) with multi-disc folding and optional gamelist.xml metadata.
 pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry> {
-    let dir = games_root.join(&platform.rom_dir);
+    let Some(dir) = find_platform_dir(games_root, &platform.rom_dir) else {
+        return Vec::new();
+    };
     let entries = match fs::read_dir(&dir) {
         Ok(rd) => rd,
         Err(_) => return Vec::new(),
@@ -59,20 +88,43 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
 
     let meta = load_gamelist_xml(&dir);
 
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .filter(|p| {
-            p.extension()
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.extension()
                 .and_then(|e| e.to_str())
-                .map(|e| allowed.contains(&e.to_ascii_lowercase()))
-                .unwrap_or(false)
-        })
-        .collect();
+                .is_some_and(|e| allowed.contains(&e.to_ascii_lowercase()))
+            {
+                files.push(p);
+            }
+        } else if p.is_dir() {
+            let skip = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(should_skip_subdir);
+            if skip {
+                continue;
+            }
+            if let Ok(sub_entries) = fs::read_dir(&p) {
+                for sub in sub_entries.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file()
+                        && sp
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| allowed.contains(&e.to_ascii_lowercase()))
+                    {
+                        files.push(sp);
+                    }
+                }
+            }
+        }
+    }
     files.sort();
 
-    // Hide raw .bin/.img tracks when a .cue/.chd/.m3u with the same stem exists.
-    let preferred_stems: HashSet<String> = files
+    // Hide raw .bin/.img tracks when a .cue/.chd/.m3u with the same stem exists in the same directory.
+    let preferred_stems: HashSet<(PathBuf, String)> = files
         .iter()
         .filter(|p| {
             matches!(
@@ -83,7 +135,11 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
                 Some("m3u" | "cue" | "chd")
             )
         })
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()))
+        .filter_map(|p| {
+            let parent = p.parent()?.to_path_buf();
+            let stem = p.file_stem()?.to_str()?.to_ascii_lowercase();
+            Some((parent, stem))
+        })
         .collect();
 
     let mut grouped: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
@@ -97,8 +153,9 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
+        let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
         if matches!(ext.as_str(), "bin" | "img")
-            && preferred_stems.contains(&stem.to_ascii_lowercase())
+            && preferred_stems.contains(&(parent, stem.to_ascii_lowercase()))
         {
             continue;
         }
@@ -260,6 +317,41 @@ mod tests {
         assert_eq!(games[0].title, "最终幻想 VII");
         assert_eq!(games[0].disc_paths.len(), 2);
         assert!(games[0].cover_path.as_ref().unwrap().ends_with("images/ff7.png"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_one_subdir_depth_skips_media_and_matches_platform_case_insensitively() {
+        let root = temp_dir("scanner-subdir");
+        let ports_dir = root.join("PORTS");
+        let celeste_sub = ports_dir.join("celeste64");
+        let images_sub = ports_dir.join("images");
+        fs::create_dir_all(&celeste_sub).unwrap();
+        fs::create_dir_all(&images_sub).unwrap();
+        fs::write(ports_dir.join("Celeste64.sh"), b"").unwrap();
+        fs::write(celeste_sub.join("SubGame.sh"), b"").unwrap();
+        fs::write(images_sub.join("ignored.sh"), b"").unwrap();
+
+        let ports = PlatformDef {
+            id: "ports".into(),
+            name: "PortMaster".into(),
+            category: PlatformCategory::ArcadePorts,
+            media_type: MediaType::Arcade,
+            theme_color: "#00D2D3".into(),
+            led_color: "rainbow".into(),
+            rom_dir: "Ports".into(),
+            extensions: vec!["sh".into()],
+            runner: RunnerKind::EmmcBridge,
+            core: "/bin/bash".into(),
+            args: vec!["{chroot_rom}".into()],
+            env: BTreeMap::new(),
+            save_rule: None,
+        };
+
+        let games = scan_platform(&ports, &root);
+        let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["Celeste64", "SubGame"]);
 
         let _ = fs::remove_dir_all(&root);
     }

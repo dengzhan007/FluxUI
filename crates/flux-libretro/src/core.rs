@@ -218,10 +218,10 @@ mod unix_core {
     static CORE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
-        static ACTIVE_CTX: Cell<*mut CallbackContext> = const { Cell::new(ptr::null_mut()) };
+        pub(super) static ACTIVE_CTX: Cell<*mut CallbackContext> = const { Cell::new(ptr::null_mut()) };
     }
 
-    struct CallbackContext {
+    pub(super) struct CallbackContext {
     system_dir: CString,
     save_dir: CString,
     core_path: CString,
@@ -239,7 +239,7 @@ mod unix_core {
 }
 
 impl CallbackContext {
-    fn new(system_dir: CString, save_dir: CString, core_path: CString) -> Self {
+    pub(super) fn new(system_dir: CString, save_dir: CString, core_path: CString) -> Self {
         Self {
             system_dir,
             save_dir,
@@ -271,7 +271,7 @@ unsafe fn with_active_ctx<R>(f: impl FnOnce(&mut CallbackContext) -> R, fallback
     })
 }
 
-unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
+pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
     with_active_ctx(
         |ctx| match cmd {
             RETRO_ENVIRONMENT_SET_PIXEL_FORMAT => {
@@ -349,7 +349,20 @@ unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
             | RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL
             | RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME
             | RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS
-            | RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY => true,
+            | RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY
+            | RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE
+            | RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE
+            | RETRO_ENVIRONMENT_SET_MEMORY_MAPS
+            | RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS => true,
+            RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE => {
+                if !data.is_null() {
+                    *(data as *mut c_uint) = 0b11; // video + audio enabled
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_GET_INPUT_BITMASKS
+            | RETRO_ENVIRONMENT_GET_VFS_INTERFACE
+            | RETRO_ENVIRONMENT_GET_USERNAME => false,
             RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES => {
                 if !data.is_null() {
                     *(data as *mut u64) = 1u64 << RETRO_DEVICE_JOYPAD;
@@ -388,7 +401,12 @@ unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
                 true
             }
             RETRO_ENVIRONMENT_GET_LOG_INTERFACE => false,
-            _ => false,
+            other => {
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    eprintln!("FluxUI libretro: unhandled env cmd={other} (0x{other:x})");
+                }
+                false
+            }
         },
         false,
     )
@@ -409,6 +427,12 @@ unsafe extern "C" fn video_refresh_cb(
         |ctx| {
             let w = width as usize;
             let h = height as usize;
+            if ctx.frame_width == 0 && ctx.frame_height == 0 {
+                eprintln!(
+                    "FluxUI libretro: first frame {w}x{h} pitch={pitch} fmt={:?}",
+                    ctx.pixel_format
+                );
+            }
             convert_raw_frame_to_argb8888(
                 data as *const u8,
                 w,
@@ -1092,5 +1116,32 @@ mod tests {
         assert_eq!(resolve_core_path_in("nonexistent_libretro.so", &dirs), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_cb_handles_extended_core_queries_safely() {
+        use std::ffi::CString;
+        use std::ptr;
+        let mut ctx = unix_core::CallbackContext::new(
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp/core.so").unwrap(),
+        );
+        unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
+        unsafe {
+            let mut av_enable: c_uint = 0;
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE,
+                &mut av_enable as *mut c_uint as *mut c_void
+            ));
+            assert_eq!(av_enable, 0b11);
+            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, ptr::null_mut()));
+            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, ptr::null_mut()));
+            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ptr::null_mut()));
+            assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, ptr::null_mut()));
+            assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, ptr::null_mut()));
+        }
+        unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }
 }

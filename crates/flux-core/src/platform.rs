@@ -192,7 +192,26 @@ mod tests {
         assert!(catalog.platforms.len() >= 20);
         let ps1 = catalog.by_id("ps1").expect("ps1 present");
         assert_eq!(ps1.media_type, MediaType::Disc);
-        assert_eq!(ps1.runner, RunnerKind::EmmcBridge);
+        assert_eq!(ps1.runner, RunnerKind::Retroarch);
+        assert_eq!(ps1.core, "pcsx_rearmed_libretro.so");
+        let n64 = catalog.by_id("n64").expect("n64 present");
+        assert_eq!(n64.runner, RunnerKind::Retroarch);
+        assert_eq!(n64.core, "mupen64plus_next_libretro.so");
+        let ss = catalog.by_id("ss").expect("ss present");
+        assert_eq!(ss.runner, RunnerKind::Retroarch);
+        assert_eq!(ss.core, "yabasanshiro_libretro.so");
+        let dc = catalog.by_id("dc").expect("dc present");
+        assert_eq!(dc.runner, RunnerKind::Retroarch);
+        assert_eq!(dc.core, "flycast_libretro.so");
+        let nds = catalog.by_id("nds").expect("nds present");
+        assert_eq!(nds.core, "melondsds_libretro.so");
+        let psp = catalog.by_id("psp").expect("psp present");
+        assert_eq!(psp.runner, RunnerKind::EmmcBridge);
+        assert_eq!(psp.args, vec!["--pause-menu-exit", "{chroot_rom}"]);
+        let ports = catalog.by_id("ports").expect("ports present");
+        assert_eq!(ports.runner, RunnerKind::EmmcBridge);
+        assert_eq!(ports.core, "/bin/bash");
+        assert_eq!(ports.args, vec!["{chroot_rom}"]);
         let gba = catalog.by_id("gba").expect("gba present");
         assert_eq!(gba.media_type, MediaType::Cart);
     }

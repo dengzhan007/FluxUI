@@ -43,21 +43,20 @@ impl LaunchHook for NoopLaunchHook {}
 pub fn map_host_rom_to_chroot(rom_path: &Path) -> String {
     let raw = rom_path.to_string_lossy();
     let normalized = raw.replace('\\', "/");
-    for prefix in [
-        "/mnt/sdcard/Games/Ports/",
-        "/mnt/sdcard/Roms/PORTS/",
-        "/mnt/sdcard/Roms/ports/",
-    ] {
-        if let Some(rel) = normalized.strip_prefix(prefix) {
+    let lower = normalized.to_ascii_lowercase();
+    for prefix in ["/mnt/sdcard/games/ports/", "/mnt/sdcard/roms/ports/"] {
+        if lower.starts_with(prefix) {
+            let rel = &normalized[prefix.len()..];
             return format!("/storage/roms/ports/{rel}");
         }
     }
-    for prefix in ["/mnt/sdcard/Games/", "/mnt/sdcard/Roms/"] {
-        if let Some(rel) = normalized.strip_prefix(prefix) {
+    for prefix in ["/mnt/sdcard/games/", "/mnt/sdcard/roms/"] {
+        if lower.starts_with(prefix) {
+            let rel = &normalized[prefix.len()..];
             return format!("/storage/roms/{rel}");
         }
     }
-    if normalized == "/mnt/sdcard/Games" || normalized == "/mnt/sdcard/Roms" {
+    if lower == "/mnt/sdcard/games" || lower == "/mnt/sdcard/roms" {
         return "/storage/roms".to_string();
     }
     raw.into_owned()
@@ -171,6 +170,7 @@ pub fn build_launch_plan_with_bridge(
 /// - `+4.0 dB` audio gain to match FluxUI UI SFX perceived loudness
 /// - Full `rk3562-joystick` button/axis map + hotkeys (`SELECT+START` exit, `SELECT+X` menu)
 pub const CHROOT_RETROARCH_CFG_CONTENT: &str = "\
+system_directory = \"/storage/roms/bios\"
 video_driver = \"gl\"
 video_context_driver = \"kms\"
 input_driver = \"linuxraw\"
@@ -225,6 +225,14 @@ pub fn build_chroot_retroarch_cfg(platform_id: &str) -> String {
 }
 
 pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i32, String> {
+    execute_launch_plan_cancellable(plan, hook, None)
+}
+
+pub fn execute_launch_plan_cancellable(
+    plan: &LaunchPlan,
+    hook: &dyn LaunchHook,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<i32, String> {
     hook.pre_launch(plan)?;
     if plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
         // Prevent baseos-emmc-bridge from creating /mnt/sdcard/Roms/PORTS when Games/Ports is absent.
@@ -247,6 +255,15 @@ pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i
                 build_chroot_retroarch_cfg(&plan.platform_id),
             );
         }
+        if plan.platform_id == "psp" {
+            let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
+            let dst = Path::new("/run/emmc-storage/.config/ppsspp");
+            let src = Path::new("/run/emmc-sys/usr/config/ppsspp");
+            if !dst.exists() && src.is_dir() {
+                let _ = std::fs::create_dir_all("/run/emmc-storage/.config");
+                let _ = Command::new("cp").args(["-rf"]).arg(src).arg(dst).status();
+            }
+        }
     }
     let mut cmd = Command::new(&plan.command.program);
     cmd.args(&plan.command.args);
@@ -261,10 +278,54 @@ pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i
             cmd.stdin(std::process::Stdio::from(tty));
         }
     }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("failed to spawn {}: {e}", plan.command.program.display()))?;
-    let code = status.code().unwrap_or(-1);
+    let code = if let Some(flag) = cancel_flag {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", plan.command.program.display()))?;
+        let pid = child.id();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) => {
+                    if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("FluxUI launch [{}]: force-killing external emulator pid={pid}", plan.platform_id);
+                        #[cfg(unix)]
+                        {
+                            let pid_s = pid.to_string();
+                            let _ = Command::new("pkill").args(["-TERM", "-P", &pid_s]).status();
+                            let _ = Command::new("kill").args(["-TERM", &pid_s]).status();
+                        }
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                        let mut exited = false;
+                        while std::time::Instant::now() < deadline {
+                            if let Ok(Some(_)) = child.try_wait() {
+                                exited = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        if !exited {
+                            #[cfg(unix)]
+                            {
+                                let pid_s = pid.to_string();
+                                let _ = Command::new("pkill").args(["-KILL", "-P", &pid_s]).status();
+                            }
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        break -1;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("wait failed for {}: {e}", plan.command.program.display())),
+            }
+        }
+    } else {
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to spawn {}: {e}", plan.command.program.display()))?;
+        status.code().unwrap_or(-1)
+    };
     hook.post_exit(plan, code)?;
     Ok(code)
 }
@@ -316,6 +377,11 @@ mod tests {
             map_host_rom_to_chroot(Path::new("/mnt/sdcard/Games/Ports/celeste.sh")),
             "/storage/roms/ports/celeste.sh"
         );
+        assert_eq!(
+            map_host_rom_to_chroot(Path::new("/mnt/sdcard/Roms/Ports/Celeste64.sh")),
+            "/storage/roms/ports/Celeste64.sh"
+        );
+        assert!(build_chroot_retroarch_cfg("ps1").contains("system_directory = \"/storage/roms/bios\""));
         assert_eq!(
             map_host_rom_to_chroot(Path::new("/custom/roms/demo.nes")),
             "/custom/roms/demo.nes"

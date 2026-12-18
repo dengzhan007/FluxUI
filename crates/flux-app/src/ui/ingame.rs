@@ -725,6 +725,11 @@ pub fn run_ingame_loop(
                             }
                             3 => {
                                 session.aspect_mode = session.aspect_mode.cycle(-1);
+                                state.user_prefs.platform_aspect.insert(
+                                    platform.id.clone(),
+                                    session.aspect_mode.as_str().to_string(),
+                                );
+                                state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
@@ -778,6 +783,11 @@ pub fn run_ingame_loop(
                             }
                             3 => {
                                 session.aspect_mode = session.aspect_mode.cycle(1);
+                                state.user_prefs.platform_aspect.insert(
+                                    platform.id.clone(),
+                                    session.aspect_mode.as_str().to_string(),
+                                );
+                                state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
@@ -901,6 +911,11 @@ pub fn run_ingame_loop(
                             }
                             3 => {
                                 session.aspect_mode = session.aspect_mode.cycle(1);
+                                state.user_prefs.platform_aspect.insert(
+                                    platform.id.clone(),
+                                    session.aspect_mode.as_str().to_string(),
+                                );
+                                state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
@@ -1041,6 +1056,27 @@ pub fn run_ingame_loop(
             continue;
         }
 
+        // Unconditional emergency exit (SELECT + START) and menu (SELECT + X) so
+        // core error screens or unusual frame rates never trap the user.
+        if !resume_mask && joy.select && joy.start {
+            trigger_sfx(state, audio, SfxKind::Confirm);
+            persist_sram_and_finish(core, audio, state, &sram_path);
+            return Ok(InGameExit::Exited);
+        }
+        if !resume_mask && joy.select && joy.x {
+            paused = true;
+            audio.clear_game_stream();
+            super::hwctrl::apply_perf_profile_for_context(
+                state.user_prefs.perf_profile,
+                state.user_prefs.platform_perf.get(&platform.id).copied(),
+                super::hwctrl::PerfContext::Paused,
+            );
+            trigger_sfx(state, audio, SfxKind::Toggle);
+            pause_idx = 0;
+            pause_dirty = 2;
+            continue;
+        }
+
         // Data-driven hotkey evaluation
         let hk = hotkeys.update(joy, sys_btns, now);
         for cmd in hk.commands {
@@ -1137,6 +1173,11 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::AspectCycle => {
                     session.aspect_mode = session.aspect_mode.cycle(1);
+                    state.user_prefs.platform_aspect.insert(
+                        platform.id.clone(),
+                        session.aspect_mode.as_str().to_string(),
+                    );
+                    state.save_user_prefs();
                     ingame_toast = Some((
                         format!("画面比例: {}", session.aspect_mode.label()),
                         Instant::now() + Duration::from_millis(1200),

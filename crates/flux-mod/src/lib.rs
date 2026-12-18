@@ -631,6 +631,10 @@ fn default_bgm_volume() -> u8 {
     55
 }
 
+fn default_aspect_mode() -> String {
+    "smart_integer".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPrefs {
@@ -669,6 +673,10 @@ pub struct UserPrefs {
     pub bgm_enabled: bool,
     #[serde(default = "default_bgm_volume")]
     pub bgm_volume: u8,
+    #[serde(default = "default_aspect_mode")]
+    pub aspect_mode: String,
+    #[serde(default)]
+    pub platform_aspect: BTreeMap<String, String>,
 }
 
 impl Default for UserPrefs {
@@ -698,6 +706,8 @@ impl Default for UserPrefs {
             fast_forward_speed: default_fast_forward_speed(),
             bgm_enabled: false,
             bgm_volume: default_bgm_volume(),
+            aspect_mode: default_aspect_mode(),
+            platform_aspect: BTreeMap::new(),
         }
     }
 }
@@ -716,6 +726,13 @@ impl UserPrefs {
             .get(platform_id)
             .copied()
             .unwrap_or(self.video_filter)
+    }
+
+    pub fn effective_aspect_mode_str(&self, platform_id: &str) -> &str {
+        self.platform_aspect
+            .get(platform_id)
+            .map(String::as_str)
+            .unwrap_or(self.aspect_mode.as_str())
     }
 
     pub fn effective_rewind_buffer_mb(&self) -> u32 {
@@ -937,11 +954,17 @@ priority = 200
         assert_eq!(found[1].entry.id, "core-low");
 
         let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.aspect_mode, "smart_integer");
+        assert_eq!(prefs.effective_aspect_mode_str("gba"), "smart_integer");
+        prefs.platform_aspect.insert("cps3".into(), "aspect_fit".into());
+        assert_eq!(prefs.effective_aspect_mode_str("cps3"), "aspect_fit");
         prefs.platform_cores.insert("gba".into(), "armgba".into());
         let prefs_path = root.join("user.toml");
         prefs.save(&prefs_path).unwrap();
         let reloaded = UserPrefs::load(&prefs_path);
         assert_eq!(reloaded.platform_cores.get("gba").map(String::as_str), Some("armgba"));
+        assert_eq!(reloaded.effective_aspect_mode_str("cps3"), "aspect_fit");
+        assert_eq!(reloaded.effective_aspect_mode_str("gba"), "smart_integer");
 
         let _ = fs::remove_dir_all(&root);
     }
