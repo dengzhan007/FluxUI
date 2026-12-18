@@ -55,7 +55,6 @@ core = "/storage/.config/drastic/flux-launch.sh"
 args = ["{chroot_rom}"]
 
 [platforms.env]
-LD_LIBRARY_PATH = "/storage/.config/drastic/lib"
 SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
@@ -182,10 +181,8 @@ theme_color = "#1E3799"
 led_color = "blue"
 rom_dir = "SATURN"
 extensions = ["chd", "m3u", "cue", "iso", "bin"]
-runner = "emmc_bridge"
-wayland = true
-core = "/usr/bin/yabasanshiro"
-args = ["-r", "2", "-i", "{chroot_rom}", "-b", "/storage/roms/bios/saturn_bios.bin"]
+runner = "retroarch"
+core = "yabasanshiro_libretro.so"
 
 [[platforms]]
 id = "dc"

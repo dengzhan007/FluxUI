@@ -294,6 +294,7 @@ fi
 export XDG_RUNTIME_DIR=\"/tmp/flux-xdg\"
 mkdir -p \"$XDG_RUNTIME_DIR\"
 chmod 700 \"$XDG_RUNTIME_DIR\"
+rm -f /run/seatd.sock
 MALI_WAYLAND_SO=\"/usr/lib/libmali-bifrost-g52-g24p0-wayland-aarch64.so\"
 if [ -f \"$MALI_WAYLAND_SO\" ]; then
   mkdir -p /tmp/mali-wayland
@@ -313,6 +314,7 @@ cleanup() {
     wait \"$WESTON_PID\" 2>/dev/null || :
   fi
   killall -15 weston seatd 2>/dev/null || :
+  rm -f /run/seatd.sock
 }
 trap cleanup EXIT INT TERM
 export FLUX_WAYLAND_INNER=1
@@ -490,7 +492,7 @@ pub fn execute_launch_plan_cancellable(
                         dst.join("savestates"),
                     );
                 }
-                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=/storage/.config/drastic/lib\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
+                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=\"/storage/.config/drastic/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
                 write_exec_script_if_changed(&dst.join("flux-launch.sh"), script);
             }
         }
@@ -773,7 +775,7 @@ mod tests {
         );
         nds.wayland = true;
         nds.args = vec!["{chroot_rom}".into()];
-        nds.env.insert("LD_LIBRARY_PATH".into(), "/storage/.config/drastic/lib".into());
+        nds.env.insert("SDL_AUDIODRIVER".into(), "alsa".into());
         let game = sample_game("/mnt/sdcard/Roms/NDS/MarioKart.nds");
         let plan = build_launch_plan_with_bridge(&nds, &game, true);
         assert_eq!(plan.command.program, PathBuf::from(EMMC_BRIDGE_BIN));
@@ -783,13 +785,14 @@ mod tests {
                 "exec",
                 CHROOT_WAYLAND_RUN_SCRIPT,
                 "/usr/bin/env",
-                "LD_LIBRARY_PATH=/storage/.config/drastic/lib",
+                "SDL_AUDIODRIVER=alsa",
                 "/storage/.config/drastic/flux-launch.sh",
                 "/storage/roms/NDS/MarioKart.nds",
             ]
         );
 
         let script = build_wayland_sandbox_script();
+        assert!(script.contains("rm -f /run/seatd.sock"));
         assert!(script.contains("/usr/bin/seatd-launch"));
         assert!(script.contains("/usr/bin/weston"));
         assert!(script.contains("--shell=kiosk"));
