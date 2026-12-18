@@ -132,6 +132,7 @@ pub struct SdlVideo {
     window: *mut c_void,
     gl_ctx: *mut c_void,
     swap_window: unsafe extern "C" fn(*mut c_void),
+    set_swap_interval: Option<unsafe extern "C" fn(c_int) -> c_int>,
     poll_event: Option<unsafe extern "C" fn(*mut SdlEventRaw) -> c_int>,
     sdl_delay: Option<unsafe extern "C" fn(u32)>,
     joysticks: Vec<*mut c_void>,
@@ -226,7 +227,11 @@ impl SdlVideo {
                 ));
             }
 
-            if let Ok(set_swap) = sdl.get::<GlSetSwapIntervalFn>(b"SDL_GL_SetSwapInterval\0") {
+            let set_swap_interval = sdl
+                .get::<GlSetSwapIntervalFn>(b"SDL_GL_SetSwapInterval\0")
+                .ok()
+                .map(|s| *s);
+            if let Some(set_swap) = set_swap_interval {
                 set_swap(1);
             }
 
@@ -281,6 +286,7 @@ impl SdlVideo {
                 window,
                 gl_ctx,
                 swap_window,
+                set_swap_interval,
                 poll_event,
                 sdl_delay,
                 joysticks,
@@ -298,6 +304,14 @@ impl SdlVideo {
             }
         }
         "unknown SDL error".to_string()
+    }
+
+    pub fn set_swap_interval(&self, interval: i32) {
+        if let Some(f) = self.set_swap_interval {
+            unsafe {
+                f(interval);
+            }
+        }
     }
 
     pub fn present(&self, argb: &[u32]) -> Result<(), String> {
@@ -518,6 +532,8 @@ impl SdlVideo {
     pub fn open(_title: &str, _width: i32, _height: i32) -> Result<Self, String> {
         Err("SDL2 KMSDRM/GLES2 display backend is only supported on Linux; use --dump-frame on Windows".into())
     }
+
+    pub fn set_swap_interval(&self, _interval: i32) {}
 
     pub fn present(&self, _argb: &[u32]) -> Result<(), String> {
         Ok(())

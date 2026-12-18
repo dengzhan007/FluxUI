@@ -527,7 +527,7 @@ pub fn run_ingame_loop(
 
     let mut next_frame = Instant::now();
     let mut last_flip_start = Instant::now() - frame_dur;
-    let mut last_flip_end = Instant::now() - frame_dur;
+    sdl.set_swap_interval(0);
 
     loop {
         let now = Instant::now();
@@ -575,7 +575,6 @@ pub fn run_ingame_loop(
             hotkeys.reset_with_held(w_joy, w_sys);
             next_frame = Instant::now();
             last_flip_start = next_frame - frame_dur;
-            last_flip_end = last_flip_start;
             if paused {
                 pause_dirty = pause_dirty.max(2);
             }
@@ -1215,11 +1214,9 @@ pub fn run_ingame_loop(
         let t2 = Instant::now();
 
         // Pace flip-to-flip cadence to >= 16.6ms so RK3562 KMSDRM never hits -16 (-EBUSY),
-        // while aligning to ~1.2ms before hardware VSync so SwapWindow doesn't stall 5-6ms.
+        // while aligning to the core's native frame rate (e.g. GBA 59.7275 Hz = 16.74ms).
         let min_flip_time = last_flip_start + Duration::from_micros(MIN_KMSDRM_FRAME_US);
-        let pre_vsync_target =
-            last_flip_end + frame_dur.saturating_sub(Duration::from_micros(1_200));
-        let target_flip_time = next_frame.max(min_flip_time).max(pre_vsync_target);
+        let target_flip_time = next_frame.max(min_flip_time);
         let now_before_flip = Instant::now();
         if target_flip_time > now_before_flip {
             std::thread::sleep(target_flip_time - now_before_flip);
@@ -1238,7 +1235,6 @@ pub fn run_ingame_loop(
             has_overlay,
         )?;
         let t3 = Instant::now();
-        last_flip_end = t3;
 
         if bench_fps {
             bench_core_us += t1.duration_since(t0).as_micros() as u64;
