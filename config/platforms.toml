@@ -116,7 +116,8 @@ led_color = "magenta"
 rom_dir = "SFC"
 extensions = ["sfc", "smc", "zip", "7z"]
 runner = "retroarch"
-core = "snes9x_libretro.so"
+# snes9x2010_libretro.so renders SuperFX/SFC cleanly in-process (stock snes9x_libretro.so outputs black frames)
+core = "snes9x2010_libretro.so"
 
 [[platforms]]
 id = "md"
