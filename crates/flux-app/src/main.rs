@@ -111,11 +111,15 @@ fn main() -> ExitCode {
                     core.sample_rate()
                 );
                 let joy = flux_libretro::JoypadState::default();
-                for f in 0..10 {
+                for f in 0..60 {
                     core.run_frame(&joy);
-                    if f == 0 || f == 9 {
+                    if f == 0 || f == 9 || f == 59 {
                         let (w, h) = core.frame_size();
-                        eprintln!("smoke-core: frame {f} size={w}x{h} shutdown={}", core.shutdown_requested());
+                        let non_black = core.frame_pixels().iter().filter(|&&px| (px & 0x00FF_FFFF) != 0).count();
+                        eprintln!(
+                            "smoke-core: frame {f} size={w}x{h} non_black={non_black} shutdown={}",
+                            core.shutdown_requested()
+                        );
                     }
                 }
                 return ExitCode::SUCCESS;

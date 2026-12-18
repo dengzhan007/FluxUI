@@ -49,8 +49,8 @@ led_color = "cyan"
 rom_dir = "NDS"
 extensions = ["nds", "zip", "7z"]
 runner = "retroarch"
-# Stock eMMC SYSTEM pre-installs melondsds_libretro.so (includes built-in FreeBIOS)
-core = "melondsds_libretro.so"
+# Stock eMMC SYSTEM pre-installs melonds_libretro.so (built-in FreeBIOS; melondsds segfaults on KMS/GLES)
+core = "melonds_libretro.so"
 
 [[platforms]]
 id = "psp"
