@@ -1,7 +1,9 @@
 # FluxUI Handoff — M12 (按需 Wayland 沙箱打通 NDS / Saturn / DC)
 
-- **Active Owner**: `Antigravity`
-- **Branch**: `feat/m12-wayland-sandbox` (based on `main` @ `9ad7a5e9`)
+- **Active Owner**: `Gemini-Web`
+- **Branch**: `feat/m12-wayland-sandbox` (based on `main` @ `9ad7a5e9`, head @ `8a21bc8`)
+- **PR**: https://github.com/dengzhan007/FluxUI/pull/16
+- **CI Run**: https://github.com/dengzhan007/FluxUI/actions/runs/50321926645 (`Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿)
 - **Spec**: `docs/specs/M12-wayland-sandbox.md`
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
 
@@ -39,3 +41,29 @@
    - 抽测 1 个 KMSDRM 平台（如 GBA 或 Sega CD）确认退出 Wayland 沙箱后 KMSDRM 渲染与手柄完全无回退；
    - 确认退回 FluxUI 后 `ps` 无残留 `sway` / `gptokeyb` / 模拟器进程。
 4. 更新本文件 `docs/HANDOFF.md`（写明实机验收日志、CI Run 链接、提交 SHA，将 `Active Owner` 切回 `Gemini-Web`），打开指向 `main` 的 PR。
+
+## Execution Report & Open Questions (Antigravity)
+
+### 1. 实机摸底发现（Step 1）
+- Pocket AIS 原厂 eMMC（`/run/emmc-sys`）内**无 `sway` 二进制**，实际预装合成器为 **`/usr/bin/weston`（14.0.1）+ `kiosk-shell.so` + `/usr/bin/seatd` / `/usr/bin/seatd-launch`**。
+- 使用 `seatd-launch -- /usr/bin/env LD_PRELOAD=/usr/lib/libmali.so.1 /usr/bin/weston --shell=kiosk --no-config --backend=drm --idle-time=0 --continue-without-input` 可在 `baseos-emmc-bridge` chroot 内拉起 Mali-G52 硬件加速的按需 Wayland 沙箱（`Output DSI-1 1024x768@59.9`），且子进程退出后 `weston` 与 `seatd` 自动退出并完整归还 DRM master。
+
+### 2. 改动摘要（Step 2）
+- [platform.rs](file:///f:/Antigravity/FluxUI-github/crates/flux-core/src/platform.rs)：`PlatformDef` 新增 `#[serde(default)] pub wayland: bool`（默认 `false`，零影响其余平台）。
+- [launcher.rs](file:///f:/Antigravity/FluxUI-github/crates/flux-core/src/launcher.rs)：
+  - 新增 `build_wayland_sandbox_script()` 生成 `/run/emmc-storage/.config/fluxui/flux-wayland-run.sh`（chroot 内 `/storage/.config/fluxui/flux-wayland-run.sh`），负责清理残留 `/run/seatd.sock`、准备 `/tmp/flux-xdg` 与 `/tmp/mali-wayland`（`libmali/libEGL/libGLESv2` 指向 `libmali-bifrost-g52-g24p0-wayland-aarch64.so`）、拉起 `seatd-launch + weston --shell=kiosk`，并在内层 `unset LD_PRELOAD`、导出 `SDL_VIDEODRIVER=wayland`、`SDL_AUDIODRIVER=alsa`、`AUDIODEV=plughw:0,0`。
+  - `flux-launch.sh` 改为追加 `LD_LIBRARY_PATH`（`/storage/.config/drastic/lib:$LD_LIBRARY_PATH`），避免覆盖 `/tmp/mali-wayland`。
+  - `dc` 启动前自动软链 `/storage/roms/bios/dc/dc_boot.bin` 至 `/storage/.local/share/flycast/dc_boot.bin`（若存在）。
+  - `execute_launch_plan_cancellable` 在触发 `cancel_flag`（`HOME+START` 长按 1.5s）时额外清理 `weston`/`seatd`/`gptokeyb`/`drastic_sense.sh` 与目标模拟器进程，确保无 DRM master 泄漏。
+  - 新增单元测试 `builds_wayland_sandbox_launch_plan_and_script`。
+- [platforms.toml](file:///f:/Antigravity/FluxUI-github/config/platforms.toml)：`nds` 与 `dc` 启用 `wayland = true`；`ss` 保持 `retroarch`（`yabasanshiro_libretro.so`）。
+
+### 3. 本地测试与 CI 验证（Step 3）
+- Host 单元测试：`cargo test -p flux-core -p flux-led -p flux-mod` 全量通过（21 passed, 0 failed, 0 warnings）。
+- GitHub Actions CI：Run [#50321926645](https://github.com/dengzhan007/FluxUI/actions/runs/50321926645)（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿；通过 `tools/adb-update.ps1 -RunId 50321926645` 刷入 Pocket AIS（SHA256 `341e27bdf0db13046840ffda238f949da734d84800206eaed24d38d0533e35d5`）。
+
+### 4. Pocket AIS 实机验收结果
+- **Dreamcast（`dc`，独立版 `/usr/bin/flycast` + Wayland 沙箱）**：**通过**。实机日志确认 `Vendor 'ARM' Renderer 'Mali-G52' OpenGL ES 3.2`，画面、声音、手柄均正常；支持 `SELECT -> Exit` 或 `HOME+START`（长按 1.5s）退出，退出后 `weston`/`seatd` 彻底销毁，FluxUI 1024×768 GLES2 正常恢复。
+- **NDS（`nds`，`/storage/.config/drastic/flux-launch.sh` + Wayland 沙箱）**：**画面/声音已打通，存在特定位置闪退**。修复 `LD_LIBRARY_PATH` 后已消除白屏，实机出现双屏画面、遮罩与声音，支持 `SELECT+START` 退出回 FluxUI；但在《马力欧卡丁车DS》特定位置仍会出现 `./drastic` 段错误（`Segmentation fault`，使用 DraStic 内置免费 HLE BIOS 场景，非 Wayland 沙箱或 DRM 泄漏问题）。
+- **Saturn（`ss`）**：**独立版在 chroot 下阻塞，保留 RetroArch 现状**。实测独立版 `/usr/bin/yabasanshiro` 在 `baseos-emmc-bridge` chroot 中会持续输出 `Running in chroot, ignoring request.` 并阻塞于 `do_wait`（未建立 Wayland 连接即黑屏），故 `platforms.toml` 保留 `yabasanshiro_libretro.so`。
+- **KMSDRM 回归与进程清理**：实机抽测 `segacd` 画面/声音/手柄正常；退出 Wayland 沙箱后 `ps` 确认无残留 `weston`、`seatd`、`gptokeyb` 或模拟器进程。
