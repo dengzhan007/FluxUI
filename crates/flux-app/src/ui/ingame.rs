@@ -552,9 +552,10 @@ pub fn run_ingame_loop(
     } else {
         super::hwctrl::PerfContext::InGame
     };
-    super::hwctrl::apply_perf_profile_for_context(
+    super::hwctrl::apply_perf_profile_for_platform(
         state.user_prefs.perf_profile,
         state.user_prefs.platform_perf.get(&platform.id).copied(),
+        &platform.id,
         init_perf_ctx,
     );
 
@@ -586,9 +587,10 @@ pub fn run_ingame_loop(
             audio.clear_game_stream();
             audio.end_game_stream();
             let _ = core.save_sram(&sram_path);
-            super::hwctrl::apply_perf_profile_for_context(
+            super::hwctrl::apply_perf_profile_for_platform(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                &platform.id,
                 super::hwctrl::PerfContext::Sleep,
             );
             super::hwctrl::set_backlight_off();
@@ -609,9 +611,10 @@ pub fn run_ingame_loop(
             } else {
                 super::hwctrl::PerfContext::InGame
             };
-            super::hwctrl::apply_perf_profile_for_context(
+            super::hwctrl::apply_perf_profile_for_platform(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                &platform.id,
                 wake_ctx,
             );
             if state.user_prefs.led_enabled {
@@ -704,9 +707,10 @@ pub fn run_ingame_loop(
                             } else {
                                 super::hwctrl::PerfContext::InGame
                             };
-                            super::hwctrl::apply_perf_profile_for_context(
+                            super::hwctrl::apply_perf_profile_for_platform(
                                 state.user_prefs.perf_profile,
                                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                &platform.id,
                                 resume_ctx,
                             );
                             next_frame = Instant::now();
@@ -861,9 +865,10 @@ pub fn run_ingame_loop(
                                 } else {
                                     super::hwctrl::PerfContext::InGame
                                 };
-                                super::hwctrl::apply_perf_profile_for_context(
+                                super::hwctrl::apply_perf_profile_for_platform(
                                     state.user_prefs.perf_profile,
                                     state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                    &platform.id,
                                     resume_ctx,
                                 );
                                 next_frame = Instant::now();
@@ -1083,9 +1088,10 @@ pub fn run_ingame_loop(
         if !resume_mask && joy.select && joy.x {
             paused = true;
             audio.clear_game_stream();
-            super::hwctrl::apply_perf_profile_for_context(
+            super::hwctrl::apply_perf_profile_for_platform(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                &platform.id,
                 super::hwctrl::PerfContext::Paused,
             );
             trigger_sfx(state, audio, SfxKind::Toggle);
@@ -1101,9 +1107,10 @@ pub fn run_ingame_loop(
                 HotkeyCommand::PauseMenu => {
                     paused = true;
                     audio.clear_game_stream();
-                    super::hwctrl::apply_perf_profile_for_context(
+                    super::hwctrl::apply_perf_profile_for_platform(
                         state.user_prefs.perf_profile,
                         state.user_prefs.platform_perf.get(&platform.id).copied(),
+                        &platform.id,
                         super::hwctrl::PerfContext::Paused,
                     );
                     trigger_sfx(state, audio, SfxKind::Toggle);
@@ -1208,9 +1215,10 @@ pub fn run_ingame_loop(
                     } else {
                         super::hwctrl::PerfContext::InGame
                     };
-                    super::hwctrl::apply_perf_profile_for_context(
+                    super::hwctrl::apply_perf_profile_for_platform(
                         state.user_prefs.perf_profile,
                         state.user_prefs.platform_perf.get(&platform.id).copied(),
+                        &platform.id,
                         perf_ctx,
                     );
                     let label = if session.fast_forward {

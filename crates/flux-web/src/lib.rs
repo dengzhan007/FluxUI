@@ -393,8 +393,38 @@ fn read_cpufreq_summary() -> (String, Option<u32>) {
     (gov, mhz)
 }
 
+fn read_gpu_devfreq_summary() -> (String, Option<u32>) {
+    let devfreq_root = Path::new("/sys/class/devfreq");
+    let Ok(entries) = fs::read_dir(devfreq_root) else {
+        return ("unknown".to_string(), None);
+    };
+    let mut gpu_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("gpu"))
+                && p.join("governor").exists()
+        })
+        .collect();
+    gpu_dirs.sort();
+    let Some(gpu_dir) = gpu_dirs.into_iter().next() else {
+        return ("unknown".to_string(), None);
+    };
+    let gov = fs::read_to_string(gpu_dir.join("governor"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let mhz = fs::read_to_string(gpu_dir.join("cur_freq"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|hz| (hz / 1_000_000) as u32);
+    (gov, mhz)
+}
+
 fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
     let (cpu_governor, cpu_freq_mhz) = read_cpufreq_summary();
+    let (gpu_governor, gpu_freq_mhz) = read_gpu_devfreq_summary();
     json!({
         "brightness_pct": prefs.effective_brightness_pct(),
         "sleep_timeout_secs": prefs.sleep_timeout_secs,
@@ -407,6 +437,8 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "bgm_volume": prefs.effective_bgm_volume(),
         "cpu_governor": cpu_governor,
         "cpu_freq_mhz": cpu_freq_mhz,
+        "gpu_governor": gpu_governor,
+        "gpu_freq_mhz": gpu_freq_mhz,
     })
 }
 

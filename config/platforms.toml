@@ -48,9 +48,16 @@ theme_color = "#54A0FF"
 led_color = "cyan"
 rom_dir = "NDS"
 extensions = ["nds", "zip", "7z"]
-runner = "retroarch"
-# Stock eMMC SYSTEM pre-installs melonds_libretro.so (built-in FreeBIOS; melondsds segfaults on KMS/GLES)
-core = "melonds_libretro.so"
+runner = "emmc_bridge"
+# Stock eMMC SYSTEM pre-installs standalone DraStic (BIOS-free, full-speed); melonds_libretro.so remains available via Core Mods
+core = "/bin/bash"
+args = ["-c", "cd /storage/.config/drastic && exec ./drastic \"$1\"", "--", "{chroot_rom}"]
+
+[platforms.env]
+LD_LIBRARY_PATH = "/storage/.config/drastic/lib:/usr/lib"
+LD_PRELOAD = "/usr/lib/libmali.so.1"
+SDL_VIDEODRIVER = "kmsdrm"
+SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
 id = "psp"
@@ -188,8 +195,15 @@ theme_color = "#E67E22"
 led_color = "yellow"
 rom_dir = "DC"
 extensions = ["chd", "cdi", "gdi", "m3u"]
-runner = "retroarch"
-core = "flycast_libretro.so"
+runner = "emmc_bridge"
+core = "/usr/bin/flycast"
+args = ["{chroot_rom}"]
+
+[platforms.env]
+LD_PRELOAD = "/usr/lib/libmali.so.1"
+SDL_VIDEODRIVER = "kmsdrm"
+SDL_AUDIODRIVER = "alsa"
+HOME = "/storage"
 
 [[platforms]]
 id = "pcecd"

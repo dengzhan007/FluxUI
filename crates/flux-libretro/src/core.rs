@@ -35,6 +35,133 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const TF_CORES_DIR: &str = "/mnt/sdcard/Cores";
 pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
+pub const MAX_EXTRACTED_ROM_BYTES: usize = 128 * 1024 * 1024;
+pub const TEMP_ROM_CACHE_DIR: &str = "/tmp/fluxui_rom_cache";
+
+pub fn parse_valid_extensions(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split('|')
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn is_zip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+pub fn sanitize_rom_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rom.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "rom.bin".to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PreparedRom {
+    DirectPath { path: PathBuf },
+    ExtractedMemory { entry_name: String, bytes: Vec<u8> },
+    ExtractedTempFile { path: PathBuf },
+}
+
+pub fn prepare_rom_for_core(
+    rom_path: &Path,
+    valid_extensions: Option<&str>,
+    block_extract: bool,
+    need_fullpath: bool,
+    temp_cache_dir: &Path,
+    max_bytes: usize,
+) -> Result<PreparedRom, LoadError> {
+    if block_extract || !is_zip_path(rom_path) {
+        return Ok(PreparedRom::DirectPath {
+            path: rom_path.to_path_buf(),
+        });
+    }
+
+    let valid_exts = parse_valid_extensions(valid_extensions);
+    let file = std::fs::File::open(rom_path)
+        .map_err(|e| LoadError::RomReadFailed(format!("{}: {e}", rom_path.display())))?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .map_err(|e| LoadError::RomReadFailed(format!("invalid zip {}: {e}", rom_path.display())))?;
+
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| LoadError::RomReadFailed(format!("zip entry {idx}: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry.name().to_string();
+        let entry_ext = Path::new(&entry_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if !valid_exts.is_empty() && !valid_exts.iter().any(|ext| ext == &entry_ext) {
+            continue;
+        }
+        if entry.size() > max_bytes as u64 {
+            return Err(LoadError::RomReadFailed(format!(
+                "zip entry '{entry_name}' exceeds {} MiB limit",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+
+        use std::io::Read as _;
+        let mut limited = entry.take((max_bytes as u64).saturating_add(1));
+        let mut bytes = Vec::new();
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|e| LoadError::RomReadFailed(format!("failed to decompress '{entry_name}': {e}")))?;
+        if bytes.len() > max_bytes {
+            return Err(LoadError::RomReadFailed(format!(
+                "decompressed '{entry_name}' exceeds {} MiB limit",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+
+        if need_fullpath {
+            std::fs::create_dir_all(temp_cache_dir).map_err(|e| {
+                LoadError::RomReadFailed(format!("create cache dir {}: {e}", temp_cache_dir.display()))
+            })?;
+            let fname = format!("{}_{}", std::process::id(), sanitize_rom_filename(&entry_name));
+            let dst = temp_cache_dir.join(fname);
+            std::fs::write(&dst, &bytes)
+                .map_err(|e| LoadError::RomReadFailed(format!("write cache {}: {e}", dst.display())))?;
+            return Ok(PreparedRom::ExtractedTempFile { path: dst });
+        }
+
+        return Ok(PreparedRom::ExtractedMemory { entry_name, bytes });
+    }
+
+    Err(LoadError::RomReadFailed(format!(
+        "no matching ROM ({}) found inside {}",
+        if valid_exts.is_empty() {
+            "*".to_string()
+        } else {
+            valid_exts.join("|")
+        },
+        rom_path.display()
+    )))
+}
 
 pub const DEFAULT_CORE_SEARCH_DIRS: &[&str] = &[
     TF_CORES_DIR,
@@ -271,6 +398,17 @@ unsafe fn with_active_ctx<R>(f: impl FnOnce(&mut CallbackContext) -> R, fallback
     })
 }
 
+fn default_core_variable(key: &str) -> Option<&'static CStr> {
+    match key {
+        // Sega CD (genesis_plus_gx): per-bios system BRAM + disabled cart BRAM prevents
+        // "RAM cartridge is not initialized" dead-end on first boot (e.g. Sonic CD).
+        "genesis_plus_gx_system_bram" => Some(c"per bios"),
+        "genesis_plus_gx_cart_size" => Some(c"disabled"),
+        "genesis_plus_gx_cart_bram" => Some(c"per cart"),
+        _ => None,
+    }
+}
+
 pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
     with_active_ctx(
         |ctx| match cmd {
@@ -328,6 +466,14 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
             RETRO_ENVIRONMENT_GET_VARIABLE => {
                 if !data.is_null() {
                     let var = &mut *(data as *mut RetroVariable);
+                    if !var.key.is_null() {
+                        if let Ok(key) = CStr::from_ptr(var.key).to_str() {
+                            if let Some(val) = default_core_variable(key) {
+                                var.value = val.as_ptr();
+                                return true;
+                            }
+                        }
+                    }
                     var.value = ptr::null();
                 }
                 false
@@ -522,6 +668,7 @@ pub struct LibretroCore {
     fn_cheat_reset: Option<RetroCheatResetFn>,
     fn_cheat_set: Option<RetroCheatSetFn>,
     game_loaded: bool,
+    temp_rom_path: Option<PathBuf>,
     core_path: PathBuf,
     library_name: String,
     resampler: LinearResampler,
@@ -566,7 +713,6 @@ impl LibretroCore {
         let c_sys = path_to_cstring(system_dir)?;
         let c_save = path_to_cstring(save_dir)?;
         let c_core = path_to_cstring(core_path)?;
-        let c_rom = path_to_cstring(rom_path)?;
 
         let library = unsafe {
             Library::new(core_path).map_err(|e| LoadError::Dlopen(format!("{}: {e}", core_path.display())))?
@@ -647,6 +793,16 @@ impl LibretroCore {
                     .to_string()
             };
 
+            let valid_extensions = if !sys_info.valid_extensions.is_null() {
+                Some(
+                    CStr::from_ptr(sys_info.valid_extensions)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+
             let mut ctx = Box::new(CallbackContext::new(c_sys, c_save, c_core));
             ACTIVE_CTX.with(|c| c.set(&mut *ctx as *mut CallbackContext));
 
@@ -673,6 +829,7 @@ impl LibretroCore {
                 fn_cheat_reset,
                 fn_cheat_set,
                 game_loaded: false,
+                temp_rom_path: None,
                 core_path: core_path.to_path_buf(),
                 library_name,
                 resampler: LinearResampler::new(TARGET_AUDIO_RATE as f64, TARGET_AUDIO_RATE),
@@ -680,13 +837,38 @@ impl LibretroCore {
                 ctx,
             };
 
-            let rom_buf = if sys_info.need_fullpath {
-                None
-            } else {
-                Some(
-                    fs::read(rom_path)
-                        .map_err(|e| LoadError::RomReadFailed(format!("{}: {e}", rom_path.display())))?,
-                )
+            let prepared = prepare_rom_for_core(
+                rom_path,
+                valid_extensions.as_deref(),
+                sys_info.block_extract,
+                sys_info.need_fullpath,
+                Path::new(TEMP_ROM_CACHE_DIR),
+                MAX_EXTRACTED_ROM_BYTES,
+            )?;
+
+            let (c_rom, rom_buf) = match prepared {
+                PreparedRom::DirectPath { path } => {
+                    let c = path_to_cstring(&path)?;
+                    let buf = if sys_info.need_fullpath {
+                        None
+                    } else {
+                        Some(
+                            fs::read(&path)
+                                .map_err(|e| LoadError::RomReadFailed(format!("{}: {e}", path.display())))?,
+                        )
+                    };
+                    (c, buf)
+                }
+                PreparedRom::ExtractedMemory { entry_name, bytes } => {
+                    let virt = rom_path.with_file_name(&entry_name);
+                    let c = path_to_cstring(&virt)?;
+                    (c, Some(bytes))
+                }
+                PreparedRom::ExtractedTempFile { path } => {
+                    let c = path_to_cstring(&path)?;
+                    core.temp_rom_path = Some(path);
+                    (c, None)
+                }
             };
 
             let game_info = match &rom_buf {
@@ -962,6 +1144,9 @@ impl Drop for LibretroCore {
         }
         ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
         CORE_ACTIVE.store(false, Ordering::SeqCst);
+        if let Some(ref tmp) = self.temp_rom_path {
+            let _ = fs::remove_file(tmp);
+        }
     }
 }
 }
@@ -1143,5 +1328,100 @@ mod tests {
             assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, ptr::null_mut()));
         }
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for &(name, data) in entries {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn prepare_rom_extracts_zip_in_memory_and_temp_file_and_respects_block_extract() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_zip_rom_{nanos}"));
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let zip_path = root.join("Pokemon.zip");
+        let rom_bytes = b"GBA-ROM-DATA-1234";
+        write_test_zip(&zip_path, &[("readme.txt", b"hi"), ("Pokemon.gba", rom_bytes)]);
+
+        // 1. !block_extract + !need_fullpath -> in-memory extraction
+        let res = prepare_rom_for_core(
+            &zip_path,
+            Some("gba|agb|bin"),
+            false,
+            false,
+            &cache,
+            MAX_EXTRACTED_ROM_BYTES,
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            PreparedRom::ExtractedMemory {
+                entry_name: "Pokemon.gba".to_string(),
+                bytes: rom_bytes.to_vec(),
+            }
+        );
+
+        // 2. !block_extract + need_fullpath -> extracted to temp cache dir
+        let res_tmp = prepare_rom_for_core(
+            &zip_path,
+            Some("gba"),
+            false,
+            true,
+            &cache,
+            MAX_EXTRACTED_ROM_BYTES,
+        )
+        .unwrap();
+        match res_tmp {
+            PreparedRom::ExtractedTempFile { path } => {
+                assert!(path.starts_with(&cache));
+                assert_eq!(std::fs::read(&path).unwrap(), rom_bytes);
+            }
+            other => panic!("expected ExtractedTempFile, got {other:?}"),
+        }
+
+        // 3. block_extract == true (e.g. fbneo/mame) -> passes .zip directly
+        let res_arcade = prepare_rom_for_core(
+            &zip_path,
+            Some("zip|7z"),
+            true,
+            true,
+            &cache,
+            MAX_EXTRACTED_ROM_BYTES,
+        )
+        .unwrap();
+        assert_eq!(res_arcade, PreparedRom::DirectPath { path: zip_path.clone() });
+
+        // 4. No matching extension -> graceful error
+        let err = prepare_rom_for_core(
+            &zip_path,
+            Some("nes|fds"),
+            false,
+            false,
+            &cache,
+            MAX_EXTRACTED_ROM_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LoadError::RomReadFailed(_)));
+
+        // 5. Size limit (Zip Bomb protection)
+        let err_big = prepare_rom_for_core(&zip_path, Some("gba"), false, false, &cache, 8)
+            .unwrap_err();
+        assert!(matches!(err_big, LoadError::RomReadFailed(_)));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
