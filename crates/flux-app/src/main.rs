@@ -111,9 +111,9 @@ fn main() -> ExitCode {
                     core.sample_rate()
                 );
                 let joy = flux_libretro::JoypadState::default();
-                for f in 0..60 {
+                for f in 0..180 {
                     core.run_frame(&joy);
-                    if f == 0 || f == 9 || f == 59 {
+                    if f == 0 || f == 59 || f == 179 {
                         let (w, h) = core.frame_size();
                         let non_black = core.frame_pixels().iter().filter(|&&px| (px & 0x00FF_FFFF) != 0).count();
                         eprintln!(

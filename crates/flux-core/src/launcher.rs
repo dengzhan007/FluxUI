@@ -270,16 +270,18 @@ pub fn execute_launch_plan_cancellable(
                 let _ = std::fs::create_dir_all("/run/emmc-storage/.config");
                 let _ = Command::new("cp").args(["-rf"]).arg(cfg_src).arg(cfg_dst).status();
             }
-            let pm_dir = Path::new("/run/emmc-storage/roms/Ports/PortMaster");
+            let pm_dir = Path::new("/run/emmc-storage/roms/ports/PortMaster");
             if !pm_dir.join("control.txt").exists() {
-                let zip_src = cfg_src.join("release/PortMaster.zip");
-                if zip_src.is_file() {
-                    let _ = Command::new("unzip")
-                        .args(["-oq"])
-                        .arg(&zip_src)
-                        .args(["-d", "/run/emmc-storage/roms/Ports/"])
-                        .status();
-                }
+                let _ = Command::new(EMMC_BRIDGE_BIN)
+                    .args([
+                        "exec",
+                        "/usr/bin/unzip",
+                        "-oq",
+                        "/usr/config/PortMaster/release/PortMaster.zip",
+                        "-d",
+                        "/storage/roms/ports/",
+                    ])
+                    .status();
                 let _ = std::fs::create_dir_all(pm_dir);
                 let _ = std::fs::copy(cfg_src.join("control.txt"), pm_dir.join("control.txt"));
                 let _ = std::fs::copy(cfg_src.join("mapper.txt"), pm_dir.join("mapper.txt"));
