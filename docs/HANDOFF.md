@@ -47,14 +47,23 @@
      - [`crates/flux-libretro/src/video.rs`](../crates/flux-libretro/src/video.rs) 新增 `AspectMode::SmartInteger`（`#[default]`，`智能点对点`，`scale >= 2` 且至少一边覆盖 `>= 75%` 时整数点对点，否则自动回落 `AspectFit`）；[`crates/flux-mod/src/lib.rs`](../crates/flux-mod/src/lib.rs) `UserPrefs` 新增 `aspect_mode`（默认 `"smart_integer"`）与 `platform_aspect`，暂停菜单与快捷键修改即时 `save_user_prefs()` 落盘。
      - [`crates/flux-app/src/sdl2/evdev.rs`](../crates/flux-app/src/sdl2/evdev.rs) `InGameVolumeWatcher` 同步监听手柄 `BTN_MODE (HOME) + BTN_START` 长按 1.5s，触发 [`execute_launch_plan_cancellable`](../crates/flux-core/src/launcher.rs) 发送 `SIGTERM` → 300ms `SIGKILL` 强杀外置模拟器并返回前端。
      - [`crates/flux-core/src/scanner.rs`](../crates/flux-core/src/scanner.rs) 支持 1 层子目录递归扫描（跳过 `images`/`imgs`/`media`/`videos`/`manuals`/`bezels`/`saves`/`bios`）与平台目录大小写不敏感匹配。
-- **验证结果**：
-  - **本地全量单测（WSL Linux, `RUSTFLAGS="-D warnings"`）**：`flux-app` (30)、`flux-audio` (13)、`flux-cloud` (1)、`flux-core` (10)、`flux-led` (2)、`flux-libretro` (14)、`flux-mod` (6)、`flux-web` (3) 共 **79/79 全绿零警告**。
-  - **GitHub Actions CI & PR**：PR #13 (`https://github.com/dengzhan007/FluxUI/pull/13`)，`Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿通过。
-  - **Pocket AIS 真机实测**：
-    - `--scan`：`active_platforms=21/22` 全平台（含 `Ports`）扫描成功；
-    - 直启 `--smoke-core`：`pcsx_rearmed` (PS1, `512×480`, `non_black=5735`, `60.00 Hz`)、`melonds` (NDS, `256×384`, `non_black=98304`, `59.90 Hz`)、`snes9x2010` (SFC, `256×224`, `non_black=301`, `60.10 Hz`)、`mgba` (GBA, `240×160`, `non_black=38400`, `59.73 Hz`) 均正常出画；
-    - chroot RetroArch：`mupen64plus_next` (N64)、`beetle_pce_fast` (PCECD, `59.83 FPS`)、`mame2003_plus` (MAME)、`fbneo` (FBNeo/NEOGEO, 自动加载 `/storage/roms/bios/neogeo.zip`) 均正常加载运行；`yabasanshiro` (SS) 缺 `saturn_bios.bin` 时优雅报错退出不卡死；`flycast` (DC) 独立版缺 Wayland EGL 且 `flycast_libretro.so` 在当前固件 GL 驱动下 segfault（路由至子进程不带崩前端）；
-    - 独立模拟器：`ppsspp` (PSP) 与 `Celeste64.sh` (Ports, 修复 SD 卡 `vfat` `ports` 目录大小写后) 均正常启动运行。
+- **验证结果（2026-12-18 全 21 平台端到端真机复测，详见 [`docs/REAL_DEVICE_TEST_REPORT.md`](REAL_DEVICE_TEST_REPORT.md)）**：
+  - **已同步最新 CI 产物（Run `#50293371239`, Commit `f0d4a21`）至 `/mnt/sdcard/Frontends/fluxui/`**：`bin/fluxui` md5=`33405118e456e0abc630ca27487add38`，`config/platforms.toml` md5=`e257550e11572c111b7278071541d86f`。
+  - **直启 `--smoke-core`（已升级 `unique_colors` + `non_black` + `non_white` 校验，180 帧）**：
+    - `PASS` (`unique_colors >= 8`)：`GBC` (`13` 色)、`GBA` (`162` 色)、`PS` (`26` 色)；
+    - `LOW_COLOR_SCREEN` (`unique_colors < 8` 且含非黑非白，第 179 帧仍处片头/低色阶段)：`GB` (`3` 色)、`GG` (`2` 色)、`FC` (`5` 色)、`SFC` (`2` 色)、`MD` (`3` 色)；
+    - `WHITE_SCREEN`：**`NDS` (`melonds_libretro.so`)** 缺 BIOS 回退 FreeBIOS，全 180 帧纯白 `unique_colors=1, non_black=98304, non_white=0`（此前仅看 `non_black` 误判为出画）；
+    - `BLACK_SCREEN`：**`NGP` (`beetle_ngp_libretro.so`)** 第 179 帧全黑 `unique_colors=1, non_black=0`；
+    - 直启失败回退：`SEGACD` 直启报 `retro_load_game returned false`，回退 chroot RetroArch 后报缺 `/storage/roms/bios/bios_CD_U.bin` (`MISSING_BIOS`)。
+  - **chroot RetroArch / `emmc_bridge`（8 秒存活实测）**：
+    - `ALIVE_8S` (`PASS`)：`PCE`、`PCECD`、`NEOGEO`、`FBNEO`、`MAME`、`N64`、`PSP`、`Ports` (`Celeste64.sh`)；
+    - `MISSING_BIOS`：`SATURN` (`yabasanshiro_libretro.so`) 缺 `saturn_bios.bin` 等退出 `code=1`；
+    - `CRASH`：`DC` 三方案对比均失败（`flycast_libretro.so` 与 `flycast2021_libretro.so` 均在 `SET_INPUT_DESCRIPTORS` 后 `SIGSEGV code=139`；独立 `/usr/bin/flycast` 加 `LD_PRELOAD=/usr/lib/libmali.so.1` 报 `Can't load EGL/GL library on window creation` 退出 `code=133`）；
+    - **重要发现**：`launcher.rs` 调用 chroot RetroArch 当前未注入 `LD_PRELOAD=/usr/lib/libmali.so.1`，导致 RetroArch 默认走 `Mesa softpipe`（CPU 软渲染）而非 `Mali-G52` 硬件 GLES；且需保持 `< /dev/tty1` stdin 以避免 `linuxraw` 报 `Cannot initialize input driver`。
+  - **Open Questions (待 Gemini-Web 拍板)**：
+    1. 是否在 `crates/flux-core/src/launcher.rs` 为 `RunnerKind::Retroarch` 注入 `LD_PRELOAD=/usr/lib/libmali.so.1`（使 N64 等 GL 核心走 Mali-G52 而非 `softpipe`），并显式确保 `/dev/tty1` 重定向？
+    2. `NDS` (`melonds_libretro.so`) 无真机 BIOS 时 FreeBIOS 纯白屏问题：是否改回 `desmume` / `drastic` 或提示用户补充 `bios7.bin`/`bios9.bin`/`firmware.bin`？
+    3. `DC` 三个内置二进制均崩溃，是否暂时标记为固件受限或排查 `libretro` 选项/缺少 `dc_boot.bin`？
 
 ### 历史归档
 - **PR #11（已合并 @ `9e01ae77`，CI Run #89 全绿，76/76 单测 0 警告）**：M10 直启异步双缓冲 GLES2 渲染线程（`schedutil` 稳锁 `59.5–59.8 FPS`、`submit=0.12–0.20ms`、0 `pageflip: -16`）、三段动态 CPU 调频、`2×/3×/4×/6×` 多档快进与 15.5ms 护栏、纯 Rust `symphonia` 分平台 BGM、纯 Rust `zip` Web Mod/Core/Bezel 一键安装与安全校验、`tools/adb-update.ps1`。
