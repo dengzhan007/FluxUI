@@ -56,7 +56,6 @@ args = ["{chroot_rom}"]
 [platforms.env]
 LD_LIBRARY_PATH = "/storage/.config/drastic/lib"
 SDL_VIDEODRIVER = "kmsdrm"
-SDL_RENDER_DRIVER = "software"
 SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
