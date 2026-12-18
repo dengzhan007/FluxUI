@@ -169,6 +169,8 @@ pub fn build_launch_plan_with_bridge(
 /// - Full `rk3562-joystick` button/axis map + hotkeys (`SELECT+START` exit, `SELECT+X` menu)
 pub const CHROOT_RETROARCH_CFG_CONTENT: &str = "\
 system_directory = \"/storage/roms/bios\"
+global_core_options = \"true\"
+core_options_path = \"/storage/.config/retroarch/retroarch-core-options.cfg\"
 video_driver = \"gl\"
 video_context_driver = \"kms\"
 input_driver = \"linuxraw\"
@@ -338,16 +340,66 @@ pub fn execute_launch_plan_cancellable(
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
             let dst = Path::new("/run/emmc-storage/.config/drastic");
             let src = Path::new("/run/emmc-sys/usr/config/drastic");
-            if !dst.join("drastic").exists() && src.is_dir() {
-                let _ = std::fs::create_dir_all(dst);
-                let _ = Command::new("cp")
-                    .args(["-rf"])
-                    .arg(format!("{}/.", src.display()))
-                    .arg(dst)
-                    .status();
-            }
+            let _ = std::fs::create_dir_all(dst.join("config"));
+            let _ = std::fs::create_dir_all(dst.join("system"));
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/savestates/nds");
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/nds");
+            if !dst.join("config/drastic.cfg").exists() && src.join("config").is_dir() {
+                let _ = Command::new("cp")
+                    .args(["-rf"])
+                    .arg(format!("{}/config/.", src.display()))
+                    .arg(dst.join("config"))
+                    .status();
+            }
+            if src.join("system").is_dir() {
+                let _ = Command::new("cp")
+                    .args(["-rn"])
+                    .arg(format!("{}/system/.", src.display()))
+                    .arg(dst.join("system"))
+                    .status();
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for name in [
+                    "drastic",
+                    "drastic.gptk",
+                    "drastic_logo_0.raw",
+                    "drastic_logo_1.raw",
+                    "game_database.xml",
+                    "lib",
+                    "resources",
+                    "usrcheat.dat",
+                    "usrcheat_chs.dat",
+                ] {
+                    let link_path = dst.join(name);
+                    if !link_path.exists() {
+                        let _ = std::os::unix::fs::symlink(
+                            format!("/usr/config/drastic/{name}"),
+                            &link_path,
+                        );
+                    }
+                }
+                if !dst.join("backup").exists() {
+                    let _ = std::os::unix::fs::symlink("/storage/roms/nds", dst.join("backup"));
+                }
+                if !dst.join("savestates").exists() {
+                    let _ = std::os::unix::fs::symlink(
+                        "/storage/roms/savestates/nds",
+                        dst.join("savestates"),
+                    );
+                }
+                let launcher = dst.join("flux-launch.sh");
+                if !launcher.exists() {
+                    let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexec ./drastic \"$@\"\n";
+                    if std::fs::write(&launcher, script).is_ok() {
+                        let _ = std::fs::set_permissions(
+                            &launcher,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                }
+            }
         }
         if plan.platform_id == "psp" {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
