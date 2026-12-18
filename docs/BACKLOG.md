@@ -15,6 +15,9 @@
 - [ ] **动态环境光反射边框（Mega Bezel 风格）与进阶 GLES2 着色器**：
   - 背景：当前直启管线已支持 4 档 GPU 滤镜与静态 Alpha PNG Bezel 遮罩。
   - 目标：在异步 GLES2 渲染线程中补充边缘采样实时反光遮罩（模拟屏幕光晕映在边框上的反射效果）及可选 CRT 曲率/辉光着色器，并结合 GPU `devfreq` 保持 60 FPS 稳帧。
+- [ ] **直启核心（`flux-libretro`）`.zip` ROM 自动解压支持**：
+  - 背景：当前卡带/掌机 `.zip` ROM 在 `flux-libretro` 直启中未做解压，会触发回退到外置 RetroArch（街机核心 `fbneo`/`mame` 原生读取 `.zip` 不受影响）。
+  - 目标：复用 workspace 已有纯 Rust `zip`（`deflate`）依赖，在 `crates/flux-libretro/src/core.rs` 按 libretro 标准检查 `!sys_info.block_extract`：遇到 `.zip` 时按 `valid_extensions` 匹配首个 ROM，`need_fullpath == false` 直接内存解压传给 `retro_load_game`，`need_fullpath == true` 解压至 `/tmp/fluxui_rom_cache/` 并在 `Drop` 时自动清理（同时确保 SRAM/即时存档仍按原始 `.zip` 文件名关联）。
 
 ## 待办 / P1 体验项
 
@@ -33,4 +36,4 @@
 - **M8（已合入 `main` @ `1c8bf04f`）**：即时存档缩略图、全平台 WebDAV 云存档（`flux-cloud`）、4 档滤镜/Bezel/金手指、FPS 浮层与 32 MiB 熔断回溯、`launch.sh` 单实例防重。
 - **M9（已合入 `main` @ `b31fa4a5`）**：GLES2 原生小纹理 + Mali-G52 4 档 GPU 滤镜直出、背光与软休眠、异步 Wi-Fi/蓝牙 UI + 软键盘、摇杆灯/分体十字键防抖、RK3562 `cpufreq` 与 `/api/system/hardware`。
 - **M10（已合入 `main` @ `9e01ae77`）**：直启异步双缓冲 GLES2 渲染线程（`schedutil` 稳锁 `59.5–59.8 FPS`）、三段动态 CPU 调频、`2×/3×/4×/6×` 可配快进与 15.5ms 护栏、纯 Rust `symphonia` 分平台 BGM、纯 Rust `zip` Web Mod/核心一键安装与安全校验。
-- **M11（规划中）**：CPU 动态 OPP 甜点定频/保底频、Mali-G52 GPU `devfreq` 联动、21 平台默认性能档位表、动态反射边框与进阶着色器。
+- **M11（规划中）**：CPU 动态 OPP 甜点定频/保底频、Mali-G52 GPU `devfreq` 联动、21 平台默认性能档位表、动态反射边框与进阶着色器、直启 `.zip` ROM 自动解压。
