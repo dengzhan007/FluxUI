@@ -115,9 +115,32 @@ fn main() -> ExitCode {
                     core.run_frame(&joy);
                     if f == 0 || f == 59 || f == 179 {
                         let (w, h) = core.frame_size();
-                        let non_black = core.frame_pixels().iter().filter(|&&px| (px & 0x00FF_FFFF) != 0).count();
+                        let pixels = core.frame_pixels();
+                        let mut non_black = 0usize;
+                        let mut non_white = 0usize;
+                        let mut colors = std::collections::HashSet::new();
+                        for &px in pixels {
+                            let rgb = px & 0x00FF_FFFF;
+                            if rgb != 0 {
+                                non_black += 1;
+                            }
+                            if rgb != 0x00FF_FFFF {
+                                non_white += 1;
+                            }
+                            colors.insert(rgb);
+                        }
+                        let unique_colors = colors.len();
+                        let verdict = if unique_colors >= 8 && non_black > 0 && non_white > 0 {
+                            "REAL_OUTPUT"
+                        } else if non_black == 0 {
+                            "BLACK_SCREEN"
+                        } else if non_white == 0 {
+                            "WHITE_SCREEN"
+                        } else {
+                            "LOW_COLOR_SCREEN"
+                        };
                         eprintln!(
-                            "smoke-core: frame {f} size={w}x{h} non_black={non_black} shutdown={}",
+                            "smoke-core: frame {f} size={w}x{h} unique_colors={unique_colors} non_black={non_black} non_white={non_white} verdict={verdict} shutdown={}",
                             core.shutdown_requested()
                         );
                     }
