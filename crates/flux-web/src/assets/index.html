@@ -229,9 +229,49 @@ th{color:var(--muted);font-weight:600}
             <option value="performance">性能 (Performance)</option>
           </select>
         </div>
+        <div>
+          <label>直启快进倍率</label>
+          <select id="hw-ff">
+            <option value="2">2× (120 FPS)</option>
+            <option value="3">3× (180 FPS)</option>
+            <option value="4">4× (240 FPS · 默认)</option>
+            <option value="6">6× (360 FPS)</option>
+          </select>
+        </div>
+        <div>
+          <label>分平台背景音乐 (BGM)</label>
+          <select id="hw-bgm">
+            <option value="false">关闭 (省电零底噪)</option>
+            <option value="true">开启 (OGG/MP3/WAV)</option>
+          </select>
+        </div>
+        <div>
+          <label>BGM 音量 (<span id="hw-bgm-vol-val">55%</span>)</label>
+          <input type="range" id="hw-bgm-vol" min="0" max="100" step="5" value="55" oninput="document.getElementById('hw-bgm-vol-val').textContent=this.value+'%'">
+        </div>
       </div>
       <div style="margin-top:14px">
         <button class="btn-primary" onclick="saveHardware()">应用并热更新硬件设置</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Mod 与资源包安装（.zip 一键安装与卸载）</h2>
+      <div id="modzip-drop" style="border:2px dashed #334155;border-radius:10px;padding:22px;text-align:center;cursor:pointer;background:rgba(15,23,42,.35)" onclick="document.getElementById('modzip-file').click()">
+        <div style="font-weight:600;margin-bottom:6px">拖拽 .zip 安装包到此处，或点击选择文件</div>
+        <div style="font-size:12px;color:#94a3b8">自动识别主题 / Mod / 核心 (*_libretro.so) / 边框 (.png) · 上限 128 MiB</div>
+        <input type="file" id="modzip-file" accept=".zip" style="display:none" onchange="if(this.files[0])uploadModZip(this.files[0])">
+      </div>
+      <div id="modzip-prog-wrap" style="display:none;margin-top:10px">
+        <div style="height:8px;background:#1e293b;border-radius:4px;overflow:hidden">
+          <div id="modzip-prog" style="height:100%;width:0%;background:#38bdf8;transition:width .15s"></div>
+        </div>
+        <div id="modzip-status" style="font-size:12px;color:#94a3b8;margin-top:4px"></div>
+      </div>
+      <div style="margin-top:14px;overflow-x:auto">
+        <table>
+          <thead><tr><th>名称</th><th>类型</th><th>大小</th><th>操作</th></tr></thead>
+          <tbody id="modzip-tbody"></tbody>
+        </table>
       </div>
     </div>
   </div>
@@ -440,6 +480,11 @@ function renderHardware(hw){
   document.getElementById('hw-led-bri').value=String(hw.led_brightness??3);
   document.getElementById('hw-dpad').value=hw.dpad_debounce||'off';
   document.getElementById('hw-perf').value=hw.perf_profile||'balanced';
+  document.getElementById('hw-ff').value=String(hw.fast_forward_speed??4);
+  document.getElementById('hw-bgm').value=hw.bgm_enabled?'true':'false';
+  const bvol=hw.bgm_volume??55;
+  document.getElementById('hw-bgm-vol').value=bvol;
+  document.getElementById('hw-bgm-vol-val').textContent=bvol+'%';
   const freq=hw.cpu_freq_mhz?` · ${hw.cpu_freq_mhz} MHz`:'';
   document.getElementById('hw-cpu-badge').textContent=`${hw.cpu_governor||'unknown'}${freq}`;
 }
@@ -451,7 +496,10 @@ async function saveHardware(){
     led_enabled:document.getElementById('hw-led-on').value==='true',
     led_brightness:Number(document.getElementById('hw-led-bri').value),
     dpad_debounce:document.getElementById('hw-dpad').value,
-    perf_profile:document.getElementById('hw-perf').value
+    perf_profile:document.getElementById('hw-perf').value,
+    fast_forward_speed:Number(document.getElementById('hw-ff').value),
+    bgm_enabled:document.getElementById('hw-bgm').value==='true',
+    bgm_volume:Number(document.getElementById('hw-bgm-vol').value)
   };
   const hw=await api('/api/system/hardware',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   renderHardware(hw);
@@ -894,6 +942,87 @@ async function uploadCheat(){
 }
 
 setTimeout(loadCloudConfig, 600);
+setTimeout(loadInstalledMods, 600);
+
+async function loadInstalledMods(){
+  try{
+    const d=await api('/api/mods/installed');
+    const tb=document.getElementById('modzip-tbody');
+    const items=d.items||[];
+    if(!items.length){
+      tb.innerHTML='<tr><td colspan="4" style="color:#94a3b8;text-align:center">暂无用户安装的 Mod 或核心</td></tr>';
+      return;
+    }
+    tb.innerHTML=items.map(it=>`
+      <tr>
+        <td>${it.name}</td>
+        <td><span class="badge">${it.kind}</span></td>
+        <td>${(it.size_bytes/1024).toFixed(1)} KB</td>
+        <td><button class="btn-danger" onclick="deleteInstalledMod('${it.kind}','${it.name.replace(/'/g,"\\'")}')">卸载</button></td>
+      </tr>
+    `).join('');
+  }catch(_){}
+}
+
+async function deleteInstalledMod(kind,name){
+  if(!confirm(`确认卸载 ${kind}: ${name}？`))return;
+  try{
+    await api('/api/mods/installed',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,name})});
+    toast(`已卸载 ${name}`);
+    loadInstalledMods();
+    refreshAll();
+  }catch(e){toast('卸载失败: '+e.message);}
+}
+
+function uploadModZip(file){
+  const wrap=document.getElementById('modzip-prog-wrap');
+  const bar=document.getElementById('modzip-prog');
+  const st=document.getElementById('modzip-status');
+  wrap.style.display='block';
+  bar.style.width='0%';
+  st.textContent=`正在上传 ${file.name}...`;
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/mods/install');
+  xhr.setRequestHeader('X-Filename',file.name);
+  xhr.upload.onprogress=e=>{
+    if(e.lengthComputable){
+      const pct=Math.round((e.loaded/e.total)*100);
+      bar.style.width=pct+'%';
+      st.textContent=`上传中 ${pct}%...`;
+    }
+  };
+  xhr.onload=()=>{
+    try{
+      const res=JSON.parse(xhr.responseText);
+      if(xhr.status>=200&&xhr.status<300&&res.ok){
+        bar.style.width='100%';
+        st.textContent=`安装成功 [${res.kind}] ${res.name} (${res.files_installed} 个文件)`;
+        toast(`已安装 ${res.kind}: ${res.name}`);
+        loadInstalledMods();
+        refreshAll();
+      }else{
+        st.textContent='安装失败: '+(res.error||xhr.statusText);
+        toast('安装失败: '+(res.error||xhr.statusText));
+      }
+    }catch(e){
+      st.textContent='安装失败: '+xhr.responseText;
+    }
+  };
+  xhr.onerror=()=>{st.textContent='网络错误';toast('上传网络错误');};
+  xhr.send(file);
+}
+
+(function(){
+  const dz=document.getElementById('modzip-drop');
+  if(!dz)return;
+  dz.ondragover=e=>{e.preventDefault();dz.style.borderColor='#38bdf8';};
+  dz.ondragleave=()=>{dz.style.borderColor='#334155';};
+  dz.ondrop=e=>{
+    e.preventDefault();
+    dz.style.borderColor='#334155';
+    if(e.dataTransfer.files&&e.dataTransfer.files[0])uploadModZip(e.dataTransfer.files[0]);
+  };
+})();
 </script>
 </body>
 </html>

@@ -3,6 +3,7 @@
 //! Designed for zero compile-time C dependencies (runtime `dlopen` of `libSDL2-2.0.so.0` on Unix)
 //! and graceful silent fallback when `--no-audio` is passed or no audio hardware is available.
 
+pub mod decoder;
 mod sdl_audio;
 pub mod sfx;
 pub mod spectrum;
@@ -20,9 +21,10 @@ pub use spectrum::{LedAudioThrottler, SpectrumAnalyzer, SpectrumFrame};
 
 const MAX_VOICES: usize = 8;
 #[cfg_attr(not(unix), allow(dead_code))]
-const BGM_TARGET_GAIN: f32 = 0.45;
+const BGM_MAX_GAIN: f32 = 0.80;
+/// 350ms smooth fade-in / fade-out (15,435 samples at 44.1 kHz).
 #[cfg_attr(not(unix), allow(dead_code))]
-const BGM_FADE_SAMPLES: u32 = SAMPLE_RATE * 12 / 10; // 1.2s fade-in
+const BGM_FADE_SAMPLES: u32 = SAMPLE_RATE * 350 / 1000;
 /// Auto-close ALSA/SDL audio stream after 1.2s of silence so RK817 speaker amp powers down cleanly.
 const IDLE_SUSPEND_DELAY: Duration = Duration::from_millis(1200);
 /// Warm-up silence (~45ms) after waking ALSA so RK817 DAPM speaker amp unmutes before SFX starts.
@@ -50,7 +52,11 @@ pub(crate) struct MixerState {
     bgm: Option<BgmTrack>,
     bgm_path: Option<PathBuf>,
     bgm_pos: usize,
-    bgm_fade_pos: u32,
+    bgm_fade: f32,
+    bgm_fade_dir: i8,
+    bgm_volume: f32,
+    pending_bgm: Option<(PathBuf, BgmTrack)>,
+    pending_stop: bool,
     muted: bool,
     warmup_samples: usize,
     spectrum: SpectrumAnalyzer,
@@ -73,7 +79,11 @@ impl MixerState {
             bgm: None,
             bgm_path: None,
             bgm_pos: 0,
-            bgm_fade_pos: 0,
+            bgm_fade: 0.0,
+            bgm_fade_dir: 0,
+            bgm_volume: 0.55,
+            pending_bgm: None,
+            pending_stop: false,
             muted: false,
             warmup_samples: 0,
             spectrum: SpectrumAnalyzer::new(SAMPLE_RATE),
@@ -145,23 +155,46 @@ impl MixerState {
     }
 
     fn set_bgm(&mut self, path: PathBuf, track: BgmTrack) {
-        self.bgm = Some(track);
-        self.bgm_path = Some(path);
-        self.bgm_pos = 0;
-        self.bgm_fade_pos = 0;
-        self.spectrum.reset();
+        if self.bgm.is_some() && self.bgm_fade > 0.001 && !self.pcm_active {
+            self.pending_bgm = Some((path, track));
+            self.pending_stop = false;
+            self.bgm_fade_dir = -1;
+        } else {
+            self.bgm = Some(track);
+            self.bgm_path = Some(path);
+            self.bgm_pos = 0;
+            self.bgm_fade = 0.0;
+            self.bgm_fade_dir = 1;
+            self.pending_bgm = None;
+            self.pending_stop = false;
+            self.spectrum.reset();
+        }
+    }
+
+    fn request_stop_bgm(&mut self) {
+        if self.bgm.is_some() && self.bgm_fade > 0.001 && !self.pcm_active {
+            self.pending_bgm = None;
+            self.pending_stop = true;
+            self.bgm_fade_dir = -1;
+        } else {
+            self.clear_bgm();
+        }
     }
 
     fn clear_bgm(&mut self) {
         self.bgm = None;
         self.bgm_path = None;
         self.bgm_pos = 0;
-        self.bgm_fade_pos = 0;
+        self.bgm_fade = 0.0;
+        self.bgm_fade_dir = 0;
+        self.pending_bgm = None;
+        self.pending_stop = false;
         self.spectrum.reset();
     }
 
     fn reset_fade_and_spectrum(&mut self) {
-        self.bgm_fade_pos = 0;
+        self.bgm_fade = 0.0;
+        self.bgm_fade_dir = if self.bgm.is_some() { 1 } else { 0 };
         self.spectrum.reset();
     }
 
@@ -213,19 +246,46 @@ impl MixerState {
                         l = self.pcm_last_l;
                         r = self.pcm_last_r;
                     }
-                } else if let Some(bgm) = &self.bgm {
-                    if !bgm.frames.is_empty() {
+                } else if self.bgm.as_ref().is_some_and(|b| !b.frames.is_empty()) {
+                    let mut should_clear = false;
+                    let mut swap_next: Option<(PathBuf, BgmTrack)> = None;
+                    if let Some(bgm) = &self.bgm {
                         has_bgm_chunk = true;
                         let f = bgm.frames[self.bgm_pos % bgm.frames.len()];
                         self.bgm_pos = (self.bgm_pos + 1) % bgm.frames.len();
-                        let fade = (self.bgm_fade_pos as f32 / BGM_FADE_SAMPLES as f32).min(1.0);
-                        if self.bgm_fade_pos < BGM_FADE_SAMPLES {
-                            self.bgm_fade_pos += 1;
+                        let step = 1.0f32 / (BGM_FADE_SAMPLES as f32).max(1.0);
+                        if self.bgm_fade_dir > 0 {
+                            self.bgm_fade = (self.bgm_fade + step).min(1.0);
+                            if self.bgm_fade >= 1.0 {
+                                self.bgm_fade_dir = 0;
+                            }
+                        } else if self.bgm_fade_dir < 0 {
+                            self.bgm_fade = (self.bgm_fade - step).max(0.0);
+                            if self.bgm_fade <= 0.0 {
+                                if let Some(next) = self.pending_bgm.take() {
+                                    swap_next = Some(next);
+                                } else if self.pending_stop {
+                                    should_clear = true;
+                                } else {
+                                    self.bgm_fade_dir = 0;
+                                }
+                            }
                         }
-                        let gain = BGM_TARGET_GAIN * fade;
+                        let gain = BGM_MAX_GAIN * self.bgm_volume * self.bgm_fade;
                         l += f[0] * gain;
                         r += f[1] * gain;
-                        bgm_mono = (f[0] + f[1]) * 0.5 * fade;
+                        bgm_mono = (f[0] + f[1]) * 0.5 * self.bgm_fade * self.bgm_volume;
+                    }
+                    if let Some((next_path, next_track)) = swap_next {
+                        self.bgm = Some(next_track);
+                        self.bgm_path = Some(next_path);
+                        self.bgm_pos = 0;
+                        self.bgm_fade = 0.0;
+                        self.bgm_fade_dir = 1;
+                        self.pending_stop = false;
+                        self.spectrum.reset();
+                    } else if should_clear {
+                        self.clear_bgm();
                     }
                 }
                 mono_buf[i] = bgm_mono;
@@ -308,13 +368,25 @@ impl AudioEngine {
         }
     }
 
-    /// Load and loop a WAV BGM file with smooth fade-in. Missing/invalid files stay silent.
+    pub fn set_bgm_volume(&mut self, vol_pct: u8) {
+        let v = (vol_pct.min(100) as f32) / 100.0;
+        if let Ok(mut guard) = self.mixer.lock() {
+            guard.bgm_volume = v;
+        }
+    }
+
+    /// Load and loop an OGG/MP3/WAV BGM file with 350ms smooth fade-in/fade-out.
     pub fn start_bgm<P: AsRef<Path>>(&mut self, path: P) -> bool {
         let path_ref = path.as_ref();
         let already_loaded = self
             .mixer
             .lock()
-            .map(|g| g.bgm_path.as_deref() == Some(path_ref) && g.bgm.is_some())
+            .map(|g| {
+                (g.bgm_path.as_deref() == Some(path_ref) && g.bgm.is_some() && !g.pending_stop)
+                    || g.pending_bgm
+                        .as_ref()
+                        .is_some_and(|(p, _)| p.as_path() == path_ref)
+            })
             .unwrap_or(false);
         if already_loaded {
             if !self.is_muted() {
@@ -322,7 +394,7 @@ impl AudioEngine {
             }
             return true;
         }
-        let Ok(track) = BgmTrack::load_file(path_ref) else {
+        let Ok(track) = decoder::decode_audio_file(path_ref) else {
             return false;
         };
         let installed = if let Ok(mut guard) = self.mixer.lock() {
@@ -343,7 +415,7 @@ impl AudioEngine {
 
     pub fn stop_bgm(&mut self) {
         if let Ok(mut guard) = self.mixer.lock() {
-            guard.clear_bgm();
+            guard.request_stop_bgm();
         }
     }
 
@@ -494,6 +566,84 @@ fn soft_limit_game(x: f32) -> f32 {
     }
 }
 
+pub fn default_bgm_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_BGM_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Bgm"))
+}
+
+fn find_audio_stem_case_insensitive(dir: &Path, stem: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    const EXTS: [&str; 3] = ["ogg", "mp3", "wav"];
+    // Fast exact lowercase check first
+    for ext in EXTS {
+        let p = dir.join(format!("{stem}.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut matches: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fstem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fstem.eq_ignore_ascii_case(stem) {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(pri) = EXTS.iter().position(|&e| e.eq_ignore_ascii_case(ext)) {
+            matches.push((pri, p));
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().next().map(|(_, p)| p)
+}
+
+/// Resolve BGM path with priority:
+/// 1. `<bgm_dir>/<platform_id>.{ogg,mp3,wav}` (case-insensitive)
+/// 2. `<mod_root>/bgm/<platform_id>.{ogg,mp3,wav}`
+/// 3. `<bgm_dir>/default.{ogg,mp3,wav}` or `<mod_root>/<scheme_bgm_file>`
+pub fn resolve_platform_bgm_path(
+    bgm_dir: &Path,
+    mod_root: Option<&Path>,
+    platform_id: &str,
+    scheme_bgm_file: Option<&str>,
+) -> Option<PathBuf> {
+    if !platform_id.is_empty() {
+        if let Some(p) = find_audio_stem_case_insensitive(bgm_dir, platform_id) {
+            return Some(p);
+        }
+        if let Some(mroot) = mod_root {
+            if let Some(p) = find_audio_stem_case_insensitive(&mroot.join("bgm"), platform_id) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(p) = find_audio_stem_case_insensitive(bgm_dir, "default") {
+        return Some(p);
+    }
+    if let Some(rel) = scheme_bgm_file {
+        let base = mod_root.unwrap_or_else(|| Path::new("."));
+        let candidate = base.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +710,83 @@ mod tests {
         let mut silence = vec![0i16; 512];
         mixer.render_interleaved_s16(&mut silence);
         assert!(silence.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn bgm_fade_in_and_fade_out_ramp_smoothly_and_swap_track() {
+        let mut mixer = MixerState::new();
+        mixer.bgm_volume = 1.0;
+        let track_a = BgmTrack {
+            frames: vec![[0.5f32, 0.5f32]; 64],
+        };
+        let track_b = BgmTrack {
+            frames: vec![[0.8f32, 0.8f32]; 64],
+        };
+
+        mixer.set_bgm(PathBuf::from("a.ogg"), track_a);
+        assert_eq!(mixer.bgm_fade_dir, 1);
+
+        // Render 400ms (> 350ms) so fade-in reaches 1.0 smoothly
+        let mut buf = vec![0i16; (SAMPLE_RATE as usize * 400 / 1000) * 2];
+        mixer.render_interleaved_s16(&mut buf);
+        assert!((mixer.bgm_fade - 1.0).abs() < 1e-4);
+        // First sample is near 0, later sample is near peak
+        assert!(buf[0].abs() < 20);
+        assert!(buf[buf.len() - 2] > 10_000);
+
+        // Switch to track B -> triggers 350ms fade-out then swaps to B and fades in
+        mixer.set_bgm(PathBuf::from("b.mp3"), track_b);
+        assert_eq!(mixer.bgm_fade_dir, -1);
+        assert!(mixer.pending_bgm.is_some());
+
+        // Render 400ms -> finishes fade-out, swaps to b.mp3, starts fade-in
+        mixer.render_interleaved_s16(&mut buf);
+        assert_eq!(mixer.bgm_path.as_deref(), Some(Path::new("b.mp3")));
+        assert_eq!(mixer.bgm_fade_dir, 1);
+
+        // Render another 400ms -> finishes fade-in to 1.0, then request stop -> fades out & clears
+        mixer.render_interleaved_s16(&mut buf);
+        assert!((mixer.bgm_fade - 1.0).abs() < 1e-4);
+        mixer.request_stop_bgm();
+        mixer.render_interleaved_s16(&mut buf);
+        assert!(mixer.bgm.is_none());
+    }
+
+    #[test]
+    fn platform_bgm_priority_resolves_sdcard_then_mod_then_default() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_bgm_prio_{nanos}"));
+        let bgm_dir = root.join("Bgm");
+        let mod_dir = root.join("Mod");
+        std::fs::create_dir_all(mod_dir.join("bgm")).unwrap();
+        std::fs::create_dir_all(&bgm_dir).unwrap();
+
+        let def_file = bgm_dir.join("default.wav");
+        let mod_gba = mod_dir.join("bgm").join("gba.mp3");
+        let sd_gba = bgm_dir.join("GBA.ogg");
+        std::fs::write(&def_file, b"d").unwrap();
+        std::fs::write(&mod_gba, b"m").unwrap();
+        std::fs::write(&sd_gba, b"s").unwrap();
+
+        // 1. /mnt/sdcard/Bgm/<platform> wins (case-insensitive)
+        assert_eq!(
+            resolve_platform_bgm_path(&bgm_dir, Some(&mod_dir), "gba", None),
+            Some(sd_gba)
+        );
+        // 2. Mod bgm/<platform> wins when sdcard platform file missing
+        assert_eq!(
+            resolve_platform_bgm_path(&root.join("empty"), Some(&mod_dir), "gba", None),
+            Some(mod_gba)
+        );
+        // 3. default.{ogg,mp3,wav} wins when neither platform file exists
+        assert_eq!(
+            resolve_platform_bgm_path(&bgm_dir, Some(&mod_dir), "nes", None),
+            Some(def_file)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4,11 +4,11 @@
 
 ## 当前状态
 
-- **Current Owner**: `Antigravity`
+- **Current Owner**: `Gemini-Web`
 - **Active Branch**: `feat/m10-async-render-bgm-modzip`
 - **Active Spec**: [`docs/specs/M10-async-render-bgm-modzip.md`](specs/M10-async-render-bgm-modzip.md)（M10：直启异步双缓冲渲染线程 + 三段动态 CPU 调频 + `2×/3×/4×/6×` 多档快进 + 分平台多格式 BGM + Web `.zip` 一键安装）
 - **Base Commit**: `main @ b31fa4a5`（PR #1–#10 已全部合并）
-- **Updated By**: `Gemini-Web` (2026-12-18)
+- **Updated By**: `Antigravity` (2026-12-18)
 
 ## Dispatch Notes (Gemini-Web -> Antigravity)
 
@@ -34,7 +34,23 @@
 
 ## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-- *(待 Antigravity 完成后填写改动摘要、单测/CI 结果与真机 `schedutil` 满帧及动态调频验收日志)*
+- **改动摘要**：
+  1. **P0 — 直启异步双缓冲渲染线程、三段动态 CPU 调频与 `2×/3×/4×/6×` 多档快进**：
+     - `crates/flux-app/src/sdl2/mod.rs`：封装 `SDL_GL_MakeCurrent`（`make_current` / `make_current_none`），拆出 `GlRenderTarget`、`SharedFrameSlot`（双缓冲 `Vec<u32>` `std::mem::swap` 复用、零每帧堆分配、Zero-Backpressure 丢旧保新、`present_canvas_sync` 同步绘制暂停菜单）与 `AsyncGamePresenter`（进入游戏解绑移交独立渲染线程 `flux-gles2-render`，保留 `16.6ms` KMSDRM 最小翻页间隔防 `-16`，退出/挂起排空解绑并 `join()` 归还主线程）；
+     - `crates/flux-app/src/ui/hwctrl.rs` / `ui/mod.rs` / `ui/ingame.rs` / `ui/state.rs`：新增 `PerfContext`（`Menu` / `InGame` / `Paused` / `FastForward` / `Sleep`）与 `resolve_effective_perf_profile`、静态 `LAST_APPLIED_PROFILE` 写去重缓存；`UserPrefs.fast_forward_speed`（预设 `[2, 3, 4, 6]`，默认 `4`）支持暂停菜单、系统设置与 Web 端调节，快进循环带 `15.5 ms` 单周期时间护栏与末帧音频推送；
+     - 清理 `crates/flux-app/src/sdl2/evdev.rs` `mod linux_impl` 内重复的 `DpadDebounceFilter` 死代码及 `hwctrl.rs` `read_cpu_freq_info()` 警告。
+  2. **P1 — 纯 Rust `symphonia` 分平台多格式 BGM（OGG/MP3/WAV）与 350ms 淡入淡出**：
+     - `Cargo.toml` & `crates/flux-audio`：引入纯 Rust `symphonia`（`ogg/vorbis/mp3/wav/pcm`），新增 `crates/flux-audio/src/decoder.rs`（30 MiB 上限、重采样至 44100Hz 立体声）、`MixerState` 350ms 平滑淡出→换曲→淡入与 `resolve_platform_bgm_path`（`/mnt/sdcard/Bgm/<platform>` → Mod `bgm/<platform>` → `default`）；`UserPrefs.bgm_enabled` 默认 `false`、`bgm_volume` 默认 `55`。
+  3. **P2 — Web 端 `.zip` Mod / 主题 / 核心一键安装与卸载（`crates/flux-web`）**：
+     - 引入纯 Rust `zip`（`deflate`），新增 `crates/flux-web/src/modzip.rs` 与 `POST /api/mods/install`（128 MiB 流式上传、Zip Slip 路径/符号链接拦截、Zip Bomb 256 MiB / 2000 文件上限、自动剥离冗余顶层目录并识别 Mod/Core/Bezel 后热重载）、`GET /api/mods/installed`、`DELETE /api/mods/installed`（严格限定 TF 卡用户目录）及 `index.html` 拖拽安装/卸载 UI。
+- **自动化验证**：
+  - `RUSTFLAGS="-D warnings" cargo test --workspace`：**76 passed, 0 failed, 0 warnings**（`flux-app` 30、`flux-audio` 13、`flux-cloud` 1、`flux-core` 9、`flux-led` 2、`flux-libretro` 12、`flux-mod` 6、`flux-web` 3）。
+  - `RUSTFLAGS="-D warnings" cargo check --workspace --target aarch64-unknown-linux-gnu`：**0 warnings**；`cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app` 编译成功。
+- **Pocket AIS 真机验收实测**：
+  - `FLUXUI_BENCH_FPS=1` + `schedutil` 均衡模式运行 mGBA《釉色最终完美汉化版》：
+    - 正常游玩实测稳定 **`59.5–59.8 FPS`**，`submit=0.12ms–0.20ms`（较 M9 `5.9ms` 大幅下降），`dmesg | grep -i pageflip` 为 **0 条**；
+    - 4×/6× 快进与 `15.5ms` 护栏运行流畅（`core=20.96ms–22.00ms`、`submit=0.12ms–0.16ms`），退出回主菜单立即自动回落至 `powersave 408 MHz`；
+    - Web 端实测 `POST /api/mods/install`、`GET /api/mods/installed`、`DELETE /api/mods/installed` 与 `POST /api/system/hardware`（`bgm_enabled`/`bgm_volume`）热更新闭环通过，临时测试文件已清理。
 
 ### 历史归档
 - **PR #10（已合并 @ `b31fa4a5`，CI Run #87 全绿）**：M9 GLES2 原生小纹理 + Mali-G52 4 档 GPU 滤镜直出与 GL/SDL 函数指针缓存（CPU `blit` 降至 `0.31–0.45 ms`）、背光亮度与 `KEY_POWER`/超时软休眠、异步 Wi-Fi/蓝牙 UI 与屏幕软键盘、摇杆灯开关/亮度与分体十字键防抖档位、RK3562 性能模式及 `/api/system/hardware` 热更新。

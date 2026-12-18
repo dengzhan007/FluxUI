@@ -623,6 +623,14 @@ impl PerfProfile {
     }
 }
 
+fn default_fast_forward_speed() -> u8 {
+    4
+}
+
+fn default_bgm_volume() -> u8 {
+    55
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPrefs {
@@ -655,6 +663,12 @@ pub struct UserPrefs {
     pub perf_profile: PerfProfile,
     #[serde(default)]
     pub platform_perf: BTreeMap<String, PerfProfile>,
+    #[serde(default = "default_fast_forward_speed")]
+    pub fast_forward_speed: u8,
+    #[serde(default)]
+    pub bgm_enabled: bool,
+    #[serde(default = "default_bgm_volume")]
+    pub bgm_volume: u8,
 }
 
 impl Default for UserPrefs {
@@ -681,6 +695,9 @@ impl Default for UserPrefs {
             dpad_debounce: DpadDebounceTier::Off,
             perf_profile: PerfProfile::Balanced,
             platform_perf: BTreeMap::new(),
+            fast_forward_speed: default_fast_forward_speed(),
+            bgm_enabled: false,
+            bgm_volume: default_bgm_volume(),
         }
     }
 }
@@ -688,6 +705,7 @@ impl Default for UserPrefs {
 impl UserPrefs {
     pub const FONT_SCALE_PRESETS: [f32; 4] = [0.85, 1.00, 1.15, 1.30];
     pub const SLEEP_TIMEOUT_PRESETS: [u32; 5] = [0, 60, 180, 300, 600];
+    pub const FAST_FORWARD_SPEED_PRESETS: [u8; 4] = [2, 3, 4, 6];
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
         self.wallpaper_dim.unwrap_or(0.45).clamp(0.0, 0.85)
@@ -717,6 +735,36 @@ impl UserPrefs {
             .get(platform_id)
             .copied()
             .unwrap_or(self.perf_profile)
+    }
+
+    pub fn clamp_fast_forward_speed(speed: u8) -> u8 {
+        match speed {
+            0..=2 => 2,
+            3 => 3,
+            4..=5 => 4,
+            _ => 6,
+        }
+    }
+
+    pub fn effective_fast_forward_speed(&self) -> u8 {
+        Self::clamp_fast_forward_speed(self.fast_forward_speed)
+    }
+
+    pub fn cycle_fast_forward_speed(&mut self, delta: i32) -> u8 {
+        let cur = self.effective_fast_forward_speed();
+        let idx = Self::FAST_FORWARD_SPEED_PRESETS
+            .iter()
+            .position(|&s| s == cur)
+            .unwrap_or(2);
+        let len = Self::FAST_FORWARD_SPEED_PRESETS.len() as i32;
+        let next = (idx as i32 + delta).rem_euclid(len) as usize;
+        let val = Self::FAST_FORWARD_SPEED_PRESETS[next];
+        self.fast_forward_speed = val;
+        val
+    }
+
+    pub fn effective_bgm_volume(&self) -> u8 {
+        self.bgm_volume.min(100)
     }
 
     pub fn load(path: &Path) -> Self {
@@ -896,5 +944,26 @@ priority = 200
         assert_eq!(reloaded.platform_cores.get("gba").map(String::as_str), Some("armgba"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_forward_speed_and_bgm_defaults_clamp_and_cycle() {
+        let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.effective_fast_forward_speed(), 4);
+        assert!(!prefs.bgm_enabled);
+        assert_eq!(prefs.effective_bgm_volume(), 55);
+
+        assert_eq!(UserPrefs::clamp_fast_forward_speed(0), 2);
+        assert_eq!(UserPrefs::clamp_fast_forward_speed(3), 3);
+        assert_eq!(UserPrefs::clamp_fast_forward_speed(5), 4);
+        assert_eq!(UserPrefs::clamp_fast_forward_speed(9), 6);
+
+        assert_eq!(prefs.cycle_fast_forward_speed(1), 6);
+        assert_eq!(prefs.cycle_fast_forward_speed(1), 2);
+        assert_eq!(prefs.cycle_fast_forward_speed(1), 3);
+        assert_eq!(prefs.cycle_fast_forward_speed(-1), 2);
+
+        prefs.bgm_volume = 150;
+        assert_eq!(prefs.effective_bgm_volume(), 100);
     }
 }
