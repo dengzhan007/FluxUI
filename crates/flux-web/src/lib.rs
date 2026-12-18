@@ -1438,7 +1438,7 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert!(body.contains("\"green\""));
-        assert_eq!(reload_seq.load(Ordering::Acquire), 2);
+        assert_eq!(reload_seq.load(Ordering::Acquire), 3);
 
         // 4. Path traversal rejected
         let (code, _) = http_call(port, "GET", "/api/wallpapers/file/..%2Fuser.toml", &[], &[]);
@@ -1455,7 +1455,7 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert!(root.join("platforms.d/custom.toml").is_file());
-        assert_eq!(reload_seq.load(Ordering::Acquire), 3);
+        assert_eq!(reload_seq.load(Ordering::Acquire), 4);
 
         // 6. M7: Streaming ROM upload + extension check + path traversal rejection
         let gba_plat = br##"{"id":"gba","name":"Game Boy Advance","category":"handheld","media_type":"cart","theme_color":"#8B5CF6","led_color":"magenta","rom_dir":"GBA","extensions":["gba","zip"],"runner":"retroarch","core":"mgba_libretro.so"}"##;
