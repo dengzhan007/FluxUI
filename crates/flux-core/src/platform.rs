@@ -59,6 +59,8 @@ pub struct PlatformDef {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
+    pub wayland: bool,
+    #[serde(default)]
     pub save_rule: Option<PlatformSaveRule>,
 }
 
@@ -198,16 +200,20 @@ mod tests {
         assert_eq!(n64.runner, RunnerKind::Retroarch);
         assert_eq!(n64.core, "mupen64plus_next_libretro.so");
         let ss = catalog.by_id("ss").expect("ss present");
-        assert_eq!(ss.runner, RunnerKind::Retroarch);
-        assert_eq!(ss.core, "yabasanshiro_libretro.so");
+        assert_eq!(ss.runner, RunnerKind::EmmcBridge);
+        assert!(ss.wayland);
+        assert_eq!(ss.core, "/usr/bin/yabasanshiro");
         let dc = catalog.by_id("dc").expect("dc present");
-        assert_eq!(dc.runner, RunnerKind::Retroarch);
-        assert_eq!(dc.core, "flycast_libretro.so");
+        assert_eq!(dc.runner, RunnerKind::EmmcBridge);
+        assert!(dc.wayland);
+        assert_eq!(dc.core, "/usr/bin/flycast");
         let nds = catalog.by_id("nds").expect("nds present");
         assert_eq!(nds.runner, RunnerKind::EmmcBridge);
+        assert!(nds.wayland);
         assert_eq!(nds.core, "/storage/.config/drastic/flux-launch.sh");
         let psp = catalog.by_id("psp").expect("psp present");
         assert_eq!(psp.runner, RunnerKind::EmmcBridge);
+        assert!(!psp.wayland);
         assert_eq!(psp.args, vec!["--pause-menu-exit", "{chroot_rom}"]);
         let ports = catalog.by_id("ports").expect("ports present");
         assert_eq!(ports.runner, RunnerKind::EmmcBridge);

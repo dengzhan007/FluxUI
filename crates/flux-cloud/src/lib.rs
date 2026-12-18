@@ -895,6 +895,7 @@ mod tests {
             core: "mgba_libretro.so".into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            wayland: false,
             save_rule: None,
         }
     }

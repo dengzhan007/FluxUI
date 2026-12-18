@@ -309,6 +309,7 @@ mod tests {
             core: "duckstation".into(),
             args: Vec::new(),
             env: std::collections::BTreeMap::new(),
+            wayland: false,
             save_rule: None,
         };
 
@@ -346,6 +347,7 @@ mod tests {
             core: "/bin/bash".into(),
             args: vec!["{chroot_rom}".into()],
             env: BTreeMap::new(),
+            wayland: false,
             save_rule: None,
         };
 

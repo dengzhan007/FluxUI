@@ -49,13 +49,13 @@ led_color = "cyan"
 rom_dir = "NDS"
 extensions = ["nds", "zip", "7z"]
 runner = "emmc_bridge"
+wayland = true
 # Stock eMMC SYSTEM pre-installs standalone DraStic (BIOS-free, full-speed); melonds_libretro.so remains available via Core Mods
 core = "/storage/.config/drastic/flux-launch.sh"
 args = ["{chroot_rom}"]
 
 [platforms.env]
 LD_LIBRARY_PATH = "/storage/.config/drastic/lib"
-SDL_VIDEODRIVER = "kmsdrm"
 SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
@@ -182,8 +182,10 @@ theme_color = "#1E3799"
 led_color = "blue"
 rom_dir = "SATURN"
 extensions = ["chd", "m3u", "cue", "iso", "bin"]
-runner = "retroarch"
-core = "yabasanshiro_libretro.so"
+runner = "emmc_bridge"
+wayland = true
+core = "/usr/bin/yabasanshiro"
+args = ["-r", "2", "-i", "{chroot_rom}", "-b", "/storage/roms/bios/saturn_bios.bin"]
 
 [[platforms]]
 id = "dc"
@@ -194,8 +196,10 @@ theme_color = "#E67E22"
 led_color = "yellow"
 rom_dir = "DC"
 extensions = ["chd", "cdi", "gdi", "m3u"]
-runner = "retroarch"
-core = "flycast_libretro.so"
+runner = "emmc_bridge"
+wayland = true
+core = "/usr/bin/flycast"
+args = ["{chroot_rom}"]
 
 [[platforms]]
 id = "pcecd"

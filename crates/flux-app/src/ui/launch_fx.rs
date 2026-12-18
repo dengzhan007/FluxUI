@@ -390,6 +390,7 @@ mod tests {
                 extensions: vec!["bin".into()],
                 args: Vec::new(),
                 env: std::collections::BTreeMap::new(),
+                wayland: false,
                 save_rule: None,
             };
             for p in [-0.2, 0.0, 0.55, 1.0, 1.5] {
