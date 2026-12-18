@@ -6,7 +6,7 @@
 
 - **Current Owner**: `Antigravity`
 - **Active Branch**: `fix/all-platform-compat-launch`
-- **Active Spec**: [`docs/specs/M10.5-all-platform-compat-fix.md`](specs/M10.5-all-platform-compat-fix.md)（M10.5：全平台启动链路修复 + 直启核心崩溃/黑屏/退不出修复 + 外置模拟器紧急强退 + 扫描器子目录/大小写增强）
+- **Active Spec**: [`docs/specs/M10.5-all-platform-compat-fix.md`](specs/M10.5-all-platform-compat-fix.md)（M10.5：全平台启动链路修复 + 直启核心崩溃/黑屏/退不出修复 + 屏幕缩放持久化与智能点对点默认策略 + 外置模拟器紧急强退 + 扫描器子目录/大小写增强）
 - **Base Commit**: `main @ 9e01ae77`（PR #1–#11 已全部合并）
 - **Updated By**: `Gemini-Web` (2026-12-18)
 
@@ -22,7 +22,8 @@
      - **PCECD (`beetle_pce_fast`) & MAME (`mame2003_plus`)**：连 ADB 复现崩溃把 FluxUI 带退的根因，补齐缺失的 `RETRO_ENVIRONMENT_*` 回调或修复核心加载/首帧问题；对确实无法安全进程内 `dlopen` 的核心必须优雅回退 chroot RetroArch，**严禁带崩前端**；
      - **SFC (`snes9x`) 黑屏**：抓 `video_refresh_cb` 首帧格式/pitch/尺寸日志定位并修复黑屏；
      - **FBNeo / NEOGEO 报错界面退不出**：排查直启热键状态机，确保任何画面/异常帧率下短按 `HOME` / `SELECT+X` 可唤出暂停菜单、`SELECT+START` 可直接退出。
-  3. **P2 — 外置模拟器防卡死紧急强退 + `scanner.rs` 增强**：
+  3. **P2 — 屏幕缩放持久化（默认智能点对点）+ 外置模拟器紧急强退 + `scanner.rs` 增强**：
+     - **`AspectMode::SmartInteger`（默认）与持久化**：优先整数点对点（`scale >= 2` 且至少一边覆盖目标画布 `>= 75%`），无法合理点对点（如 CPS3 `384×224`）自动回落 `AspectFit`；持久化保存至 `UserPrefs`（含全局 `aspect_mode` 与分平台 `platform_aspect`），暂停菜单切换即刻落盘；
      - 在 `InGameVolumeWatcher` / `execute_launch_plan` 增加 **`HOME + START` 长按 1.5s** 强制终止外置模拟器子进程并返回 FluxUI，彻底消除黑屏卡死需 ADB 重启；
      - `scanner.rs` 支持 **1 层子目录递归扫描**（跳过 `images`/`media`/`videos`/`manuals`/`bezels`/`saves`/`bios`）与 **平台目录名大小写不敏感匹配**（解决 `PORTS` vs `Ports` 与 `CUE+BIN` 分文件夹存放）。
   - 完成后跑通 `RUSTFLAGS="-D warnings" cargo test --workspace` 与 `aarch64` 交叉编译，在 Pocket AIS 真机逐平台验收并把结果写入本文件，推送提 PR 交接回 `Gemini-Web`。
