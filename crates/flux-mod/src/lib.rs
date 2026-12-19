@@ -650,6 +650,8 @@ pub struct UserPrefs {
     pub platform_filters: BTreeMap<String, VideoFilter>,
     #[serde(default = "default_enabled")]
     pub bezel_enabled: bool,
+    #[serde(default = "default_enabled")]
+    pub reflective_bezel: bool,
     pub show_fps: bool,
     pub rewind_enabled: bool,
     #[serde(default = "default_rewind_buffer_mb")]
@@ -693,6 +695,7 @@ impl Default for UserPrefs {
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
             bezel_enabled: true,
+            reflective_bezel: true,
             show_fps: false,
             rewind_enabled: false,
             rewind_buffer_mb: 32,
@@ -967,17 +970,20 @@ priority = 200
         assert_eq!(found[1].entry.id, "core-low");
 
         let mut prefs = UserPrefs::default();
+        assert!(prefs.reflective_bezel);
         assert_eq!(prefs.aspect_mode, "smart_integer");
         assert_eq!(prefs.effective_aspect_mode_str("gba"), "smart_integer");
         prefs.platform_aspect.insert("cps3".into(), "aspect_fit".into());
         assert_eq!(prefs.effective_aspect_mode_str("cps3"), "aspect_fit");
         prefs.platform_cores.insert("gba".into(), "armgba".into());
+        prefs.reflective_bezel = false;
         let prefs_path = root.join("user.toml");
         prefs.save(&prefs_path).unwrap();
         let reloaded = UserPrefs::load(&prefs_path);
         assert_eq!(reloaded.platform_cores.get("gba").map(String::as_str), Some("armgba"));
         assert_eq!(reloaded.effective_aspect_mode_str("cps3"), "aspect_fit");
         assert_eq!(reloaded.effective_aspect_mode_str("gba"), "smart_integer");
+        assert!(!reloaded.reflective_bezel);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -283,3 +283,293 @@ extensions = ["swf"]
 runner = "direct"
 # Note: ruffle-leafos is not installed on current Pocket AIS BaseOS / eMMC SYSTEM firmware
 core = "ruffle-leafos"
+
+# --- M13: Extended classic platforms (verified against eMMC /usr/lib/libretro/*.so) ---
+
+[[platforms]]
+id = "ws"
+name = "WonderSwan"
+category = "handheld"
+media_type = "cart"
+theme_color = "#636E72"
+led_color = "white"
+rom_dir = "WS"
+extensions = ["ws", "zip", "7z"]
+runner = "retroarch"
+core = "beetle_wswan_libretro.so"
+
+[[platforms]]
+id = "wsc"
+name = "WonderSwan Color"
+category = "handheld"
+media_type = "cart"
+theme_color = "#00CEC9"
+led_color = "cyan"
+rom_dir = "WSC"
+extensions = ["wsc", "zip", "7z"]
+runner = "retroarch"
+core = "beetle_wswan_libretro.so"
+
+[[platforms]]
+id = "lynx"
+name = "Atari Lynx"
+category = "handheld"
+media_type = "cart"
+theme_color = "#E17055"
+led_color = "yellow"
+rom_dir = "LYNX"
+extensions = ["lnx", "zip", "7z"]
+runner = "retroarch"
+core = "handy_libretro.so"
+
+[[platforms]]
+id = "vb"
+name = "Virtual Boy"
+category = "handheld"
+media_type = "cart"
+theme_color = "#D63031"
+led_color = "red"
+rom_dir = "VB"
+extensions = ["vb", "vboy", "zip", "7z"]
+runner = "retroarch"
+core = "beetle_vb_libretro.so"
+
+[[platforms]]
+id = "pokemini"
+name = "Pokémon Mini"
+category = "handheld"
+media_type = "cart"
+theme_color = "#FDCB6E"
+led_color = "yellow"
+rom_dir = "POKEMINI"
+extensions = ["min", "zip", "7z"]
+runner = "retroarch"
+core = "pokemini_libretro.so"
+
+[[platforms]]
+id = "pico8"
+name = "PICO-8"
+category = "handheld"
+media_type = "cart"
+theme_color = "#FF4757"
+led_color = "magenta"
+rom_dir = "PICO8"
+extensions = ["p8", "png", "zip"]
+runner = "retroarch"
+core = "fake08_libretro.so"
+
+[[platforms]]
+id = "sms"
+name = "Master System"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#0984E3"
+led_color = "blue"
+rom_dir = "SMS"
+extensions = ["sms", "zip", "7z"]
+runner = "retroarch"
+core = "genesis_plus_gx_libretro.so"
+
+[[platforms]]
+id = "sg1000"
+name = "Sega SG-1000"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#00B894"
+led_color = "green"
+rom_dir = "SG1000"
+extensions = ["sg", "zip", "7z"]
+runner = "retroarch"
+core = "genesis_plus_gx_libretro.so"
+
+[[platforms]]
+id = "fds"
+name = "Famicom Disk System"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#E84118"
+led_color = "red"
+rom_dir = "FDS"
+extensions = ["fds", "zip", "7z"]
+runner = "retroarch"
+core = "fceumm_libretro.so"
+
+[[platforms]]
+id = "sega32x"
+name = "Sega 32X"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#2C3A47"
+led_color = "blue"
+rom_dir = "32X"
+extensions = ["32x", "bin", "md", "zip", "7z"]
+runner = "retroarch"
+core = "picodrive_libretro.so"
+
+[[platforms]]
+id = "atari2600"
+name = "Atari 2600"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#B33939"
+led_color = "red"
+rom_dir = "ATARI2600"
+extensions = ["a26", "bin", "zip", "7z"]
+runner = "retroarch"
+core = "stella_libretro.so"
+
+[[platforms]]
+id = "atari5200"
+name = "Atari 5200"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#CD6133"
+led_color = "yellow"
+rom_dir = "ATARI5200"
+extensions = ["a52", "bin", "zip", "7z"]
+runner = "retroarch"
+core = "a5200_libretro.so"
+
+[[platforms]]
+id = "atari7800"
+name = "Atari 7800"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#84817A"
+led_color = "white"
+rom_dir = "ATARI7800"
+extensions = ["a78", "bin", "zip", "7z"]
+runner = "retroarch"
+core = "prosystem_libretro.so"
+
+[[platforms]]
+id = "msx"
+name = "MSX / MSX2"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#227093"
+led_color = "cyan"
+rom_dir = "MSX"
+extensions = ["rom", "mx1", "mx2", "dsk", "cas", "zip", "7z"]
+runner = "retroarch"
+core = "bluemsx_libretro.so"
+
+[[platforms]]
+id = "dos"
+name = "DOS"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#40407A"
+led_color = "white"
+rom_dir = "DOS"
+extensions = ["zip", "dosz", "exe", "com", "bat", "iso", "cue"]
+runner = "retroarch"
+core = "dosbox_pure_libretro.so"
+
+[[platforms]]
+id = "scummvm"
+name = "ScummVM"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#218C74"
+led_color = "green"
+rom_dir = "SCUMMVM"
+extensions = ["scummvm", "zip"]
+runner = "retroarch"
+core = "scummvm_libretro.so"
+
+[[platforms]]
+id = "supergrafx"
+name = "PC Engine SuperGrafx"
+category = "cart_console"
+media_type = "cart"
+theme_color = "#FF5252"
+led_color = "red"
+rom_dir = "SUPERGRAFX"
+extensions = ["pce", "sgx", "zip", "7z"]
+runner = "retroarch"
+core = "beetle_supergrafx_libretro.so"
+
+[[platforms]]
+id = "3do"
+name = "3DO"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#2C2C54"
+led_color = "blue"
+rom_dir = "3DO"
+extensions = ["iso", "chd", "cue", "bin"]
+runner = "retroarch"
+core = "opera_libretro.so"
+
+[[platforms]]
+id = "neogeocd"
+name = "Neo Geo CD"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#F7B731"
+led_color = "yellow"
+rom_dir = "NEOGEOCD"
+extensions = ["chd", "cue", "iso"]
+runner = "retroarch"
+core = "neocd_libretro.so"
+
+[[platforms]]
+id = "pcfx"
+name = "PC-FX"
+category = "disc_console"
+media_type = "disc"
+theme_color = "#706FD3"
+led_color = "magenta"
+rom_dir = "PCFX"
+extensions = ["chd", "cue", "ccd", "toc"]
+runner = "retroarch"
+core = "beetle_pcfx_libretro.so"
+
+[[platforms]]
+id = "cps1"
+name = "Capcom CPS-1"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#3867D6"
+led_color = "blue"
+rom_dir = "CPS1"
+extensions = ["zip", "7z"]
+runner = "retroarch"
+core = "fbneo_libretro.so"
+
+[[platforms]]
+id = "cps2"
+name = "Capcom CPS-2"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#4B7BEC"
+led_color = "cyan"
+rom_dir = "CPS2"
+extensions = ["zip", "7z"]
+runner = "retroarch"
+core = "fbneo_libretro.so"
+
+[[platforms]]
+id = "cps3"
+name = "Capcom CPS-3"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#8854D0"
+led_color = "magenta"
+rom_dir = "CPS3"
+extensions = ["zip", "7z"]
+runner = "retroarch"
+core = "fbneo_libretro.so"
+
+[[platforms]]
+id = "naomi"
+name = "Sega NAOMI"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#FA8231"
+led_color = "yellow"
+rom_dir = "NAOMI"
+extensions = ["zip", "chd", "bin", "dat"]
+runner = "retroarch"
+core = "flycast_libretro.so"

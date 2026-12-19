@@ -620,7 +620,7 @@ pub fn run_ui(
             }
 
             if state.show_sys_menu {
-                const SYS_MENU_COUNT: usize = 21;
+                const SYS_MENU_COUNT: usize = 22;
                 match action {
                     InputAction::Back | InputAction::Exit => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -748,19 +748,29 @@ pub fn run_ui(
                                     }
                                 }
                             }
-                            16 if action == InputAction::Confirm => {
+                            16 => {
+                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
+                                state.save_user_prefs();
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                state.set_toast(if state.user_prefs.reflective_bezel {
+                                    "动态反射边框: 开启".to_string()
+                                } else {
+                                    "动态反射边框: 关闭".to_string()
+                                });
+                            }
+                            17 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.wifi_idx = 0;
                                 state.network_page = NetworkPage::Wifi;
                                 net_mgr.send(NetworkCommand::RefreshWifi);
                             }
-                            17 if action == InputAction::Confirm => {
+                            18 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.bt_idx = 0;
                                 state.network_page = NetworkPage::Bluetooth;
                                 net_mgr.send(NetworkCommand::RefreshBt);
                             }
-                            18 if action == InputAction::Confirm => {
+                            19 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -770,7 +780,7 @@ pub fn run_ui(
                                 led.restore();
                                 return Ok(());
                             }
-                            19 if action == InputAction::Confirm => {
+                            20 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -785,7 +795,7 @@ pub fn run_ui(
                                 }
                                 return Ok(());
                             }
-                            20 if action == InputAction::Confirm => {
+                            21 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);

@@ -214,6 +214,17 @@ mod tests {
         let psp = catalog.by_id("psp").expect("psp present");
         assert_eq!(psp.runner, RunnerKind::EmmcBridge);
         assert!(psp.wayland);
+
+        // M13 extended eMMC platforms
+        for id in [
+            "ws", "wsc", "lynx", "vb", "pokemini", "pico8", "sms", "sg1000", "fds", "sega32x",
+            "atari2600", "atari5200", "atari7800", "msx", "dos", "scummvm", "supergrafx", "3do",
+            "neogeocd", "pcfx", "cps1", "cps2", "cps3", "naomi",
+        ] {
+            let plat = catalog.by_id(id).unwrap_or_else(|| panic!("{id} present"));
+            assert_eq!(plat.runner, RunnerKind::Retroarch, "{id}");
+            assert!(plat.core.ends_with("_libretro.so"), "{id}: {}", plat.core);
+        }
         assert_eq!(psp.args, vec!["--pause-menu-exit", "{chroot_rom}"]);
         let ports = catalog.by_id("ports").expect("ports present");
         assert_eq!(ports.runner, RunnerKind::EmmcBridge);

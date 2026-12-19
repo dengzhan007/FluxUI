@@ -961,6 +961,7 @@ fn render_system_menu(
     let sfx_label = if state.effective_ui_sfx() { "开" } else { "关" };
     let bgm_on_label = if state.user_prefs.bgm_enabled { "开" } else { "关" };
     let led_on_label = if state.user_prefs.led_enabled { "开" } else { "关" };
+    let refl_bezel_label = if state.user_prefs.reflective_bezel { "开" } else { "关" };
     let core_label = if let Some(lib) = state.active_library() {
         let active = state.active_core_label(&lib.platform);
         if state.platform_core_mods(&lib.platform.id).is_empty() {
@@ -971,7 +972,7 @@ fn render_system_menu(
     } else {
         "无激活平台".to_string()
     };
-    let rows: [(&str, String); 21] = [
+    let rows: [(&str, String); 22] = [
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         (
             "屏幕亮度",
@@ -1006,6 +1007,7 @@ fn render_system_menu(
             format!("◀  {}  ▶", state.user_prefs.dpad_debounce.label()),
         ),
         ("当前平台核心", core_label),
+        ("动态反射边框", format!("◀  {refl_bezel_label}  ▶")),
         ("Wi-Fi 网络", "A 进入管理".to_string()),
         ("蓝牙设备", "A 进入管理".to_string()),
         ("退出到 BaseOS", "返回系统".to_string()),
@@ -1026,12 +1028,12 @@ fn render_system_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 16 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 17 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 16 { 0xFFEF_4444 } else { accent }
+            if idx >= 17 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };

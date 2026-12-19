@@ -22,7 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 13;
+const PAUSE_MENU_COUNT: usize = 14;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
@@ -768,13 +768,19 @@ pub fn run_ingame_loop(
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            7 => {
-                                state.user_prefs.show_fps = !state.user_prefs.show_fps;
+                            6 => {
+                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
                             8 => {
+                                state.user_prefs.show_fps = !state.user_prefs.show_fps;
+                                state.save_user_prefs();
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            9 => {
                                 state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
                                 if !state.user_prefs.rewind_enabled {
                                     rewind_buf.clear();
@@ -783,13 +789,13 @@ pub fn run_ingame_loop(
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            9 => {
+                            10 => {
                                 state.user_prefs.cycle_fast_forward_speed(-1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            10 => {
+                            11 => {
                                 state.adjust_volume(-5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -826,13 +832,19 @@ pub fn run_ingame_loop(
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            7 => {
-                                state.user_prefs.show_fps = !state.user_prefs.show_fps;
+                            6 => {
+                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
                             8 => {
+                                state.user_prefs.show_fps = !state.user_prefs.show_fps;
+                                state.save_user_prefs();
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            9 => {
                                 state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
                                 if !state.user_prefs.rewind_enabled {
                                     rewind_buf.clear();
@@ -841,13 +853,13 @@ pub fn run_ingame_loop(
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            9 => {
+                            10 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            10 => {
+                            11 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -956,6 +968,12 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             6 => {
+                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
+                                state.save_user_prefs();
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            7 => {
                                 if cheat_set.entries.is_empty() {
                                     trigger_sfx(state, audio, SfxKind::Back);
                                     ingame_toast = Some((
@@ -969,13 +987,13 @@ pub fn run_ingame_loop(
                                 }
                                 pause_dirty = 2;
                             }
-                            7 => {
+                            8 => {
                                 state.user_prefs.show_fps = !state.user_prefs.show_fps;
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            8 => {
+                            9 => {
                                 state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
                                 if !state.user_prefs.rewind_enabled {
                                     rewind_buf.clear();
@@ -984,23 +1002,23 @@ pub fn run_ingame_loop(
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            9 => {
+                            10 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            10 => {
+                            11 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            11 => {
+                            12 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 suspend_session(core, audio, &sram_path);
                                 return Ok(InGameExit::Suspended);
                             }
-                            12 => {
+                            13 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 persist_sram_and_finish(core, audio, state, &sram_path);
                                 return Ok(InGameExit::Exited);
@@ -1053,6 +1071,7 @@ pub fn run_ingame_loop(
                         session.aspect_mode,
                         active_filter,
                         state.user_prefs.bezel_enabled,
+                        state.user_prefs.reflective_bezel,
                         cheat_set.entries.len(),
                         state.user_prefs.show_fps,
                         state.user_prefs.rewind_enabled,
@@ -1384,6 +1403,7 @@ pub fn run_ingame_loop(
                 aspect_mode: session.aspect_mode,
                 filter: active_filter,
                 draw_bezel: state.user_prefs.bezel_enabled,
+                reflective_bezel: state.user_prefs.reflective_bezel,
                 draw_overlay: has_overlay,
             },
         );
@@ -1628,6 +1648,7 @@ fn render_pause_menu(
     aspect_mode: AspectMode,
     video_filter: VideoFilter,
     bezel_enabled: bool,
+    reflective_bezel: bool,
     cheat_count: usize,
     show_fps: bool,
     rewind_enabled: bool,
@@ -1652,7 +1673,7 @@ fn render_pause_menu(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 860;
-    let mh = 588;
+    let mh = 620;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
 
@@ -1697,6 +1718,7 @@ fn render_pause_menu(
         ("画面比例", format!("◀ {} ▶", aspect_mode.label())),
         ("画面滤镜", format!("◀ {} ▶", video_filter.label())),
         ("边框覆盖", if bezel_enabled { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
+        ("反射边框", if reflective_bezel { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
         ("金手指", cheat_tag),
         ("FPS 显示", if show_fps { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
         ("实时回溯", rewind_tag),
@@ -1844,6 +1866,7 @@ mod tests {
             2,
             AspectMode::Integer,
             VideoFilter::Scanline,
+            true,
             true,
             2,
             true,
