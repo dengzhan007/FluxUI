@@ -632,6 +632,12 @@ pub fn execute_launch_plan_cancellable(
         if is_wayland_sandbox {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
             let _ = std::fs::create_dir_all("/run/emmc-storage/.config/fluxui");
+            // Override PipeWire default PCM inside chroot so FMOD/ALSA apps route to rk817 hardware.
+            const CHROOT_ASOUND_CONF: &str = "pcm.!default {\n    type plug\n    slave.pcm \"hw:0,0\"\n}\nctl.!default {\n    type hw\n    card 0\n}\n";
+            let asound_path = Path::new("/run/emmc-storage/.config/asound.conf");
+            if std::fs::read_to_string(asound_path).ok().as_deref() != Some(CHROOT_ASOUND_CONF) {
+                let _ = std::fs::write(asound_path, CHROOT_ASOUND_CONF);
+            }
             let mali_dir = Path::new("/run/emmc-sys/tmp/mali-wayland");
             let _ = std::fs::create_dir_all(mali_dir);
             let pkg_dir = std::env::var_os("BASEOS_PACKAGE_DIR").map(PathBuf::from);
