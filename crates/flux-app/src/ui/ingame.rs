@@ -1,6 +1,6 @@
 //! In-process libretro game loop, data-driven hotkey state machine, native pause menu,
 //! full 16-button remap/Turbo & game hotkeys with Press-A 5s countdown capture,
-//! in-game TXT/EPUB guide reader, smooth 60 FPS XOR-RLE Rewind / FF coordination,
+//! in-game TXT/EPUB guide reader, smooth 60 FPS async XOR+LZ4 Rewind / FF coordination,
 //! and `HOME` background suspend / 0ms resume.
 //!
 //! Reuses FluxUI's existing KMSDRM/GLES2 `SdlVideo`, `Canvas`, `AudioEngine`, and `evdev`
@@ -18,7 +18,7 @@ use crate::sdl2::{AsyncGamePresenter, GameFrameMeta, InputAction, SdlVideo};
 use flux_audio::{AudioEngine, SfxKind};
 use flux_core::{GameEntry, PlatformDef};
 use flux_libretro::{
-    AspectMode, CheatSet, LibretroCore, LoadError, REWIND_SAMPLE_INTERVAL_FRAMES, RewindBuffer,
+    AspectMode, CheatSet, LibretroCore, LoadError, REWIND_SAMPLE_INTERVAL_FRAMES, RewindThread,
     VideoFilter, default_cheats_dir, find_cheat_file, resolve_core_path,
 };
 use flux_mod::{CoreRunnerPreference, DiscoveredCoreMod, ThemeScheme, ThemeVariant};
@@ -523,11 +523,13 @@ pub fn run_ingame_loop(
     let mut fps_window_frames: u32 = 0;
     let mut fps_display_val: f32 = fps as f32;
 
-    // XOR-RLE Rewind ring buffer (default: 2D ON / 3D OFF, configurable on Web UI)
+    // Non-blocking background XOR+LZ4 Rewind worker (default: 2D ON / 3D OFF, configurable on Web UI)
     // + FF (Hold + Locked Toggle) mutual-exclusion state
     let mut rewind_active = state.user_prefs.effective_rewind_enabled(&platform.id);
-    let mut rewind_buf = RewindBuffer::new(state.user_prefs.effective_rewind_buffer_mb());
+    let rewind_thread = RewindThread::spawn(state.user_prefs.effective_rewind_buffer_mb());
     let mut rewind_frame_counter: u32 = 0;
+    let mut rewind_hold_peak_frames: u32 = 1;
+    let mut prev_rewind_hud_key: Option<(u8, u32)> = None;
     let mut prev_ff_active = session.fast_forward;
     let mut axis_state = (0i8, 0i8);
     let mut hotkeys = HotkeyStateMachine::new(state.user_prefs.hotkeys.clone());
@@ -999,9 +1001,9 @@ pub fn run_ingame_loop(
                             }
                             2 => {
                                 // Push pre-load rewind anchor so accidental load can be undone via Rewind
-                                if rewind_active && !rewind_buf.is_disabled() {
+                                if rewind_active && !rewind_thread.is_disabled() {
                                     if let Some(anchor) = core.serialize() {
-                                        let _ = rewind_buf.push(anchor);
+                                        rewind_thread.push(anchor);
                                     }
                                 }
                                 match load_state_file(core, &state_path, session.save_slot) {
@@ -1289,9 +1291,9 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::QuickLoad => {
                     // Push pre-load rewind anchor so an accidental QuickLoad can be undone by rewinding
-                    if rewind_active && !rewind_buf.is_disabled() {
+                    if rewind_active && !rewind_thread.is_disabled() {
                         if let Some(anchor) = core.serialize() {
-                            let _ = rewind_buf.push(anchor);
+                            rewind_thread.push(anchor);
                         }
                     }
                     let st_path = rom_save_state_path(
@@ -1418,7 +1420,18 @@ pub fn run_ingame_loop(
         let active_ctrl = state.user_prefs.effective_control_profile(&rom_key);
         core_joy = apply_controls(core_joy, active_ctrl, control_frame_counter, fps);
 
-        let rewinding = hk.rewind_held && rewind_active && !rewind_buf.is_disabled();
+        if rewind_active && rewind_thread.is_disabled() {
+            rewind_active = false;
+            ingame_toast = Some((
+                "当前核心存档过大，本次已自动禁用回溯".to_string(),
+                Instant::now() + Duration::from_millis(2400),
+            ));
+        }
+
+        let rewinding = hk.rewind_held && rewind_active && !rewind_thread.is_disabled();
+        if rewinding && !prev_rewinding {
+            rewind_hold_peak_frames = rewind_thread.frame_count().max(1);
+        }
 
         // Effective FF combines locked Toggle FF (`session.fast_forward`) and Hold FF (`hk.fast_forward_held`),
         // mutually excluded while Rewind is actively held.
@@ -1442,7 +1455,7 @@ pub fn run_ingame_loop(
         let ff_speed = state.user_prefs.effective_fast_forward_speed();
         let mut frames_advanced: u32 = 1;
         if rewinding {
-            if let Some(snap) = rewind_buf.pop() {
+            if let Some(snap) = rewind_thread.pop() {
                 if core.unserialize(&snap) {
                     // Advance 1 neutral frame so the libretro core immediately renders
                     // the restored state into its video framebuffer (smooth 60 FPS reverse playback).
@@ -1480,18 +1493,13 @@ pub fn run_ingame_loop(
                 break;
             }
 
-            // Throttled XOR-RLE snapshot capture (1 tick per display frame so FF doesn't flood ring)
-            if rewind_active && !rewind_buf.is_disabled() {
+            // Async XOR+LZ4 snapshot capture every 2 display frames (continues during fast-forward
+            // so rewinding after FF steps smoothly through the fast-forwarded stretch).
+            if rewind_active && !rewind_thread.is_disabled() {
                 rewind_frame_counter = rewind_frame_counter.wrapping_add(1);
                 if rewind_frame_counter % REWIND_SAMPLE_INTERVAL_FRAMES == 0 {
                     if let Some(snap) = core.serialize() {
-                        if rewind_buf.push(snap).is_err() {
-                            rewind_active = false;
-                            ingame_toast = Some((
-                                "当前核心存档过大，本次已自动禁用回溯".to_string(),
-                                Instant::now() + Duration::from_millis(2400),
-                            ));
-                        }
+                        rewind_thread.push(snap);
                     }
                 }
             }
@@ -1512,6 +1520,25 @@ pub fn run_ingame_loop(
             }
         }
 
+        let rewind_rem_secs = if rewinding {
+            rewind_thread.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, fps)
+        } else {
+            0.0
+        };
+        let rewind_bar_pct = if rewinding {
+            let cur = rewind_thread.frame_count();
+            if cur == 0 {
+                0
+            } else {
+                ((cur as u64 * 100) / rewind_hold_peak_frames.max(1) as u64).clamp(1, 100) as u8
+            }
+        } else {
+            0
+        };
+        let cur_rewind_hud_key = rewinding.then(|| {
+            (rewind_bar_pct, (rewind_rem_secs * 10.0).round() as u32)
+        });
+
         let has_overlay = ingame_toast.is_some()
             || state.volume_osd.is_some()
             || state.user_prefs.show_fps
@@ -1520,12 +1547,14 @@ pub fn run_ingame_loop(
         let cur_vol_val = state.volume_osd.map(|(v, _)| v);
         if has_overlay != prev_has_overlay
             || rewinding != prev_rewinding
+            || cur_rewind_hud_key != prev_rewind_hud_key
             || cur_toast_text != prev_toast_text.as_deref()
             || cur_vol_val != prev_vol_val
         {
             overlay_dirty = true;
             prev_has_overlay = has_overlay;
             prev_rewinding = rewinding;
+            prev_rewind_hud_key = cur_rewind_hud_key;
             prev_toast_text = cur_toast_text.map(str::to_string);
             prev_vol_val = cur_vol_val;
         }
@@ -1545,7 +1574,13 @@ pub fn run_ingame_loop(
                 );
             }
             if rewinding {
-                render_rewind_indicator(canvas, &theme, accent);
+                render_rewind_indicator(
+                    canvas,
+                    &theme,
+                    accent,
+                    rewind_bar_pct,
+                    rewind_rem_secs,
+                );
             }
             if let Some((msg, _)) = &ingame_toast {
                 render_ingame_toast(canvas, &theme, msg, accent);
@@ -1716,17 +1751,42 @@ fn render_fps_capsule(
     canvas.draw_text_centered(bx + bw / 2, by + (bh - sz as i32) / 2, sz, 0xFFE2_E8F0, bw - 8, &label);
 }
 
-fn render_rewind_indicator(canvas: &mut Canvas, theme: &ThemeScheme, accent: u32) {
-    let sz = theme.scaled_font(17);
+fn render_rewind_indicator(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    accent: u32,
+    bar_pct: u8,
+    remaining_secs: f32,
+) {
+    let sz = theme.scaled_font(16);
     let label = "« REWIND";
-    let tw = canvas.measure_text(sz, label);
-    let bw = (tw + 26).max(118);
-    let bh = 32;
+    let secs_label = format!("{remaining_secs:.1}s");
+    let bw = 204;
+    let bh = 46;
     let bx = 14;
     let by = 14;
-    canvas.fill_round_rect(bx, by, bw, bh, 8, 0xCC0B_0E14);
-    canvas.stroke_round_rect(bx, by, bw, bh, 8, with_alpha(accent, 210));
-    canvas.draw_text_centered(bx + bw / 2, by + (bh - sz as i32) / 2, sz, accent, bw - 10, label);
+    canvas.fill_round_rect(bx, by, bw, bh, 10, 0xD40B_0E14);
+    canvas.stroke_round_rect(bx, by, bw, bh, 10, with_alpha(accent, 210));
+    canvas.draw_text(bx + 12, by + 7, sz, accent, 110, label);
+    let sw = canvas.measure_text(sz, &secs_label);
+    canvas.draw_text(
+        bx + bw - 12 - sw,
+        by + 7,
+        sz,
+        0xFFE2_E8F0,
+        sw + 6,
+        &secs_label,
+    );
+
+    let track_x = bx + 12;
+    let track_y = by + 31;
+    let track_w = bw - 24;
+    let track_h = 6;
+    canvas.fill_round_rect(track_x, track_y, track_w, track_h, 3, 0x38FF_FFFF);
+    let fill_w = ((track_w as u32 * u32::from(bar_pct.min(100))) / 100) as i32;
+    if fill_w > 0 {
+        canvas.fill_round_rect(track_x, track_y, fill_w.max(6).min(track_w), track_h, 3, accent);
+    }
 }
 
 fn render_cheat_submenu(
@@ -2060,7 +2120,7 @@ mod tests {
             0xFF4B_5EAA,
         );
         render_fps_capsule(&mut canvas, &theme, 59.7, false, 4, false);
-        render_rewind_indicator(&mut canvas, &theme, 0xFF4B_5EAA);
+        render_rewind_indicator(&mut canvas, &theme, 0xFF4B_5EAA, 72, 14.5);
         render_ingame_volume_osd(&mut canvas, &theme, 75, 0xFF4B_5EAA);
         render_ingame_toast(&mut canvas, &theme, "即时存档已保存 (槽位 0)", 0xFF4B_5EAA);
         assert_eq!(canvas.pixels.len(), SCREEN_W * SCREEN_H);
