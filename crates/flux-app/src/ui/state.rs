@@ -1345,6 +1345,11 @@ pub fn visible_selected_row(state: &AppState) -> usize {
 mod tests {
     use super::*;
 
+    fn test_catalog() -> PlatformCatalog {
+        PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
+            .expect("valid platforms.toml")
+    }
+
     #[test]
     fn initial_jump_groups_and_wraps() {
         let titles = [
@@ -1395,8 +1400,7 @@ mod tests {
 
     #[test]
     fn folder_browse_mode_lists_subdirs_and_navigates_two_levels() {
-        let catalog = PlatformCatalog::load_default().expect("load default catalog");
-        let mut state = AppState::new_for_snapshot(catalog);
+        let mut state = AppState::new_for_snapshot(test_catalog());
         let gba = state
             .catalog
             .platforms
@@ -1478,8 +1482,7 @@ mod tests {
 
     #[test]
     fn search_all_games_ranks_pinyin_and_platform_queries() {
-        let catalog = PlatformCatalog::load_default().expect("load default catalog");
-        let state = AppState::new_for_snapshot(catalog);
+        let state = AppState::new_for_snapshot(test_catalog());
 
         let r1 = state.search_all_games("emc");
         assert_eq!(r1.len(), 1);
