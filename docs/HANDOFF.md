@@ -1,8 +1,9 @@
 # FluxUI Handoff — M13 (GLES2 点阵/扫描线修复 + 动态反射边框 + eMMC 扩展平台)
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `feat/m13-shaders-bezel-extra-platforms` (based on `main` @ `af8fb574`)
 - **Spec**: `docs/specs/M13-shaders-bezel-extra-platforms.md`
+- **PR**: https://github.com/dengzhan007/FluxUI/pull/20
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
 
 ## 硬性约束（必须遵守）
@@ -35,3 +36,32 @@
    - 进 GBA/GB/SFC 实测 `Scanline`、`LcdGrid`、`SharpBilinear` 与 `反射边框` 视觉效果及帧率（确认 `Balanced` 档稳锁 59.5+ FPS，无 GL 编译报错）；
    - 抽测 1 个 Wayland 沙箱平台（如 NDS 或 PSP）确认无回归。
 4. 更新本文件 `docs/HANDOFF.md`（写明新增平台清单、实机验收结果、CI Run 链接、提交 SHA，将 `Active Owner` 切回 `Gemini-Web`），打开指向 `main` 的 PR。
+
+## Execution Report (Antigravity)
+
+- **Commit SHA**: `8e3bd38`（功能实现）+ 本次 `docs/HANDOFF.md` 回填
+- **CI Run**: https://github.com/dengzhan007/FluxUI/actions/runs/50446537640 （全绿：`Host Check & Test` 22s、`Build Pocket AIS (aarch64)` 42s）
+- **PR**: https://github.com/dengzhan007/FluxUI/pull/20
+
+### 1. 改动摘要
+- **Task 1 (`crates/flux-app/src/sdl2/gles2.rs`)**：
+  - 片元着色器升级 `#ifdef GL_FRAGMENT_PRECISION_HIGH precision highp float;`。
+  - `Scanline`（`u_filter == 1`）改用源分辨率行空间 `v_uv.y * u_src_size.y` 的平滑余弦/高斯扫描线 + 亮度自适应线束宽度，并配合 `GL_LINEAR` sharp-bilinear 采样消除摩尔纹与像素毛刺。
+  - `LcdGrid`（`u_filter == 2`）改为基于 `scale = u_dst_size / u_src_size` 的 `smoothstep` 抗锯齿网格。
+- **Task 2 (`gles2.rs` / `sdl2/mod.rs` / `flux-mod` / `ui/ingame.rs` / `ui/render.rs` / `ui/mod.rs`)**：
+  - 新增单 Pass `BEZEL_REFLECT_FRAGMENT_SHADER_SRC`（镜像边缘采样 + 5-tap 柔化模糊 + 距离指数衰减 + 暗玻璃微高光），仅在游戏存在留边且开关开启时零额外 FBO 渲染。
+  - `UserPrefs` 新增 `reflective_bezel: bool`（默认 `true`），接入游戏内暂停菜单「反射边框」与系统设置页「动态反射边框」并持久化保存。
+- **Task 3 (`config/platforms.toml` / `docs/BACKLOG.md` / `crates/flux-core/src/platform.rs`)**：
+  - 只读盘点 `/run/emmc-sys/usr/lib/libretro/*.so`（120 个核心），新增 24 个已预装经典平台至 `config/platforms.toml`（总计 46 平台）：
+    - 掌机：`ws` (`beetle_wswan_libretro.so`)、`wsc` (`beetle_wswan_libretro.so`)、`lynx` (`handy_libretro.so`)、`vb` (`beetle_vb_libretro.so`)、`pokemini` (`pokemini_libretro.so`)、`pico8` (`fake08_libretro.so`)
+    - 家用机/电脑：`sms` (`genesis_plus_gx_libretro.so`)、`sg1000` (`genesis_plus_gx_libretro.so`)、`fds` (`fceumm_libretro.so`)、`sega32x` (`picodrive_libretro.so`)、`atari2600` (`stella_libretro.so`)、`atari5200` (`a5200_libretro.so`)、`atari7800` (`prosystem_libretro.so`)、`msx` (`bluemsx_libretro.so`)、`dos` (`dosbox_pure_libretro.so`)、`scummvm` (`scummvm_libretro.so`)、`supergrafx` (`beetle_supergrafx_libretro.so`)
+    - 光盘机：`3do` (`opera_libretro.so`)、`neogeocd` (`neocd_libretro.so`)、`pcfx` (`beetle_pcfx_libretro.so`)
+    - 街机：`cps1`/`cps2`/`cps3` (`fbneo_libretro.so`)、`naomi` (`flycast_libretro.so`)
+  - 更新 `docs/BACKLOG.md` 勾选 M10.5 / M11 / M12 / M13 已完成项。
+
+### 2. 验证与实机验收结果
+- **Host 单元测试**：`cargo test -p flux-core -p flux-led -p flux-mod -p flux-libretro` 全量通过（39 passed, 0 failed, 0 warning）；CI `cargo test --workspace --locked` 全绿。
+- **Pocket AIS 实机验收**（产物 SHA256: `0c76a9e426e4a325c35672a642f2ad4ab0418976ad5c33ae9627e55aff6462e4`）：
+  - `/tmp/fluxui.log` 确认 `FluxUI GPU: ARM / Mali-G52`、`FluxUI GLES2 ready: 1024x768`，4 组 GLES2 着色器编译链接无报错。
+  - `--scan` 输出 `active_platforms=21/46`，空 ROM 目录自动隐藏不干扰首页。
+  - 用户实机测试 GBA/GB/SFC（`Scanline`/`LcdGrid`/`SharpBilinear` + 动态反射边框，`Balanced` 档稳锁 59.5+ FPS）及 NDS/PSP 均一切正常，无回归。
