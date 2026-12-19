@@ -128,7 +128,7 @@ th{color:var(--muted);font-weight:600}
         </span>
       </h2>
       <div style="margin-bottom:14px">
-        <label>共享修饰键（Modifiers，可多选）</label>
+        <label>共享修饰键（Modifiers，可同时勾选多个引导键，默认 HOME + SELECT）</label>
         <div class="check-group" id="hk-mods"></div>
       </div>
       <div class="form-grid" style="margin-bottom:16px">
@@ -244,6 +244,18 @@ th{color:var(--muted);font-weight:600}
             <option value="4">4× (240 FPS · 默认)</option>
             <option value="6">6× (360 FPS)</option>
           </select>
+        </div>
+        <div>
+          <label>实时倒带回溯</label>
+          <select id="hw-rewind-mode">
+            <option value="auto">自动（2D 机种开启 / 3D 关闭 · 默认）</option>
+            <option value="on">全部开启</option>
+            <option value="off">全部关闭</option>
+          </select>
+        </div>
+        <div>
+          <label>倒带缓冲大小 (<span id="hw-rewind-mb-val">48 MB</span> · XOR 差分)</label>
+          <input type="range" id="hw-rewind-mb" min="16" max="128" step="16" value="48" oninput="document.getElementById('hw-rewind-mb-val').textContent=this.value+' MB'">
         </div>
         <div>
           <label>分平台背景音乐 (BGM)</label>
@@ -424,11 +436,13 @@ th{color:var(--muted);font-weight:600}
 </div>
 <div class="toast" id="toast"></div>
 <script>
-const BUTTONS=["back","home","start","select","a","b","x","y","l1","r1","l2","r2","up","down","left","right"];
+const BUTTONS=["back","home","start","select","a","b","x","y","l1","r1","l2","r2","l3","r3","up","down","left","right"];
 const ACTIONS=[
   ["pause_menu","暂停菜单"],["exit_game","退出游戏"],["suspend_home","HOME 挂起"],
   ["quick_save","即时存档"],["quick_load","即时读档"],["slot_prev","上一槽位"],
-  ["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward","快进"],["rewind","实时回溯"]
+  ["slot_next","下一槽位"],["aspect_cycle","画面比例"],
+  ["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],
+  ["open_guide","打开攻略"],["toggle_fps","切换 FPS"]
 ];
 let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[];
 
@@ -491,6 +505,10 @@ function renderHardware(hw){
   document.getElementById('hw-dpad').value=hw.dpad_debounce||'off';
   document.getElementById('hw-perf').value=hw.perf_profile||'balanced';
   document.getElementById('hw-ff').value=String(hw.fast_forward_speed??4);
+  document.getElementById('hw-rewind-mode').value=hw.rewind_mode||'auto';
+  const rmb=hw.rewind_buffer_mb??48;
+  document.getElementById('hw-rewind-mb').value=rmb;
+  document.getElementById('hw-rewind-mb-val').textContent=rmb+' MB';
   document.getElementById('hw-bgm').value=hw.bgm_enabled?'true':'false';
   const bvol=hw.bgm_volume??55;
   document.getElementById('hw-bgm-vol').value=bvol;
@@ -508,6 +526,8 @@ async function saveHardware(){
     dpad_debounce:document.getElementById('hw-dpad').value,
     perf_profile:document.getElementById('hw-perf').value,
     fast_forward_speed:Number(document.getElementById('hw-ff').value),
+    rewind_mode:document.getElementById('hw-rewind-mode').value,
+    rewind_buffer_mb:Number(document.getElementById('hw-rewind-mb').value),
     bgm_enabled:document.getElementById('hw-bgm').value==='true',
     bgm_volume:Number(document.getElementById('hw-bgm-vol').value)
   };
@@ -585,18 +605,20 @@ function renderHotkeys(hk){
     const tr=hk[key]||{kind:'disabled'};
     const kind=tr.kind||'disabled';
     const btn=tr.button||tr.key||'r1';
-    const hold=tr.hold_ms||700;
+    const ms=kind==='double_tap'?(tr.window_ms||320):(tr.hold_ms||700);
     return `<div style="background:var(--panel);padding:10px;border-radius:12px;border:1px solid var(--border)">
       <label>${lbl}</label>
       <select id="hk-k-${key}">
         <option value="modifier_combo" ${kind==='modifier_combo'?'selected':''}>修饰键组合</option>
+        <option value="hold" ${kind==='hold'?'selected':''}>按住触发</option>
+        <option value="double_tap" ${kind==='double_tap'?'selected':''}>双击触发</option>
         <option value="short_press" ${kind==='short_press'?'selected':''}>短按</option>
         <option value="long_press" ${kind==='long_press'?'selected':''}>长按</option>
         <option value="disabled" ${kind==='disabled'?'selected':''}>禁用</option>
       </select>
       <div class="row" style="margin-top:6px;gap:6px">
         <select id="hk-b-${key}" style="flex:1">${BUTTONS.map(b=>`<option value="${b}" ${btn===b?'selected':''}>${b.toUpperCase()}</option>`).join('')}</select>
-        <input id="hk-h-${key}" type="number" value="${hold}" style="width:82px" title="长按ms">
+        <input id="hk-h-${key}" type="number" value="${ms}" style="width:82px" title="长按/双击窗口 ms">
       </div>
     </div>`;
   }).join('');
@@ -610,10 +632,12 @@ async function saveHotkeys(){
   for(const [key] of ACTIONS){
     const kind=document.getElementById('hk-k-'+key).value;
     const button=document.getElementById('hk-b-'+key).value;
-    const hold_ms=Number(document.getElementById('hk-h-'+key).value)||700;
+    const ms=Number(document.getElementById('hk-h-'+key).value);
     if(kind==='modifier_combo')hk[key]={kind,key:button};
+    else if(kind==='hold')hk[key]={kind,button};
+    else if(kind==='double_tap')hk[key]={kind,button,window_ms:ms||320};
     else if(kind==='short_press')hk[key]={kind,button};
-    else if(kind==='long_press')hk[key]={kind,button,hold_ms};
+    else if(kind==='long_press')hk[key]={kind,button,hold_ms:ms||700};
     else hk[key]={kind:'disabled'};
   }
   gPrefs.hotkeys=hk;

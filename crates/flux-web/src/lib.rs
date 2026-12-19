@@ -12,8 +12,8 @@ use flux_core::{
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_mod::{
-    DpadDebounceTier, HotkeyConfig, LedColorSource, PerfProfile, UserPrefs, discover_core_mods,
-    discover_themes, discover_wallpapers, is_supported_wallpaper_ext,
+    DpadDebounceTier, HotkeyConfig, LedColorSource, PerfProfile, RewindMode, UserPrefs,
+    discover_core_mods, discover_themes, discover_wallpapers, is_supported_wallpaper_ext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -378,6 +378,8 @@ struct HardwarePrefsPatch {
     dpad_debounce: Option<DpadDebounceTier>,
     perf_profile: Option<PerfProfile>,
     fast_forward_speed: Option<u8>,
+    rewind_mode: Option<RewindMode>,
+    rewind_buffer_mb: Option<u32>,
     bgm_enabled: Option<bool>,
     bgm_volume: Option<u8>,
 }
@@ -434,6 +436,8 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "dpad_debounce": prefs.dpad_debounce,
         "perf_profile": prefs.perf_profile,
         "fast_forward_speed": prefs.effective_fast_forward_speed(),
+        "rewind_mode": prefs.rewind_mode,
+        "rewind_buffer_mb": prefs.effective_rewind_buffer_mb(),
         "bgm_enabled": prefs.bgm_enabled,
         "bgm_volume": prefs.effective_bgm_volume(),
         "cpu_governor": cpu_governor,
@@ -715,6 +719,13 @@ fn handle_request(
                     }
                     if let Some(ff) = patch.fast_forward_speed {
                         prefs.fast_forward_speed = UserPrefs::clamp_fast_forward_speed(ff);
+                    }
+                    if let Some(rm) = patch.rewind_mode {
+                        prefs.rewind_mode = rm;
+                        prefs.rewind_enabled = !matches!(rm, RewindMode::Off);
+                    }
+                    if let Some(rmb) = patch.rewind_buffer_mb {
+                        prefs.rewind_buffer_mb = rmb.clamp(16, 128);
                     }
                     if let Some(bgm) = patch.bgm_enabled {
                         prefs.bgm_enabled = bgm;
@@ -1936,6 +1947,8 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(code, 200);
         let hw_v: serde_json::Value = serde_json::from_str(&hw_body).unwrap();
         assert_eq!(hw_v["brightness_pct"], 80);
+        assert_eq!(hw_v["rewind_mode"], "auto");
+        assert_eq!(hw_v["rewind_buffer_mb"], 48);
 
         let hw_patch = serde_json::to_vec(&json!({
             "brightness_pct": 65,
@@ -1943,6 +1956,8 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             "led_brightness": 2,
             "dpad_debounce": "medium",
             "perf_profile": "performance",
+            "rewind_mode": "on",
+            "rewind_buffer_mb": 64,
             "sleep_timeout_secs": 300
         }))
         .unwrap();
@@ -1960,6 +1975,8 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(hw_post_v["led_brightness"], 2);
         assert_eq!(hw_post_v["dpad_debounce"], "medium");
         assert_eq!(hw_post_v["perf_profile"], "performance");
+        assert_eq!(hw_post_v["rewind_mode"], "on");
+        assert_eq!(hw_post_v["rewind_buffer_mb"], 64);
         assert_eq!(hw_post_v["sleep_timeout_secs"], 300);
 
         // 3. POST /api/wallpapers/upload -> returns dominant color & led_color

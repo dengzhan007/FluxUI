@@ -1,11 +1,12 @@
 //! In-process libretro game loop, data-driven hotkey state machine, native pause menu,
-//! full 16-button remap/Turbo, in-game TXT/EPUB guide reader, Rewind/FF coordination,
+//! full 16-button remap/Turbo & linkSlot/dArkOS hotkeys with Press-A 5s countdown capture,
+//! in-game TXT/EPUB guide reader, XOR-RLE Rewind/FF coordination,
 //! and `HOME` background suspend / 0ms resume.
 //!
 //! Reuses FluxUI's existing KMSDRM/GLES2 `SdlVideo`, `Canvas`, `AudioEngine`, and `evdev`
 //! devices with zero display/audio teardown or reconnect flicker.
 
-use super::controls::{RemapMenuState, apply_controls, render_remap_submenu};
+use super::controls::{CapturePollResult, RemapMenuState, apply_controls, render_remap_submenu};
 use super::guide::{GuideReaderState, find_guide_files, render_guide_reader};
 use super::hotkeys::{HotkeyCommand, HotkeyStateMachine};
 use super::render::render_volume_osd;
@@ -25,7 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 16;
+const PAUSE_MENU_COUNT: usize = 15;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
@@ -510,8 +511,9 @@ pub fn run_ingame_loop(
     let mut cheat_menu_open = false;
     let mut cheat_idx: usize = 0;
 
-    // In-game Remap & Turbo submenu + TXT/EPUB Guide reader
+    // In-game Remap & Hotkeys submenu (Press-A 5s countdown capture) + TXT/EPUB Guide reader
     let mut remap_menu: Option<RemapMenuState> = None;
+    let mut prev_capture_rem: u8 = 0;
     let guide_files = find_guide_files(&platform.id, &game.rom_path);
     let mut guide_reader: Option<GuideReaderState> = None;
     let mut control_frame_counter: u64 = 0;
@@ -521,11 +523,13 @@ pub fn run_ingame_loop(
     let mut fps_window_frames: u32 = 0;
     let mut fps_display_val: f32 = fps as f32;
 
-    // Rewind ring buffer + FF mutual-exclusion state
+    // XOR-RLE Rewind ring buffer (default: 2D ON / 3D OFF, configurable on Web UI)
+    // + FF (Hold + Locked Toggle) mutual-exclusion state
+    let mut rewind_active = state.user_prefs.effective_rewind_enabled(&platform.id);
     let mut rewind_buf = RewindBuffer::new(state.user_prefs.effective_rewind_buffer_mb());
     let mut rewind_frame_counter: u32 = 0;
     let mut last_rewind_pop = Instant::now();
-    let mut ff_paused_by_rewind = false;
+    let mut prev_ff_active = session.fast_forward;
     let mut axis_state = (0i8, 0i8);
     let mut hotkeys = HotkeyStateMachine::new(state.user_prefs.hotkeys.clone());
     let (init_joy, _, init_sys) = sdl.poll_ingame(&mut axis_state);
@@ -535,7 +539,6 @@ pub fn run_ingame_loop(
     let mut overlay_dirty = true;
     let mut prev_has_overlay = false;
     let mut prev_rewinding = false;
-    let mut prev_rewind_tenths: u32 = 0;
     let mut prev_toast_text: Option<String> = None;
     let mut prev_vol_val: Option<u8> = None;
 
@@ -675,32 +678,83 @@ pub fn run_ingame_loop(
                     pause_dirty = 2;
                 }
             } else if let Some(ref mut rm) = remap_menu {
-                let mut should_close = false;
-                for action in actions {
-                    if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
-                        continue;
+                if rm.is_capturing() {
+                    match rm.poll_capture(joy, sys_btns, now, &mut state.user_prefs) {
+                        CapturePollResult::Pending { remaining_secs } => {
+                            if remaining_secs != prev_capture_rem {
+                                prev_capture_rem = remaining_secs;
+                                pause_dirty = 2;
+                            }
+                        }
+                        CapturePollResult::Bound {
+                            hotkeys_changed,
+                            toast,
+                        } => {
+                            state.save_user_prefs();
+                            if hotkeys_changed {
+                                hotkeys.set_config(state.user_prefs.hotkeys.clone());
+                            }
+                            trigger_sfx(state, audio, SfxKind::Confirm);
+                            ingame_toast =
+                                Some((toast, Instant::now() + Duration::from_millis(1400)));
+                            prev_capture_rem = 0;
+                            pause_dirty = 2;
+                        }
+                        CapturePollResult::TimedOut => {
+                            trigger_sfx(state, audio, SfxKind::Back);
+                            ingame_toast = Some((
+                                "按键捕获超时，已自动退出".to_string(),
+                                Instant::now() + Duration::from_millis(1400),
+                            ));
+                            prev_capture_rem = 0;
+                            pause_dirty = 2;
+                        }
+                        CapturePollResult::Cancelled => {
+                            trigger_sfx(state, audio, SfxKind::Back);
+                            prev_capture_rem = 0;
+                            pause_dirty = 2;
+                        }
+                        CapturePollResult::Idle => {}
                     }
-                    let (closed, modified, toast) = rm.handle_action(action, &mut state.user_prefs);
-                    if modified {
-                        state.save_user_prefs();
-                        trigger_sfx(state, audio, SfxKind::Toggle);
-                    } else if closed {
-                        trigger_sfx(state, audio, SfxKind::Back);
-                    } else {
-                        trigger_sfx(state, audio, SfxKind::Tick);
+                } else {
+                    let mut should_close = false;
+                    for action in actions {
+                        if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
+                            continue;
+                        }
+                        let out =
+                            rm.handle_action(action, joy, sys_btns, now, &mut state.user_prefs);
+                        if out.modified {
+                            state.save_user_prefs();
+                            if out.hotkeys_changed {
+                                hotkeys.set_config(state.user_prefs.hotkeys.clone());
+                            }
+                            trigger_sfx(state, audio, SfxKind::Toggle);
+                        } else if out.closed {
+                            trigger_sfx(state, audio, SfxKind::Back);
+                        } else if rm.is_capturing() {
+                            trigger_sfx(state, audio, SfxKind::Confirm);
+                            prev_capture_rem = 5;
+                        } else {
+                            trigger_sfx(state, audio, SfxKind::Tick);
+                        }
+                        if let Some(msg) = out.toast {
+                            ingame_toast =
+                                Some((msg, Instant::now() + Duration::from_millis(1400)));
+                        }
+                        pause_dirty = 2;
+                        if out.closed {
+                            should_close = true;
+                            break;
+                        }
+                        if rm.is_capturing() {
+                            break;
+                        }
                     }
-                    if let Some(msg) = toast {
-                        ingame_toast = Some((msg, Instant::now() + Duration::from_millis(1400)));
+                    if should_close {
+                        remap_menu = None;
+                        pause_dirty = 2;
                     }
-                    pause_dirty = 2;
-                    if closed {
-                        should_close = true;
-                        break;
-                    }
-                }
-                if should_close {
-                    remap_menu = None;
-                    pause_dirty = 2;
                 }
             } else if cheat_menu_open {
                 for action in actions {
@@ -831,21 +885,12 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             11 => {
-                                state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
-                                if !state.user_prefs.rewind_enabled {
-                                    rewind_buf.clear();
-                                }
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            12 => {
                                 state.user_prefs.cycle_fast_forward_speed(-1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            13 => {
+                            12 => {
                                 state.adjust_volume(-5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -895,21 +940,12 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             11 => {
-                                state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
-                                if !state.user_prefs.rewind_enabled {
-                                    rewind_buf.clear();
-                                }
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            12 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            13 => {
+                            12 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -964,7 +1000,7 @@ pub fn run_ingame_loop(
                             }
                             2 => {
                                 // Push pre-load rewind anchor so accidental load can be undone via Rewind
-                                if state.user_prefs.rewind_enabled && !rewind_buf.is_disabled() {
+                                if rewind_active && !rewind_buf.is_disabled() {
                                     if let Some(anchor) = core.serialize() {
                                         let _ = rewind_buf.push(anchor);
                                     }
@@ -1083,31 +1119,22 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             11 => {
-                                state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
-                                if !state.user_prefs.rewind_enabled {
-                                    rewind_buf.clear();
-                                }
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            12 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            13 => {
+                            12 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            14 => {
+                            13 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 suspend_session(core, audio, &sram_path);
                                 return Ok(InGameExit::Suspended);
                             }
-                            15 => {
+                            14 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 persist_sram_and_finish(core, audio, state, &sram_path);
                                 return Ok(InGameExit::Exited);
@@ -1149,6 +1176,7 @@ pub fn run_ingame_loop(
                         &game.title,
                         rm,
                         &state.user_prefs,
+                        now,
                         accent,
                     );
                 } else if cheat_menu_open {
@@ -1166,8 +1194,6 @@ pub fn run_ingame_loop(
                         .user_prefs
                         .effective_control_profile(&rom_key)
                         .custom_count();
-                    let rewind_secs =
-                        rewind_buf.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, fps);
                     render_pause_menu(
                         canvas,
                         &theme,
@@ -1182,9 +1208,6 @@ pub fn run_ingame_loop(
                         state.user_prefs.reflective_bezel,
                         cheat_set.entries.len(),
                         state.user_prefs.show_fps,
-                        state.user_prefs.rewind_enabled,
-                        rewind_buf.is_disabled(),
-                        rewind_secs,
                         state.user_prefs.effective_fast_forward_speed(),
                         state.system_volume,
                         &preview,
@@ -1206,26 +1229,11 @@ pub fn run_ingame_loop(
             continue;
         }
 
-        // Unconditional emergency exit (SELECT + START) and menu (SELECT + X) so
-        // core error screens or unusual frame rates never trap the user.
+        // Unconditional emergency exit (SELECT + START) so core error screens never trap the user.
         if !resume_mask && joy.select && joy.start {
             trigger_sfx(state, audio, SfxKind::Confirm);
             persist_sram_and_finish(core, audio, state, &sram_path);
             return Ok(InGameExit::Exited);
-        }
-        if !resume_mask && joy.select && joy.x {
-            paused = true;
-            audio.clear_game_stream();
-            super::hwctrl::apply_perf_profile_for_platform(
-                state.user_prefs.perf_profile,
-                state.user_prefs.platform_perf.get(&platform.id).copied(),
-                &platform.id,
-                super::hwctrl::PerfContext::Paused,
-            );
-            trigger_sfx(state, audio, SfxKind::Toggle);
-            pause_idx = 0;
-            pause_dirty = 2;
-            continue;
         }
 
         // Data-driven hotkey evaluation (always evaluated on raw physical buttons so remapping never locks out hotkeys)
@@ -1282,7 +1290,7 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::QuickLoad => {
                     // Push pre-load rewind anchor so an accidental QuickLoad can be undone by rewinding
-                    if state.user_prefs.rewind_enabled && !rewind_buf.is_disabled() {
+                    if rewind_active && !rewind_buf.is_disabled() {
                         if let Some(anchor) = core.serialize() {
                             let _ = rewind_buf.push(anchor);
                         }
@@ -1343,28 +1351,49 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::FastForward => {
                     session.fast_forward = !session.fast_forward;
-                    ff_paused_by_rewind = false;
                     let ff_speed = state.user_prefs.effective_fast_forward_speed();
-                    let perf_ctx = if session.fast_forward {
-                        super::hwctrl::PerfContext::FastForward
-                    } else {
-                        super::hwctrl::PerfContext::InGame
-                    };
-                    super::hwctrl::apply_perf_profile_for_platform(
-                        state.user_prefs.perf_profile,
-                        state.user_prefs.platform_perf.get(&platform.id).copied(),
-                        &platform.id,
-                        perf_ctx,
-                    );
                     let label = if session.fast_forward {
-                        format!("{ff_speed}× 快进: 开启")
+                        format!("{ff_speed}× 锁定快进: 开启")
                     } else {
-                        format!("{ff_speed}× 快进: 关闭")
+                        format!("{ff_speed}× 锁定快进: 关闭")
                     };
                     ingame_toast = Some((
                         label,
                         Instant::now() + Duration::from_millis(1200),
                     ));
+                }
+                HotkeyCommand::OpenGuide => {
+                    if let Some(first_guide) = guide_files.first() {
+                        match GuideReaderState::open(first_guide) {
+                            Ok(reader) => {
+                                paused = true;
+                                audio.clear_game_stream();
+                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                guide_reader = Some(reader);
+                                pause_dirty = 2;
+                            }
+                            Err(err) => {
+                                ingame_toast =
+                                    Some((err, Instant::now() + Duration::from_millis(1800)));
+                            }
+                        }
+                    } else {
+                        ingame_toast = Some((
+                            format!("未找到攻略 · 请放入 Guides/{}/", platform.id),
+                            Instant::now() + Duration::from_millis(1800),
+                        ));
+                    }
+                }
+                HotkeyCommand::ToggleFps => {
+                    state.user_prefs.show_fps = !state.user_prefs.show_fps;
+                    state.save_user_prefs();
+                    let msg = if state.user_prefs.show_fps {
+                        "FPS 显示: 开启"
+                    } else {
+                        "FPS 显示: 关闭"
+                    };
+                    ingame_toast =
+                        Some((msg.to_string(), Instant::now() + Duration::from_millis(1100)));
                 }
                 HotkeyCommand::Rewind => {}
             }
@@ -1390,29 +1419,24 @@ pub fn run_ingame_loop(
         let active_ctrl = state.user_prefs.effective_control_profile(&rom_key);
         core_joy = apply_controls(core_joy, active_ctrl, control_frame_counter, fps);
 
-        let rewinding = hk.rewind_held
-            && state.user_prefs.rewind_enabled
-            && !rewind_buf.is_disabled();
+        let rewinding = hk.rewind_held && rewind_active && !rewind_buf.is_disabled();
 
-        // FF <-> Rewind mutual exclusion: holding Rewind temporarily yields FF and restores it on release
-        if rewinding && session.fast_forward && !ff_paused_by_rewind {
-            ff_paused_by_rewind = true;
+        // Effective FF combines locked Toggle FF (`session.fast_forward`) and Hold FF (`hk.fast_forward_held`),
+        // mutually excluded while Rewind is actively held.
+        let ff_active = (session.fast_forward || hk.fast_forward_held) && !rewinding;
+        if ff_active != prev_ff_active {
+            prev_ff_active = ff_active;
+            let perf_ctx = if ff_active {
+                super::hwctrl::PerfContext::FastForward
+            } else {
+                super::hwctrl::PerfContext::InGame
+            };
             super::hwctrl::apply_perf_profile_for_platform(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
                 &platform.id,
-                super::hwctrl::PerfContext::InGame,
+                perf_ctx,
             );
-        } else if !rewinding && ff_paused_by_rewind {
-            ff_paused_by_rewind = false;
-            if session.fast_forward {
-                super::hwctrl::apply_perf_profile_for_platform(
-                    state.user_prefs.perf_profile,
-                    state.user_prefs.platform_perf.get(&platform.id).copied(),
-                    &platform.id,
-                    super::hwctrl::PerfContext::FastForward,
-                );
-            }
         }
 
         let t0 = Instant::now();
@@ -1432,7 +1456,7 @@ pub fn run_ingame_loop(
                 }
             }
         } else {
-            let steps = if session.fast_forward { ff_speed.max(1) } else { 1 };
+            let steps = if ff_active { ff_speed.max(1) } else { 1 };
             frames_advanced = 0;
             let mut last_pcm: &[i16] = &[];
             for step in 0..steps {
@@ -1455,16 +1479,15 @@ pub fn run_ingame_loop(
                 break;
             }
 
-            // Throttled snapshot capture (1 tick per display frame so FF doesn't exhaust ring budget)
-            if state.user_prefs.rewind_enabled && !rewind_buf.is_disabled() {
+            // Throttled XOR-RLE snapshot capture (1 tick per display frame so FF doesn't flood ring)
+            if rewind_active && !rewind_buf.is_disabled() {
                 rewind_frame_counter = rewind_frame_counter.wrapping_add(1);
                 if rewind_frame_counter % REWIND_SAMPLE_INTERVAL_FRAMES == 0 {
                     if let Some(snap) = core.serialize() {
                         if rewind_buf.push(snap).is_err() {
-                            state.user_prefs.rewind_enabled = false;
-                            state.save_user_prefs();
+                            rewind_active = false;
                             ingame_toast = Some((
-                                "当前核心存档过大，已自动禁用回溯".to_string(),
+                                "当前核心存档过大，本次已自动禁用回溯".to_string(),
                                 Instant::now() + Duration::from_millis(2400),
                             ));
                         }
@@ -1488,8 +1511,6 @@ pub fn run_ingame_loop(
             }
         }
 
-        let rewind_secs = rewind_buf.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, fps);
-        let rewind_tenths = (rewind_secs * 10.0).round() as u32;
         let has_overlay = ingame_toast.is_some()
             || state.volume_osd.is_some()
             || state.user_prefs.show_fps
@@ -1498,14 +1519,12 @@ pub fn run_ingame_loop(
         let cur_vol_val = state.volume_osd.map(|(v, _)| v);
         if has_overlay != prev_has_overlay
             || rewinding != prev_rewinding
-            || (rewinding && rewind_tenths != prev_rewind_tenths)
             || cur_toast_text != prev_toast_text.as_deref()
             || cur_vol_val != prev_vol_val
         {
             overlay_dirty = true;
             prev_has_overlay = has_overlay;
             prev_rewinding = rewinding;
-            prev_rewind_tenths = rewind_tenths;
             prev_toast_text = cur_toast_text.map(str::to_string);
             prev_vol_val = cur_vol_val;
         }
@@ -1519,13 +1538,13 @@ pub fn run_ingame_loop(
                     canvas,
                     &theme,
                     fps_display_val,
-                    session.fast_forward && !rewinding,
+                    ff_active,
                     ff_speed,
                     rewinding,
                 );
             }
             if rewinding {
-                render_rewind_indicator(canvas, &theme, rewind_secs, accent);
+                render_rewind_indicator(canvas, &theme, accent);
             }
             if let Some((msg, _)) = &ingame_toast {
                 render_ingame_toast(canvas, &theme, msg, accent);
@@ -1696,22 +1715,17 @@ fn render_fps_capsule(
     canvas.draw_text_centered(bx + bw / 2, by + (bh - sz as i32) / 2, sz, 0xFFE2_E8F0, bw - 8, &label);
 }
 
-fn render_rewind_indicator(
-    canvas: &mut Canvas,
-    theme: &ThemeScheme,
-    buffered_secs: f32,
-    accent: u32,
-) {
+fn render_rewind_indicator(canvas: &mut Canvas, theme: &ThemeScheme, accent: u32) {
     let sz = theme.scaled_font(17);
-    let label = format!("« REWIND {:.1}s", buffered_secs);
-    let tw = canvas.measure_text(sz, &label);
-    let bw = (tw + 24).max(148);
+    let label = "« REWIND";
+    let tw = canvas.measure_text(sz, label);
+    let bw = (tw + 26).max(118);
     let bh = 32;
     let bx = 14;
     let by = 14;
     canvas.fill_round_rect(bx, by, bw, bh, 8, 0xCC0B_0E14);
     canvas.stroke_round_rect(bx, by, bw, bh, 8, with_alpha(accent, 210));
-    canvas.draw_text_centered(bx + bw / 2, by + (bh - sz as i32) / 2, sz, accent, bw - 10, &label);
+    canvas.draw_text_centered(bx + bw / 2, by + (bh - sz as i32) / 2, sz, accent, bw - 10, label);
 }
 
 fn render_cheat_submenu(
@@ -1803,9 +1817,6 @@ fn render_pause_menu(
     reflective_bezel: bool,
     cheat_count: usize,
     show_fps: bool,
-    rewind_enabled: bool,
-    rewind_tripped: bool,
-    rewind_secs: f32,
     ff_speed: u8,
     volume: u8,
     preview: &SlotPreviewInfo,
@@ -1855,7 +1866,7 @@ fn render_pause_menu(
     let remap_tag = if ctrl_custom_count > 0 {
         format!("已改 {ctrl_custom_count} 项 · A 编辑 ▶")
     } else {
-        "16 键全可改 · A 进入 ▶".to_string()
+        "按键 / 快捷键 · A 进入 ▶".to_string()
     };
     let guide_tag = if guide_count > 0 {
         format!("{guide_count} 份攻略 · A 阅读 ▶")
@@ -1867,18 +1878,11 @@ fn render_pause_menu(
     } else {
         "无 .cht 文件".to_string()
     };
-    let rewind_tag = if rewind_tripped {
-        "已熔断(>4MB)".to_string()
-    } else if rewind_enabled {
-        format!("◀ 开启 ({rewind_secs:.1}s) ▶")
-    } else {
-        "◀ 关闭 ▶".to_string()
-    };
     let rows: [(&str, String); PAUSE_MENU_COUNT] = [
         ("继续游戏", "返回画面".to_string()),
         ("即时存档", format!("◀ 槽位 {save_slot} ▶")),
         ("即时读档", load_tag),
-        ("按键改键与连发", remap_tag),
+        ("改键与快捷键", remap_tag),
         ("游戏攻略", guide_tag),
         ("画面比例", format!("◀ {} ▶", aspect_mode.label())),
         ("画面滤镜", format!("◀ {} ▶", video_filter.label())),
@@ -1886,7 +1890,6 @@ fn render_pause_menu(
         ("反射边框", if reflective_bezel { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
         ("金手指", cheat_tag),
         ("FPS 显示", if show_fps { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
-        ("实时回溯", rewind_tag),
         ("快进倍率", format!("◀ {ff_speed}× ▶")),
         ("系统音量", format!("◀ {}% ▶", volume)),
         ("挂起回主界面", "HOME · 0ms".to_string()),
@@ -1924,7 +1927,7 @@ fn render_pause_menu(
         canvas.draw_text(mx + list_w - 22 - vw, vy, val_sz, vcol, vw + 8, value);
     }
 
-    // Subtle scroll indicator for the 16-row pause menu
+    // Subtle scroll indicator for the 15-row pause menu
     let track_x = mx + list_w - 6;
     let track_y = start_y + 2;
     let track_h = vis_rows as i32 * row_h - 8;
@@ -2050,16 +2053,13 @@ mod tests {
             true,
             2,
             true,
-            true,
-            false,
-            12.4,
             4,
             75,
             &preview,
             0xFF4B_5EAA,
         );
         render_fps_capsule(&mut canvas, &theme, 59.7, false, 4, false);
-        render_rewind_indicator(&mut canvas, &theme, 12.4, 0xFF4B_5EAA);
+        render_rewind_indicator(&mut canvas, &theme, 0xFF4B_5EAA);
         render_ingame_volume_osd(&mut canvas, &theme, 75, 0xFF4B_5EAA);
         render_ingame_toast(&mut canvas, &theme, "即时存档已保存 (槽位 0)", 0xFF4B_5EAA);
         assert_eq!(canvas.pixels.len(), SCREEN_W * SCREEN_H);

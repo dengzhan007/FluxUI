@@ -789,10 +789,80 @@ pub enum HotkeyButton {
     R1,
     L2,
     R2,
+    L3,
+    R3,
     Up,
     Down,
     Left,
     Right,
+}
+
+impl HotkeyButton {
+    pub const ALL: [HotkeyButton; 18] = [
+        Self::Back,
+        Self::Home,
+        Self::Start,
+        Self::Select,
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::L1,
+        Self::R1,
+        Self::L2,
+        Self::R2,
+        Self::L3,
+        Self::R3,
+        Self::Up,
+        Self::Down,
+        Self::Left,
+        Self::Right,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Back => "BACK",
+            Self::Home => "HOME",
+            Self::Start => "START",
+            Self::Select => "SELECT",
+            Self::A => "A",
+            Self::B => "B",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::L1 => "L1",
+            Self::R1 => "R1",
+            Self::L2 => "L2",
+            Self::R2 => "R2",
+            Self::L3 => "L3",
+            Self::R3 => "R3",
+            Self::Up => "上",
+            Self::Down => "下",
+            Self::Left => "左",
+            Self::Right => "右",
+        }
+    }
+
+    pub fn as_game_button(self) -> Option<GameButton> {
+        match self {
+            Self::Back | Self::Home => None,
+            Self::Start => Some(GameButton::Start),
+            Self::Select => Some(GameButton::Select),
+            Self::A => Some(GameButton::A),
+            Self::B => Some(GameButton::B),
+            Self::X => Some(GameButton::X),
+            Self::Y => Some(GameButton::Y),
+            Self::L1 => Some(GameButton::L1),
+            Self::R1 => Some(GameButton::R1),
+            Self::L2 => Some(GameButton::L2),
+            Self::R2 => Some(GameButton::R2),
+            Self::L3 => Some(GameButton::L3),
+            Self::R3 => Some(GameButton::R3),
+            Self::Up => Some(GameButton::Up),
+            Self::Down => Some(GameButton::Down),
+            Self::Left => Some(GameButton::Left),
+            Self::Right => Some(GameButton::Right),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -800,6 +870,10 @@ pub enum HotkeyButton {
 pub enum HotkeyTrigger {
     ShortPress { button: HotkeyButton },
     LongPress { button: HotkeyButton, hold_ms: u64 },
+    /// Active continuously while `button` is held down (e.g. Hold R2 = Fast-Forward, Hold L2 = Rewind).
+    Hold { button: HotkeyButton },
+    /// Triggered when `button` is pressed twice within `window_ms` (e.g. Double-Tap R2 = Lock Fast-Forward).
+    DoubleTap { button: HotkeyButton, window_ms: u64 },
     /// Triggered when any button in `HotkeyConfig.modifiers` is held + `key` is pressed.
     ModifierCombo { key: HotkeyButton },
     /// Triggered when one specific `modifier` is held + `key` is pressed.
@@ -807,12 +881,97 @@ pub enum HotkeyTrigger {
     Disabled,
 }
 
+impl HotkeyTrigger {
+    pub fn primary_button(&self) -> Option<HotkeyButton> {
+        match *self {
+            Self::ShortPress { button }
+            | Self::LongPress { button, .. }
+            | Self::Hold { button }
+            | Self::DoubleTap { button, .. } => Some(button),
+            Self::ModifierCombo { key } | Self::Combo { key, .. } => Some(key),
+            Self::Disabled => None,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match *self {
+            Self::ShortPress { button } => format!("短按 {}", button.label()),
+            Self::LongPress { button, hold_ms } => {
+                format!("长按 {} ({:.1}s)", button.label(), hold_ms as f32 / 1000.0)
+            }
+            Self::Hold { button } => format!("按住 {}", button.label()),
+            Self::DoubleTap { button, .. } => format!("双击 {}", button.label()),
+            Self::ModifierCombo { key } => format!("引导键 + {}", key.label()),
+            Self::Combo { modifier, key } => format!("{} + {}", modifier.label(), key.label()),
+            Self::Disabled => "未绑定".to_string(),
+        }
+    }
+
+    /// Cycle trigger mode while keeping the bound button intact.
+    pub fn cycle_mode(&self, dir: i8) -> Self {
+        let Some(btn) = self.primary_button() else {
+            return Self::ModifierCombo {
+                key: HotkeyButton::R1,
+            };
+        };
+        let modes = [
+            Self::Hold { button: btn },
+            Self::DoubleTap {
+                button: btn,
+                window_ms: 320,
+            },
+            Self::ModifierCombo { key: btn },
+            Self::ShortPress { button: btn },
+            Self::Disabled,
+        ];
+        let cur_idx = match self {
+            Self::Hold { .. } => 0,
+            Self::DoubleTap { .. } => 1,
+            Self::ModifierCombo { .. } | Self::Combo { .. } => 2,
+            Self::ShortPress { .. } | Self::LongPress { .. } => 3,
+            Self::Disabled => 4,
+        };
+        let next = (cur_idx as i32 + dir as i32).rem_euclid(modes.len() as i32) as usize;
+        modes[next].clone()
+    }
+}
+
+fn default_fast_forward_hold() -> HotkeyTrigger {
+    HotkeyTrigger::Hold {
+        button: HotkeyButton::R2,
+    }
+}
+
+fn default_fast_forward_toggle() -> HotkeyTrigger {
+    HotkeyTrigger::DoubleTap {
+        button: HotkeyButton::R2,
+        window_ms: 320,
+    }
+}
+
+fn default_rewind_trigger() -> HotkeyTrigger {
+    HotkeyTrigger::Hold {
+        button: HotkeyButton::L2,
+    }
+}
+
+fn default_open_guide_trigger() -> HotkeyTrigger {
+    HotkeyTrigger::ModifierCombo {
+        key: HotkeyButton::X,
+    }
+}
+
+fn default_toggle_fps_trigger() -> HotkeyTrigger {
+    HotkeyTrigger::ModifierCombo {
+        key: HotkeyButton::Y,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
-    /// Shared hotkey modifier buttons (default: `[Home, Select]`).
-    /// Any `ModifierCombo { key }` works identically with every modifier listed here,
-    /// and can be fully customized from the future `flux-web` UI.
+    /// Shared hotkey modifier buttons (default: `[Home, Select]` — both active simultaneously).
+    /// Any `ModifierCombo { key }` works identically with every modifier listed here.
     pub modifiers: Vec<HotkeyButton>,
     pub back_short_max_ms: u64,
     #[serde(alias = "start_tap_hold_ms")]
@@ -825,8 +984,21 @@ pub struct HotkeyConfig {
     pub slot_prev: HotkeyTrigger,
     pub slot_next: HotkeyTrigger,
     pub aspect_cycle: HotkeyTrigger,
+    /// Hold-to-fast-forward trigger (default: Hold R2, matching linkSlot).
+    #[serde(default = "default_fast_forward_hold")]
+    pub fast_forward_hold: HotkeyTrigger,
+    /// Toggle/lock fast-forward trigger (default: Double-Tap R2, matching linkSlot).
+    #[serde(default = "default_fast_forward_toggle")]
     pub fast_forward: HotkeyTrigger,
+    /// Hold-to-rewind trigger (default: Hold L2, matching linkSlot).
+    #[serde(default = "default_rewind_trigger")]
     pub rewind: HotkeyTrigger,
+    /// Open strategy guide reader trigger (default: Modifier + X).
+    #[serde(default = "default_open_guide_trigger")]
+    pub open_guide: HotkeyTrigger,
+    /// Toggle FPS overlay trigger (default: Modifier + Y).
+    #[serde(default = "default_toggle_fps_trigger")]
+    pub toggle_fps: HotkeyTrigger,
 }
 
 impl Default for HotkeyConfig {
@@ -860,12 +1032,48 @@ impl Default for HotkeyConfig {
             aspect_cycle: HotkeyTrigger::ModifierCombo {
                 key: HotkeyButton::Up,
             },
-            fast_forward: HotkeyTrigger::ModifierCombo {
-                key: HotkeyButton::R2,
-            },
-            rewind: HotkeyTrigger::ModifierCombo {
-                key: HotkeyButton::L2,
-            },
+            fast_forward_hold: default_fast_forward_hold(),
+            fast_forward: default_fast_forward_toggle(),
+            rewind: default_rewind_trigger(),
+            open_guide: default_open_guide_trigger(),
+            toggle_fps: default_toggle_fps_trigger(),
+        }
+    }
+}
+
+impl HotkeyConfig {
+    /// Read one of the two simultaneous hotkey modifier slots (`0` = primary, `1` = secondary).
+    pub fn modifier_slot(&self, slot: usize) -> Option<HotkeyButton> {
+        self.modifiers.get(slot).copied()
+    }
+
+    /// Update one of the two simultaneous hotkey modifier slots while keeping entries deduplicated.
+    pub fn set_modifier_slot(&mut self, slot: usize, btn: Option<HotkeyButton>) {
+        let mut s0 = self.modifiers.first().copied();
+        let mut s1 = self.modifiers.get(1).copied();
+        match slot {
+            0 => {
+                s0 = btn;
+                if s0.is_some() && s0 == s1 {
+                    s1 = None;
+                }
+            }
+            1 => {
+                s1 = btn;
+                if s1.is_some() && s1 == s0 {
+                    s0 = None;
+                }
+            }
+            _ => return,
+        }
+        self.modifiers.clear();
+        if let Some(b) = s0 {
+            self.modifiers.push(b);
+        }
+        if let Some(b) = s1 {
+            if !self.modifiers.contains(&b) {
+                self.modifiers.push(b);
+            }
         }
     }
 }
@@ -914,7 +1122,50 @@ pub fn discover_wallpapers(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn default_rewind_buffer_mb() -> u32 {
-    32
+    48
+}
+
+/// Global rewind policy configurable from the Web management UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindMode {
+    /// Enable automatically on 2D/classic platforms, disable on 3D/heavy-state platforms.
+    #[default]
+    Auto,
+    /// Force enable rewind on all platforms.
+    On,
+    /// Force disable rewind on all platforms.
+    Off,
+}
+
+/// Returns `true` for 3D or large-state platforms where per-frame `retro_serialize`
+/// can cause frame drops on RK3562, so `RewindMode::Auto` disables rewind by default.
+pub fn is_3d_or_heavy_platform(platform_id: &str) -> bool {
+    matches!(
+        platform_id.trim().to_ascii_lowercase().as_str(),
+        "ps1"
+            | "psx"
+            | "ps2"
+            | "psp"
+            | "psv"
+            | "n64"
+            | "nds"
+            | "3ds"
+            | "dc"
+            | "ss"
+            | "saturn"
+            | "naomi"
+            | "atomiswave"
+            | "3do"
+            | "sega32x"
+            | "32x"
+            | "jaguar"
+            | "gc"
+            | "wii"
+            | "dos"
+            | "scummvm"
+            | "pcfx"
+    )
 }
 
 fn default_sleep_timeout_secs() -> u32 {
@@ -1038,6 +1289,10 @@ pub struct UserPrefs {
     #[serde(default = "default_enabled")]
     pub reflective_bezel: bool,
     pub show_fps: bool,
+    /// Rewind policy (`auto` = 2D on / 3D off, `on` = always on, `off` = always off).
+    #[serde(default)]
+    pub rewind_mode: RewindMode,
+    /// Legacy boolean kept for backward compatibility with older `user.toml` files.
     pub rewind_enabled: bool,
     #[serde(default = "default_rewind_buffer_mb")]
     pub rewind_buffer_mb: u32,
@@ -1087,8 +1342,9 @@ impl Default for UserPrefs {
             bezel_enabled: true,
             reflective_bezel: true,
             show_fps: false,
+            rewind_mode: RewindMode::Auto,
             rewind_enabled: false,
-            rewind_buffer_mb: 32,
+            rewind_buffer_mb: default_rewind_buffer_mb(),
             brightness_pct: None,
             sleep_timeout_secs: 180,
             led_enabled: true,
@@ -1138,8 +1394,16 @@ impl UserPrefs {
             .unwrap_or(self.aspect_mode.as_str())
     }
 
+    pub fn effective_rewind_enabled(&self, platform_id: &str) -> bool {
+        match self.rewind_mode {
+            RewindMode::Auto => !is_3d_or_heavy_platform(platform_id),
+            RewindMode::On => true,
+            RewindMode::Off => false,
+        }
+    }
+
     pub fn effective_rewind_buffer_mb(&self) -> u32 {
-        self.rewind_buffer_mb.clamp(16, 64)
+        self.rewind_buffer_mb.clamp(16, 128)
     }
 
     pub fn effective_brightness_pct(&self) -> u8 {
@@ -1362,6 +1626,28 @@ list_ratio = 0.44
     }
 
     #[test]
+    fn rewind_mode_auto_enables_2d_and_disables_3d_platforms() {
+        let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.rewind_mode, RewindMode::Auto);
+        assert_eq!(prefs.effective_rewind_buffer_mb(), 48);
+
+        for id in ["gb", "gbc", "gba", "fc", "sfc", "md", "pce", "cps1", "neogeo", "fbneo"] {
+            assert!(prefs.effective_rewind_enabled(id), "2D {id} should default ON");
+        }
+        for id in ["ps1", "n64", "nds", "psp", "dc", "ss", "naomi", "3do", "sega32x"] {
+            assert!(!prefs.effective_rewind_enabled(id), "3D {id} should default OFF");
+        }
+
+        prefs.rewind_mode = RewindMode::On;
+        assert!(prefs.effective_rewind_enabled("ps1"));
+        assert!(prefs.effective_rewind_enabled("gba"));
+
+        prefs.rewind_mode = RewindMode::Off;
+        assert!(!prefs.effective_rewind_enabled("gba"));
+        assert!(!prefs.effective_rewind_enabled("ps1"));
+    }
+
+    #[test]
     fn discovers_standalone_and_emmc_bridge_emulator_mods() {
         let root = std::env::temp_dir().join(format!(
             "fluxui_standalone_mods_test_{}",
@@ -1424,9 +1710,34 @@ SDL_AUDIODRIVER = "alsa"
 
     #[test]
     fn roundtrips_hotkey_config_toml_and_json() {
-        let cfg = HotkeyConfig::default();
+        let mut cfg = HotkeyConfig::default();
         assert_eq!(cfg.back_short_max_ms, 600);
         assert_eq!(cfg.modifier_tap_hold_ms, 150);
+        assert_eq!(cfg.modifiers, vec![HotkeyButton::Home, HotkeyButton::Select]);
+        assert_eq!(
+            cfg.fast_forward_hold,
+            HotkeyTrigger::Hold {
+                button: HotkeyButton::R2
+            }
+        );
+        assert_eq!(
+            cfg.fast_forward,
+            HotkeyTrigger::DoubleTap {
+                button: HotkeyButton::R2,
+                window_ms: 320
+            }
+        );
+        assert_eq!(
+            cfg.rewind,
+            HotkeyTrigger::Hold {
+                button: HotkeyButton::L2
+            }
+        );
+
+        // Dual modifier slot editing
+        cfg.set_modifier_slot(1, Some(HotkeyButton::L3));
+        assert_eq!(cfg.modifiers, vec![HotkeyButton::Home, HotkeyButton::L3]);
+        cfg.set_modifier_slot(1, Some(HotkeyButton::Select));
         assert_eq!(cfg.modifiers, vec![HotkeyButton::Home, HotkeyButton::Select]);
 
         let toml_str = toml::to_string_pretty(&cfg).expect("serialize toml");
