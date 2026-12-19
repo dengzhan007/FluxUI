@@ -188,18 +188,18 @@ impl HotkeyStateMachine {
 
     fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 12] {
         [
-            (HotkeyCommand::PauseMenu, self.config.pause_menu),
-            (HotkeyCommand::ExitGame, self.config.exit_game),
-            (HotkeyCommand::SuspendHome, self.config.suspend_home),
-            (HotkeyCommand::QuickSave, self.config.quick_save),
-            (HotkeyCommand::QuickLoad, self.config.quick_load),
-            (HotkeyCommand::SlotPrev, self.config.slot_prev),
-            (HotkeyCommand::SlotNext, self.config.slot_next),
-            (HotkeyCommand::AspectCycle, self.config.aspect_cycle),
-            (HotkeyCommand::FastForward, self.config.fast_forward),
-            (HotkeyCommand::Rewind, self.config.rewind),
-            (HotkeyCommand::OpenGuide, self.config.open_guide),
-            (HotkeyCommand::ToggleFps, self.config.toggle_fps),
+            (HotkeyCommand::PauseMenu, self.config.pause_menu.clone()),
+            (HotkeyCommand::ExitGame, self.config.exit_game.clone()),
+            (HotkeyCommand::SuspendHome, self.config.suspend_home.clone()),
+            (HotkeyCommand::QuickSave, self.config.quick_save.clone()),
+            (HotkeyCommand::QuickLoad, self.config.quick_load.clone()),
+            (HotkeyCommand::SlotPrev, self.config.slot_prev.clone()),
+            (HotkeyCommand::SlotNext, self.config.slot_next.clone()),
+            (HotkeyCommand::AspectCycle, self.config.aspect_cycle.clone()),
+            (HotkeyCommand::FastForward, self.config.fast_forward.clone()),
+            (HotkeyCommand::Rewind, self.config.rewind.clone()),
+            (HotkeyCommand::OpenGuide, self.config.open_guide.clone()),
+            (HotkeyCommand::ToggleFps, self.config.toggle_fps.clone()),
         ]
     }
 
