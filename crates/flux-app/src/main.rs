@@ -209,6 +209,18 @@ fn main() -> ExitCode {
         }
     }
 
+    let startup_prefs_path = env::var("FLUXUI_PREFS_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            games_dir
+                .parent()
+                .map(|p| p.join(".fluxui/user.toml"))
+                .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.fluxui/user.toml"))
+        });
+    flux_web::ops::syshealth::init_clock_on_startup(&startup_prefs_path);
+
     if let Err(err) = ui::run_ui(catalog, platforms_path, games_dir, !no_audio) {
         eprintln!("FluxUI UI error: {err}");
         return ExitCode::from(1);

@@ -49,7 +49,9 @@ th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border)}
 th{color:var(--muted);font-weight:600}
 .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
 .badge.overlay{color:var(--accent);border-color:var(--accent)}
+.badge.ok{color:#86EFAC;border-color:#166534;background:#0F291A}
 .badge.warn{color:#FDE047;border-color:#854D0E;background:#2A200A}
+.badge.err{color:#FCA5A5;border-color:#7F1D1D;background:#2A1215}
 .toast{position:fixed;bottom:20px;right:20px;background:var(--surface);border:1px solid var(--accent);color:var(--text);padding:10px 16px;border-radius:12px;font-size:13px;opacity:0;pointer-events:none;transition:.2s;z-index:99}
 .toast.show{opacity:1}
 .dropzone{border:2px dashed var(--border);border-radius:12px;padding:22px;text-align:center;color:var(--muted);cursor:pointer;transition:.15s;margin-top:10px}
@@ -563,8 +565,63 @@ th{color:var(--muted);font-weight:600}
     </div>
   </div>
 
-  <!-- Tab 7: Ops Suite (OTA, Logs, File Manager) -->
+  <!-- Tab 7: Ops Suite (Clock, Storage Self-Healing, OTA, Logs, File Manager) -->
   <div class="panel" id="tab-ops">
+    <div class="card">
+      <h2>系统时钟与 SNTP 自动对时
+        <span class="row" style="gap:8px">
+          <span class="badge overlay" id="clk-time-badge">--</span>
+          <span class="badge" id="clk-rtc-badge">RTC: --</span>
+        </span>
+      </h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px" id="clk-meta">上次对时：--</div>
+      <div class="form-grid">
+        <div>
+          <label>系统时区</label>
+          <select id="clk-tz"></select>
+        </div>
+        <div>
+          <label>开机自动 SNTP 对时</label>
+          <select id="clk-ntp-en">
+            <option value="true">开启（联网自动校准时钟与 RTC）</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+        <div>
+          <label>首选 NTP 服务器（自动容灾备用池）</label>
+          <input type="text" id="clk-ntp-srv" placeholder="ntp.aliyun.com">
+        </div>
+      </div>
+      <div class="row" style="gap:10px;margin-top:12px">
+        <button class="btn-primary" onclick="saveClockConfig()">保存时区与对时配置</button>
+        <button onclick="triggerClockSync()">立即 SNTP 网络对时</button>
+      </div>
+      <div id="clk-sync-msg" style="font-size:12px;color:var(--muted);margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2>TF 卡存储健康检测与 fsck 自愈
+        <span class="row" style="gap:8px">
+          <span class="badge" id="st-health-badge">检测中...</span>
+          <button class="btn-sm" onclick="loadStorageHealth()">刷新检测</button>
+        </span>
+      </h2>
+      <div id="st-health-advice" style="font-size:13px;color:var(--muted);margin-bottom:10px">--</div>
+      <div class="form-grid" style="font-size:12px;color:var(--muted);margin-bottom:12px">
+        <div>块设备：<strong style="color:var(--text)" id="st-dev">--</strong></div>
+        <div>挂载点：<strong style="color:var(--text)" id="st-mp">--</strong></div>
+        <div>文件系统：<strong style="color:var(--text)" id="st-fs">--</strong></div>
+        <div>可用 / 总容量：<strong style="color:var(--text)" id="st-space">--</strong></div>
+        <div>fsck 工具：<strong style="color:var(--text)" id="st-fsck">--</strong></div>
+      </div>
+      <div class="row" style="gap:10px">
+        <button onclick="runStorageRepair('check')">只读检查 (fsck -n)</button>
+        <button onclick="runStorageRepair('remount_rw')">重新挂载读写</button>
+        <button class="btn-danger" id="st-repair-btn" onclick="runStorageRepair('repair')">一键 fsck 修复并恢复读写</button>
+      </div>
+      <pre id="st-repair-out" class="log-pre"></pre>
+    </div>
+
     <div class="card">
       <h2>OTA 在线升级与安全回滚
         <span class="row" style="gap:8px">
@@ -653,7 +710,7 @@ document.querySelectorAll('.tab').forEach(btn=>{
     btn.classList.add('active');
     document.getElementById('tab-'+btn.dataset.tab).classList.add('active');
     if(btn.dataset.tab==='cloud'){loadCloudConfig();loadCloudConflicts();}
-    if(btn.dataset.tab==='ops'){loadOtaStatus();loadOpsLogs();loadFsDir();}
+    if(btn.dataset.tab==='ops'){loadClockStatus();loadStorageHealth();loadOtaStatus();loadOpsLogs();loadFsDir();}
   };
 });
 
@@ -1197,7 +1254,8 @@ function fmtBytes(n){
   if(!n)return '0 B';
   if(n<1024)return n+' B';
   if(n<1048576)return (n/1024).toFixed(1)+' KB';
-  return (n/1048576).toFixed(2)+' MB';
+  if(n<1073741824)return (n/1048576).toFixed(2)+' MB';
+  return (n/1073741824).toFixed(2)+' GB';
 }
 
 function toggleCloudProviderFields(){
@@ -1541,7 +1599,107 @@ async function uploadCheat(){
   }catch(e){toast('上传失败: '+e.message);}
 }
 
-// ---- Tab 7: Ops Suite (OTA / Logs / File Manager) ----
+// ---- Tab 7: Ops Suite (Clock / Storage / OTA / Logs / File Manager) ----
+
+async function loadClockStatus(){
+  try{
+    const c=await api('/api/ops/clock');
+    document.getElementById('clk-time-badge').textContent=`${fmtUnix(c.unix_secs)} · ${c.timezone}`;
+    const rtc=document.getElementById('clk-rtc-badge');
+    rtc.textContent=c.rtc_present?'硬件 RTC 就绪':'无硬件 RTC';
+    rtc.className='badge '+(c.rtc_present?'ok':'');
+    document.getElementById('clk-meta').textContent=c.last_sync_unix
+      ?`上次 SNTP 对时：${fmtUnix(c.last_sync_unix)}（服务器: ${c.last_sync_server||'--'}） · UTC: ${c.utc_iso}`
+      :`尚未执行网络对时 · 当前 UTC: ${c.utc_iso}`;
+    const tzSel=document.getElementById('clk-tz');
+    const opts=c.common_timezones||[];
+    tzSel.innerHTML=opts.map(o=>`<option value="${esc(o.id)}" ${o.id===c.timezone?'selected':''}>${esc(o.label)}</option>`).join('');
+    if(c.timezone&&!opts.some(o=>o.id===c.timezone)){
+      tzSel.innerHTML+=`<option value="${esc(c.timezone)}" selected>${esc(c.timezone)}</option>`;
+    }
+    document.getElementById('clk-ntp-en').value=c.ntp_enabled?'true':'false';
+    document.getElementById('clk-ntp-srv').value=c.ntp_server||'ntp.aliyun.com';
+  }catch(_){}
+}
+
+async function saveClockConfig(){
+  try{
+    const r=await api('/api/ops/clock/config',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        timezone:document.getElementById('clk-tz').value,
+        ntp_enabled:document.getElementById('clk-ntp-en').value==='true',
+        ntp_server:document.getElementById('clk-ntp-srv').value.trim()||'ntp.aliyun.com'
+      })
+    });
+    document.getElementById('clk-sync-msg').textContent=r.message||'时钟配置已保存';
+    toast('时区与对时配置已保存');
+    loadClockStatus();
+  }catch(e){toast('保存失败: '+e.message);}
+}
+
+async function triggerClockSync(){
+  const msg=document.getElementById('clk-sync-msg');
+  msg.textContent='正在通过 UDP/123 连接 SNTP 服务器对时...';
+  try{
+    const srv=document.getElementById('clk-ntp-srv').value.trim();
+    const r=await api('/api/ops/clock/sync',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({server:srv||null})
+    });
+    msg.textContent=`${r.message}（服务器: ${r.server} · 偏差: ${r.offset_secs>=0?'+':''}${r.offset_secs}s · RTT: ${r.rtt_ms}ms）`;
+    toast('SNTP 网络对时完成');
+    loadClockStatus();
+  }catch(e){
+    msg.textContent='对时失败: '+e.message;
+    toast('对时失败: '+e.message);
+  }
+}
+
+async function loadStorageHealth(){
+  try{
+    const s=await api('/api/ops/storage');
+    const b=document.getElementById('st-health-badge');
+    if(s.status==='healthy'){
+      b.textContent='正常读写';
+      b.className='badge ok';
+    }else if(s.status==='read_only'){
+      b.textContent='只读异常！需修复';
+      b.className='badge err';
+    }else{
+      b.textContent='未挂载 / 目录缺失';
+      b.className='badge warn';
+    }
+    document.getElementById('st-health-advice').textContent=s.advice||'';
+    document.getElementById('st-dev').textContent=s.device||'--';
+    document.getElementById('st-mp').textContent=s.mount_point||s.target_path||'--';
+    document.getElementById('st-fs').textContent=(s.fs_type||'--')+(s.mount_is_ro?' (ro)':' (rw)');
+    document.getElementById('st-space').textContent=s.total_bytes?`${fmtBytes(s.avail_bytes)} / ${fmtBytes(s.total_bytes)}`:'--';
+    document.getElementById('st-fsck').textContent=s.fsck_tool||'未安装';
+  }catch(_){}
+}
+
+async function runStorageRepair(mode){
+  if(mode==='repair'&&!confirm('确认对 TF 卡执行 fsck 自动修复并重新挂载为读写模式？（请先确保无游戏正在写入存档）'))return;
+  const pre=document.getElementById('st-repair-out');
+  pre.style.display='block';
+  pre.textContent=`正在执行存储操作 (${mode})...`;
+  try{
+    const r=await api('/api/ops/storage/repair',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mode})
+    });
+    pre.textContent=`[tool] ${r.tool}\n[device] ${r.device} -> ${r.mount_point}\n[exit_code] ${r.exit_code} | writable_after=${r.writable_after}\n\n${r.output||'(无额外输出)'}`;
+    toast(r.ok?'存储检查/修复完成':'操作完成但仍有异常，请查看输出');
+    loadStorageHealth();
+  }catch(e){
+    pre.textContent='执行失败: '+e.message;
+    toast('存储操作失败: '+e.message);
+  }
+}
 
 async function loadOtaStatus(){
   try{

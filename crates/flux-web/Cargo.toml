@@ -9,6 +9,7 @@ flux-cloud = { path = "../flux-cloud" }
 flux-core = { path = "../flux-core" }
 flux-led = { path = "../flux-led" }
 flux-mod = { path = "../flux-mod" }
+libc.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
