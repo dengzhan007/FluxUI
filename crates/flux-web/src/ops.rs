@@ -1,7 +1,11 @@
-//! Web Ops Suite (M14.5b):
+//! Web Ops Suite (M14.5b / M14.5c):
 //! - OTA package validation, atomic staging/swap, rollback, and GitHub release check
 //! - System & emulator log discovery, tail preview, ZIP bundle export, and safe truncation
 //! - Scoped online file manager with strict path-traversal & symlink-escape protection
+//! - System clock (SNTP + timezone) & TF card storage health / fsck self-healing
+
+#[path = "syshealth.rs"]
+pub mod syshealth;
 
 use crate::{MAX_ROM_UPLOAD_BYTES, WebServerContext, sanitize_plain_filename};
 use serde::{Deserialize, Serialize};
@@ -833,6 +837,17 @@ fn resolve_named_fs_root(ctx: &WebServerContext, key: &str) -> Option<(&'static 
     }
 }
 
+fn resolve_storage_target_dir(ctx: &WebServerContext) -> PathBuf {
+    if Path::new("/mnt/sdcard").is_dir() {
+        PathBuf::from("/mnt/sdcard")
+    } else {
+        ctx.games_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.games_dir.clone())
+    }
+}
+
 fn extra_log_dirs(ctx: &WebServerContext) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(parent) = ctx.user_prefs_path.parent() {
@@ -927,6 +942,118 @@ pub(crate) fn handle_ops_request(
                     200,
                     json!({ "ok": true, "message": "FluxUI 正在重启以应用新版本..." }),
                 )
+            }
+        }
+
+        // ---- System Clock (SNTP + Timezone) ----
+        (Method::Get, "/api/ops/clock") => {
+            let cfg_path = syshealth::ClockConfig::path_for_prefs(&ctx.user_prefs_path);
+            let cfg = syshealth::ClockConfig::load(&cfg_path);
+            let st = syshealth::clock_status(&cfg);
+            json_resp(200, serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Post, "/api/ops/clock/config") => {
+            #[derive(Deserialize)]
+            struct ClockPatch {
+                timezone: Option<String>,
+                ntp_enabled: Option<bool>,
+                ntp_server: Option<String>,
+            }
+            match read_json_body::<ClockPatch>(&mut req) {
+                Ok(p) => {
+                    let cfg_path = syshealth::ClockConfig::path_for_prefs(&ctx.user_prefs_path);
+                    let mut cfg = syshealth::ClockConfig::load(&cfg_path);
+                    let mut tz_msg = String::new();
+                    if let Some(ref tz) = p.timezone {
+                        match syshealth::apply_timezone(tz) {
+                            Ok(res) => {
+                                cfg.timezone = res.timezone;
+                                tz_msg = res.message;
+                            }
+                            Err(e) => {
+                                let _ = req.respond(err_resp(400, &e));
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(en) = p.ntp_enabled {
+                        cfg.ntp_enabled = en;
+                    }
+                    if let Some(srv) = p.ntp_server {
+                        let s = srv.trim();
+                        if !s.is_empty() {
+                            cfg.ntp_server = s.to_string();
+                        }
+                    }
+                    if let Err(e) = cfg.save(&cfg_path) {
+                        err_resp(500, &e)
+                    } else {
+                        let st = syshealth::clock_status(&cfg);
+                        json_resp(
+                            200,
+                            json!({
+                                "ok": true,
+                                "message": if tz_msg.is_empty() { "时钟配置已保存".to_string() } else { tz_msg },
+                                "status": st,
+                            }),
+                        )
+                    }
+                }
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        (Method::Post, "/api/ops/clock/sync") => {
+            #[derive(Default, Deserialize)]
+            struct SyncReq {
+                server: Option<String>,
+            }
+            let body_req = read_json_body::<SyncReq>(&mut req).unwrap_or_default();
+            let cfg_path = syshealth::ClockConfig::path_for_prefs(&ctx.user_prefs_path);
+            let mut cfg = syshealth::ClockConfig::load(&cfg_path);
+            let target_srv = body_req
+                .server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.ntp_server)
+                .to_string();
+            match syshealth::sync_clock_sntp(Some(&target_srv), true) {
+                Ok(res) => {
+                    cfg.last_sync_unix = res.unix_secs;
+                    cfg.last_sync_server = res.server.clone();
+                    let _ = cfg.save(&cfg_path);
+                    json_resp(200, serde_json::to_value(res).unwrap_or_else(|_| json!({})))
+                }
+                Err(e) => err_resp(502, &e),
+            }
+        }
+
+        // ---- Storage Health & fsck Self-Healing ----
+        (Method::Get, "/api/ops/storage") => {
+            let target = resolve_storage_target_dir(ctx);
+            let health = syshealth::inspect_storage_health(&target);
+            json_resp(
+                200,
+                serde_json::to_value(health).unwrap_or_else(|_| json!({})),
+            )
+        }
+        (Method::Post, "/api/ops/storage/repair") => {
+            #[derive(Deserialize)]
+            struct RepairReq {
+                mode: syshealth::StorageRepairMode,
+            }
+            match read_json_body::<RepairReq>(&mut req) {
+                Ok(r) => {
+                    let target = resolve_storage_target_dir(ctx);
+                    match syshealth::repair_storage(&target, r.mode) {
+                        Ok(res) => json_resp(
+                            200,
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(e) => err_resp(400, &e),
+                    }
+                }
+                Err(e) => err_resp(400, &e),
             }
         }
 
@@ -1384,7 +1511,43 @@ mod tests {
         let body = String::from_utf8_lossy(&raw);
         assert!(body.contains("0.9.9-ops"));
 
-        // 2. Logs list, tail, export zip
+        // 2. Clock status & config update
+        let (code, raw) = http_call_raw(port, "GET", "/api/ops/clock", &[], &[]);
+        assert_eq!(code, 200);
+        let cv: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(cv["timezone"], "Asia/Shanghai");
+        assert!(cv["common_timezones"].as_array().unwrap().len() >= 8);
+
+        let (code, raw) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/clock/config",
+            &[("Content-Type", "application/json")],
+            br#"{"timezone":"Asia/Tokyo","ntp_enabled":true,"ntp_server":"time.cloudflare.com"}"#,
+        );
+        assert_eq!(code, 200);
+        let cv2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(cv2["status"]["timezone"], "Asia/Tokyo");
+        assert_eq!(cv2["status"]["ntp_server"], "time.cloudflare.com");
+
+        // Invalid timezone rejected
+        let (code, _) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/clock/config",
+            &[("Content-Type", "application/json")],
+            br#"{"timezone":"../etc/passwd"}"#,
+        );
+        assert_eq!(code, 400);
+
+        // 3. Storage health inspection
+        let (code, raw) = http_call_raw(port, "GET", "/api/ops/storage", &[], &[]);
+        assert_eq!(code, 200);
+        let sv: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert!(sv["status"].is_string());
+        assert!(sv["target_path"].is_string());
+
+        // 4. Logs list, tail, export zip
         let (code, raw) = http_call_raw(port, "GET", "/api/ops/logs", &[], &[]);
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
@@ -1399,7 +1562,7 @@ mod tests {
         let mut zr = ZipArchive::new(Cursor::new(zip_raw)).unwrap();
         assert!(zr.by_name("system_info.txt").is_ok());
 
-        // 3. File manager mkdir, upload, list, download, rename, delete + traversal rejection
+        // 5. File manager mkdir, upload, list, download, rename, delete + traversal rejection
         let (code, _) = http_call_raw(
             port,
             "POST",
