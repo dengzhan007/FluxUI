@@ -565,7 +565,7 @@ th{color:var(--muted);font-weight:600}
     </div>
   </div>
 
-  <!-- Tab 7: Ops Suite (Clock, Storage Self-Healing, OTA, Logs, File Manager) -->
+  <!-- Tab 7: Ops Suite (Clock, Storage Self-Healing, PortMaster GUI, OTA, Logs, File Manager) -->
   <div class="panel" id="tab-ops">
     <div class="card">
       <h2>系统时钟与 SNTP 自动对时
@@ -620,6 +620,69 @@ th{color:var(--muted);font-weight:600}
         <button class="btn-danger" id="st-repair-btn" onclick="runStorageRepair('repair')">一键 fsck 修复并恢复读写</button>
       </div>
       <pre id="st-repair-out" class="log-pre"></pre>
+    </div>
+
+    <div class="card">
+      <h2>PortMaster GUI 适配（Pocket AIS 1024×768 4:3 · 中英排版 · A/B 映射）
+        <span class="row" style="gap:8px">
+          <span class="badge overlay" id="pm-ab-badge">--</span>
+          <span class="badge" id="pm-dir-badge">检测中...</span>
+        </span>
+      </h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px" id="pm-meta">自动同步 device_info.txt (1024×768 4:3)、gamecontrollerdb.txt (rk3562-joystick) 与 4:3 CJK 主题</div>
+      <div class="form-grid">
+        <div>
+          <label>启动 PortMaster 时自动应用适配</label>
+          <select id="pm-enabled">
+            <option value="true">开启（推荐）</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+        <div>
+          <label>A / B 确认与返回按键映射</label>
+          <select id="pm-swap-ab">
+            <option value="false">统一模式（A 确认 / B 返回 · 与 FluxUI 一致）</option>
+            <option value="true">Xbox 模式（B 确认 / A 返回）</option>
+          </select>
+        </div>
+        <div>
+          <label>PortMaster 界面语言</label>
+          <select id="pm-lang">
+            <option value="zh_CN">简体中文 (zh_CN)</option>
+            <option value="zh_TW">繁體中文 (zh_TW)</option>
+            <option value="en_US">English (en_US)</option>
+            <option value="ja_JP">日本語 (ja_JP)</option>
+            <option value="auto">保持 PortMaster 原设置</option>
+          </select>
+        </div>
+        <div>
+          <label>4:3 专属主题（fluxui_pocket_ais）</label>
+          <select id="pm-theme-en">
+            <option value="true">启用（含 Noto/系统 CJK 回退字体）</option>
+            <option value="false">不修改当前主题</option>
+          </select>
+        </div>
+        <div>
+          <label>主题配色方案</label>
+          <select id="pm-scheme">
+            <option value="Night">Night（深色护眼）</option>
+            <option value="Day">Day（暖白纸感）</option>
+          </select>
+        </div>
+        <div>
+          <label>1024×768 字号倍率 (<strong id="pm-fscale-val">1.50×</strong>)</label>
+          <input type="range" id="pm-fscale" min="1.0" max="2.2" step="0.05" value="1.5" oninput="document.getElementById('pm-fscale-val').textContent=Number(this.value).toFixed(2)+'×'">
+        </div>
+        <div>
+          <label>中英混排行高倍率 (<strong id="pm-lh-val">1.18×</strong>)</label>
+          <input type="range" id="pm-lh" min="1.0" max="1.6" step="0.02" value="1.18" oninput="document.getElementById('pm-lh-val').textContent=Number(this.value).toFixed(2)+'×'">
+        </div>
+      </div>
+      <div class="row" style="gap:10px;margin-top:12px">
+        <button class="btn-primary" onclick="savePortMasterConfig()">保存并立即应用适配</button>
+        <button onclick="applyPortMasterNow()">重新覆盖应用（更新 PortMaster 后）</button>
+      </div>
+      <div id="pm-msg" style="font-size:12px;color:var(--muted);margin-top:8px"></div>
     </div>
 
     <div class="card">
@@ -710,7 +773,7 @@ document.querySelectorAll('.tab').forEach(btn=>{
     btn.classList.add('active');
     document.getElementById('tab-'+btn.dataset.tab).classList.add('active');
     if(btn.dataset.tab==='cloud'){loadCloudConfig();loadCloudConflicts();}
-    if(btn.dataset.tab==='ops'){loadClockStatus();loadStorageHealth();loadOtaStatus();loadOpsLogs();loadFsDir();}
+    if(btn.dataset.tab==='ops'){loadClockStatus();loadStorageHealth();loadPortMasterStatus();loadOtaStatus();loadOpsLogs();loadFsDir();}
   };
 });
 
@@ -1599,7 +1662,7 @@ async function uploadCheat(){
   }catch(e){toast('上传失败: '+e.message);}
 }
 
-// ---- Tab 7: Ops Suite (Clock / Storage / OTA / Logs / File Manager) ----
+// ---- Tab 7: Ops Suite (Clock / Storage / PortMaster / OTA / Logs / File Manager) ----
 
 async function loadClockStatus(){
   try{
@@ -1699,6 +1762,75 @@ async function runStorageRepair(mode){
     pre.textContent='执行失败: '+e.message;
     toast('存储操作失败: '+e.message);
   }
+}
+
+function renderPortMasterStatus(s){
+  if(!s||!s.config)return;
+  const c=s.config;
+  document.getElementById('pm-ab-badge').textContent=s.ab_mapping_label||'--';
+  const dirs=s.detected_dirs||[];
+  const db=document.getElementById('pm-dir-badge');
+  if(dirs.length){
+    db.textContent=`已发现 ${dirs.length} 处 PortMaster${s.theme_installed?' · 4:3 主题就绪':''}`;
+    db.className='badge ok';
+  }else{
+    db.textContent='未检测到 PortMaster 目录（首次启动时自动适配）';
+    db.className='badge';
+  }
+  document.getElementById('pm-enabled').value=c.enabled?'true':'false';
+  document.getElementById('pm-swap-ab').value=c.swap_ab?'true':'false';
+  document.getElementById('pm-lang').value=c.language||'zh_CN';
+  document.getElementById('pm-theme-en').value=c.use_pocket_ais_theme?'true':'false';
+  document.getElementById('pm-scheme').value=c.color_scheme||'Night';
+  const fs=Number(c.font_scale||1.5);
+  document.getElementById('pm-fscale').value=fs;
+  document.getElementById('pm-fscale-val').textContent=fs.toFixed(2)+'×';
+  const lh=Number(c.line_height_scale||1.18);
+  document.getElementById('pm-lh').value=lh;
+  document.getElementById('pm-lh-val').textContent=lh.toFixed(2)+'×';
+}
+
+async function loadPortMasterStatus(){
+  try{
+    const s=await api('/api/ops/portmaster');
+    renderPortMasterStatus(s);
+  }catch(_){}
+}
+
+async function savePortMasterConfig(){
+  try{
+    const r=await api('/api/ops/portmaster/config',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        enabled:document.getElementById('pm-enabled').value==='true',
+        swap_ab:document.getElementById('pm-swap-ab').value==='true',
+        language:document.getElementById('pm-lang').value,
+        use_pocket_ais_theme:document.getElementById('pm-theme-en').value==='true',
+        color_scheme:document.getElementById('pm-scheme').value,
+        font_scale:Number(document.getElementById('pm-fscale').value),
+        line_height_scale:Number(document.getElementById('pm-lh').value)
+      })
+    });
+    if(r.status)renderPortMasterStatus(r.status);
+    const n=(r.report&&r.report.applied_dirs)?r.report.applied_dirs.length:0;
+    document.getElementById('pm-msg').textContent=n
+      ?`已保存并立即适配 ${n} 个 PortMaster 目录（${r.report.ab_mapping}）`
+      :'配置已保存，下次启动 PortMaster 时将自动应用 1024×768 4:3 与 A/B 映射。';
+    toast('PortMaster GUI 适配配置已保存');
+  }catch(e){toast('保存失败: '+e.message);}
+}
+
+async function applyPortMasterNow(){
+  try{
+    const r=await api('/api/ops/portmaster/apply',{method:'POST'});
+    if(r.status)renderPortMasterStatus(r.status);
+    const n=(r.report&&r.report.applied_dirs)?r.report.applied_dirs.length:0;
+    document.getElementById('pm-msg').textContent=n
+      ?`已重新覆盖适配 ${n} 个 PortMaster 目录`
+      :'当前未检测到已解压的 PortMaster 目录，将在首次启动时自动适配。';
+    toast('PortMaster 适配已执行');
+  }catch(e){toast('执行失败: '+e.message);}
 }
 
 async function loadOtaStatus(){
