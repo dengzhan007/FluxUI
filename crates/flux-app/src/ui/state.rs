@@ -525,6 +525,9 @@ impl AppState {
         if let Some(fs) = self.user_prefs.font_scale {
             s.font_scale = fs;
         }
+        if let Some(style) = self.user_prefs.silhouette_style {
+            s.silhouette_style = style;
+        }
         if let Some(sfx) = self.user_prefs.ui_sfx {
             s.ui_sfx = sfx;
         }
