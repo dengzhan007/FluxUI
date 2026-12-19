@@ -32,7 +32,11 @@ void main() {\n\
 }\n";
 
 pub const GAME_FRAGMENT_SHADER_SRC: &str = "\
+#ifdef GL_FRAGMENT_PRECISION_HIGH\n\
+precision highp float;\n\
+#else\n\
 precision mediump float;\n\
+#endif\n\
 uniform sampler2D u_tex;\n\
 uniform int u_filter;\n\
 uniform vec2 u_src_size;\n\
@@ -40,7 +44,7 @@ uniform vec2 u_dst_size;\n\
 varying vec2 v_uv;\n\
 void main() {\n\
   vec2 uv = v_uv;\n\
-  if (u_filter == 3) {\n\
+  if (u_filter == 1 || u_filter == 3) {\n\
     vec2 texel = uv * u_src_size - 0.5;\n\
     vec2 f = fract(texel);\n\
     vec2 scale = max(u_dst_size / max(u_src_size, vec2(1.0)), vec2(1.0));\n\
@@ -50,20 +54,57 @@ void main() {\n\
   vec4 c = texture2D(u_tex, uv);\n\
   vec3 rgb = vec3(c.b, c.g, c.r);\n\
   if (u_filter == 1) {\n\
-    float y = floor(v_uv.y * u_dst_size.y);\n\
-    if (mod(y, 2.0) >= 1.0) {\n\
-      rgb *= 0.72;\n\
-    }\n\
+    float lum = dot(rgb, vec3(0.299, 0.587, 0.114));\n\
+    float fy = fract(v_uv.y * u_src_size.y) - 0.5;\n\
+    float beam = cos(clamp(fy * mix(2.8, 2.1, lum), -1.5707963, 1.5707963));\n\
+    beam = beam * beam;\n\
+    float scan = mix(0.62, 1.04, beam);\n\
+    rgb = min(rgb * scan, vec3(1.0));\n\
   } else if (u_filter == 2) {\n\
     vec2 scale = u_dst_size / max(u_src_size, vec2(1.0));\n\
     if (scale.x >= 2.0 && scale.y >= 2.0) {\n\
       vec2 f = fract(v_uv * u_src_size);\n\
-      if (f.x < 0.14 || f.y < 0.14) {\n\
-        rgb *= 0.80;\n\
-      }\n\
+      vec2 dist_px = min(f, 1.0 - f) * scale;\n\
+      vec2 half_w = clamp(scale * 0.11, 0.45, 1.10);\n\
+      vec2 grid_xy = smoothstep(half_w - 0.5, half_w + 0.5, dist_px);\n\
+      float grid = min(grid_xy.x, grid_xy.y);\n\
+      rgb *= mix(0.76, 1.0, grid);\n\
     }\n\
   }\n\
   gl_FragColor = vec4(rgb, 1.0);\n\
+}\n";
+
+pub const BEZEL_REFLECT_FRAGMENT_SHADER_SRC: &str = "\
+#ifdef GL_FRAGMENT_PRECISION_HIGH\n\
+precision highp float;\n\
+#else\n\
+precision mediump float;\n\
+#endif\n\
+uniform sampler2D u_tex;\n\
+uniform vec4 u_rect;\n\
+varying vec2 v_uv;\n\
+vec3 sample_swizzled(vec2 uv) {\n\
+  vec4 c = texture2D(u_tex, clamp(uv, 0.0, 1.0));\n\
+  return vec3(c.b, c.g, c.r);\n\
+}\n\
+void main() {\n\
+  vec2 p = v_uv;\n\
+  vec2 size = max(u_rect.zw - u_rect.xy, vec2(0.0001));\n\
+  vec2 g = (p - u_rect.xy) / size;\n\
+  vec2 edge_dist = max(vec2(0.0), max(u_rect.xy - p, p - u_rect.zw));\n\
+  float dist = length(edge_dist);\n\
+  vec2 refl_uv = clamp(abs(g - 2.0 * floor((g + 1.0) * 0.5)), 0.0, 1.0);\n\
+  float blur_r = 0.025 + dist * 0.18;\n\
+  vec3 col = sample_swizzled(refl_uv);\n\
+  col += sample_swizzled(refl_uv + vec2(blur_r, blur_r));\n\
+  col += sample_swizzled(refl_uv + vec2(-blur_r, blur_r));\n\
+  col += sample_swizzled(refl_uv + vec2(blur_r, -blur_r));\n\
+  col += sample_swizzled(refl_uv + vec2(-blur_r, -blur_r));\n\
+  col *= 0.2;\n\
+  float falloff = exp(-dist * 7.5);\n\
+  float rim = exp(-dist * 120.0) * 0.055;\n\
+  vec3 bezel_rgb = col * (0.24 * falloff) + vec3(0.015, 0.017, 0.022) + vec3(rim) * (0.35 + 0.65 * col);\n\
+  gl_FragColor = vec4(bezel_rgb, 1.0);\n\
 }\n";
 
 pub fn filter_to_uniform(filter: VideoFilter) -> i32 {
@@ -160,6 +201,7 @@ mod unix_gles2 {
     type GlTexParameteriFn = unsafe extern "C" fn(c_uint, c_uint, c_int);
     type GlUniform1iFn = unsafe extern "C" fn(c_int, c_int);
     type GlUniform2fFn = unsafe extern "C" fn(c_int, f32, f32);
+    type GlUniform4fFn = unsafe extern "C" fn(c_int, f32, f32, f32, f32);
     type GlEnableAttribFn = unsafe extern "C" fn(c_uint);
     type GlAttribPtrFn = unsafe extern "C" fn(c_uint, c_int, c_uint, u8, c_int, *const c_void);
     type GlDrawArraysFn = unsafe extern "C" fn(c_uint, c_int, c_int);
@@ -179,6 +221,7 @@ mod unix_gles2 {
         tex_parameteri: GlTexParameteriFn,
         uniform_1i: GlUniform1iFn,
         uniform_2f: GlUniform2fFn,
+        uniform_4f: GlUniform4fFn,
         enable_vertex_attrib_array: GlEnableAttribFn,
         vertex_attrib_pointer: GlAttribPtrFn,
         draw_arrays: GlDrawArraysFn,
@@ -205,6 +248,7 @@ mod unix_gles2 {
                 tex_parameteri: sym(lib, b"glTexParameteri\0")?,
                 uniform_1i: sym(lib, b"glUniform1i\0")?,
                 uniform_2f: sym(lib, b"glUniform2f\0")?,
+                uniform_4f: sym(lib, b"glUniform4f\0")?,
                 enable_vertex_attrib_array: sym(lib, b"glEnableVertexAttribArray\0")?,
                 vertex_attrib_pointer: sym(lib, b"glVertexAttribPointer\0")?,
                 draw_arrays: sym(lib, b"glDrawArrays\0")?,
@@ -301,6 +345,12 @@ mod unix_gles2 {
         game_w: i32,
         game_h: i32,
         game_linear: Option<bool>,
+        // Single-pass reflective bezel pipeline
+        bezel_reflect_program: c_uint,
+        br_loc_pos: c_int,
+        br_loc_uv: c_int,
+        br_loc_tex: c_int,
+        br_loc_rect: c_int,
         // Bezel & overlay alpha-blended pipeline
         overlay_program: c_uint,
         ov_loc_pos: c_int,
@@ -369,6 +419,13 @@ mod unix_gles2 {
             let game_loc_dst_size =
                 get_unif(game_program, b"u_dst_size\0".as_ptr() as *const c_char);
 
+            let bezel_reflect_program =
+                compile_program(&lib, VERTEX_SHADER_SRC, BEZEL_REFLECT_FRAGMENT_SHADER_SRC)?;
+            let br_loc_pos = get_attrib(bezel_reflect_program, b"a_pos\0".as_ptr() as *const c_char);
+            let br_loc_uv = get_attrib(bezel_reflect_program, b"a_uv\0".as_ptr() as *const c_char);
+            let br_loc_tex = get_unif(bezel_reflect_program, b"u_tex\0".as_ptr() as *const c_char);
+            let br_loc_rect = get_unif(bezel_reflect_program, b"u_rect\0".as_ptr() as *const c_char);
+
             let overlay_program =
                 compile_program(&lib, VERTEX_SHADER_SRC, OVERLAY_FRAGMENT_SHADER_SRC)?;
             let ov_loc_pos = get_attrib(overlay_program, b"a_pos\0".as_ptr() as *const c_char);
@@ -436,6 +493,11 @@ mod unix_gles2 {
                 game_w: 0,
                 game_h: 0,
                 game_linear: Some(false),
+                bezel_reflect_program,
+                br_loc_pos,
+                br_loc_uv,
+                br_loc_tex,
+                br_loc_rect,
                 overlay_program,
                 ov_loc_pos,
                 ov_loc_uv,
@@ -607,6 +669,7 @@ mod unix_gles2 {
             aspect_mode: AspectMode,
             filter: VideoFilter,
             draw_bezel: bool,
+            reflective_bezel: bool,
             draw_overlay: bool,
         ) -> Result<(), String> {
             (self.gl.viewport)(0, 0, self.win_w, self.win_h);
@@ -617,17 +680,8 @@ mod unix_gles2 {
             if src_w > 0 && src_h > 0 && src_pixels.len() >= src_w * src_h {
                 let sw = src_w as i32;
                 let sh = src_h as i32;
-                (self.gl.use_program)(self.game_program);
                 (self.gl.active_texture)(GL_TEXTURE0);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.game_tex_id);
-
-                let want_linear = matches!(filter, VideoFilter::SharpBilinear);
-                if self.game_linear != Some(want_linear) {
-                    let mode = if want_linear { GL_LINEAR } else { GL_NEAREST };
-                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
-                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
-                    self.game_linear = Some(want_linear);
-                }
 
                 if self.game_w != sw || self.game_h != sh {
                     (self.gl.tex_image_2d)(
@@ -660,6 +714,41 @@ mod unix_gles2 {
                 let dst_w = self.win_w.max(1) as usize;
                 let dst_h = self.win_h.max(1) as usize;
                 let rect = compute_dest_rect(src_w, src_h, aspect_ratio, dst_w, dst_h, aspect_mode);
+                let has_margins =
+                    rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
+
+                if reflective_bezel && has_margins {
+                    if self.game_linear != Some(true) {
+                        (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        self.game_linear = Some(true);
+                    }
+                    (self.gl.use_program)(self.bezel_reflect_program);
+                    if self.br_loc_tex >= 0 {
+                        (self.gl.uniform_1i)(self.br_loc_tex, 0);
+                    }
+                    if self.br_loc_rect >= 0 {
+                        (self.gl.uniform_4f)(
+                            self.br_loc_rect,
+                            rect.0 as f32 / dst_w as f32,
+                            rect.1 as f32 / dst_h as f32,
+                            (rect.0 + rect.2) as f32 / dst_w as f32,
+                            (rect.1 + rect.3) as f32 / dst_h as f32,
+                        );
+                    }
+                    self.draw_quad(self.br_loc_pos, self.br_loc_uv, &FULLSCREEN_VERTS);
+                }
+
+                let want_linear =
+                    matches!(filter, VideoFilter::SharpBilinear | VideoFilter::Scanline);
+                if self.game_linear != Some(want_linear) {
+                    let mode = if want_linear { GL_LINEAR } else { GL_NEAREST };
+                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
+                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
+                    self.game_linear = Some(want_linear);
+                }
+
+                (self.gl.use_program)(self.game_program);
                 let verts = dest_rect_to_ndc(rect, dst_w, dst_h);
 
                 if self.game_loc_tex >= 0 {
@@ -743,10 +832,17 @@ mod tests {
 
         assert!(VERTEX_SHADER_SRC.contains("a_pos"));
         assert!(VERTEX_SHADER_SRC.contains("a_uv"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("GL_FRAGMENT_PRECISION_HIGH"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("precision highp float;"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_filter"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_src_size"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_dst_size"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("smoothstep"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
+        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("GL_FRAGMENT_PRECISION_HIGH"));
+        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_rect"));
+        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_tex"));
+        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
         assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r, c.a"));
     }
 }

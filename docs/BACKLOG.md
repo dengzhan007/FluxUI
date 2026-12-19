@@ -4,33 +4,33 @@
 
 ## 待办 / P0 性能与显示进阶项（M11 候选）
 
-- [ ] **屏幕缩放设置持久化 + 「优先点对点，否则保持比例」智能默认策略**：
+- [x] **屏幕缩放设置持久化 + 「优先点对点，否则保持比例」智能默认策略**：
   - 背景：当前暂停菜单切换的屏幕缩放模式（`AspectMode`）仅存于单局会话内存，退出游戏后无法保存，每次进游戏都重置为 `AspectFit`。
   - 目标：在 `UserPrefs` 中持久化全局与分平台屏幕缩放设置，新增并默认启用 **智能点对点（`SmartInteger`）** 策略——在 1024×768 屏幕上优先采用整数点对点缩放；若该游戏/平台整数缩放后无法合理铺展（例如 `384×224` 街机无法 3×、或整数倍过小/动态分辨率频繁切换），自动回落为 `AspectFit`（保持比例全屏），同时保留手动切换 `整数缩放 / 保持比例 / 满屏` 并持久保存。
-- [ ] **修复现有 GLES2 滤镜着色器显示异常（LCD 点阵 / 扫描线等）**：
+- [x] **修复现有 GLES2 滤镜着色器显示异常（LCD 点阵 / 扫描线等）**：
   - 背景：Pocket AIS 真机实测反馈当前内置的 `LcdGrid`（点阵）、`Scanline`（扫描线）等 GLES2 着色器效果不正常。
   - 目标：逐一排查 `crates/flux-app/src/sdl2/gles2.rs` 中片元着色器的 `u_src_size` / 纹理坐标映射、整数/非整数倍下的网格对齐与摩尔纹、以及衰减系数，修正视觉效果并与后续进阶着色器对齐。
-- [ ] **CPU 动态读取 OPP 频点表与甜点定频 / 保底频模式（借鉴 H700 固定频率方案）**：
+- [x] **CPU 动态读取 OPP 频点表与甜点定频 / 保底频模式（借鉴 H700 固定频率方案）**：
   - 背景：当前 `hwctrl.rs` 仅切换内核 `scaling_governor`（`powersave` / `schedutil` / `performance`），虽然跨内核安全、无需硬编码频点，但 `schedutil` 在复杂场景瞬时负载突增时存在升频滞后与帧时间微抖动，且缺少针对各平台的中间“甜点频率”档位。
   - 目标：动态读取 `/sys/devices/system/cpu/cpufreq/policy*/scaling_available_frequencies`，支持按合法 OPP 频点设置甜点定频或保底最低频（`scaling_min_freq` / `scaling_max_freq` 或 `userspace` + `scaling_setspeed`），兼顾稳帧、低发热与续航。
-- [ ] **Mali-G52 GPU `devfreq` 调频联动**：
+- [x] **Mali-G52 GPU `devfreq` 调频联动**：
   - 背景：当前性能模式仅控制 CPU `cpufreq`，未触碰 `/sys/class/devfreq/*gpu*`（默认内核 `simple_ondemand`）。2D 轻量着色器下影响极小，但运行 3D 平台（PSP / DC / SS / N64 / PS1 高倍内部分辨率）或后续重型多 Pass 着色器时，GPU 动态降频容易引入帧时间波动。
   - 目标：在 `hwctrl.rs` 探测并纳入 Mali-G52 GPU `devfreq` governor（及可选最低频保底），与 `PowerSave` / `Balanced` / `Performance` 及快进/3D 平台上下文自动联动。
-- [ ] **全平台实测基线与分平台默认性能档位表**：
+- [x] **全平台实测基线与分平台默认性能档位表**：
   - 目标：基于 Pocket AIS 真机压测结果，内置合理的分平台默认性能档位表，用户仍可在设置或 Web 端按平台覆盖。
-- [ ] **动态环境光反射边框（Mega Bezel 风格）与进阶 GLES2 着色器**：
+- [x] **动态环境光反射边框（Mega Bezel 风格）与进阶 GLES2 着色器**：
   - 背景：当前直启管线已支持 4 档 GPU 滤镜与静态 Alpha PNG Bezel 遮罩。
   - 目标：在异步 GLES2 渲染线程中补充边缘采样实时反光遮罩（模拟屏幕光晕映在边框上的反射效果）及可选 CRT 曲率/辉光着色器，并结合 GPU `devfreq` 保持 60 FPS 稳帧。
-- [ ] **直启核心（`flux-libretro`）`.zip` ROM 自动解压支持**：
+- [x] **直启核心（`flux-libretro`）`.zip` ROM 自动解压支持**：
   - 背景：当前卡带/掌机 `.zip` ROM 在 `flux-libretro` 直启中未做解压，会触发回退到外置 RetroArch（街机核心 `fbneo`/`mame` 原生读取 `.zip` 不受影响）。
   - 目标：复用 workspace 已有纯 Rust `zip`（`deflate`）依赖，在 `crates/flux-libretro/src/core.rs` 按 libretro 标准检查 `!sys_info.block_extract`：遇到 `.zip` 时按 `valid_extensions` 匹配首个 ROM，`need_fullpath == false` 直接内存解压传给 `retro_load_game`，`need_fullpath == true` 解压至 `/tmp/fluxui_rom_cache/` 并在 `Drop` 时自动清理（同时确保 SRAM/即时存档仍按原始 `.zip` 文件名关联）。
 
 ## 待办 / P1 平台扩展与体验项
 
-- [ ] **按需扩展 eMMC 已预装的更多平台目录（超出当前 22 平台）**：
+- [x] **按需扩展 eMMC 已预装的更多平台目录（超出当前 22 平台）**：
   - 背景：eMMC `/run/emmc-sys/usr/lib/libretro/` 与 `/usr/bin/start_*.sh` 实际预装了远超 22 个系统的核心与独立模拟器（如 WonderSwan / WSC `beetle_wswan`、PICO-8、OpenBOR、GZDoom、FreeJ2ME、SMS/SG-1000、MSX、Atari 2600/7800/Lynx、3DO、Virtual Boy、FDS、CPS1/2/3、Atomiswave/Naomi 等），当前 `config/platforms.toml` 仅精选了最常用的 22 个。
   - 目标：盘点 eMMC 全量可用 `.so` 核心与脚本，整理一份精选扩展平台包（或直接按「无 ROM 自动隐藏」策略扩充 `platforms.toml` / `platforms.d/`，既不臃肿又能即放即认）。
-- [ ] **界面内自由调整字号设置（`font_scale`）**：
+- [x] **界面内自由调整字号设置（`font_scale`）**：
   - 背景：当前 `M3` 掌机默认字号基线已在 Pocket AIS 实机确认舒适（`list_ratio = 0.55`、`visible_rows = 6`、3×4 平台网格），`ThemeScheme.font_scale`（钳制 `0.80..=1.60`）已就绪。
   - 目标：在前端设置页/快捷菜单内提供实时调整字号的档位或滑块（例如 `紧凑 0.85` / `标准 1.00` / `大字 1.15` / `特大 1.30`），持久化保存到用户配置并覆盖主题默认值，无需手改 `scheme.toml`。
 - [ ] **卡带/平台无图封面进一步美化**：后续支持 Mod 主题自定义剪影样式或色板。
@@ -45,5 +45,7 @@
 - **M8（已合入 `main` @ `1c8bf04f`）**：即时存档缩略图、全平台 WebDAV 云存档（`flux-cloud`）、4 档滤镜/Bezel/金手指、FPS 浮层与 32 MiB 熔断回溯、`launch.sh` 单实例防重。
 - **M9（已合入 `main` @ `b31fa4a5`）**：GLES2 原生小纹理 + Mali-G52 4 档 GPU 滤镜直出、背光与软休眠、异步 Wi-Fi/蓝牙 UI + 软键盘、摇杆灯/分体十字键防抖、RK3562 `cpufreq` 与 `/api/system/hardware`。
 - **M10（已合入 `main` @ `9e01ae77`）**：直启异步双缓冲 GLES2 渲染线程（`schedutil` 稳锁 `59.5–59.8 FPS`）、三段动态 CPU 调频、`2×/3×/4×/6×` 可配快进与 15.5ms 护栏、纯 Rust `symphonia` 分平台 BGM、纯 Rust `zip` Web Mod/核心一键安装与安全校验。
-- **M10.5（进行中 → `fix/all-platform-compat-launch`）**：3D/光盘/移植平台启动链路修复、PCECD/MAME/SFC/FBNeo 直启兼容性修复、外置模拟器 `HOME+START` 强退兜底、`scanner.rs` 1 层子目录与大小写兼容。
-- **M11（规划中）**：屏幕缩放持久化与智能点对点默认策略、GLES2 点阵/扫描线着色器修复、CPU 动态 OPP 甜点定频/保底频、Mali-G52 GPU `devfreq` 联动、分平台默认性能档位表、动态反射边框与进阶着色器、直启 `.zip` ROM 自动解压、eMMC 更多平台扩充。
+- **M10.5（已合入 `main`）**：3D/光盘/移植平台启动链路修复、PCECD/MAME/SFC/FBNeo 直启兼容性修复、外置模拟器 `HOME+START` 强退兜底、`scanner.rs` 1 层子目录与大小写兼容。
+- **M11（已合入 `main`）**：屏幕缩放持久化与智能点对点默认策略、CPU 动态 OPP 甜点定频/保底频、Mali-G52 GPU `devfreq` 联动、分平台默认性能档位表、直启 `.zip` ROM 自动解压。
+- **M12（已合入 `main`）**：实机 20/21 核心平台全链路打通与稳帧压测、Wayland 沙箱与 `HOME`/`BACK` 热键闭环。
+- **M13（当前分支 `feat/m13-shaders-bezel-extra-platforms`）**：GLES2 `Scanline`/`LcdGrid` 着色器修复、单 Pass 动态环境光反射边框与持久化开关、eMMC 24 个经典扩展平台补齐。

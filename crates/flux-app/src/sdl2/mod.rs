@@ -29,6 +29,7 @@ pub struct GameFrameMeta {
     pub aspect_mode: flux_libretro::AspectMode,
     pub filter: flux_libretro::VideoFilter,
     pub draw_bezel: bool,
+    pub reflective_bezel: bool,
     pub draw_overlay: bool,
 }
 
@@ -617,6 +618,7 @@ impl SdlVideo {
         aspect_mode: flux_libretro::AspectMode,
         filter: flux_libretro::VideoFilter,
         draw_bezel: bool,
+        reflective_bezel: bool,
         draw_overlay: bool,
     ) -> Result<(), String> {
         let target = self
@@ -632,6 +634,7 @@ impl SdlVideo {
                 aspect_mode,
                 filter,
                 draw_bezel,
+                reflective_bezel,
                 draw_overlay,
             )?;
             (target.swap_window)(target.window);
@@ -892,6 +895,7 @@ impl AsyncGamePresenter {
                                     meta.aspect_mode,
                                     meta.filter,
                                     meta.draw_bezel,
+                                    meta.reflective_bezel,
                                     meta.draw_overlay,
                                 ) {
                                     eprintln!("FluxUI render thread draw_game_frame error: {err}");
@@ -1001,6 +1005,7 @@ impl SdlVideo {
         _aspect_mode: flux_libretro::AspectMode,
         _filter: flux_libretro::VideoFilter,
         _draw_bezel: bool,
+        _reflective_bezel: bool,
         _draw_overlay: bool,
     ) -> Result<(), String> {
         Ok(())
@@ -1086,6 +1091,7 @@ mod tests {
             aspect_mode: flux_libretro::AspectMode::AspectFit,
             filter: flux_libretro::VideoFilter::None,
             draw_bezel: false,
+            reflective_bezel: true,
             draw_overlay: false,
         };
         let meta2 = GameFrameMeta {
@@ -1095,6 +1101,7 @@ mod tests {
             aspect_mode: flux_libretro::AspectMode::Full,
             filter: flux_libretro::VideoFilter::SharpBilinear,
             draw_bezel: true,
+            reflective_bezel: false,
             draw_overlay: true,
         };
 
