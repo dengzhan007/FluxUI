@@ -63,6 +63,304 @@ impl BrowseMode {
     }
 }
 
+/// All 16 libretro digital joypad buttons, every one individually remappable and turbo-capable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameButton {
+    Up,
+    Down,
+    Left,
+    Right,
+    A,
+    B,
+    X,
+    Y,
+    L1,
+    R1,
+    L2,
+    R2,
+    L3,
+    R3,
+    Start,
+    Select,
+}
+
+impl GameButton {
+    pub const ALL: [GameButton; 16] = [
+        Self::Up,
+        Self::Down,
+        Self::Left,
+        Self::Right,
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::L1,
+        Self::R1,
+        Self::L2,
+        Self::R2,
+        Self::L3,
+        Self::R3,
+        Self::Start,
+        Self::Select,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Up => "方向 上 (Up)",
+            Self::Down => "方向 下 (Down)",
+            Self::Left => "方向 左 (Left)",
+            Self::Right => "方向 右 (Right)",
+            Self::A => "按键 A",
+            Self::B => "按键 B",
+            Self::X => "按键 X",
+            Self::Y => "按键 Y",
+            Self::L1 => "肩键 L1",
+            Self::R1 => "肩键 R1",
+            Self::L2 => "扳机 L2",
+            Self::R2 => "扳机 R2",
+            Self::L3 => "左摇杆下压 L3",
+            Self::R3 => "右摇杆下压 R3",
+            Self::Start => "START",
+            Self::Select => "SELECT",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Up => "上",
+            Self::Down => "下",
+            Self::Left => "左",
+            Self::Right => "右",
+            Self::A => "A",
+            Self::B => "B",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::L1 => "L1",
+            Self::R1 => "R1",
+            Self::L2 => "L2",
+            Self::R2 => "R2",
+            Self::L3 => "L3",
+            Self::R3 => "R3",
+            Self::Start => "START",
+            Self::Select => "SELECT",
+        }
+    }
+}
+
+/// Target binding for a physical `GameButton` (any of the 16 libretro digital buttons or `Disabled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemapTarget {
+    Up,
+    Down,
+    Left,
+    Right,
+    A,
+    B,
+    X,
+    Y,
+    L1,
+    R1,
+    L2,
+    R2,
+    L3,
+    R3,
+    Start,
+    Select,
+    Disabled,
+}
+
+impl RemapTarget {
+    pub const ALL: [RemapTarget; 17] = [
+        Self::Up,
+        Self::Down,
+        Self::Left,
+        Self::Right,
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::L1,
+        Self::R1,
+        Self::L2,
+        Self::R2,
+        Self::L3,
+        Self::R3,
+        Self::Start,
+        Self::Select,
+        Self::Disabled,
+    ];
+
+    pub fn from_button(btn: GameButton) -> Self {
+        match btn {
+            GameButton::Up => Self::Up,
+            GameButton::Down => Self::Down,
+            GameButton::Left => Self::Left,
+            GameButton::Right => Self::Right,
+            GameButton::A => Self::A,
+            GameButton::B => Self::B,
+            GameButton::X => Self::X,
+            GameButton::Y => Self::Y,
+            GameButton::L1 => Self::L1,
+            GameButton::R1 => Self::R1,
+            GameButton::L2 => Self::L2,
+            GameButton::R2 => Self::R2,
+            GameButton::L3 => Self::L3,
+            GameButton::R3 => Self::R3,
+            GameButton::Start => Self::Start,
+            GameButton::Select => Self::Select,
+        }
+    }
+
+    pub fn as_button(self) -> Option<GameButton> {
+        match self {
+            Self::Up => Some(GameButton::Up),
+            Self::Down => Some(GameButton::Down),
+            Self::Left => Some(GameButton::Left),
+            Self::Right => Some(GameButton::Right),
+            Self::A => Some(GameButton::A),
+            Self::B => Some(GameButton::B),
+            Self::X => Some(GameButton::X),
+            Self::Y => Some(GameButton::Y),
+            Self::L1 => Some(GameButton::L1),
+            Self::R1 => Some(GameButton::R1),
+            Self::L2 => Some(GameButton::L2),
+            Self::R2 => Some(GameButton::R2),
+            Self::L3 => Some(GameButton::L3),
+            Self::R3 => Some(GameButton::R3),
+            Self::Start => Some(GameButton::Start),
+            Self::Select => Some(GameButton::Select),
+            Self::Disabled => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.as_button() {
+            Some(b) => b.short_label(),
+            None => "禁用",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        let next = if dir < 0 {
+            if idx == 0 {
+                Self::ALL.len() - 1
+            } else {
+                idx - 1
+            }
+        } else {
+            (idx + 1) % Self::ALL.len()
+        };
+        Self::ALL[next]
+    }
+}
+
+fn default_turbo_hz() -> u8 {
+    15
+}
+
+/// Per-game or global button remapping + Turbo rapid-fire configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlProfile {
+    /// Physical button -> logical target button (or `Disabled`). Absent keys use identity mapping.
+    pub remap: BTreeMap<GameButton, RemapTarget>,
+    /// Physical buttons with Turbo rapid-fire enabled.
+    pub turbo_buttons: Vec<GameButton>,
+    /// Turbo toggle rate in Hz (5 / 10 / 15 / 20 / 30).
+    #[serde(default = "default_turbo_hz")]
+    pub turbo_hz: u8,
+}
+
+impl Default for ControlProfile {
+    fn default() -> Self {
+        Self {
+            remap: BTreeMap::new(),
+            turbo_buttons: Vec::new(),
+            turbo_hz: default_turbo_hz(),
+        }
+    }
+}
+
+impl ControlProfile {
+    pub const TURBO_HZ_PRESETS: [u8; 5] = [5, 10, 15, 20, 30];
+
+    pub fn effective_target(&self, phys: GameButton) -> RemapTarget {
+        self.remap
+            .get(&phys)
+            .copied()
+            .unwrap_or_else(|| RemapTarget::from_button(phys))
+    }
+
+    pub fn set_remap(&mut self, phys: GameButton, target: RemapTarget) {
+        if target == RemapTarget::from_button(phys) {
+            self.remap.remove(&phys);
+        } else {
+            self.remap.insert(phys, target);
+        }
+    }
+
+    pub fn is_turbo(&self, phys: GameButton) -> bool {
+        self.turbo_buttons.contains(&phys)
+    }
+
+    pub fn toggle_turbo(&mut self, phys: GameButton) -> bool {
+        if let Some(pos) = self.turbo_buttons.iter().position(|&b| b == phys) {
+            self.turbo_buttons.remove(pos);
+            false
+        } else {
+            self.turbo_buttons.push(phys);
+            self.turbo_buttons.sort();
+            self.turbo_buttons.dedup();
+            true
+        }
+    }
+
+    pub fn clamp_turbo_hz(hz: u8) -> u8 {
+        match hz {
+            0..=7 => 5,
+            8..=12 => 10,
+            13..=17 => 15,
+            18..=24 => 20,
+            _ => 30,
+        }
+    }
+
+    pub fn effective_turbo_hz(&self) -> u8 {
+        Self::clamp_turbo_hz(self.turbo_hz)
+    }
+
+    pub fn cycle_turbo_hz(&mut self, dir: i8) -> u8 {
+        let cur = self.effective_turbo_hz();
+        let idx = Self::TURBO_HZ_PRESETS
+            .iter()
+            .position(|&h| h == cur)
+            .unwrap_or(2);
+        let len = Self::TURBO_HZ_PRESETS.len() as i32;
+        let next = (idx as i32 + dir as i32).rem_euclid(len) as usize;
+        self.turbo_hz = Self::TURBO_HZ_PRESETS[next];
+        self.turbo_hz
+    }
+
+    pub fn reset(&mut self) {
+        self.remap.clear();
+        self.turbo_buttons.clear();
+        self.turbo_hz = default_turbo_hz();
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.remap.is_empty()
+            && self.turbo_buttons.is_empty()
+            && self.effective_turbo_hz() == default_turbo_hz()
+    }
+
+    pub fn custom_count(&self) -> usize {
+        self.remap.len() + self.turbo_buttons.len()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeScheme {
@@ -724,6 +1022,12 @@ pub struct UserPrefs {
     /// - `<core_mod_id>` => use the specified Mod core/launcher
     #[serde(default)]
     pub game_cores: BTreeMap<String, String>,
+    /// Global default in-game button remap & Turbo profile.
+    #[serde(default)]
+    pub global_controls: ControlProfile,
+    /// Per-game button remap & Turbo overrides keyed by ROM path.
+    #[serde(default)]
+    pub game_controls: BTreeMap<String, ControlProfile>,
     pub wallpaper: Option<String>,
     pub wallpaper_dim: Option<f32>,
     pub led_color_source: LedColorSource,
@@ -773,6 +1077,8 @@ impl Default for UserPrefs {
             hotkeys: HotkeyConfig::default(),
             platform_cores: BTreeMap::new(),
             game_cores: BTreeMap::new(),
+            global_controls: ControlProfile::default(),
+            game_controls: BTreeMap::new(),
             wallpaper: None,
             wallpaper_dim: None,
             led_color_source: LedColorSource::default(),
@@ -885,6 +1191,13 @@ impl UserPrefs {
         self.bgm_volume.min(100)
     }
 
+    /// Resolve effective control profile (per-game override takes precedence over global).
+    pub fn effective_control_profile(&self, rom_path: &str) -> &ControlProfile {
+        self.game_controls
+            .get(rom_path)
+            .unwrap_or(&self.global_controls)
+    }
+
     /// Migrate a per-game core override entry when its ROM file is renamed on disk.
     pub fn rename_game_core_key(&mut self, old_path: &str, new_path: &str) -> bool {
         if old_path == new_path {
@@ -892,6 +1205,19 @@ impl UserPrefs {
         }
         if let Some(val) = self.game_cores.remove(old_path) {
             self.game_cores.insert(new_path.to_string(), val);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Migrate a per-game control/remap profile when its ROM file is renamed on disk.
+    pub fn rename_game_controls_key(&mut self, old_path: &str, new_path: &str) -> bool {
+        if old_path == new_path {
+            return false;
+        }
+        if let Some(val) = self.game_controls.remove(old_path) {
+            self.game_controls.insert(new_path.to_string(), val);
             true
         } else {
             false
@@ -958,23 +1284,42 @@ list_ratio = 0.44
         let path = dir.join("user.toml");
         let mut game_cores = BTreeMap::new();
         game_cores.insert("/mnt/sdcard/Games/GBA/Aria.gba".into(), "armgba".into());
+        let mut ctrl = ControlProfile::default();
+        ctrl.set_remap(GameButton::A, RemapTarget::B);
+        ctrl.set_remap(GameButton::B, RemapTarget::A);
+        ctrl.set_remap(GameButton::L3, RemapTarget::Disabled);
+        ctrl.toggle_turbo(GameButton::A);
+        ctrl.cycle_turbo_hz(1); // 15 -> 20
+        let mut game_controls = BTreeMap::new();
+        game_controls.insert("/mnt/sdcard/Games/GBA/Aria.gba".into(), ctrl.clone());
+
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
             ui_sfx: Some(false),
             browse_mode: BrowseMode::Folder,
             game_cores,
+            game_controls,
             ..UserPrefs::default()
         };
         prefs.save(&path).expect("save user prefs");
         let mut loaded = UserPrefs::load(&path);
         assert_eq!(loaded, prefs);
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
+        assert_eq!(
+            loaded.effective_control_profile("/mnt/sdcard/Games/GBA/Aria.gba"),
+            &ctrl
+        );
         assert!(loaded.rename_game_core_key(
             "/mnt/sdcard/Games/GBA/Aria.gba",
             "/mnt/sdcard/Games/GBA/恶魔城.gba"
         ));
+        assert!(loaded.rename_game_controls_key(
+            "/mnt/sdcard/Games/GBA/Aria.gba",
+            "/mnt/sdcard/Games/GBA/恶魔城.gba"
+        ));
         assert!(!loaded.game_cores.contains_key("/mnt/sdcard/Games/GBA/Aria.gba"));
+        assert!(!loaded.game_controls.contains_key("/mnt/sdcard/Games/GBA/Aria.gba"));
         assert_eq!(
             loaded
                 .game_cores
@@ -982,7 +1327,38 @@ list_ratio = 0.44
                 .map(String::as_str),
             Some("armgba")
         );
+        assert_eq!(
+            loaded.effective_control_profile("/mnt/sdcard/Games/GBA/恶魔城.gba"),
+            &ctrl
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_profile_supports_all_16_buttons_and_disabled() {
+        assert_eq!(GameButton::ALL.len(), 16);
+        assert_eq!(RemapTarget::ALL.len(), 17);
+        let mut prof = ControlProfile::default();
+        assert!(prof.is_default());
+        for (i, &btn) in GameButton::ALL.iter().enumerate() {
+            let next_btn = GameButton::ALL[(i + 1) % GameButton::ALL.len()];
+            prof.set_remap(btn, RemapTarget::from_button(next_btn));
+            assert_eq!(prof.effective_target(btn), RemapTarget::from_button(next_btn));
+            assert!(prof.toggle_turbo(btn));
+            assert!(prof.is_turbo(btn));
+        }
+        assert_eq!(prof.remap.len(), 16);
+        assert_eq!(prof.turbo_buttons.len(), 16);
+        prof.set_remap(GameButton::R3, RemapTarget::Disabled);
+        assert_eq!(prof.effective_target(GameButton::R3), RemapTarget::Disabled);
+        assert_eq!(prof.effective_target(GameButton::R3).as_button(), None);
+
+        // Setting back to identity removes entry from map
+        prof.set_remap(GameButton::Up, RemapTarget::Up);
+        assert!(!prof.remap.contains_key(&GameButton::Up));
+
+        prof.reset();
+        assert!(prof.is_default());
     }
 
     #[test]
