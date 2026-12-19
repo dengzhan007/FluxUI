@@ -2,7 +2,7 @@
 //! platform grid, folder browse view, and cross-platform search overlay.
 
 use super::network::NetworkSnapshot;
-use super::silhouettes::render_tactile_media;
+use super::silhouettes::{render_platform_media_badge, render_tactile_media};
 use super::state::{
     AppState, BgCache, BrowseItem, CategoryTab, DiscSelectState, NetworkPage, SearchFocus,
     SearchModalState, visible_window,
@@ -1152,7 +1152,10 @@ fn render_platform_grid(
         let cx = start_x + col * (card_w + gap);
         let cy = start_y + row * (card_h + gap);
         let selected = abs_idx == state.grid_idx;
-        let pcol = parse_hex_color(&plat.theme_color, 0xFF38_BDF8);
+        let pcol = parse_hex_color(
+            theme.resolve_silhouette_accent(&plat.id, &plat.theme_color),
+            0xFF38_BDF8,
+        );
 
         let fill = if selected { pcol } else { surface };
         if selected {
@@ -1170,13 +1173,28 @@ fn render_platform_grid(
         } else {
             canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, sel_bar);
         }
+        let icon_primary = if selected { sel_bar } else { pcol };
+        let icon_secondary = if selected {
+            with_alpha(sel_bar, 55)
+        } else {
+            card_bg
+        };
+        render_platform_media_badge(
+            canvas,
+            plat.media_type,
+            cx + card_w - 50,
+            cy + (card_h - 36) / 2,
+            36,
+            icon_primary,
+            icon_secondary,
+        );
         let short_name = grid_short_name(&plat.name);
         canvas.draw_text_ellipsis(
             cx + 22,
             cy + 18,
             name_sz,
             if selected { sel_title } else { txt_main },
-            card_w - 30,
+            card_w - 78,
             short_name,
         );
         canvas.draw_text_ellipsis(
@@ -1184,7 +1202,7 @@ fn render_platform_grid(
             cy + 62,
             dir_sz,
             if selected { sel_sub } else { txt_subtle },
-            card_w - 30,
+            card_w - 78,
             &plat.rom_dir,
         );
     }
