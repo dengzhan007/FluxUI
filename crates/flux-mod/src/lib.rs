@@ -407,7 +407,7 @@ pub struct ThemeScheme {
 }
 
 impl ThemeScheme {
-    /// Default sleek dark editorial theme (inspired by linkSlot tactile feel + magazine typography).
+    /// Default sleek dark editorial theme.
     pub fn editorial_dark() -> Self {
         Self {
             id: "editorial-dark".into(),
@@ -907,12 +907,12 @@ impl HotkeyTrigger {
         }
     }
 
-    /// Cycle trigger mode while keeping the bound button intact.
+    /// Cycle active trigger mode (`Hold` / `DoubleTap` / `ModifierCombo` / `ShortPress`)
+    /// while strictly preserving the bound button. `Disabled` stays `Disabled` (press A to bind
+    /// a button first, or press Y to clear).
     pub fn cycle_mode(&self, dir: i8) -> Self {
         let Some(btn) = self.primary_button() else {
-            return Self::ModifierCombo {
-                key: HotkeyButton::R1,
-            };
+            return Self::Disabled;
         };
         let modes = [
             Self::Hold { button: btn },
@@ -922,14 +922,13 @@ impl HotkeyTrigger {
             },
             Self::ModifierCombo { key: btn },
             Self::ShortPress { button: btn },
-            Self::Disabled,
         ];
         let cur_idx = match self {
             Self::Hold { .. } => 0,
             Self::DoubleTap { .. } => 1,
             Self::ModifierCombo { .. } | Self::Combo { .. } => 2,
             Self::ShortPress { .. } | Self::LongPress { .. } => 3,
-            Self::Disabled => 4,
+            Self::Disabled => return Self::Disabled,
         };
         let next = (cur_idx as i32 + dir as i32).rem_euclid(modes.len() as i32) as usize;
         modes[next].clone()
@@ -984,13 +983,13 @@ pub struct HotkeyConfig {
     pub slot_prev: HotkeyTrigger,
     pub slot_next: HotkeyTrigger,
     pub aspect_cycle: HotkeyTrigger,
-    /// Hold-to-fast-forward trigger (default: Hold R2, matching linkSlot).
+    /// Hold-to-fast-forward trigger (default: Hold R2).
     #[serde(default = "default_fast_forward_hold")]
     pub fast_forward_hold: HotkeyTrigger,
-    /// Toggle/lock fast-forward trigger (default: Double-Tap R2, matching linkSlot).
+    /// Toggle/lock fast-forward trigger (default: Double-Tap R2).
     #[serde(default = "default_fast_forward_toggle")]
     pub fast_forward: HotkeyTrigger,
-    /// Hold-to-rewind trigger (default: Hold L2, matching linkSlot).
+    /// Hold-to-rewind trigger (default: Hold L2).
     #[serde(default = "default_rewind_trigger")]
     pub rewind: HotkeyTrigger,
     /// Open strategy guide reader trigger (default: Modifier + X).
@@ -1645,6 +1644,23 @@ list_ratio = 0.44
         prefs.rewind_mode = RewindMode::Off;
         assert!(!prefs.effective_rewind_enabled("gba"));
         assert!(!prefs.effective_rewind_enabled("ps1"));
+    }
+
+    #[test]
+    fn cycle_mode_preserves_bound_button_across_full_rotation() {
+        let mut trig = HotkeyTrigger::Hold {
+            button: HotkeyButton::L2,
+        };
+        for _ in 0..8 {
+            trig = trig.cycle_mode(1);
+            assert_eq!(trig.primary_button(), Some(HotkeyButton::L2));
+        }
+        for _ in 0..8 {
+            trig = trig.cycle_mode(-1);
+            assert_eq!(trig.primary_button(), Some(HotkeyButton::L2));
+        }
+        assert_eq!(HotkeyTrigger::Disabled.cycle_mode(1), HotkeyTrigger::Disabled);
+        assert_eq!(HotkeyTrigger::Disabled.cycle_mode(-1), HotkeyTrigger::Disabled);
     }
 
     #[test]
