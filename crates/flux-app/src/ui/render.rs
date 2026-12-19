@@ -1,14 +1,16 @@
-//! Editorial Dark / Paper magazine renderer, status cluster, keycap bar, and platform grid.
+//! Editorial Dark / Paper magazine renderer, status cluster, keycap bar,
+//! platform grid, folder browse view, and cross-platform search overlay.
 
 use super::network::NetworkSnapshot;
 use super::silhouettes::render_tactile_media;
 use super::state::{
-    AppState, BgCache, CategoryTab, DiscSelectState, NetworkPage, visible_window,
+    AppState, BgCache, BrowseItem, CategoryTab, DiscSelectState, NetworkPage, SearchFocus,
+    SearchModalState, visible_window,
 };
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use flux_core::{MediaType, format_play_duration};
-use flux_mod::{AnimationSpeed, ThemeScheme, ThemeVariant};
+use flux_mod::{AnimationSpeed, BrowseMode, ThemeScheme, ThemeVariant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
     render_frame_with_net(canvas, state, sys, None);
@@ -148,7 +150,7 @@ pub fn render_frame_with_net(
     let content_h = 610;
 
     let is_virtual = state.is_virtual_tab();
-    let active_games = state.active_games();
+    let browse_items = state.active_browse_items();
     let active_lib = state.active_library().cloned();
     let filtered_count = state.filtered_libraries().len();
     if is_virtual || active_lib.is_some() {
@@ -161,17 +163,37 @@ pub fn render_frame_with_net(
                 CategoryTab::Favorite => "我的收藏",
                 _ => "",
             };
-            let sub = format!("{} 款游戏  ·  跨平台视图", active_games.len());
-            (title.to_string(), format!("{:02} 款", active_games.len()), sub)
+            let sub = format!("{} 款游戏  ·  跨平台视图", browse_items.len());
+            (title.to_string(), format!("{:02} 款", browse_items.len()), sub)
         } else {
             let lib = active_lib.as_ref().unwrap();
-            let sub = format!(
-                "{} 款游戏  ·  核心: {}",
-                lib.games.len(),
-                state.active_core_label(&lib.platform)
-            );
+            let title = if let Some(folder) = state.current_folder.as_deref() {
+                format!("{} / {}", lib.platform.name, folder)
+            } else {
+                lib.platform.name.clone()
+            };
+            let sub = if state.current_folder.is_some() {
+                format!(
+                    "{} 项  ·  B 返回上级  ·  {}",
+                    browse_items.len(),
+                    state.user_prefs.browse_mode.label()
+                )
+            } else if state.user_prefs.browse_mode == BrowseMode::Folder {
+                format!(
+                    "{} 项 (共 {} 款)  ·  核心: {}",
+                    browse_items.len(),
+                    lib.games.len(),
+                    state.active_core_label(&lib.platform)
+                )
+            } else {
+                format!(
+                    "{} 款游戏  ·  核心: {}",
+                    lib.games.len(),
+                    state.active_core_label(&lib.platform)
+                )
+            };
             (
-                lib.platform.name.clone(),
+                title,
                 format!("{:02} / {:02}", state.platform_idx + 1, filtered_count),
                 sub,
             )
@@ -186,15 +208,15 @@ pub fn render_frame_with_net(
             bw + 8,
             &idx_badge,
         );
-        canvas.draw_text(left_x, content_y + 52, sub_sz, txt_subtle, left_w, &sub);
+        canvas.draw_text_ellipsis(left_x, content_y + 52, sub_sz, txt_subtle, left_w, &sub);
         canvas.fill_rect(left_x, content_y + 86, left_w, 1, with_alpha(divider, 130));
 
         let visible = theme.visible_rows.clamp(4, 8);
         let list_y = content_y + 98;
         let row_h = ((content_h - 102) / visible as i32).clamp(62, 86);
-        let (start, end) = visible_window(active_games.len(), state.game_idx, visible);
+        let (start, end) = visible_window(browse_items.len(), state.game_idx, visible);
 
-        if active_games.is_empty() && is_virtual {
+        if browse_items.is_empty() && is_virtual {
             let empty_msg = match state.current_category() {
                 CategoryTab::Recent => "暂无游玩记录，启动任意游戏后自动记录",
                 CategoryTab::Favorite => "暂无收藏游戏，在列表按 SELECT 一键收藏",
@@ -210,7 +232,7 @@ pub fn render_frame_with_net(
             );
         }
 
-        if !active_games.is_empty() {
+        if !browse_items.is_empty() {
             let pill_y = list_y + (state.cursor_y_anim * row_h as f32).round() as i32;
             let pill_h = row_h - 6;
             let pill_col = if is_light {
@@ -236,172 +258,263 @@ pub fn render_frame_with_net(
         let sel_sz = theme.scaled_font(34);
         let unsel_sz = theme.scaled_font(31);
         let gold_star = 0xFFFA_CC15;
+        let cnt_sz = theme.scaled_font(20);
         for (slot, idx) in (start..end).enumerate() {
-            let row = &active_games[idx];
-            let game = &row.game;
             let selected = idx == state.game_idx;
             let ry = list_y + slot as i32 * row_h;
             let text_col = if selected { txt_main } else { txt_subtle };
-            let is_fav = state
-                .play_stats
-                .is_favorite(&game.rom_path.to_string_lossy());
-            let mut label = if is_virtual {
-                format!("[{}] {}", row.platform.id.to_uppercase(), game.title)
-            } else {
-                game.title.clone()
-            };
-            if game.disc_paths.len() > 1 {
-                label = format!("{}  [{}CD]", label, game.disc_paths.len());
-            }
             let font_sz = if selected { sel_sz } else { unsel_sz };
             let ty = ry + (row_h - 6 - font_sz as i32) / 2;
-            let star_reserve = if is_fav { 30 } else { 0 };
-            if is_fav {
-                let star_sz = theme.scaled_font(22);
-                let sy = ry + (row_h - 6 - star_sz as i32) / 2;
-                canvas.draw_text(left_x + left_w - 32, sy, star_sz, gold_star, 28, "★");
-            }
-            if selected {
-                if canvas.draw_text_marquee(
-                    left_x + 22,
-                    ty,
-                    font_sz,
-                    text_col,
-                    left_w - 34 - star_reserve,
-                    &label,
-                    marquee_secs,
-                ) {
-                    state.marquee_active = true;
+
+            match &browse_items[idx] {
+                BrowseItem::Folder {
+                    name, game_count, ..
+                } => {
+                    let label = format!("📁  {name}");
+                    let cnt_label = format!("{game_count} 款 ›");
+                    let cw = canvas.measure_text(cnt_sz, &cnt_label);
+                    let cy = ry + (row_h - 6 - cnt_sz as i32) / 2;
+                    let cnt_col = if selected { accent } else { txt_subtle };
+                    canvas.draw_text(left_x + left_w - 16 - cw, cy, cnt_sz, cnt_col, cw + 6, &cnt_label);
+                    let max_w = (left_w - 44 - cw).max(60);
+                    if selected {
+                        if canvas.draw_text_marquee(
+                            left_x + 22,
+                            ty,
+                            font_sz,
+                            text_col,
+                            max_w,
+                            &label,
+                            marquee_secs,
+                        ) {
+                            state.marquee_active = true;
+                        }
+                    } else {
+                        canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, max_w, &label);
+                    }
                 }
-            } else {
-                canvas.draw_text_ellipsis(
-                    left_x + 22,
-                    ty,
-                    font_sz,
-                    text_col,
-                    left_w - 34 - star_reserve,
-                    &label,
-                );
+                BrowseItem::Game(row) => {
+                    let game = &row.game;
+                    let is_fav = state
+                        .play_stats
+                        .is_favorite(&game.rom_path.to_string_lossy());
+                    let mut label = if is_virtual {
+                        format!("[{}] {}", row.platform.id.to_uppercase(), game.title)
+                    } else {
+                        game.title.clone()
+                    };
+                    if game.disc_paths.len() > 1 {
+                        label = format!("{}  [{}CD]", label, game.disc_paths.len());
+                    }
+                    let star_reserve = if is_fav { 30 } else { 0 };
+                    if is_fav {
+                        let star_sz = theme.scaled_font(22);
+                        let sy = ry + (row_h - 6 - star_sz as i32) / 2;
+                        canvas.draw_text(left_x + left_w - 32, sy, star_sz, gold_star, 28, "★");
+                    }
+                    if selected {
+                        if canvas.draw_text_marquee(
+                            left_x + 22,
+                            ty,
+                            font_sz,
+                            text_col,
+                            left_w - 34 - star_reserve,
+                            &label,
+                            marquee_secs,
+                        ) {
+                            state.marquee_active = true;
+                        }
+                    } else {
+                        canvas.draw_text_ellipsis(
+                            left_x + 22,
+                            ty,
+                            font_sz,
+                            text_col,
+                            left_w - 34 - star_reserve,
+                            &label,
+                        );
+                    }
+                }
             }
         }
 
         if theme.show_media_stage {
-            if let Some(row) = active_games.get(state.game_idx).cloned() {
-                let game = &row.game;
-                let plat = &row.platform;
-                let fade_dy = ((1.0 - state.cover_fade) * 14.0) as i32;
-                let stage_x = right_x;
-                let stage_y = content_y + 6 + fade_dy;
-                let stage_w = right_w;
-                let stage_h = 344;
-
-                let cover_ptr = game
-                    .cover_path
-                    .as_ref()
-                    .and_then(|p| state.get_cover(p))
-                    .map(|img| img as *const DecodedImage);
-
-                if let Some(ptr) = cover_ptr {
-                    let img = unsafe { &*ptr };
-                    let sw = (stage_w - 24) as f32 / img.width.max(1) as f32;
-                    let sh = (stage_h - 20) as f32 / img.height.max(1) as f32;
-                    let sc = sw.min(sh);
-                    let dw = ((img.width as f32 * sc) as i32).max(1);
-                    let dh = ((img.height as f32 * sc) as i32).max(1);
-                    let ox = stage_x + (stage_w - dw) / 2;
-                    let oy = stage_y + (stage_h - dh) / 2;
-                    canvas.draw_drop_shadow(ox, oy, dw, dh, 10, theme.shadow_strength);
-                    let (rx, ry, rw, rh) = canvas.draw_image_fit(
-                        img,
-                        stage_x + 12,
-                        stage_y + 10,
-                        stage_w - 24,
-                        stage_h - 20,
-                    );
-                    canvas.stroke_round_rect(rx, ry, rw, rh, 2, hairline);
-                } else {
-                    render_tactile_media(
-                        canvas,
-                        &theme,
-                        plat,
-                        &game.title,
-                        accent,
-                        card_bg,
-                        surface,
+            match browse_items.get(state.game_idx).cloned() {
+                Some(BrowseItem::Folder {
+                    name,
+                    rel_path,
+                    game_count,
+                }) => {
+                    let cx = right_x + 20;
+                    let cy = content_y + 28;
+                    let cw = right_w - 40;
+                    let ch = 360;
+                    canvas.draw_drop_shadow(cx, cy, cw, ch, theme.card_radius, theme.shadow_strength);
+                    canvas.fill_round_rect(cx, cy, cw, ch, theme.card_radius, card_bg);
+                    canvas.stroke_round_rect(cx, cy, cw, ch, theme.card_radius, hairline);
+                    canvas.fill_round_rect(cx + 28, cy + 28, 52, 6, 3, accent);
+                    canvas.draw_text(cx + 28, cy + 56, theme.scaled_font(56), accent, 90, "📁");
+                    canvas.draw_text_ellipsis(
+                        cx + 28,
+                        cy + 132,
+                        theme.scaled_font(34),
                         txt_main,
+                        cw - 56,
+                        &name,
+                    );
+                    let rom_dir_prefix = active_lib
+                        .as_ref()
+                        .map(|l| l.platform.rom_dir.as_str())
+                        .unwrap_or("");
+                    let full_rel = if rom_dir_prefix.is_empty() {
+                        rel_path
+                    } else {
+                        format!("{rom_dir_prefix}/{rel_path}")
+                    };
+                    canvas.draw_text_ellipsis(
+                        cx + 28,
+                        cy + 186,
+                        theme.scaled_font(20),
                         txt_subtle,
-                        hairline,
-                        theme.shadow_strength,
-                        is_light,
-                        stage_x,
-                        stage_y,
-                        stage_w,
-                        stage_h,
+                        cw - 56,
+                        &full_rel,
+                    );
+                    canvas.fill_rect(cx + 28, cy + 228, cw - 56, 1, with_alpha(divider, 150));
+                    canvas.draw_text(
+                        cx + 28,
+                        cy + 250,
+                        theme.scaled_font(24),
+                        txt_main,
+                        cw - 56,
+                        &format!("包含 {game_count} 款游戏"),
+                    );
+                    canvas.draw_text(
+                        cx + 28,
+                        cy + 296,
+                        theme.scaled_font(19),
+                        txt_subtle,
+                        cw - 56,
+                        "按 A 进入子目录  ·  按 B 返回上级",
                     );
                 }
+                Some(BrowseItem::Game(row)) => {
+                    let game = &row.game;
+                    let plat = &row.platform;
+                    let fade_dy = ((1.0 - state.cover_fade) * 14.0) as i32;
+                    let stage_x = right_x;
+                    let stage_y = content_y + 6 + fade_dy;
+                    let stage_w = right_w;
+                    let stage_h = 344;
 
-                // Editorial metadata block below showcase
-                let meta_y = content_y + 372;
-                let gtitle_sz = theme.scaled_font(34);
-                let pill_sz = theme.scaled_font(21);
-                let file_sz = theme.scaled_font(20);
-                let rom_str = game.rom_path.to_string_lossy();
-                let play_meta = state.play_stats.get(&rom_str).cloned();
-                let is_fav = play_meta.as_ref().is_some_and(|m| m.favorite);
-                let title_reserve = if is_fav { 30 } else { 0 };
-                if is_fav {
-                    canvas.draw_text(right_x, meta_y + 4, theme.scaled_font(26), gold_star, 28, "★");
-                }
-                if canvas.draw_text_marquee(
-                    right_x + title_reserve,
-                    meta_y,
-                    gtitle_sz,
-                    txt_main,
-                    right_w - title_reserve,
-                    &game.title,
-                    marquee_secs,
-                ) {
-                    state.marquee_active = true;
-                }
-                canvas.fill_rect(right_x, meta_y + 48, right_w, 1, with_alpha(divider, 150));
+                    let cover_ptr = game
+                        .cover_path
+                        .as_ref()
+                        .and_then(|p| state.get_cover(p))
+                        .map(|img| img as *const DecodedImage);
 
-                let media_tag = match plat.media_type {
-                    MediaType::Cart => "卡带",
-                    MediaType::Disc => "光盘",
-                    MediaType::Arcade => "街机",
-                };
-                let mut tags = vec![
-                    plat.id.to_uppercase(),
-                    media_tag.to_string(),
-                    plat.core.replace("_libretro.so", ""),
-                ];
-                if let Some(m) = play_meta {
-                    let dur = format_play_duration(m.play_seconds);
-                    if !dur.is_empty() {
-                        tags.push(dur);
+                    if let Some(ptr) = cover_ptr {
+                        let img = unsafe { &*ptr };
+                        let sw = (stage_w - 24) as f32 / img.width.max(1) as f32;
+                        let sh = (stage_h - 20) as f32 / img.height.max(1) as f32;
+                        let sc = sw.min(sh);
+                        let dw = ((img.width as f32 * sc) as i32).max(1);
+                        let dh = ((img.height as f32 * sc) as i32).max(1);
+                        let ox = stage_x + (stage_w - dw) / 2;
+                        let oy = stage_y + (stage_h - dh) / 2;
+                        canvas.draw_drop_shadow(ox, oy, dw, dh, 10, theme.shadow_strength);
+                        let (rx, ry, rw, rh) = canvas.draw_image_fit(
+                            img,
+                            stage_x + 12,
+                            stage_y + 10,
+                            stage_w - 24,
+                            stage_h - 20,
+                        );
+                        canvas.stroke_round_rect(rx, ry, rw, rh, 2, hairline);
+                    } else {
+                        render_tactile_media(
+                            canvas,
+                            &theme,
+                            plat,
+                            &game.title,
+                            accent,
+                            card_bg,
+                            surface,
+                            txt_main,
+                            txt_subtle,
+                            hairline,
+                            theme.shadow_strength,
+                            is_light,
+                            stage_x,
+                            stage_y,
+                            stage_w,
+                            stage_h,
+                        );
+                    }
+
+                    // Editorial metadata block below showcase
+                    let meta_y = content_y + 372;
+                    let gtitle_sz = theme.scaled_font(34);
+                    let pill_sz = theme.scaled_font(21);
+                    let file_sz = theme.scaled_font(20);
+                    let rom_str = game.rom_path.to_string_lossy();
+                    let play_meta = state.play_stats.get(&rom_str).cloned();
+                    let is_fav = play_meta.as_ref().is_some_and(|m| m.favorite);
+                    let title_reserve = if is_fav { 30 } else { 0 };
+                    if is_fav {
+                        canvas.draw_text(right_x, meta_y + 4, theme.scaled_font(26), gold_star, 28, "★");
+                    }
+                    if canvas.draw_text_marquee(
+                        right_x + title_reserve,
+                        meta_y,
+                        gtitle_sz,
+                        txt_main,
+                        right_w - title_reserve,
+                        &game.title,
+                        marquee_secs,
+                    ) {
+                        state.marquee_active = true;
+                    }
+                    canvas.fill_rect(right_x, meta_y + 48, right_w, 1, with_alpha(divider, 150));
+
+                    let media_tag = match plat.media_type {
+                        MediaType::Cart => "卡带",
+                        MediaType::Disc => "光盘",
+                        MediaType::Arcade => "街机",
+                    };
+                    let mut tags = vec![
+                        plat.id.to_uppercase(),
+                        media_tag.to_string(),
+                        plat.core.replace("_libretro.so", ""),
+                    ];
+                    if let Some(m) = play_meta {
+                        let dur = format_play_duration(m.play_seconds);
+                        if !dur.is_empty() {
+                            tags.push(dur);
+                        }
+                    }
+                    let mut px = right_x;
+                    let pill_y = meta_y + 62;
+                    for tag in tags {
+                        let tw = canvas.measure_text(pill_sz, &tag);
+                        let pw = tw + 22;
+                        if px + pw <= right_x + right_w {
+                            canvas.fill_round_rect(px, pill_y, pw, 36, 10, badge_bg);
+                            canvas.stroke_round_rect(px, pill_y, pw, 36, 10, hairline);
+                            canvas.draw_text(px + 11, pill_y + 6, pill_sz, badge_txt, tw + 4, &tag);
+                            px += pw + 8;
+                        }
+                    }
+
+                    let rom_name = game
+                        .rom_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if canvas.draw_text_marquee(right_x, meta_y + 112, file_sz, txt_subtle, right_w, rom_name, marquee_secs) {
+                        state.marquee_active = true;
                     }
                 }
-                let mut px = right_x;
-                let pill_y = meta_y + 62;
-                for tag in tags {
-                    let tw = canvas.measure_text(pill_sz, &tag);
-                    let pw = tw + 22;
-                    if px + pw <= right_x + right_w {
-                        canvas.fill_round_rect(px, pill_y, pw, 36, 10, badge_bg);
-                        canvas.stroke_round_rect(px, pill_y, pw, 36, 10, hairline);
-                        canvas.draw_text(px + 11, pill_y + 6, pill_sz, badge_txt, tw + 4, &tag);
-                        px += pw + 8;
-                    }
-                }
-
-                let rom_name = game
-                    .rom_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                if canvas.draw_text_marquee(right_x, meta_y + 112, file_sz, txt_subtle, right_w, rom_name, marquee_secs) {
-                    state.marquee_active = true;
-                }
+                None => {}
             }
         }
     } else {
@@ -428,7 +541,7 @@ pub fn render_frame_with_net(
             tip_sz,
             txt_subtle,
             left_w,
-            "•  按 Y / Select 浏览全部 22 个平台",
+            "•  按 Y / Select 浏览全部平台",
         );
         canvas.draw_text(
             left_x,
@@ -512,8 +625,17 @@ pub fn render_frame_with_net(
         let lbl_sz = theme.scaled_font(22);
         let mut kx = 36;
         let ky = 738;
-        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "A", "启动", accent, is_light, badge_bg, hairline, txt_subtle);
-        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "B", "返回", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        let a_lbl = match browse_items.get(state.game_idx) {
+            Some(BrowseItem::Folder { .. }) => "进入",
+            _ => "启动",
+        };
+        let b_lbl = if state.current_folder.is_some() {
+            "上级"
+        } else {
+            "返回"
+        };
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "A", a_lbl, accent, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "B", b_lbl, badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "主题", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "SEL", "收藏", badge_bg, is_light, badge_bg, hairline, txt_subtle);
@@ -574,6 +696,24 @@ pub fn render_frame_with_net(
         );
     }
 
+    // 6.5. Cross-Platform Search Modal
+    if let Some(sm) = state.search_modal.as_ref() {
+        render_search_modal(
+            canvas,
+            &theme,
+            state,
+            sm,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+            is_light,
+        );
+    }
+
     // 7. Multi-disc Selection Modal
     if let Some(ds) = state.disc_select.as_ref() {
         render_disc_select_modal(
@@ -608,6 +748,157 @@ pub fn render_frame_with_net(
             accent,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_search_modal(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &AppState,
+    sm: &SearchModalState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 944;
+    let mh = 668;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let hint_sz = theme.scaled_font(16);
+    let lbl_sz = theme.scaled_font(20);
+    let res_sz = theme.scaled_font(21);
+
+    canvas.draw_text(mx + 28, my + 18, title_sz, txt_main, 220, "全库即时搜索");
+    let top_hint = "支持拼音首字母 / 英文缩写 / 平台名 (例: emc · gba bkm)";
+    let hw = canvas.measure_text(hint_sz, top_hint);
+    canvas.draw_text(mx + mw - 28 - hw, my + 24, hint_sz, txt_subtle, hw + 8, top_hint);
+
+    let results = state.search_all_games(&sm.query);
+
+    // Search query box
+    let qx = mx + 28;
+    let qy = my + 60;
+    let qw = mw - 56;
+    let qh = 48;
+    canvas.fill_round_rect(qx, qy, qw, qh, 10, surface);
+    canvas.stroke_round_rect(qx, qy, qw, qh, 10, with_alpha(accent, 190));
+
+    let count_badge = format!("{} 款匹配", results.len());
+    let cbw = canvas.measure_text(hint_sz, &count_badge);
+    canvas.draw_text(qx + qw - 16 - cbw, qy + 15, hint_sz, accent, cbw + 8, &count_badge);
+
+    let query_display = if sm.query.is_empty() {
+        "输入拼音首字母或关键词检索全部平台 ROM..."
+    } else {
+        sm.query.as_str()
+    };
+    let qcol = if sm.query.is_empty() { txt_subtle } else { txt_main };
+    canvas.draw_text_ellipsis(qx + 16, qy + 13, lbl_sz, qcol, qw - cbw - 48, query_display);
+
+    canvas.fill_rect(mx + 28, my + 120, mw - 56, 1, with_alpha(divider, 140));
+
+    // Left pane: OSK keyboard
+    let pane_y = my + 134;
+    let pane_h = 476;
+    let left_x = mx + 28;
+    let left_w = 476;
+    let right_x = left_x + left_w + 20;
+    let right_w = mw - 56 - left_w - 20;
+
+    let osk_border = if sm.focus == SearchFocus::Keyboard {
+        with_alpha(accent, 180)
+    } else {
+        hairline
+    };
+    canvas.stroke_round_rect(left_x, pane_y, left_w, pane_h, 12, osk_border);
+
+    let rows = sm.rows();
+    let pad = 12;
+    let key_gap = 6;
+    let row_gap = 10;
+    let key_h = (pane_h - pad * 2 - row_gap * (rows.len() as i32 - 1)) / rows.len() as i32;
+
+    for (r_idx, keys) in rows.iter().enumerate() {
+        let cols = keys.len() as i32;
+        let key_w = (left_w - pad * 2 - key_gap * (cols - 1)) / cols;
+        let ky = pane_y + pad + r_idx as i32 * (key_h + row_gap);
+        for (c_idx, &k_lbl) in keys.iter().enumerate() {
+            let kx = left_x + pad + c_idx as i32 * (key_w + key_gap);
+            let sel = sm.focus == SearchFocus::Keyboard && r_idx == sm.osk_row && c_idx == sm.osk_col;
+            let bg = if sel { with_alpha(accent, 230) } else { surface };
+            let fg = if sel { 0xFF0A_0D12 } else { txt_main };
+            canvas.fill_round_rect(kx, ky, key_w, key_h, 9, bg);
+            canvas.stroke_round_rect(kx, ky, key_w, key_h, 9, hairline);
+            canvas.draw_text_centered(
+                kx + key_w / 2,
+                ky + (key_h - lbl_sz as i32) / 2,
+                lbl_sz,
+                fg,
+                key_w - 4,
+                k_lbl,
+            );
+        }
+    }
+
+    // Right pane: Live cross-platform search results
+    let res_border = if sm.focus == SearchFocus::Results {
+        with_alpha(accent, 180)
+    } else {
+        hairline
+    };
+    canvas.stroke_round_rect(right_x, pane_y, right_w, pane_h, 12, res_border);
+
+    if results.is_empty() {
+        canvas.draw_text_centered(
+            right_x + right_w / 2,
+            pane_y + pane_h / 2 - 14,
+            lbl_sz,
+            txt_subtle,
+            right_w - 24,
+            "未找到匹配的游戏",
+        );
+    } else {
+        let vis_rows = 9usize;
+        let row_h = (pane_h - 16) / vis_rows as i32;
+        let clamped_idx = sm.result_idx.min(results.len() - 1);
+        let (ws, we) = visible_window(results.len(), clamped_idx, vis_rows);
+        for (slot, idx) in (ws..we).enumerate() {
+            let row = &results[idx];
+            let ry = pane_y + 8 + slot as i32 * row_h;
+            let sel = idx == clamped_idx;
+            if sel {
+                let bg = if sm.focus == SearchFocus::Results {
+                    with_alpha(surface, 240)
+                } else {
+                    with_alpha(surface, 150)
+                };
+                canvas.fill_round_rect(right_x + 8, ry, right_w - 16, row_h - 4, 9, bg);
+                canvas.stroke_round_rect(right_x + 8, ry, right_w - 16, row_h - 4, 9, hairline);
+                let pcol = parse_hex_color(&row.platform.theme_color, accent);
+                canvas.fill_round_rect(right_x + 12, ry + 8, 4, row_h - 20, 2, pcol);
+            }
+            let label = format!("[{}] {}", row.platform.id.to_uppercase(), row.game.title);
+            let col = if sel { txt_main } else { txt_subtle };
+            let ty = ry + (row_h - 4 - res_sz as i32) / 2;
+            canvas.draw_text_ellipsis(right_x + 24, ty, res_sz, col, right_w - 36, &label);
+        }
+    }
+
+    let foot = "A 输入/启动  ·  X 退格  ·  Y 切焦点(键盘/结果)  ·  START 直接启动  ·  B 返回";
+    canvas.draw_text_ellipsis(mx + 28, my + mh - 38, hint_sz, txt_subtle, mw - 56, foot);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,7 +1263,8 @@ fn render_system_menu(
     } else {
         "无激活平台".to_string()
     };
-    let rows: [(&str, String); 22] = [
+    let rows: [(&str, String); 24] = [
+        ("全库搜索", "A 打开 · 拼音/首字母".to_string()),
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         (
             "屏幕亮度",
@@ -1007,6 +1299,10 @@ fn render_system_menu(
             format!("◀  {}  ▶", state.user_prefs.dpad_debounce.label()),
         ),
         ("当前平台核心", core_label),
+        (
+            "列表浏览模式",
+            format!("◀  {}  ▶", state.user_prefs.browse_mode.label()),
+        ),
         ("动态反射边框", format!("◀  {refl_bezel_label}  ▶")),
         ("Wi-Fi 网络", "A 进入管理".to_string()),
         ("蓝牙设备", "A 进入管理".to_string()),
@@ -1028,12 +1324,12 @@ fn render_system_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 17 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 21 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 17 { 0xFFEF_4444 } else { accent }
+            if idx >= 21 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };
