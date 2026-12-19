@@ -214,6 +214,7 @@ input_player1_r_y_plus_axis = \"+4\"
 input_enable_hotkey_btn = \"nul\"
 input_exit_emulator_btn = \"nul\"
 input_menu_toggle_btn = \"10\"
+input_menu_toggle_gamepad_combo = \"0\"
 input_save_state_btn = \"nul\"
 input_load_state_btn = \"nul\"
 ";
@@ -560,7 +561,12 @@ pub fn execute_launch_plan_cancellable(
             if let Ok(raw) = std::fs::read_to_string(&mapping_cfg) {
                 let patched = patch_flycast_mapping_cfg(&raw);
                 if patched != raw {
-                    let _ = std::fs::write(&mapping_cfg, patched);
+                    let _ = std::fs::write(&mapping_cfg, patched.clone());
+                }
+                let rk_cfg = dst.join("mappings/SDL_rk3562-joystick.cfg");
+                let rk_patched = patched.replace("mapping_name = RetroGame Joypad", "mapping_name = rk3562-joystick");
+                if std::fs::read_to_string(&rk_cfg).ok().as_deref() != Some(rk_patched.as_str()) {
+                    let _ = std::fs::write(&rk_cfg, rk_patched);
                 }
             }
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/bios/dc");
@@ -623,11 +629,16 @@ pub fn execute_launch_plan_cancellable(
             if src.join("system").is_dir() {
                 copy_missing_files(&src.join("system"), &dst.join("system"));
             }
-            sync_nds_real_bios(
+            let bios_candidates = [
+                Path::new("/mnt/sdcard/Bios"),
+                Path::new("/mnt/sdcard/BIOS"),
                 Path::new("/run/emmc-storage/roms/bios"),
-                &dst.join("system"),
-                "/storage/roms/bios",
-            );
+            ];
+            for bios_dir in bios_candidates {
+                if sync_nds_real_bios(bios_dir, &dst.join("system"), "/storage/roms/bios") > 0 {
+                    break;
+                }
+            }
             #[cfg(unix)]
             {
                 for name in [
@@ -667,7 +678,7 @@ pub fn execute_launch_plan_cancellable(
                         dst.join("savestates"),
                     );
                 }
-                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=\"/storage/.config/drastic/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
+                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=\"/storage/.config/drastic/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nexport SDL_GAMECONTROLLERCONFIG=\"1900a4dd726b333536322d6a6f797300,rk3562-joystick,a:b1,b:b0,x:b2,y:b3,back:b8,start:b9,guide:b10,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,\"\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
                 write_exec_script_if_changed(&dst.join("flux-launch.sh"), script);
             }
         }
