@@ -1738,7 +1738,8 @@ fn launch_game_now(
         default_cloud_config_path(),
         ingame::saves_root_dir(),
         state.catalog.clone(),
-    );
+    )
+    .with_games_dir(state.games_dir.clone());
 
     let try_direct = launch_platform.runner == RunnerKind::Retroarch
         && core_mod
