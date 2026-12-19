@@ -9,6 +9,7 @@ name = "fluxui"
 path = "src/main.rs"
 
 [dependencies]
+encoding_rs.workspace = true
 flux-audio = { path = "../flux-audio" }
 flux-cloud = { path = "../flux-cloud" }
 flux-core = { path = "../flux-core" }
@@ -19,6 +20,10 @@ flux-web = { path = "../flux-web" }
 fontdue.workspace = true
 libc.workspace = true
 png.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+toml.workspace = true
+zip.workspace = true
 zune-jpeg.workspace = true
 
 [target.'cfg(unix)'.dependencies]
