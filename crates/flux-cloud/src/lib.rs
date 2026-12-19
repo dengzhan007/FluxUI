@@ -1,13 +1,17 @@
-//! 全平台多云 WebDAV / LinkSave 云存档同步与冲突保护 (`crates/flux-cloud`)
+//! 全平台多云 WebDAV / LinkSave CLI 云存档同步与冲突保护 (`crates/flux-cloud`)
 //!
 //! - 纯 Rust `ureq` (`rustls` + `webpki-roots`)，零 `openssl-sys` 依赖
-//! - 支持多云端配置档 (`profiles` + `active_profile_id`，支持 `webdav` / `linksave`)，完全向后兼容单云 `cloud_sync.toml`
-//! - 支持基于 ROM SHA-256 的跨路径 / 跨文件名存档身份识别（带 `(size, mtime)` 本地哈希缓存）
+//! - 支持多云端配置档 (`profiles` + `active_profile_id`)：
+//!   - `webdav`：内置轻量原生 WebDAV 同步（零外部依赖，支持 ROM SHA-256 跨路径/跨文件名存档映射）
+//!   - `linksave`：通过 `luguiyi/LinkSave` 官方 CLI (`--json` NDJSON `linksave/v1`) 适配，完整支持 `linksave-server` HTTP / WebDAV / S3 与 `linkSlot` 跨前端互通
 //! - 双向冲突检测 + `.conflict` 自动安全备份 + `.flux_sync_conflicts.json` 持久化与可视化解决接口
 //! - 增量清单 `.flux_sync_manifest.json` + 覆盖前强制备份 `.cloud_backup/`（保留最近 5 份）
 
 pub mod crypto;
+pub mod linksave;
 pub mod webdav;
+
+pub use crate::linksave::{LinkSaveProbe, probe_linksave};
 
 use crate::crypto::{Sha256, now_backup_stamp, sha256_file};
 use crate::webdav::{RemoteEntry, WebDavClient};
@@ -39,13 +43,22 @@ const PARTIAL_HASH_WINDOW: usize = 4 * 1024 * 1024;
 pub struct CloudProfile {
     pub id: String,
     pub name: String,
-    /// Supported values: `"webdav"` | `"linksave"`
+    /// Supported values: `"webdav"` (native) | `"linksave"` (LinkSave CLI adapter)
     pub provider: String,
     pub endpoint: String,
     pub remote_root: String,
     pub username: String,
     pub password: String,
     pub timeout_secs: u64,
+    /// LinkSave storage backend kind: `"http"` (linksave-server) | `"webdav"` | `"s3"`
+    pub linksave_kind: String,
+    /// Optional LinkSave `app` namespace (empty = default `"linksave"`, set `"linkSlot"` for linkSlot interop)
+    pub linksave_app: String,
+    pub s3_bucket: String,
+    pub s3_region: String,
+    pub s3_access_key: String,
+    pub s3_secret_key: String,
+    pub s3_path_style: String,
 }
 
 impl Default for CloudProfile {
@@ -59,11 +72,18 @@ impl Default for CloudProfile {
             username: String::new(),
             password: String::new(),
             timeout_secs: 4,
+            linksave_kind: "http".to_string(),
+            linksave_app: String::new(),
+            s3_bucket: String::new(),
+            s3_region: "auto".to_string(),
+            s3_access_key: String::new(),
+            s3_secret_key: String::new(),
+            s3_path_style: "auto".to_string(),
         }
     }
 }
 
-/// Sanitized profile view returned by Web API (never exposes `password`).
+/// Sanitized profile view returned by Web API (never exposes `password` or `s3_secret_key`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudProfileView {
     pub id: String,
@@ -74,6 +94,13 @@ pub struct CloudProfileView {
     pub username: String,
     pub has_password: bool,
     pub timeout_secs: u64,
+    pub linksave_kind: String,
+    pub linksave_app: String,
+    pub s3_bucket: String,
+    pub s3_region: String,
+    pub s3_access_key: String,
+    pub has_s3_secret: bool,
+    pub s3_path_style: String,
 }
 
 impl From<&CloudProfile> for CloudProfileView {
@@ -87,6 +114,13 @@ impl From<&CloudProfile> for CloudProfileView {
             username: p.username.clone(),
             has_password: !p.password.is_empty(),
             timeout_secs: p.timeout_secs,
+            linksave_kind: p.linksave_kind.clone(),
+            linksave_app: p.linksave_app.clone(),
+            s3_bucket: p.s3_bucket.clone(),
+            s3_region: p.s3_region.clone(),
+            s3_access_key: p.s3_access_key.clone(),
+            has_s3_secret: !p.s3_secret_key.is_empty(),
+            s3_path_style: p.s3_path_style.clone(),
         }
     }
 }
@@ -103,6 +137,14 @@ pub struct CloudProfileUpsert {
     /// Empty string or `None` preserves existing password when updating.
     pub password: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub linksave_kind: Option<String>,
+    pub linksave_app: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_access_key: Option<String>,
+    /// Empty string or `None` preserves existing S3 secret when updating.
+    pub s3_secret_key: Option<String>,
+    pub s3_path_style: Option<String>,
     pub activate: Option<bool>,
 }
 
@@ -282,6 +324,7 @@ impl CloudSyncConfig {
                 username: self.username.trim().to_string(),
                 password: self.password.clone(),
                 timeout_secs: self.timeout_secs.clamp(1, 30),
+                ..CloudProfile::default()
             });
             self.active_profile_id = "default".to_string();
         }
@@ -329,6 +372,7 @@ impl CloudSyncConfig {
             username: self.username.trim().to_string(),
             password: self.password.clone(),
             timeout_secs: self.timeout_secs.clamp(1, 30),
+            ..CloudProfile::default()
         }
     }
 
@@ -442,6 +486,35 @@ impl CloudSyncConfig {
                 if let Some(to) = upsert.timeout_secs {
                     existing.timeout_secs = to.clamp(1, 30);
                 }
+                if let Some(lk) = upsert.linksave_kind {
+                    existing.linksave_kind = linksave::normalize_linksave_kind(&lk).to_string();
+                }
+                if let Some(la) = upsert.linksave_app {
+                    existing.linksave_app = la.trim().to_string();
+                }
+                if let Some(b) = upsert.s3_bucket {
+                    existing.s3_bucket = b.trim().to_string();
+                }
+                if let Some(r) = upsert.s3_region {
+                    let t = r.trim();
+                    if !t.is_empty() {
+                        existing.s3_region = t.to_string();
+                    }
+                }
+                if let Some(ak) = upsert.s3_access_key {
+                    existing.s3_access_key = ak.trim().to_string();
+                }
+                if let Some(sk) = upsert.s3_secret_key {
+                    if !sk.is_empty() {
+                        existing.s3_secret_key = sk;
+                    }
+                }
+                if let Some(ps) = upsert.s3_path_style {
+                    let t = ps.trim().to_ascii_lowercase();
+                    if matches!(t.as_str(), "auto" | "on" | "off") {
+                        existing.s3_path_style = t;
+                    }
+                }
                 let updated = existing.clone();
                 if upsert.activate.unwrap_or(false) {
                     self.active_profile_id = updated.id.clone();
@@ -484,13 +557,35 @@ impl CloudSyncConfig {
             suffix += 1;
         }
 
+        let default_root = if provider == "linksave" {
+            "linkSlot"
+        } else {
+            "FluxUI/Saves"
+        };
         let remote_root = upsert
             .remote_root
             .as_deref()
             .map(|s| s.trim().trim_matches('/'))
             .filter(|s| !s.is_empty())
-            .unwrap_or("FluxUI/Saves")
+            .unwrap_or(default_root)
             .to_string();
+
+        let linksave_kind = linksave::normalize_linksave_kind(
+            upsert.linksave_kind.as_deref().unwrap_or("http"),
+        )
+        .to_string();
+        let s3_path_style = match upsert
+            .s3_path_style
+            .as_deref()
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "on" => "on".to_string(),
+            "off" => "off".to_string(),
+            _ => "auto".to_string(),
+        };
 
         let profile = CloudProfile {
             id: final_id.clone(),
@@ -501,6 +596,19 @@ impl CloudSyncConfig {
             username: upsert.username.unwrap_or_default().trim().to_string(),
             password: upsert.password.unwrap_or_default(),
             timeout_secs: upsert.timeout_secs.unwrap_or(4).clamp(1, 30),
+            linksave_kind,
+            linksave_app: upsert.linksave_app.unwrap_or_default().trim().to_string(),
+            s3_bucket: upsert.s3_bucket.unwrap_or_default().trim().to_string(),
+            s3_region: upsert
+                .s3_region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto")
+                .to_string(),
+            s3_access_key: upsert.s3_access_key.unwrap_or_default().trim().to_string(),
+            s3_secret_key: upsert.s3_secret_key.unwrap_or_default(),
+            s3_path_style,
         };
         let should_activate = self.profiles.is_empty() || upsert.activate.unwrap_or(false);
         self.profiles.push(profile.clone());
@@ -701,6 +809,10 @@ pub fn compute_rom_identity_sha256(path: &Path, size: u64) -> Option<String> {
 // Bidirectional Conflict Store & `.conflict` Safety Backups
 // ---------------------------------------------------------------------------
 
+fn default_backend_webdav() -> String {
+    "webdav".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncConflict {
     pub id: String,
@@ -720,6 +832,14 @@ pub struct SyncConflict {
     pub remote_sha256: String,
     pub rom_sha256: Option<String>,
     pub detected_at: u64,
+    #[serde(default = "default_backend_webdav")]
+    pub backend: String,
+    #[serde(default)]
+    pub game_name: Option<String>,
+    #[serde(default)]
+    pub rom_path: Option<String>,
+    #[serde(default)]
+    pub conflict_units: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -771,14 +891,14 @@ pub enum ConflictResolution {
     KeepBoth,
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn make_conflict_backup_path(local_path: &Path) -> PathBuf {
+pub(crate) fn make_conflict_backup_path(local_path: &Path) -> PathBuf {
     let stamp = now_backup_stamp();
     let parent = local_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = local_path
@@ -816,6 +936,13 @@ pub fn resolve_conflict(
         .find(|p| p.id == conflict.profile_id)
         .cloned()
         .unwrap_or_else(|| cfg_norm.active_profile());
+
+    if conflict.backend == "linksave" || profile.provider == "linksave" {
+        linksave::resolve_conflict_via_linksave(&profile, saves_root, &conflict, resolution)?;
+        store.conflicts.remove(pos);
+        store.save(saves_root)?;
+        return Ok(conflict);
+    }
 
     if profile.endpoint.trim().is_empty() {
         return Err("云端服务器地址为空，无法完成冲突解决".to_string());
@@ -955,10 +1082,22 @@ pub enum SyncDirection {
 
 pub fn test_webdav_connection(cfg: &CloudSyncConfig) -> Result<usize, String> {
     let profile = cfg.active_profile();
-    test_profile_connection(&profile)
+    test_profile_connection_in(&profile, &std::env::temp_dir())
+}
+
+pub fn test_webdav_connection_in(cfg: &CloudSyncConfig, saves_root: &Path) -> Result<usize, String> {
+    let profile = cfg.active_profile();
+    test_profile_connection_in(&profile, saves_root)
 }
 
 pub fn test_profile_connection(profile: &CloudProfile) -> Result<usize, String> {
+    test_profile_connection_in(profile, &std::env::temp_dir())
+}
+
+pub fn test_profile_connection_in(profile: &CloudProfile, saves_root: &Path) -> Result<usize, String> {
+    if profile.provider == "linksave" {
+        return linksave::test_linksave_profile(profile, saves_root);
+    }
     if profile.endpoint.trim().is_empty() {
         return Err("WebDAV / LinkSave 服务器地址不能为空".to_string());
     }
@@ -1070,7 +1209,7 @@ fn collect_remote_files(
     Ok(())
 }
 
-fn file_mtime_and_size(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn file_mtime_and_size(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
@@ -1252,6 +1391,10 @@ fn sync_single_item(
                                 remote_sha256: remote_sha,
                                 rom_sha256,
                                 detected_at: now_unix_secs(),
+                                backend: "webdav".to_string(),
+                                game_name: None,
+                                rom_path: None,
+                                conflict_units: Vec::new(),
                             });
                             summary.conflicts += 1;
                         }
@@ -1338,6 +1481,17 @@ pub fn sync_platform_with_games(
     if !cfg.enabled || profile.endpoint.trim().is_empty() {
         return Ok(SyncSummary::default());
     }
+    if profile.provider == "linksave" {
+        return linksave::sync_platform_via_linksave(
+            cfg,
+            &profile,
+            saves_root,
+            games_dir,
+            platform,
+            direction,
+        );
+    }
+
     let rule = platform.save_rule.as_ref();
     let recursive = rule.is_some_and(|r| r.recursive);
     let subdir = rule
@@ -1581,34 +1735,36 @@ pub fn sync_all_platforms_with_games(
         }
     }
 
-    // Also pull any platform present on remote_root that wasn't already synced above
-    let client = WebDavClient::new(
-        &profile.endpoint,
-        &profile.username,
-        &profile.password,
-        profile.timeout_secs,
-    );
-    if let Ok(remote_dirs) = client.propfind_dir(&profile.remote_root) {
-        for rdir in remote_dirs.into_iter().filter(|e| e.is_dir) {
-            if let Some(plat) = catalog.platforms.iter().find(|p| {
-                let ns = p
-                    .save_rule
-                    .as_ref()
-                    .and_then(|r| r.remote_namespace.as_deref())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&p.id);
-                ns == rdir.name
-            }) {
-                if !synced_ids.contains(&plat.id) {
-                    match sync_platform_with_games(
-                        cfg,
-                        saves_root,
-                        games_dir,
-                        plat,
-                        SyncDirection::PullOnly,
-                    ) {
-                        Ok(s) => total.merge(s),
-                        Err(err) => total.errors.push(format!("{}: {err}", plat.id)),
+    // For native WebDAV, also pull any platform present on remote_root that wasn't already synced above
+    if profile.provider != "linksave" {
+        let client = WebDavClient::new(
+            &profile.endpoint,
+            &profile.username,
+            &profile.password,
+            profile.timeout_secs,
+        );
+        if let Ok(remote_dirs) = client.propfind_dir(&profile.remote_root) {
+            for rdir in remote_dirs.into_iter().filter(|e| e.is_dir) {
+                if let Some(plat) = catalog.platforms.iter().find(|p| {
+                    let ns = p
+                        .save_rule
+                        .as_ref()
+                        .and_then(|r| r.remote_namespace.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&p.id);
+                    ns == rdir.name
+                }) {
+                    if !synced_ids.contains(&plat.id) {
+                        match sync_platform_with_games(
+                            cfg,
+                            saves_root,
+                            games_dir,
+                            plat,
+                            SyncDirection::PullOnly,
+                        ) {
+                            Ok(s) => total.merge(s),
+                            Err(err) => total.errors.push(format!("{}: {err}", plat.id)),
+                        }
                     }
                 }
             }
@@ -1674,7 +1830,7 @@ impl LaunchHook for CloudLaunchHook {
             Ok(s) => {
                 if s.conflicts > 0 {
                     self.set_notice(format!(
-                        "云存档发现 {} 个冲突，已生成 .conflict 备份（请在 Web 端选择）",
+                        "云存档发现 {} 个冲突，已保留本地（请在 Web 端选择解决）",
                         s.conflicts
                     ));
                 } else if s.downloaded > 0 || s.uploaded > 0 {
@@ -1715,7 +1871,7 @@ impl LaunchHook for CloudLaunchHook {
             Ok(s) => {
                 if s.conflicts > 0 {
                     self.set_notice(format!(
-                        "云存档存在 {} 个冲突，已保留本地并生成 .conflict 备份",
+                        "云存档存在 {} 个冲突，已保留本地（请在 Web 端选择解决）",
                         s.conflicts
                     ));
                 } else if s.uploaded > 0 {
@@ -2040,20 +2196,25 @@ timeout_secs = 5
         let p2 = cfg
             .upsert_profile(CloudProfileUpsert {
                 id: Some("linksave-home".into()),
-                name: Some("家里 LinkSave NAS".into()),
+                name: Some("家里 LinkSave Server".into()),
                 provider: Some("linksave".into()),
-                endpoint: Some("http://192.168.1.50:8088/dav".into()),
-                remote_root: Some("LinkSave/Saves".into()),
+                endpoint: Some("http://192.168.1.50:8788/v1".into()),
+                remote_root: Some("linkSlot".into()),
                 username: Some("bob".into()),
                 password: Some("pw2".into()),
                 timeout_secs: Some(6),
+                linksave_kind: Some("http".into()),
+                linksave_app: Some("linkSlot".into()),
                 activate: Some(true),
+                ..CloudProfileUpsert::default()
             })
             .unwrap();
         assert_eq!(p2.id, "linksave-home");
+        assert_eq!(p2.linksave_kind, "http");
+        assert_eq!(p2.linksave_app, "linkSlot");
         assert_eq!(cfg.active_profile_id, "linksave-home");
         assert_eq!(cfg.provider, "linksave");
-        assert_eq!(cfg.endpoint, "http://192.168.1.50:8088/dav");
+        assert_eq!(cfg.endpoint, "http://192.168.1.50:8788/v1");
         cfg.save(&cfg_path).unwrap();
 
         let reloaded = CloudSyncConfig::load(&cfg_path);
@@ -2094,7 +2255,7 @@ timeout_secs = 5
 
         let cfg = CloudSyncConfig {
             enabled: true,
-            provider: "linksave".into(),
+            provider: "webdav".into(),
             endpoint: srv.addr.clone(),
             remote_root: "FluxUI/Saves".into(),
             rom_sha256_identity: true,
@@ -2128,9 +2289,7 @@ timeout_secs = 5
         let dev_b_srm = dev_b_saves.join("gba/口袋妖怪 绿宝石.srm");
         assert_eq!(fs::read(&dev_b_srm).unwrap(), b"SAVE_FROM_DEVICE_A");
 
-        // 3. Create a true bidirectional conflict:
-        //    Device A modifies and pushes -> remote changes;
-        //    Device B also modifies locally before syncing.
+        // 3. Create a true bidirectional conflict
         fs::write(dev_a_saves.join("gba/Pokemon Emerald (USA).srm"), b"DEVICE_A_CONFLICT_NEW").unwrap();
         let sa2 = sync_platform_with_games(
             &cfg,
@@ -2154,10 +2313,8 @@ timeout_secs = 5
         assert_eq!(sb2.conflicts, 1);
         assert_eq!(sb2.downloaded, 0);
         assert_eq!(sb2.uploaded, 0);
-        // Local file MUST remain untouched
         assert_eq!(fs::read(&dev_b_srm).unwrap(), b"DEVICE_B_LOCAL_EDIT");
 
-        // Conflict record and `.conflict` backup file exist
         let conflicts = list_conflicts(&dev_b_saves);
         assert_eq!(conflicts.len(), 1);
         let c = &conflicts[0];
@@ -2166,13 +2323,13 @@ timeout_secs = 5
         assert!(c.conflict_backup_path.ends_with(".conflict"));
         assert_eq!(fs::read(&conflict_backup).unwrap(), b"DEVICE_A_CONFLICT_NEW");
 
-        // 4. Resolve with KeepRemote -> replaces local with remote, backs up old local, removes `.conflict`
+        // 4. Resolve with KeepRemote
         resolve_conflict(&cfg, &dev_b_saves, &c.id, ConflictResolution::KeepRemote).unwrap();
         assert_eq!(fs::read(&dev_b_srm).unwrap(), b"DEVICE_A_CONFLICT_NEW");
         assert!(!conflict_backup.exists());
         assert!(list_conflicts(&dev_b_saves).is_empty());
 
-        // 5. Trigger another conflict and resolve with KeepBoth -> keeps `.conflict` on disk & uploads local
+        // 5. Resolve with KeepBoth
         fs::write(dev_a_saves.join("gba/Pokemon Emerald (USA).srm"), b"DEVICE_A_V3").unwrap();
         sync_platform_with_games(&cfg, &dev_a_saves, Some(&dev_a_games), &gba, SyncDirection::Both).unwrap();
         fs::write(&dev_b_srm, b"DEVICE_B_V3").unwrap();
@@ -2184,6 +2341,97 @@ timeout_secs = 5
         assert!(Path::new(&c2.conflict_backup_path).is_file());
         assert!(list_conflicts(&dev_b_saves).is_empty());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linksave_cli_adapter_sync_conflict_and_resolve() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("fluxui_ls_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let games = root.join("Games");
+        let saves = root.join("Saves");
+        fs::create_dir_all(games.join("GBA")).unwrap();
+        fs::create_dir_all(saves.join("gba")).unwrap();
+        fs::write(games.join("GBA/Metroid.gba"), b"METROID_ROM_DATA").unwrap();
+        fs::write(saves.join("gba/Metroid.srm"), b"LOCAL_SAV").unwrap();
+
+        let fake_bin = root.join("fake_linksave.sh");
+        let log_file = root.join("invocations.log");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+case "$*" in
+  *version*)
+    echo '{{"schema":"linksave/v1","protocol":1,"event":"result","action":"version","ok":true,"result":"ok","error":"none","detail":"0.0.9","data":{{"version":"0.0.9","features":["sync","http-backend","s3-backend"]}}}}'
+    exit 0
+    ;;
+  *"--resolve upload"*)
+    echo '{{"schema":"linksave/v1","protocol":1,"event":"stage","stage":"upload"}}'
+    echo '{{"schema":"linksave/v1","protocol":1,"event":"result","action":"sync","ok":true,"result":"ok","error":"none","direction":"upload","version":5,"detail":"resolved upload"}}'
+    exit 0
+    ;;
+  *)
+    echo '{{"schema":"linksave/v1","protocol":1,"event":"stage","stage":"connect"}}'
+    echo '{{"schema":"linksave/v1","protocol":1,"event":"result","action":"sync","ok":false,"result":"conflict","error":"forked","detail":"both sides modified","conflict_units":["sav"],"local":{{"version":3,"device":"pocket-ais"}},"cloud":{{"version":4,"device":"pc","updated_at":"2026-12-19T10:00:00Z"}}}}'
+    exit 2
+    ;;
+esac
+"#,
+            log = log_file.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Point FLUXUI_LINKSAVE_BIN at our mock CLI
+        unsafe {
+            std::env::set_var("FLUXUI_LINKSAVE_BIN", &fake_bin);
+        }
+
+        let probe = probe_linksave();
+        assert!(probe.installed, "probe failed: {:?}", probe.error);
+        assert_eq!(probe.version.as_deref(), Some("0.0.9"));
+        assert!(probe.features.iter().any(|f| f == "s3-backend"));
+
+        let mut cfg = CloudSyncConfig {
+            enabled: true,
+            ..CloudSyncConfig::default()
+        };
+        cfg.upsert_profile(CloudProfileUpsert {
+            id: Some("ls-http".into()),
+            name: Some("Home LinkSave".into()),
+            provider: Some("linksave".into()),
+            endpoint: Some("http://127.0.0.1:8788/v1".into()),
+            remote_root: Some("linkSlot".into()),
+            linksave_kind: Some("http".into()),
+            activate: Some(true),
+            ..CloudProfileUpsert::default()
+        })
+        .unwrap();
+
+        let gba = sample_gba();
+        let sum = sync_platform_with_games(&cfg, &saves, Some(&games), &gba, SyncDirection::Both)
+            .unwrap();
+        assert_eq!(sum.conflicts, 1);
+        assert!(sum.errors.is_empty());
+
+        let conflicts = list_conflicts(&saves);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].backend, "linksave");
+        assert_eq!(conflicts[0].game_name.as_deref(), Some("Metroid"));
+        assert_eq!(conflicts[0].conflict_units, vec!["sav".to_string()]);
+
+        resolve_conflict(&cfg, &saves, &conflicts[0].id, ConflictResolution::KeepLocal).unwrap();
+        assert!(list_conflicts(&saves).is_empty());
+
+        let log_txt = fs::read_to_string(&log_file).unwrap();
+        assert!(log_txt.contains("--resolve upload"));
+
+        unsafe {
+            std::env::remove_var("FLUXUI_LINKSAVE_BIN");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
