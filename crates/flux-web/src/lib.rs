@@ -5,8 +5,8 @@ pub mod modzip;
 use flux_cloud::{
     CloudProfileUpsert, CloudProfileView, CloudSyncConfig as RealCloudSyncConfig,
     CloudSyncConfigUpdate, CloudSyncConfigView, ConflictResolution, SyncDirection,
-    list_conflicts, resolve_conflict, sync_all_platforms_with_games, sync_platform_with_games,
-    test_webdav_connection,
+    list_conflicts, probe_linksave, resolve_conflict, sync_all_platforms_with_games,
+    sync_platform_with_games, test_webdav_connection_in,
 };
 use flux_core::{
     PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, find_platform_dir,
@@ -1590,11 +1590,13 @@ fn handle_request(
         (Method::Get, "/api/cloud/profiles") => {
             let cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
             let view = CloudSyncConfigView::from(&cfg);
+            let ls = probe_linksave();
             json_response(
                 200,
                 json!({
                     "active_profile_id": view.active_profile_id,
                     "profiles": view.profiles,
+                    "linksave_cli": ls,
                 }),
             )
         }
@@ -1707,7 +1709,7 @@ fn handle_request(
                     }
                 }
             }
-            match test_webdav_connection(&cfg) {
+            match test_webdav_connection_in(&cfg, &ctx.saves_dir) {
                 Ok(entries) => json_response(200, json!({ "ok": true, "entries": entries })),
                 Err(e) => err_response(502, &e),
             }
@@ -2102,7 +2104,7 @@ mod tests {
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
         let port = handle.port;
 
-        // 1. Add two cloud profiles (WebDAV + LinkSave)
+        // 1. Add two cloud profiles (WebDAV + LinkSave HTTP)
         let p1 = serde_json::to_vec(&json!({
             "id": "jianguoyun",
             "name": "坚果云 WebDAV",
@@ -2129,8 +2131,10 @@ mod tests {
             "id": "home-linksave",
             "name": "家里 LinkSave",
             "provider": "linksave",
-            "endpoint": "http://192.168.1.9:8088/dav",
-            "remote_root": "LinkSave/Saves",
+            "linksave_kind": "http",
+            "linksave_app": "linkSlot",
+            "endpoint": "http://192.168.1.9:8788/v1",
+            "remote_root": "linkSlot",
             "username": "admin",
             "password": "secret2"
         }))
@@ -2144,12 +2148,13 @@ mod tests {
         );
         assert_eq!(code, 200, "create p2 failed: {body}");
 
-        // 2. List profiles & activate p2
+        // 2. List profiles & activate p2 (also includes linksave_cli probe object)
         let (code, body) = http_call(port, "GET", "/api/cloud/profiles", &[], &[]);
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["active_profile_id"], "jianguoyun");
         assert_eq!(v["profiles"].as_array().unwrap().len(), 2);
+        assert!(v["linksave_cli"].is_object());
 
         let (code, body) = http_call(
             port,
