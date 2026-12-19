@@ -920,29 +920,35 @@ pub fn execute_launch_plan_cancellable(
                     }
                 }
             }
-            let mut pm_dirs: Vec<PathBuf> = Vec::new();
-            if let Some(host_ports_dir) = plan.rom_path.parent() {
-                pm_dirs.push(host_ports_dir.join("PortMaster"));
+            let pm_candidates = [
+                "/mnt/sdcard/Roms/ports/PortMaster",
+                "/mnt/sdcard/Roms/PORTS/PortMaster",
+                "/mnt/sdcard/Games/Ports/PortMaster",
+                "/run/emmc-storage/roms/ports/PortMaster",
+            ];
+            let has_any_pm = pm_candidates
+                .iter()
+                .any(|p| Path::new(p).join("control.txt").exists());
+            if !has_any_pm {
+                let pm_dir = Path::new("/run/emmc-storage/roms/ports/PortMaster");
+                let _ = Command::new(EMMC_BRIDGE_BIN)
+                    .args([
+                        "exec",
+                        "/usr/bin/unzip",
+                        "-oq",
+                        "/usr/config/PortMaster/release/PortMaster.zip",
+                        "-d",
+                        "/storage/roms/ports/",
+                    ])
+                    .status();
+                let _ = std::fs::create_dir_all(pm_dir);
+                let _ = std::fs::copy(cfg_src.join("control.txt"), pm_dir.join("control.txt"));
+                let _ = std::fs::copy(cfg_src.join("mapper.txt"), pm_dir.join("mapper.txt"));
             }
-            let emmc_pm_dir = PathBuf::from("/run/emmc-storage/roms/ports/PortMaster");
-            if !pm_dirs.iter().any(|d| d == &emmc_pm_dir) {
-                pm_dirs.push(emmc_pm_dir);
-            }
-            for pm_dir in &pm_dirs {
-                if !pm_dir.join("control.txt").exists() {
-                    let _ = Command::new(EMMC_BRIDGE_BIN)
-                        .args([
-                            "exec",
-                            "/usr/bin/unzip",
-                            "-oq",
-                            "/usr/config/PortMaster/release/PortMaster.zip",
-                            "-d",
-                            "/storage/roms/ports/",
-                        ])
-                        .status();
-                    let _ = std::fs::create_dir_all(pm_dir);
-                    let _ = std::fs::copy(cfg_src.join("control.txt"), pm_dir.join("control.txt"));
-                    let _ = std::fs::copy(cfg_src.join("mapper.txt"), pm_dir.join("mapper.txt"));
+            for pm_root in pm_candidates {
+                let pm_dir = Path::new(pm_root);
+                if !pm_dir.is_dir() {
+                    continue;
                 }
                 let mod_empty = pm_dir.join("mod_.txt");
                 if let Ok(raw) = std::fs::read_to_string(&mod_empty) {
