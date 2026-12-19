@@ -37,12 +37,29 @@ jobs:
         run: |
           aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wl,-soname,librkcrypto.so \
             -o target/librkcrypto.so tools/rkcrypto-stub/rkcrypto_stub.c
+      - name: Fetch LinkSave CLI (v0.0.9 aarch64)
+        run: |
+          set -euo pipefail
+          LS_VER="v0.0.9"
+          LS_URL="https://github.com/luguiyi/LinkSave/releases/download/${LS_VER}/linksave-${LS_VER}-linux-aarch64.tar.gz"
+          LS_SHA256="caf750c24ba0cad5a05de0ff2d612c66c8b2ab438edb1ba61f9b85028d5ed536"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          curl -fsSL -o "$TMP_DIR/linksave.tar.gz" "$LS_URL"
+          echo "${LS_SHA256}  $TMP_DIR/linksave.tar.gz" | sha256sum -c -
+          tar -xzf "$TMP_DIR/linksave.tar.gz" -C "$TMP_DIR"
+          LS_BIN="$(find "$TMP_DIR" -maxdepth 3 -type f -name 'linksave' | head -n 1)"
+          test -n "$LS_BIN"
+          cp "$LS_BIN" target/linksave-aarch64
+          chmod 0755 target/linksave-aarch64
       - name: Stage BaseOS frontend package
         run: |
           STAGE=dist/fluxui
           mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/config" "$STAGE/profiles"
           cp target/aarch64-unknown-linux-gnu/device/fluxui "$STAGE/bin/fluxui"
           chmod 0755 "$STAGE/bin/fluxui"
+          cp target/linksave-aarch64 "$STAGE/bin/linksave"
+          chmod 0755 "$STAGE/bin/linksave"
           cp target/librkcrypto.so "$STAGE/lib/librkcrypto.so"
           chmod 0755 "$STAGE/lib/librkcrypto.so"
           cp config/platforms.toml "$STAGE/config/platforms.toml"
