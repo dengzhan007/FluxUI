@@ -461,8 +461,9 @@ th{color:var(--muted);font-weight:600}
   <!-- Tab 6: Multi-Cloud Save, Conflict Resolution, Bezels & Cheats -->
   <div class="panel" id="tab-cloud">
     <div class="card">
-      <h2>多云存档同步（WebDAV / LinkSave · ROM SHA-256 身份识别）
+      <h2>多云存档同步（WebDAV / 官方 LinkSave CLI · ROM SHA-256）
         <span class="row" style="gap:8px">
+          <span class="badge" id="cloud-ls-badge">LinkSave CLI: 检测中</span>
           <span class="badge" id="cloud-pw-badge">未设置密码</span>
           <button class="btn-sm" onclick="startNewCloudProfile()">+ 新建云配置</button>
         </span>
@@ -479,18 +480,43 @@ th{color:var(--muted);font-weight:600}
       <div class="form-grid">
         <div><label>云配置名称</label><input type="text" id="cl-name" placeholder="例如：坚果云 / 家里 LinkSave"></div>
         <div><label>服务提供商</label>
-          <select id="cl-provider">
-            <option value="webdav">WebDAV</option>
-            <option value="linksave">LinkSave</option>
+          <select id="cl-provider" onchange="toggleCloudProviderFields()">
+            <option value="webdav">WebDAV (内置轻量)</option>
+            <option value="linksave">LinkSave (官方 CLI)</option>
           </select>
         </div>
         <div><label>远端根目录</label><input type="text" id="cl-root" placeholder="FluxUI/Saves"></div>
       </div>
+      <div id="cl-linksave-row" class="form-grid" style="margin-top:8px;display:none">
+        <div><label>LinkSave 后端协议</label>
+          <select id="cl-ls-kind" onchange="toggleCloudProviderFields()">
+            <option value="http">linksave-server HTTP</option>
+            <option value="webdav">WebDAV (via LinkSave)</option>
+            <option value="s3">S3 兼容存储 (R2 / MinIO / OSS)</option>
+          </select>
+        </div>
+        <div><label>LinkSave App 命名空间（与 linkSlot 互通填 linkSlot）</label>
+          <input type="text" id="cl-ls-app" placeholder="linksave">
+        </div>
+      </div>
       <div class="row" style="gap:12px;margin-top:8px">
-        <div style="flex:2;min-width:220px"><label>WebDAV / LinkSave 地址</label><input type="text" id="cl-endpoint" placeholder="https://dav.example.com/dav/"></div>
-        <div style="flex:1;min-width:130px"><label>用户名</label><input type="text" id="cl-user"></div>
-        <div style="flex:1;min-width:130px"><label>密码 / 应用授权码</label><input type="password" id="cl-pass" placeholder="留空表示保留原密码"></div>
+        <div style="flex:2;min-width:220px"><label id="cl-endpoint-lbl">WebDAV 地址</label><input type="text" id="cl-endpoint" placeholder="https://dav.example.com/dav/"></div>
+        <div id="cl-user-wrap" style="flex:1;min-width:130px"><label>用户名</label><input type="text" id="cl-user"></div>
+        <div id="cl-pass-wrap" style="flex:1;min-width:130px"><label>密码 / 应用授权码</label><input type="password" id="cl-pass" placeholder="留空表示保留原密码"></div>
         <div style="width:100px"><label>超时(秒)</label><input type="number" id="cl-timeout" min="1" max="30" value="4"></div>
+      </div>
+      <div id="cl-s3-row" class="form-grid" style="margin-top:8px;display:none">
+        <div><label>S3 Bucket</label><input type="text" id="cl-s3-bucket" placeholder="my-saves-bucket"></div>
+        <div><label>S3 Region</label><input type="text" id="cl-s3-region" placeholder="auto / us-east-1"></div>
+        <div><label>S3 Access Key</label><input type="text" id="cl-s3-ak" placeholder="AKIA..."></div>
+        <div><label>S3 Secret Key</label><input type="password" id="cl-s3-sk" placeholder="留空表示保留原密钥"></div>
+        <div><label>S3 Path Style</label>
+          <select id="cl-s3-pathstyle">
+            <option value="auto">auto (自动)</option>
+            <option value="on">on (路径风格 / MinIO)</option>
+            <option value="off">off (虚拟主机风格)</option>
+          </select>
+        </div>
       </div>
       <div class="row" style="gap:10px;margin-top:12px">
         <button class="btn-primary" onclick="saveCloudProfile()">保存云配置与开关</button>
@@ -1097,6 +1123,46 @@ function fmtBytes(n){
   return (n/1048576).toFixed(2)+' MB';
 }
 
+function toggleCloudProviderFields(){
+  const prov=document.getElementById('cl-provider').value;
+  const lsKind=document.getElementById('cl-ls-kind').value||'http';
+  const isLs=prov==='linksave';
+  const isS3=isLs&&lsKind==='s3';
+  document.getElementById('cl-linksave-row').style.display=isLs?'grid':'none';
+  document.getElementById('cl-s3-row').style.display=isS3?'grid':'none';
+  document.getElementById('cl-user-wrap').style.display=isS3?'none':'block';
+  document.getElementById('cl-pass-wrap').style.display=isS3?'none':'block';
+  const epLbl=document.getElementById('cl-endpoint-lbl');
+  const epInp=document.getElementById('cl-endpoint');
+  if(!isLs){
+    epLbl.textContent='WebDAV 地址';
+    epInp.placeholder='https://dav.example.com/dav/';
+  }else if(lsKind==='s3'){
+    epLbl.textContent='S3 Endpoint 地址';
+    epInp.placeholder='https://s3.example.com';
+  }else if(lsKind==='webdav'){
+    epLbl.textContent='WebDAV 地址 (LinkSave)';
+    epInp.placeholder='https://dav.example.com/dav/';
+  }else{
+    epLbl.textContent='linksave-server 地址';
+    epInp.placeholder='http://192.168.1.10:8080';
+  }
+}
+
+function renderLinkSaveCliBadge(ls){
+  const b=document.getElementById('cloud-ls-badge');
+  if(!b)return;
+  if(ls&&ls.installed){
+    b.textContent=`LinkSave CLI ${ls.version||'已就绪'}`;
+    b.className='badge overlay';
+    b.title=ls.bin_path||'linksave';
+  }else{
+    b.textContent='LinkSave CLI 未安装';
+    b.className='badge warn';
+    b.title=(ls&&ls.error)||'未在系统路径或 bin/linksave 找到二进制';
+  }
+}
+
 function renderCloudProfiles(c){
   gCloudConfig=c;
   const list=document.getElementById('cl-profiles-list');
@@ -1106,7 +1172,9 @@ function renderCloudProfiles(c){
   }else{
     list.innerHTML=profiles.map(p=>{
       const isAct=p.id===c.active_profile_id;
-      const provLbl=p.provider==='linksave'?'LinkSave':'WebDAV';
+      const provLbl=p.provider==='linksave'
+        ?`LinkSave · ${(p.linksave_kind||'http').toUpperCase()}${p.linksave_app&&p.linksave_app!=='linksave'?' ('+p.linksave_app+')':''}`
+        :'WebDAV';
       return `<div class="cloud-prof ${isAct?'active':''}">
         <div class="row" style="justify-content:space-between;gap:6px">
           <strong style="font-size:13px">${esc(p.name)}</strong>
@@ -1126,12 +1194,23 @@ function fillCloudProfileForm(p){
   document.getElementById('cl-prof-id').value=p?p.id:'';
   document.getElementById('cl-name').value=p?p.name:'';
   document.getElementById('cl-provider').value=(p&&p.provider)||'webdav';
+  document.getElementById('cl-ls-kind').value=(p&&p.linksave_kind)||'http';
+  document.getElementById('cl-ls-app').value=(p&&p.linksave_app)||'linksave';
   document.getElementById('cl-endpoint').value=(p&&p.endpoint)||'';
   document.getElementById('cl-root').value=(p&&p.remote_root)||'FluxUI/Saves';
   document.getElementById('cl-user').value=(p&&p.username)||'';
   document.getElementById('cl-pass').value='';
+  document.getElementById('cl-s3-bucket').value=(p&&p.s3_bucket)||'';
+  document.getElementById('cl-s3-region').value=(p&&p.s3_region)||'';
+  document.getElementById('cl-s3-ak').value=(p&&p.s3_access_key)||'';
+  document.getElementById('cl-s3-sk').value='';
+  document.getElementById('cl-s3-pathstyle').value=(p&&p.s3_path_style)||'auto';
   document.getElementById('cl-timeout').value=(p&&p.timeout_secs)||4;
-  document.getElementById('cloud-pw-badge').textContent=(p&&p.has_password)?'已设置密码':'未设置密码';
+  const isS3=((p&&p.provider)==='linksave')&&((p&&p.linksave_kind)==='s3');
+  document.getElementById('cloud-pw-badge').textContent=isS3
+    ?((p&&p.has_s3_secret)?'已设置 S3 密钥':'未设置 S3 密钥')
+    :((p&&p.has_password)?'已设置密码':'未设置密码');
+  toggleCloudProviderFields();
 }
 
 function startNewCloudProfile(){
@@ -1173,7 +1252,11 @@ async function deleteCloudProfile(id){
 
 async function loadCloudConfig(){
   try{
-    const c=await api('/api/cloud/config');
+    const [c,pl]=await Promise.all([
+      api('/api/cloud/config'),
+      api('/api/cloud/profiles').catch(()=>null)
+    ]);
+    if(pl&&pl.linksave_cli)renderLinkSaveCliBadge(pl.linksave_cli);
     document.getElementById('cl-enabled').checked=!!c.enabled;
     document.getElementById('cl-sha256').checked=c.rom_sha256_identity!==false;
     document.getElementById('cl-states').checked=!!c.sync_states;
@@ -1184,7 +1267,8 @@ async function loadCloudConfig(){
     fillCloudProfileForm(act||{
       id:'',name:'',provider:c.provider,endpoint:c.endpoint,
       remote_root:c.remote_root,username:c.username,
-      has_password:c.has_password,timeout_secs:c.timeout_secs
+      has_password:c.has_password,timeout_secs:c.timeout_secs,
+      linksave_kind:'http',linksave_app:'linksave',s3_path_style:'auto'
     });
   }catch(e){}
   const bp=document.getElementById('bez-plat');
@@ -1203,10 +1287,17 @@ function readCloudForm(){
     auto_sync_on_launch:document.getElementById('cl-launch').checked,
     auto_sync_on_exit:document.getElementById('cl-exit').checked,
     provider:document.getElementById('cl-provider').value,
+    linksave_kind:document.getElementById('cl-ls-kind').value||'http',
+    linksave_app:document.getElementById('cl-ls-app').value.trim()||'linksave',
     endpoint:document.getElementById('cl-endpoint').value.trim(),
     remote_root:document.getElementById('cl-root').value.trim()||'FluxUI/Saves',
     username:document.getElementById('cl-user').value.trim(),
     password:document.getElementById('cl-pass').value,
+    s3_bucket:document.getElementById('cl-s3-bucket').value.trim(),
+    s3_region:document.getElementById('cl-s3-region').value.trim(),
+    s3_access_key:document.getElementById('cl-s3-ak').value.trim(),
+    s3_secret_key:document.getElementById('cl-s3-sk').value,
+    s3_path_style:document.getElementById('cl-s3-pathstyle').value||'auto',
     timeout_secs:parseInt(document.getElementById('cl-timeout').value||'4',10)
   };
 }
@@ -1224,10 +1315,17 @@ async function saveCloudProfile(){
           id:profId||null,
           name:profName||null,
           provider:f.provider,
+          linksave_kind:f.linksave_kind,
+          linksave_app:f.linksave_app,
           endpoint:f.endpoint,
           remote_root:f.remote_root,
           username:f.username,
           password:f.password,
+          s3_bucket:f.s3_bucket,
+          s3_region:f.s3_region,
+          s3_access_key:f.s3_access_key,
+          s3_secret_key:f.s3_secret_key,
+          s3_path_style:f.s3_path_style,
           timeout_secs:f.timeout_secs,
           activate:true
         })
@@ -1247,9 +1345,11 @@ async function saveCloudProfile(){
     });
     if(r.config){
       renderCloudProfiles(r.config);
-      document.getElementById('cloud-pw-badge').textContent=r.config.has_password?'已设置密码':'未设置密码';
+      const act=(r.config.profiles||[]).find(x=>x.id===r.config.active_profile_id);
+      if(act)fillCloudProfileForm(act);
     }
     document.getElementById('cl-pass').value='';
+    document.getElementById('cl-s3-sk').value='';
     toast('多云配置与同步策略已保存');
   }catch(e){toast('保存失败: '+e.message);}
 }
@@ -1259,7 +1359,7 @@ async function testCloudConn(){
   st.textContent='正在测试云端连接...';
   try{
     const r=await api('/api/cloud/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readCloudForm())});
-    st.textContent=`连接成功！远端目录已有 ${r.entries} 个条目。`;
+    st.textContent=(r.entries&&r.entries>0)?`连接成功！远端目录已有 ${r.entries} 个条目。`:'连接成功！云端存储可正常访问。';
     toast('云端连接测试成功');
   }catch(e){
     st.textContent='连接失败: '+e.message;
