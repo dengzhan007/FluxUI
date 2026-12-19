@@ -1,7 +1,8 @@
 //! Hardware control helpers for Pocket AIS (RK3562):
-//! - PWM backlight discovery, 5..=100% mapping, and 0-off for soft sleep
-//! - RK3562 `cpufreq` governor switching (`PowerSave` / `Balanced` / `Performance`)
-//! - CPU frequency & governor status reader for Web UI
+//! - PWM backlight discovery, 5..=100% mapping, and 0-off for sleep
+//! - RK3562 `cpufreq` & Mali-G52 `devfreq` governor switching (`PowerSave` / `Balanced` / `Performance`)
+//! - Linux S3 Suspend-to-RAM (`mem` / `deep`) ultra-low-power standby with graceful fallback
+//! - CPU/GPU frequency & governor status reader for Web UI
 
 use flux_mod::PerfProfile;
 use std::fs;
@@ -84,6 +85,66 @@ impl PerfGovernorCache {
 const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 const DEFAULT_CPUFREQ_ROOT: &str = "/sys/devices/system/cpu/cpufreq";
 const DEFAULT_DEVFREQ_ROOT: &str = "/sys/class/devfreq";
+const DEFAULT_POWER_STATE_PATH: &str = "/sys/power/state";
+const DEFAULT_MEM_SLEEP_PATH: &str = "/sys/power/mem_sleep";
+
+pub fn power_state_path() -> PathBuf {
+    std::env::var_os("FLUXUI_POWER_STATE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_POWER_STATE_PATH))
+}
+
+pub fn mem_sleep_path() -> PathBuf {
+    std::env::var_os("FLUXUI_MEM_SLEEP_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_MEM_SLEEP_PATH))
+}
+
+/// Returns true if the kernel advertises Suspend-to-RAM (`mem`) in `/sys/power/state`.
+pub fn supports_s3_mem_in(state_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(state_path) else {
+        return false;
+    };
+    raw.split_whitespace().any(|tok| tok == "mem")
+}
+
+/// Attempt to enter true Linux S3 Suspend-to-RAM (`mem` + `deep`).
+///
+/// Blocks inside the kernel until a configured hardware wakeup source (e.g. RK817 power key)
+/// resumes the SoC. Returns `Err` if disabled via `FLUXUI_DEEP_SLEEP=0`, unsupported, or if
+/// writing `/sys/power/state` fails (so callers can seamlessly fall back to soft sleep).
+pub fn enter_s3_mem_sleep_in(state_path: &Path, mem_sleep_path: &Path) -> Result<(), String> {
+    if std::env::var("FLUXUI_DEEP_SLEEP").as_deref() == Ok("0") {
+        return Err("disabled via FLUXUI_DEEP_SLEEP=0".to_string());
+    }
+    if !supports_s3_mem_in(state_path) {
+        return Err(format!(
+            "kernel does not advertise 'mem' in {}",
+            state_path.display()
+        ));
+    }
+    if let Ok(raw_mode) = fs::read_to_string(mem_sleep_path) {
+        let has_deep = raw_mode
+            .split_whitespace()
+            .any(|tok| tok.trim_matches(|c| c == '[' || c == ']') == "deep");
+        let already_deep = raw_mode.split_whitespace().any(|tok| tok == "[deep]");
+        if has_deep && !already_deep {
+            let _ = fs::write(mem_sleep_path, "deep\n");
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::sync();
+    }
+    fs::write(state_path, "mem\n")
+        .map_err(|e| format!("failed to enter S3 mem sleep via {}: {e}", state_path.display()))
+}
+
+pub fn enter_s3_mem_sleep() -> Result<(), String> {
+    enter_s3_mem_sleep_in(&power_state_path(), &mem_sleep_path())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BacklightNode {
@@ -666,6 +727,26 @@ mod tests {
             ),
             PerfProfile::PowerSave
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s3_mem_sleep_detects_deep_and_rejects_freeze_only() {
+        let root = make_tmp_dir("s3_sleep");
+        let state_file = root.join("state");
+        let mode_file = root.join("mem_sleep");
+
+        fs::write(&state_file, "freeze\n").unwrap();
+        assert!(!supports_s3_mem_in(&state_file));
+        assert!(enter_s3_mem_sleep_in(&state_file, &mode_file).is_err());
+
+        fs::write(&state_file, "freeze mem\n").unwrap();
+        fs::write(&mode_file, "[s2idle] deep\n").unwrap();
+        assert!(supports_s3_mem_in(&state_file));
+        enter_s3_mem_sleep_in(&state_file, &mode_file).unwrap();
+        assert_eq!(fs::read_to_string(&mode_file).unwrap().trim(), "deep");
+        assert_eq!(fs::read_to_string(&state_file).unwrap().trim(), "mem");
 
         let _ = fs::remove_dir_all(&root);
     }
