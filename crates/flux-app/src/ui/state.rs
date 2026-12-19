@@ -1,6 +1,8 @@
 //! UI application state, category tabs, non-blocking LED pulse state machine,
 //! folder browse projection, cross-platform search, and deterministic snapshot library builder.
 
+use super::details::GameDetailState;
+use super::guide::GuideReaderState;
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
 use flux_core::{
@@ -203,6 +205,8 @@ pub struct AppState {
     pub game_idx: usize,
     pub current_folder: Option<String>,
     pub search_modal: Option<SearchModalState>,
+    pub game_detail: Option<GameDetailState>,
+    pub guide_reader: Option<GuideReaderState>,
     pub show_grid: bool,
     pub grid_idx: usize,
     pub show_sys_menu: bool,
@@ -332,6 +336,8 @@ impl AppState {
             game_idx: 0,
             current_folder: None,
             search_modal: None,
+            game_detail: None,
+            guide_reader: None,
             show_grid: false,
             grid_idx: 0,
             show_sys_menu: false,
@@ -466,6 +472,8 @@ impl AppState {
             game_idx: 0,
             current_folder: None,
             search_modal: None,
+            game_detail: None,
+            guide_reader: None,
             show_grid: false,
             grid_idx: 0,
             show_sys_menu: false,
