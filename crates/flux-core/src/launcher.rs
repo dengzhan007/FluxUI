@@ -1002,9 +1002,20 @@ mod tests {
 
         let count = sync_nds_real_bios(&bios, &sys, "/storage/roms/bios");
         assert_eq!(count, 2);
-        assert!(sys.join("nds_bios_arm7.bin").exists());
-        assert!(sys.join("nds_bios_arm9.bin").exists());
-        assert!(!sys.join("nds_firmware.bin").exists());
+        assert!(std::fs::symlink_metadata(sys.join("nds_bios_arm7.bin")).is_ok());
+        assert!(std::fs::symlink_metadata(sys.join("nds_bios_arm9.bin")).is_ok());
+        assert!(std::fs::symlink_metadata(sys.join("nds_firmware.bin")).is_err());
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                std::fs::read_link(sys.join("nds_bios_arm7.bin")).unwrap(),
+                PathBuf::from("/storage/roms/bios/bios7.bin")
+            );
+            assert_eq!(
+                std::fs::read_link(sys.join("nds_bios_arm9.bin")).unwrap(),
+                PathBuf::from("/storage/roms/bios/nds_bios_arm9.bin")
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
