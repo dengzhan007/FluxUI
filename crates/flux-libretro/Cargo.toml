@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 libc.workspace = true
+lz4_flex.workspace = true
 serde.workspace = true
 zip.workspace = true
 
