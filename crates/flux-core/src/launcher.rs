@@ -171,7 +171,7 @@ pub fn build_launch_plan_with_bridge(
 ///   `/dev/tty1` stdin so headless `launch.sh` sessions never hit `udev` missing `/run/udev/`
 /// - `gl` + `kms` video and `alsa` on `plughw:0,0` (chroot ALSA `default` fails with `Host is down`)
 /// - `+4.0 dB` audio gain to match FluxUI UI SFX perceived loudness
-/// - Full `rk3562-joystick` button/axis map + hotkeys (`SELECT+START` exit, `SELECT+X` menu)
+/// - Full `rk3562-joystick` button/axis map + single-press HOME (`btn 10`) menu toggle
 pub const CHROOT_RETROARCH_CFG_CONTENT: &str = "\
 system_directory = \"/storage/roms/bios\"
 global_core_options = \"true\"
@@ -211,11 +211,11 @@ input_player1_r_x_minus_axis = \"-3\"
 input_player1_r_x_plus_axis = \"+3\"
 input_player1_r_y_minus_axis = \"-4\"
 input_player1_r_y_plus_axis = \"+4\"
-input_enable_hotkey_btn = \"8\"
-input_exit_emulator_btn = \"9\"
-input_menu_toggle_btn = \"2\"
-input_save_state_btn = \"5\"
-input_load_state_btn = \"4\"
+input_enable_hotkey_btn = \"nul\"
+input_exit_emulator_btn = \"nul\"
+input_menu_toggle_btn = \"10\"
+input_save_state_btn = \"nul\"
+input_load_state_btn = \"nul\"
 ";
 
 pub fn build_chroot_retroarch_cfg(platform_id: &str) -> String {
@@ -246,6 +246,148 @@ pub fn patch_flycast_emu_cfg(raw: &str) -> String {
         out.push_str("\n[audio]\nbackend = alsa\n");
     }
     out
+}
+
+pub fn patch_flycast_mapping_cfg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut has_home_menu = raw.lines().any(|l| l.trim().ends_with("10:btn_menu"));
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            if rhs.trim() == "8:btn_menu" {
+                out.push_str(&format!("{} = 10:btn_menu\n", lhs.trim()));
+                has_home_menu = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !has_home_menu {
+        out.push_str("bind10 = 10:btn_menu\n");
+    }
+    out
+}
+
+pub fn patch_drastic_gptk(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut replaced = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((lhs, _)) = trimmed.split_once('=') {
+            if lhs.trim() == "guide" {
+                out.push_str("guide = m\n");
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !replaced {
+        out.push_str("guide = m\n");
+    }
+    out
+}
+
+pub fn patch_ppsspp_controls_ini(raw: &str) -> String {
+    const PAUSE_LINE: &str = "Pause = 1-111,10-110,10-198";
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut replaced = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((lhs, _)) = trimmed.split_once('=') {
+            if lhs.trim() == "Pause" {
+                out.push_str(PAUSE_LINE);
+                out.push('\n');
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !replaced {
+        if !raw.contains("[ControlMapping]") {
+            out.push_str("[ControlMapping]\n");
+        }
+        out.push_str(PAUSE_LINE);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn n64_core_options() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("mupen64plus-cpucore", "dynamic_recompiler"),
+        ("mupen64plus-rdp-plugin", "gliden64"),
+        ("mupen64plus-rsp-plugin", "hle"),
+        ("mupen64plus-43screensize", "320x240"),
+        ("mupen64plus-EnableFBEmulation", "False"),
+        ("mupen64plus-ThreadedRenderer", "True"),
+        ("mupen64plus-FrameDuping", "True"),
+        ("mupen64plus-EnableCopyColorToRDRAM", "Off"),
+        ("mupen64plus-EnableCopyDepthToRDRAM", "Off"),
+        ("mupen64plus-EnableCopyAuxToRDRAM", "False"),
+        ("mupen64plus-EnableLODEmulation", "False"),
+        ("mupen64plus-HybridFilter", "False"),
+        ("mupen64plus-BilinearMode", "standard"),
+    ]
+}
+
+/// Links (on Unix) or copies valid, exact-size real NDS BIOS/firmware files from `bios_dir`
+/// into DraStic's `system_dir`. Files whose byte size does not match standard Nintendo dumps
+/// are ignored so invalid dumps never overwrite working DraStic defaults.
+pub fn sync_nds_real_bios(bios_dir: &Path, system_dir: &Path, chroot_bios_dir: &str) -> usize {
+    const SPECS: &[(&str, &[&str], u64)] = &[
+        ("nds_bios_arm7.bin", &["nds_bios_arm7.bin", "bios7.bin"], 16_384),
+        ("nds_bios_arm9.bin", &["nds_bios_arm9.bin", "bios9.bin"], 4_096),
+        ("nds_firmware.bin", &["nds_firmware.bin", "firmware.bin"], 262_144),
+    ];
+    let Ok(entries) = std::fs::read_dir(bios_dir) else {
+        return 0;
+    };
+    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                files.push((name, path, meta.len()));
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(system_dir);
+    let mut synced = 0;
+    for &(dst_name, candidates, expected_size) in SPECS {
+        let matched = candidates.iter().find_map(|cand| {
+            files.iter().find(|(name, _, len)| {
+                *len == expected_size && name.eq_ignore_ascii_case(cand)
+            })
+        });
+        let Some((actual_name, src_path, _)) = matched else {
+            continue;
+        };
+        let dst_path = system_dir.join(dst_name);
+        let _ = std::fs::remove_file(&dst_path);
+        #[cfg(unix)]
+        {
+            let target = format!("{}/{actual_name}", chroot_bios_dir.trim_end_matches('/'));
+            if std::os::unix::fs::symlink(target, &dst_path).is_ok() {
+                synced += 1;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (chroot_bios_dir, actual_name);
+            if std::fs::copy(src_path, &dst_path).is_ok() {
+                synced += 1;
+            }
+        }
+        #[cfg(unix)]
+        let _ = src_path;
+    }
+    synced
 }
 
 pub fn upsert_retroarch_core_options(raw: &str, pairs: &[(&str, &str)]) -> String {
@@ -414,6 +556,13 @@ pub fn execute_launch_plan_cancellable(
                     let _ = std::fs::write(&emu_cfg, patched);
                 }
             }
+            let mapping_cfg = dst.join("mappings/SDL_retrogame_joypad.cfg");
+            if let Ok(raw) = std::fs::read_to_string(&mapping_cfg) {
+                let patched = patch_flycast_mapping_cfg(&raw);
+                if patched != raw {
+                    let _ = std::fs::write(&mapping_cfg, patched);
+                }
+            }
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/bios/dc");
             #[cfg(unix)]
             {
@@ -448,6 +597,18 @@ pub fn execute_launch_plan_cancellable(
                 let _ = std::fs::write(core_opts, patched);
             }
         }
+        if plan.platform_id == "n64" {
+            let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
+            let core_opts = Path::new("/run/emmc-storage/.config/retroarch/retroarch-core-options.cfg");
+            if let Some(parent) = core_opts.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let existing = std::fs::read_to_string(core_opts).unwrap_or_default();
+            let patched = upsert_retroarch_core_options(&existing, n64_core_options());
+            if patched != existing {
+                let _ = std::fs::write(core_opts, patched);
+            }
+        }
         if plan.platform_id == "nds" {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
             let dst = Path::new("/run/emmc-storage/.config/drastic");
@@ -462,11 +623,15 @@ pub fn execute_launch_plan_cancellable(
             if src.join("system").is_dir() {
                 copy_missing_files(&src.join("system"), &dst.join("system"));
             }
+            sync_nds_real_bios(
+                Path::new("/run/emmc-storage/roms/bios"),
+                &dst.join("system"),
+                "/storage/roms/bios",
+            );
             #[cfg(unix)]
             {
                 for name in [
                     "drastic",
-                    "drastic.gptk",
                     "drastic_logo_0.raw",
                     "drastic_logo_1.raw",
                     "game_database.xml",
@@ -481,6 +646,16 @@ pub fn execute_launch_plan_cancellable(
                             format!("/usr/config/drastic/{name}"),
                             &link_path,
                         );
+                    }
+                }
+                let gptk_dst = dst.join("drastic.gptk");
+                if let Ok(raw) = std::fs::read_to_string(src.join("drastic.gptk")) {
+                    let patched = patch_drastic_gptk(&raw);
+                    if std::fs::symlink_metadata(&gptk_dst).is_ok_and(|m| m.file_type().is_symlink()) {
+                        let _ = std::fs::remove_file(&gptk_dst);
+                    }
+                    if std::fs::read_to_string(&gptk_dst).ok().as_deref() != Some(patched.as_str()) {
+                        let _ = std::fs::write(&gptk_dst, patched);
                     }
                 }
                 if !dst.join("backup").exists() {
@@ -503,6 +678,13 @@ pub fn execute_launch_plan_cancellable(
             if !dst.exists() && src.is_dir() {
                 let _ = std::fs::create_dir_all("/run/emmc-storage/.config");
                 let _ = Command::new("cp").args(["-rf"]).arg(src).arg(dst).status();
+            }
+            let controls_ini = dst.join("PSP/SYSTEM/controls.ini");
+            if let Ok(raw) = std::fs::read_to_string(&controls_ini) {
+                let patched = patch_ppsspp_controls_ini(&raw);
+                if patched != raw {
+                    let _ = std::fs::write(&controls_ini, patched);
+                }
             }
         }
         if plan.platform_id == "ports" {
@@ -584,10 +766,14 @@ pub fn execute_launch_plan_cancellable(
                             {
                                 let targets = [
                                     "gptokeyb",
+                                    "gptokeyb2",
                                     "drastic_sense.sh",
                                     "drastic",
                                     "yabasanshiro",
                                     "flycast",
+                                    "ppsspp",
+                                    "PPSSPPSDL",
+                                    "Celeste64",
                                     "weston",
                                     "seatd",
                                 ];
@@ -799,5 +985,53 @@ mod tests {
         assert!(script.contains("SDL_VIDEODRIVER=wayland"));
         assert!(script.contains("AUDIODEV=plughw:0,0"));
         assert!(script.contains("trap cleanup EXIT INT TERM"));
+    }
+
+    #[test]
+    fn syncs_only_exact_size_nds_real_bios_files() {
+        let root = std::env::temp_dir().join(format!("fluxui_nds_bios_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bios = root.join("bios");
+        let sys = root.join("system");
+        std::fs::create_dir_all(&bios).unwrap();
+
+        std::fs::write(bios.join("bios7.bin"), vec![0x77u8; 16_384]).unwrap();
+        std::fs::write(bios.join("nds_bios_arm9.bin"), vec![0x99u8; 4_096]).unwrap();
+        // Wrong firmware size (131072 instead of 262144) must NOT be synced.
+        std::fs::write(bios.join("firmware.bin"), vec![0x11u8; 131_072]).unwrap();
+
+        let count = sync_nds_real_bios(&bios, &sys, "/storage/roms/bios");
+        assert_eq!(count, 2);
+        assert!(sys.join("nds_bios_arm7.bin").exists());
+        assert!(sys.join("nds_bios_arm9.bin").exists());
+        assert!(!sys.join("nds_firmware.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patches_retroarch_drastic_ppsspp_flycast_home_menu_and_n64_options() {
+        let ra = build_chroot_retroarch_cfg("n64");
+        assert!(ra.contains("input_enable_hotkey_btn = \"nul\""));
+        assert!(ra.contains("input_menu_toggle_btn = \"10\""));
+
+        let gptk = patch_drastic_gptk("back = \\\nstart = \\\nb_hk = m\n");
+        assert!(gptk.contains("guide = m"));
+        let gptk2 = patch_drastic_gptk("guide = enter\nb_hk = m\n");
+        assert!(gptk2.contains("guide = m"));
+        assert!(!gptk2.contains("guide = enter"));
+
+        let ini = patch_ppsspp_controls_ini("[ControlMapping]\nUp = 10-19\n");
+        assert!(ini.contains("Pause = 1-111,10-110,10-198"));
+
+        let fly = patch_flycast_mapping_cfg("[digital]\nbind8 = 8:btn_menu\nbind9 = 9:btn_start\n");
+        assert!(fly.contains("bind8 = 10:btn_menu"));
+        assert!(!fly.contains("8:btn_menu"));
+
+        let n64 = upsert_retroarch_core_options("", n64_core_options());
+        assert!(n64.contains("mupen64plus-cpucore = \"dynamic_recompiler\""));
+        assert!(n64.contains("mupen64plus-EnableFBEmulation = \"False\""));
+        assert!(n64.contains("mupen64plus-43screensize = \"320x240\""));
+        assert!(n64.contains("mupen64plus-ThreadedRenderer = \"True\""));
     }
 }
