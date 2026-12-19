@@ -12,8 +12,9 @@ use std::collections::VecDeque;
 /// Heavy cores (PS1/N64/DC) exceeding this threshold trip the circuit breaker to prevent OOM on RK3562.
 pub const MAX_REWIND_STATE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default frame interval between rewind snapshots (~166ms at 60 FPS).
-pub const REWIND_SAMPLE_INTERVAL_FRAMES: u32 = 10;
+/// Default frame interval between rewind snapshots (~33ms at 60 FPS => 30 snapshots/sec,
+/// yielding smooth 60 FPS reverse playback at ~2× speed while holding Rewind).
+pub const REWIND_SAMPLE_INTERVAL_FRAMES: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RewindCircuitBreak {
@@ -331,7 +332,7 @@ mod tests {
             rb.len()
         );
         assert!(rb.used_bytes() <= rb.max_bytes());
-        assert!(rb.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, 60.0) >= 20.0);
+        assert!(rb.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, 60.0) >= 4.0);
     }
 
     #[test]
