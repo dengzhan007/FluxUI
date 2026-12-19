@@ -608,7 +608,12 @@ impl AppState {
     pub fn platform_core_mods(&self, platform_id: &str) -> Vec<&DiscoveredCoreMod> {
         self.core_mods
             .iter()
-            .filter(|m| m.entry.platforms.iter().any(|p| p == platform_id))
+            .filter(|m| {
+                m.entry
+                    .platforms
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(platform_id))
+            })
             .collect()
     }
 
@@ -628,11 +633,61 @@ impl AppState {
         mods.into_iter().find(|m| m.entry.priority > 0)
     }
 
+    /// Resolve effective core Mod for a single game:
+    /// 1. `user_prefs.game_cores[rom_path] == "default"` => force built-in platform core (`None`).
+    /// 2. `user_prefs.game_cores[rom_path] == "<mod_core_id>"` => use matching Mod core for this platform.
+    /// 3. Absent or stale => fall back to `resolved_core_mod(platform_id)`.
+    pub fn resolved_game_core_mod(
+        &self,
+        platform_id: &str,
+        rom_path: &Path,
+    ) -> Option<&DiscoveredCoreMod> {
+        let rom_key = rom_path.to_string_lossy();
+        if let Some(pref) = self.user_prefs.game_cores.get(rom_key.as_ref()) {
+            if pref == "default" {
+                return None;
+            }
+            let mods = self.platform_core_mods(platform_id);
+            if let Some(matched) = mods.into_iter().find(|m| &m.entry.id == pref) {
+                return Some(matched);
+            }
+        }
+        self.resolved_core_mod(platform_id)
+    }
+
     pub fn active_core_label(&self, platform: &PlatformDef) -> String {
         if let Some(m) = self.resolved_core_mod(&platform.id) {
             format!("{} (Mod)", m.entry.name)
         } else {
             platform.core.trim_end_matches("_libretro.so").to_string()
+        }
+    }
+
+    pub fn active_game_core_label(&self, platform: &PlatformDef, rom_path: &Path) -> String {
+        if let Some(m) = self.resolved_game_core_mod(&platform.id, rom_path) {
+            format!("{} (Mod)", m.entry.name)
+        } else {
+            platform.core.trim_end_matches("_libretro.so").to_string()
+        }
+    }
+
+    pub fn game_core_override_label(&self, platform: &PlatformDef, rom_path: &Path) -> String {
+        let mods = self.platform_core_mods(&platform.id);
+        let builtin = platform.core.trim_end_matches("_libretro.so");
+        if mods.is_empty() {
+            return format!("{builtin} (无 Mod)");
+        }
+        let rom_key = rom_path.to_string_lossy();
+        match self.user_prefs.game_cores.get(rom_key.as_ref()).map(String::as_str) {
+            Some("default") => format!("内置核心 ({builtin})"),
+            Some(id) => {
+                if let Some(m) = mods.into_iter().find(|m| m.entry.id == id) {
+                    format!("{} (Mod)", m.entry.name)
+                } else {
+                    format!("跟随平台 ({})", self.active_core_label(platform))
+                }
+            }
+            None => format!("跟随平台 ({})", self.active_core_label(platform)),
         }
     }
 
@@ -669,6 +724,56 @@ impl AppState {
         self.user_prefs
             .platform_cores
             .insert(platform_id.to_string(), next_id);
+        self.save_user_prefs();
+        Some(next_label)
+    }
+
+    pub fn cycle_game_core(
+        &mut self,
+        platform_id: &str,
+        rom_path: &Path,
+        dir: i8,
+    ) -> Option<String> {
+        let mod_ids: Vec<(String, String)> = self
+            .platform_core_mods(platform_id)
+            .into_iter()
+            .map(|m| (m.entry.id.clone(), format!("{} (Mod)", m.entry.name)))
+            .collect();
+        if mod_ids.is_empty() {
+            return None;
+        }
+        let mut options: Vec<(String, String)> = vec![
+            (String::new(), "跟随平台".into()),
+            ("default".into(), "内置核心".into()),
+        ];
+        options.extend(mod_ids);
+
+        let rom_key = rom_path.to_string_lossy().into_owned();
+        let cur_id = self
+            .user_prefs
+            .game_cores
+            .get(&rom_key)
+            .map(String::as_str)
+            .unwrap_or("");
+        let cur_idx = options
+            .iter()
+            .position(|(id, _)| id == cur_id)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        let (next_id, next_label) = options[next_idx].clone();
+        if next_id.is_empty() {
+            self.user_prefs.game_cores.remove(&rom_key);
+        } else {
+            self.user_prefs.game_cores.insert(rom_key, next_id);
+        }
         self.save_user_prefs();
         Some(next_label)
     }
@@ -1344,6 +1449,7 @@ pub fn visible_selected_row(state: &AppState) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flux_mod::{CoreModEntry, CoreRunnerPreference};
 
     fn test_catalog() -> PlatformCatalog {
         PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
@@ -1495,5 +1601,85 @@ mod tests {
         let r3 = state.search_all_games("hjdt");
         assert_eq!(r3.len(), 1);
         assert!(r3[0].game.title.contains("合金弹头"));
+    }
+
+    #[test]
+    fn per_game_core_override_precedence_and_cycling() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        let gba = state
+            .catalog
+            .platforms
+            .iter()
+            .find(|p| p.id == "gba")
+            .unwrap()
+            .clone();
+        let rom_a = PathBuf::from("/mnt/sdcard/Games/GBA/Castlevania - Aria of Sorrow (CN).gba");
+        let rom_b = PathBuf::from("/mnt/sdcard/Games/GBA/Pokemon Emerald.gba");
+
+        state.core_mods = vec![
+            DiscoveredCoreMod {
+                mod_id: "mod-armgba".into(),
+                mod_root: PathBuf::from("/mnt/sdcard/Mods/mod-armgba"),
+                entry: CoreModEntry {
+                    id: "armgba".into(),
+                    name: "armGBA".into(),
+                    platforms: vec!["GBA".into()],
+                    core_so: "cores/armgba_libretro.so".into(),
+                    runner: CoreRunnerPreference::Direct,
+                    priority: 100,
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    wayland: false,
+                },
+                so_path: PathBuf::from("/mnt/sdcard/Mods/mod-armgba/cores/armgba_libretro.so"),
+            },
+            DiscoveredCoreMod {
+                mod_id: "mod-alt".into(),
+                mod_root: PathBuf::from("/mnt/sdcard/Mods/mod-alt"),
+                entry: CoreModEntry {
+                    id: "gpsp_standalone".into(),
+                    name: "gpSP Plus".into(),
+                    platforms: vec!["gba".into()],
+                    core_so: "bin/gpsp.sh".into(),
+                    runner: CoreRunnerPreference::Standalone,
+                    priority: 10,
+                    args: vec!["{rom}".into()],
+                    env: BTreeMap::new(),
+                    wayland: false,
+                },
+                so_path: PathBuf::from("/mnt/sdcard/Mods/mod-alt/bin/gpsp.sh"),
+            },
+        ];
+
+        // By default both games follow platform high-priority Mod (armGBA)
+        assert_eq!(
+            state.resolved_game_core_mod("gba", &rom_a).map(|m| m.entry.id.as_str()),
+            Some("armgba")
+        );
+        assert!(state.game_core_override_label(&gba, &rom_a).starts_with("跟随平台"));
+
+        // Cycle rom_a forward: 跟随平台 -> 内置核心 ("default")
+        let lbl1 = state.cycle_game_core("gba", &rom_a, 1).unwrap();
+        assert_eq!(lbl1, "内置核心");
+        assert!(state.resolved_game_core_mod("gba", &rom_a).is_none());
+        assert_eq!(state.active_game_core_label(&gba, &rom_a), "mgba");
+        // rom_b still follows platform Mod
+        assert_eq!(
+            state.resolved_game_core_mod("gba", &rom_b).map(|m| m.entry.id.as_str()),
+            Some("armgba")
+        );
+
+        // Cycle rom_a forward twice -> armGBA -> gpSP Plus
+        assert_eq!(state.cycle_game_core("gba", &rom_a, 1).as_deref(), Some("armGBA (Mod)"));
+        assert_eq!(state.cycle_game_core("gba", &rom_a, 1).as_deref(), Some("gpSP Plus (Mod)"));
+        assert_eq!(
+            state.resolved_game_core_mod("gba", &rom_a).map(|m| m.entry.id.as_str()),
+            Some("gpsp_standalone")
+        );
+        assert_eq!(state.active_game_core_label(&gba, &rom_a), "gpSP Plus (Mod)");
+
+        // Cycle once more wraps back to 跟随平台 (removes override key)
+        assert_eq!(state.cycle_game_core("gba", &rom_a, 1).as_deref(), Some("跟随平台"));
+        assert!(!state.user_prefs.game_cores.contains_key(rom_a.to_string_lossy().as_ref()));
     }
 }
