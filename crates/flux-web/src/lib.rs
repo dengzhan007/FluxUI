@@ -508,7 +508,8 @@ fn rename_if_present(src: &Path, dst: &Path) -> bool {
 }
 
 /// Synchronize covers, SRAM saves, save states (with PNG thumbnails), cheats,
-/// per-game bezels, `play_stats.toml`, and `user_prefs.game_cores` when a ROM is renamed on disk.
+/// per-game bezels, `play_stats.toml`, `user_prefs.game_cores`, and `user_prefs.game_controls`
+/// when a ROM is renamed on disk.
 fn sync_associated_files_on_rename(
     ctx: &WebServerContext,
     plat: &PlatformDef,
@@ -617,12 +618,12 @@ fn sync_associated_files_on_rename(
         }
     }
 
-    // 6. Per-game core override in UserPrefs
+    // 6. Per-game core override & control profile in UserPrefs
     let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
-    if prefs.rename_game_core_key(&old_str, &new_str) {
-        if save_prefs_atomic(&prefs, &ctx.user_prefs_path).is_ok() {
-            sum.updated_game_core = true;
-        }
+    let changed_core = prefs.rename_game_core_key(&old_str, &new_str);
+    let changed_ctrl = prefs.rename_game_controls_key(&old_str, &new_str);
+    if (changed_core || changed_ctrl) && save_prefs_atomic(&prefs, &ctx.user_prefs_path).is_ok() {
+        sum.updated_game_core = changed_core;
     }
 
     sum

@@ -1,6 +1,9 @@
 //! FluxUI event loop, double-buffered KMSDRM scheduling, emulator handoff,
 //! and headless `--dump-frame` PNG snapshot exporter.
 
+pub mod controls;
+pub mod details;
+pub mod guide;
 pub mod hotkeys;
 pub mod hwctrl;
 pub mod ingame;
@@ -13,6 +16,7 @@ pub mod sysinfo;
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
+use details::GameDetailState;
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
 use flux_cloud::{CloudLaunchHook, default_cloud_config_path};
 use flux_core::{
@@ -22,6 +26,7 @@ use flux_core::{
 use flux_led::LedClient;
 use flux_mod::{AnimationSpeed, CoreRunnerPreference, default_mods_roots, default_wallpapers_dir};
 use flux_web::{WebConfig, WebServerContext, spawn_server};
+use guide::GuideReaderState;
 use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
     try_load_direct_core,
@@ -260,6 +265,14 @@ pub fn run_ui(
             dirty_frames = dirty_frames.max(2);
         }
 
+        if state
+            .game_detail
+            .as_mut()
+            .is_some_and(|d| d.poll_video_frame())
+        {
+            dirty_frames = dirty_frames.max(1);
+        }
+
         let target_row = visible_selected_row(&state) as f32;
         let linear_step = match state.theme().anim_speed {
             AnimationSpeed::Off => 100.0,
@@ -289,6 +302,8 @@ pub fn run_ui(
         if !state.show_sys_menu
             && !state.show_grid
             && state.search_modal.is_none()
+            && state.game_detail.is_none()
+            && state.guide_reader.is_none()
             && state.marquee_active
             && state.theme().anim_speed != AnimationSpeed::Off
         {
@@ -362,6 +377,106 @@ pub fn run_ui(
                     continue;
                 }
                 _ => {}
+            }
+
+            if state.guide_reader.is_some() {
+                let close = if let Some(reader) = state.guide_reader.as_mut() {
+                    reader.handle_action(action)
+                } else {
+                    false
+                };
+                if close {
+                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    state.guide_reader = None;
+                } else {
+                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                }
+                continue;
+            }
+
+            if state.game_detail.is_some() {
+                match action {
+                    InputAction::Back | InputAction::Exit => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.game_detail = None;
+                    }
+                    InputAction::Up => {
+                        if let Some(d) = state.game_detail.as_mut() {
+                            d.scroll_up();
+                        }
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                    }
+                    InputAction::Down => {
+                        if let Some(d) = state.game_detail.as_mut() {
+                            d.scroll_down();
+                        }
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                    }
+                    InputAction::ToggleTheme | InputAction::ToggleFavorite => {
+                        let toggle_info = state.game_detail.as_ref().map(|d| {
+                            (
+                                d.platform.id.clone(),
+                                d.game.rom_path.to_string_lossy().into_owned(),
+                                d.game.title.clone(),
+                            )
+                        });
+                        if let Some((pid, rom_str, title)) = toggle_info {
+                            let fav = state.play_stats.toggle_favorite(&pid, &rom_str, &title);
+                            state.save_play_stats();
+                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                            state.set_toast(if fav {
+                                format!("已加入收藏: {title}")
+                            } else {
+                                format!("已取消收藏: {title}")
+                            });
+                        }
+                    }
+                    InputAction::PlatformMenu => {
+                        let first_guide = state
+                            .game_detail
+                            .as_ref()
+                            .and_then(|d| d.guide_files.first().cloned());
+                        if let Some(path) = first_guide {
+                            match GuideReaderState::open(&path) {
+                                Ok(reader) => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.guide_reader = Some(reader);
+                                }
+                                Err(err) => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    state.set_toast(format!("打开攻略失败: {err}"));
+                                }
+                            }
+                        } else {
+                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                            state.set_toast("未找到该游戏的 TXT / EPUB 攻略");
+                        }
+                    }
+                    InputAction::Confirm => {
+                        if let Some(detail) = state.game_detail.take() {
+                            let row = ActiveGameRow {
+                                platform: detail.platform,
+                                game: detail.game,
+                            };
+                            launch_or_resume_row(
+                                row,
+                                &mut state,
+                                &mut sdl_slot,
+                                &mut canvas,
+                                &mut audio,
+                                &sys,
+                                &mut suspended_session,
+                                &mut axis_state,
+                                &mut led_throttler,
+                                &mut led_state,
+                                &led,
+                                &mut dirty_frames,
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
             }
 
             if state.disc_select.is_some() {
@@ -774,7 +889,7 @@ pub fn run_ui(
             }
 
             if state.show_sys_menu {
-                const SYS_MENU_COUNT: usize = 25;
+                const SYS_MENU_COUNT: usize = 26;
                 match action {
                     InputAction::Back | InputAction::Exit => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -800,19 +915,30 @@ pub fn run_ui(
                                 state.show_sys_menu = false;
                                 state.search_modal = Some(SearchModalState::new());
                             }
-                            1 => {
+                            1 if action == InputAction::Confirm => {
+                                if let Some(row) = state.active_selected_row() {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.show_sys_menu = false;
+                                    state.game_detail =
+                                        Some(GameDetailState::open(row.platform, row.game));
+                                } else {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    state.set_toast("请先选中一款游戏");
+                                }
+                            }
+                            2 => {
                                 state.adjust_volume(dir * 5);
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
-                            2 => {
+                            3 => {
                                 state.adjust_brightness(dir * 5);
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
-                            3 => {
+                            4 => {
                                 state.cycle_sleep_timeout(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            4 => {
+                            5 => {
                                 state.cycle_perf_profile(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 state.set_toast(format!(
@@ -820,7 +946,7 @@ pub fn run_ui(
                                     state.user_prefs.perf_profile.label()
                                 ));
                             }
-                            5 => {
+                            6 => {
                                 state.cycle_fast_forward_speed(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                 state.set_toast(format!(
@@ -828,15 +954,15 @@ pub fn run_ui(
                                     state.user_prefs.effective_fast_forward_speed()
                                 ));
                             }
-                            6 => {
+                            7 => {
                                 state.cycle_font_scale(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
-                            7 => {
+                            8 => {
                                 state.toggle_ui_sfx();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            8 => {
+                            9 => {
                                 state.toggle_bgm_enabled();
                                 sync_theme_bgm(&state, &mut audio);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
@@ -846,12 +972,12 @@ pub fn run_ui(
                                     "背景音乐: 关闭".to_string()
                                 });
                             }
-                            9 => {
+                            10 => {
                                 state.adjust_bgm_volume(dir * 5);
                                 audio.set_bgm_volume(state.user_prefs.effective_bgm_volume());
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
-                            10 => {
+                            11 => {
                                 let len = state.themes.len().max(1);
                                 let next = if dir < 0 {
                                     if state.theme_idx == 0 { len - 1 } else { state.theme_idx - 1 }
@@ -862,14 +988,14 @@ pub fn run_ui(
                                 sync_theme_bgm(&state, &mut audio);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            11 => {
+                            12 => {
                                 let lbl = state.cycle_wallpaper(dir);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 let lcol = state.active_led_color().to_string();
                                 led_state.set_color(&led, &lcol);
                                 state.set_toast(format!("壁纸: {lbl}"));
                             }
-                            12 => {
+                            13 => {
                                 state.toggle_led_enabled();
                                 led.set_enabled(state.user_prefs.led_enabled);
                                 if state.user_prefs.led_enabled {
@@ -878,19 +1004,19 @@ pub fn run_ui(
                                 }
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            13 => {
+                            14 => {
                                 state.adjust_led_brightness(dir);
                                 led.set_user_brightness(state.user_prefs.effective_led_brightness());
                                 trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             }
-                            14 => {
+                            15 => {
                                 state.toggle_led_color_source();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 let lcol = state.active_led_color().to_string();
                                 led_state.set_color(&led, &lcol);
                                 state.set_toast(format!("摇杆灯: {}", state.led_source_label()));
                             }
-                            15 => {
+                            16 => {
                                 state.cycle_dpad_debounce(dir);
                                 sdl_slot
                                     .as_mut()
@@ -898,7 +1024,7 @@ pub fn run_ui(
                                     .set_dpad_debounce(state.user_prefs.dpad_debounce);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             }
-                            16 => {
+                            17 => {
                                 if let Some(lib) = state.active_library() {
                                     let pid = lib.platform.id.clone();
                                     if let Some(lbl) = state.cycle_platform_core(&pid, dir) {
@@ -907,7 +1033,7 @@ pub fn run_ui(
                                     }
                                 }
                             }
-                            17 => {
+                            18 => {
                                 if let Some(row) = state.active_selected_row() {
                                     if let Some(lbl) = state.cycle_game_core(
                                         &row.platform.id,
@@ -919,12 +1045,12 @@ pub fn run_ui(
                                     }
                                 }
                             }
-                            18 => {
+                            19 => {
                                 let mode = state.toggle_browse_mode();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 state.set_toast(format!("列表浏览模式: {}", mode.label()));
                             }
-                            19 => {
+                            20 => {
                                 state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
                                 state.save_user_prefs();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
@@ -934,19 +1060,19 @@ pub fn run_ui(
                                     "动态反射边框: 关闭".to_string()
                                 });
                             }
-                            20 if action == InputAction::Confirm => {
+                            21 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.wifi_idx = 0;
                                 state.network_page = NetworkPage::Wifi;
                                 net_mgr.send(NetworkCommand::RefreshWifi);
                             }
-                            21 if action == InputAction::Confirm => {
+                            22 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.bt_idx = 0;
                                 state.network_page = NetworkPage::Bluetooth;
                                 net_mgr.send(NetworkCommand::RefreshBt);
                             }
-                            22 if action == InputAction::Confirm => {
+                            23 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -956,7 +1082,7 @@ pub fn run_ui(
                                 led.restore();
                                 return Ok(());
                             }
-                            23 if action == InputAction::Confirm => {
+                            24 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -971,7 +1097,7 @@ pub fn run_ui(
                                 }
                                 return Ok(());
                             }
-                            24 if action == InputAction::Confirm => {
+                            25 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);

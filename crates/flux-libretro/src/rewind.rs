@@ -62,6 +62,21 @@ impl RewindBuffer {
         self.disabled_by_oom_guard
     }
 
+    /// Estimated seconds of gameplay currently stored in the rewind ring buffer.
+    pub fn buffered_seconds(&self, sample_interval_frames: u32, fps: f64) -> f32 {
+        if self.frames.is_empty() || sample_interval_frames == 0 || fps <= 1.0 {
+            return 0.0;
+        }
+        ((self.frames.len() as f64 * sample_interval_frames as f64) / fps) as f32
+    }
+
+    pub fn usage_pct(&self) -> u8 {
+        if self.max_bytes == 0 {
+            return 0;
+        }
+        ((self.used_bytes as u64 * 100) / self.max_bytes as u64).min(100) as u8
+    }
+
     pub fn clear(&mut self) {
         self.frames.clear();
         self.used_bytes = 0;
@@ -109,16 +124,21 @@ mod tests {
         rb.push(vec![2u8; 400]).unwrap();
         assert_eq!(rb.len(), 2);
         assert_eq!(rb.used_bytes(), 800);
+        assert_eq!(rb.usage_pct(), 78);
 
         // Pushing 400 more evicts frame 1 so total stays <= 1024
         rb.push(vec![3u8; 400]).unwrap();
         assert_eq!(rb.len(), 2);
         assert_eq!(rb.used_bytes(), 800);
 
+        let secs = rb.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, 60.0);
+        assert!((secs - (20.0 / 60.0)).abs() < 0.01);
+
         assert_eq!(rb.pop().unwrap()[0], 3);
         assert_eq!(rb.pop().unwrap()[0], 2);
         assert!(rb.pop().is_none());
         assert_eq!(rb.used_bytes(), 0);
+        assert_eq!(rb.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, 60.0), 0.0);
     }
 
     #[test]
