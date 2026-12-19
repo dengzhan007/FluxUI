@@ -25,7 +25,7 @@ body{background:linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);f
 .panel{display:none}
 .panel.active{display:block}
 .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:18px;margin-bottom:16px}
-.card h2{font-size:16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between}
+.card h2{font-size:16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
 .row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px;margin-top:12px}
 .wp-card{background:var(--panel);border:1px solid var(--border);border-radius:14px;overflow:hidden;display:flex;flex-direction:column}
@@ -34,8 +34,8 @@ body{background:linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);f
 .wp-body{padding:10px 12px;display:flex;flex-direction:column;gap:8px;font-size:13px}
 .wp-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--muted);font-size:12px}
 .swatch{width:14px;height:14px;border-radius:4px;border:1px solid rgba(255,255,255,.25);display:inline-block;vertical-align:middle}
-button,.btn{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer}
-button:hover{border-color:var(--accent)}
+button,.btn{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:4px}
+button:hover,.btn:hover{border-color:var(--accent)}
 .btn-primary{background:var(--accent);color:#081018;border-color:var(--accent)}
 .btn-danger{color:#FCA5A5;border-color:#7F1D1D;background:#2A1215}
 .btn-sm{padding:5px 10px;font-size:12px}
@@ -68,6 +68,9 @@ th{color:var(--muted);font-weight:600}
 .conflict-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:10px 0}
 .conflict-side{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:12px;color:var(--muted)}
 .conflict-side strong{color:var(--text);display:block;margin-bottom:4px;font-size:13px}
+.log-pre{background:#080A0E;border:1px solid var(--border);border-radius:10px;padding:12px;margin-top:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#CBD5E1;max-height:300px;overflow:auto;white-space:pre-wrap;word-break:break-all;display:none}
+.fs-link{color:var(--accent);cursor:pointer;font-weight:600}
+.fs-link:hover{text-decoration:underline}
 </style>
 </head>
 <body>
@@ -88,6 +91,7 @@ th{color:var(--muted);font-weight:600}
     <button class="tab" data-tab="platforms">平台与模拟器</button>
     <button class="tab" data-tab="library">游戏库与上传</button>
     <button class="tab" data-tab="cloud">云存档与增强</button>
+    <button class="tab" data-tab="ops">运维与文件</button>
   </div>
 
   <!-- Tab 1: Wallpapers & LED -->
@@ -558,6 +562,78 @@ th{color:var(--muted);font-weight:600}
       </div>
     </div>
   </div>
+
+  <!-- Tab 7: Ops Suite (OTA, Logs, File Manager) -->
+  <div class="panel" id="tab-ops">
+    <div class="card">
+      <h2>OTA 在线升级与安全回滚
+        <span class="row" style="gap:8px">
+          <span class="badge overlay" id="ota-ver">版本: --</span>
+          <span class="badge" id="ota-bak">无回滚备份</span>
+        </span>
+      </h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">安装目录：<code id="ota-dir">--</code></div>
+      <div class="dropzone" id="ota-drop" onclick="document.getElementById('ota-file').click()">
+        拖拽 <code>fluxui-pocket-ais.zip</code> 升级包到此处，或点击选择文件（自动校验 aarch64 ELF 并备份旧版）
+        <input type="file" id="ota-file" accept=".zip" style="display:none" onchange="if(this.files[0])uploadOtaZip(this.files[0])">
+      </div>
+      <div class="prog-wrap" id="ota-prog-wrap"><div class="prog-bar" id="ota-prog-bar"></div></div>
+      <div id="ota-status" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
+      <div class="row" style="gap:10px;margin-top:12px">
+        <button onclick="checkOtaRelease()">检查 GitHub 最新版本</button>
+        <button class="btn-danger" id="ota-rollback-btn" onclick="rollbackOta()">一键回滚上一版本</button>
+        <button class="btn-primary" onclick="restartFrontend()">重启前端生效</button>
+      </div>
+      <div id="ota-check-msg" style="font-size:12px;color:var(--muted);margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2>系统与模拟器日志
+        <span class="row" style="gap:8px">
+          <button class="btn-sm" onclick="loadOpsLogs()">刷新日志</button>
+          <a class="btn btn-sm btn-primary" href="/api/ops/logs/export" download="fluxui-logs.zip">一键打包导出 (.zip)</a>
+          <button class="btn-sm btn-danger" onclick="clearOpsLogs()">一键清理日志</button>
+        </span>
+      </h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>日志文件</th><th>大小</th><th>更新时间</th><th>操作</th></tr></thead>
+          <tbody id="ops-logs-tbody"></tbody>
+        </table>
+      </div>
+      <pre id="ops-log-tail" class="log-pre"></pre>
+    </div>
+
+    <div class="card">
+      <h2>在线文件管理器
+        <span class="row" style="gap:8px">
+          <select id="fs-root" style="width:170px" onchange="gFsPath='';loadFsDir()">
+            <option value="sdcard">TF 卡根目录</option>
+            <option value="games">游戏 ROM 目录</option>
+            <option value="saves">存档目录 (Saves)</option>
+            <option value="mods">Mod 目录</option>
+            <option value="wallpapers">壁纸目录</option>
+            <option value="bezels">边框目录 (Bezels)</option>
+            <option value="cheats">金手指目录 (Cheats)</option>
+          </select>
+          <button class="btn-sm" onclick="fsGoUp()">返回上级</button>
+          <button class="btn-sm" onclick="fsMkdir()">新建文件夹</button>
+          <button class="btn-sm btn-primary" onclick="document.getElementById('fs-upload-inp').click()">上传文件</button>
+          <input type="file" id="fs-upload-inp" multiple style="display:none" onchange="if(this.files.length)fsUploadFiles(this.files)">
+        </span>
+      </h2>
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;font-size:12px;color:var(--muted)">
+        <div>当前路径：<code id="fs-breadcrumb">/</code></div>
+        <div id="fs-upload-txt"></div>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead>
+          <tbody id="fs-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -569,7 +645,7 @@ const ACTIONS=[
   ["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],
   ["open_guide","打开攻略"],["toggle_fps","切换 FPS"]
 ];
-let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=null;
+let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=null,gFsPath='';
 
 document.querySelectorAll('.tab').forEach(btn=>{
   btn.onclick=()=>{
@@ -577,6 +653,7 @@ document.querySelectorAll('.tab').forEach(btn=>{
     btn.classList.add('active');
     document.getElementById('tab-'+btn.dataset.tab).classList.add('active');
     if(btn.dataset.tab==='cloud'){loadCloudConfig();loadCloudConflicts();}
+    if(btn.dataset.tab==='ops'){loadOtaStatus();loadOpsLogs();loadFsDir();}
   };
 });
 
@@ -1464,6 +1541,241 @@ async function uploadCheat(){
   }catch(e){toast('上传失败: '+e.message);}
 }
 
+// ---- Tab 7: Ops Suite (OTA / Logs / File Manager) ----
+
+async function loadOtaStatus(){
+  try{
+    const s=await api('/api/ops/ota/status');
+    document.getElementById('ota-ver').textContent='版本: '+(s.current_version||'--');
+    document.getElementById('ota-dir').textContent=s.package_dir||'未检测到 BaseOS 安装目录';
+    const bak=document.getElementById('ota-bak');
+    if(s.has_backup){
+      bak.textContent=`已备份旧版 (${fmtBytes(s.backup_size_bytes)})`;
+      bak.className='badge overlay';
+    }else{
+      bak.textContent='无回滚备份';
+      bak.className='badge';
+    }
+    document.getElementById('ota-rollback-btn').disabled=!s.has_backup;
+  }catch(_){}
+}
+
+function uploadOtaZip(file){
+  const wrap=document.getElementById('ota-prog-wrap');
+  const bar=document.getElementById('ota-prog-bar');
+  const st=document.getElementById('ota-status');
+  wrap.style.display='block';bar.style.width='0%';
+  st.textContent=`正在上传并校验 ${file.name}...`;
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/ops/ota/upload');
+  xhr.upload.onprogress=e=>{
+    if(e.lengthComputable){
+      const pct=Math.round((e.loaded/e.total)*100);
+      bar.style.width=pct+'%';
+      st.textContent=`上传中 ${pct}%...`;
+    }
+  };
+  xhr.onload=()=>{
+    try{
+      const r=JSON.parse(xhr.responseText);
+      if(xhr.status>=200&&xhr.status<300&&r.ok){
+        bar.style.width='100%';
+        st.textContent=`升级成功！已更新 ${r.files_updated} 个文件（架构: ${r.binary_arch}），点击“重启前端生效”。`;
+        toast('OTA 升级包已安装，重启前端即可生效');
+        loadOtaStatus();
+      }else{
+        st.textContent='升级失败: '+(r.error||xhr.statusText);
+        toast('升级失败: '+(r.error||xhr.statusText));
+      }
+    }catch(_){
+      st.textContent='升级失败: '+xhr.responseText;
+    }
+  };
+  xhr.onerror=()=>{st.textContent='上传网络错误';toast('上传网络错误');};
+  xhr.send(file);
+}
+
+async function checkOtaRelease(){
+  const msg=document.getElementById('ota-check-msg');
+  msg.textContent='正在查询 GitHub Releases...';
+  try{
+    const r=await api('/api/ops/ota/check');
+    if(r.ok){
+      const dl=r.download_url?` · <a style="color:var(--accent)" href="${esc(r.download_url)}" target="_blank">下载升级包</a>`:'';
+      msg.innerHTML=`当前版本 <strong>${esc(r.current_version)}</strong> · 最新 Release <strong>${esc(r.latest_tag||'暂无')}</strong>${dl}`;
+    }else{
+      msg.textContent='检查失败：'+(r.error||'暂无可用 Release 或处于离线状态');
+    }
+  }catch(e){msg.textContent='检查失败：'+e.message;}
+}
+
+async function rollbackOta(){
+  if(!confirm('确认将 bin/fluxui 回滚至上一备份版本？'))return;
+  try{
+    await api('/api/ops/ota/rollback',{method:'POST'});
+    toast('已回滚至上一版本，请重启前端生效');
+    loadOtaStatus();
+  }catch(e){toast('回滚失败: '+e.message);}
+}
+
+async function restartFrontend(){
+  if(!confirm('确认重启 FluxUI 前端以加载新版本？（掌机画面会短暂刷新）'))return;
+  try{
+    await api('/api/ops/ota/restart',{method:'POST'});
+    toast('FluxUI 正在重启，约 3 秒后自动恢复');
+  }catch(e){toast('重启失败: '+e.message);}
+}
+
+async function loadOpsLogs(){
+  try{
+    const d=await api('/api/ops/logs');
+    const list=d.logs||[];
+    const tb=document.getElementById('ops-logs-tbody');
+    if(!list.length){
+      tb.innerHTML='<tr><td colspan="4" style="color:var(--muted);text-align:center">暂无发现系统或模拟器日志</td></tr>';
+      return;
+    }
+    tb.innerHTML=list.map(l=>`<tr>
+      <td><strong>${esc(l.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(l.path)}</div></td>
+      <td>${esc(fmtBytes(l.size_bytes))}</td>
+      <td>${esc(fmtUnix(l.mtime_unix))}</td>
+      <td><button class="btn-sm" onclick='previewOpsLog(${JSON.stringify(l.id)})'>预览末尾</button></td>
+    </tr>`).join('');
+  }catch(_){}
+}
+
+async function previewOpsLog(id){
+  try{
+    const d=await api('/api/ops/logs/tail?id='+encodeURIComponent(id)+'&lines=150');
+    const pre=document.getElementById('ops-log-tail');
+    pre.style.display='block';
+    pre.textContent=`=== ${d.name} (${fmtBytes(d.size_bytes)}) ===\n`+(d.content||'(空)');
+  }catch(e){toast('读取日志失败: '+e.message);}
+}
+
+async function clearOpsLogs(){
+  if(!confirm('确认清空所有已发现的系统与模拟器日志？（正在运行的前端会继续正常写入）'))return;
+  try{
+    const r=await api('/api/ops/logs/clear',{method:'POST'});
+    toast(`已清空 ${r.cleared_files} 个日志，释放 ${fmtBytes(r.freed_bytes)}`);
+    document.getElementById('ops-log-tail').style.display='none';
+    loadOpsLogs();
+  }catch(e){toast('清理失败: '+e.message);}
+}
+
+async function loadFsDir(){
+  const root=document.getElementById('fs-root').value;
+  try{
+    const d=await api(`/api/ops/fs/list?root=${encodeURIComponent(root)}&path=${encodeURIComponent(gFsPath)}`);
+    gFsPath=d.path||'';
+    document.getElementById('fs-breadcrumb').textContent='/'+gFsPath;
+    const list=d.entries||[];
+    const tb=document.getElementById('fs-tbody');
+    if(!list.length){
+      tb.innerHTML='<tr><td colspan="4" style="color:var(--muted);text-align:center">当前目录为空</td></tr>';
+      return;
+    }
+    tb.innerHTML=list.map(it=>{
+      const nameHtml=it.is_dir
+        ?`<span class="fs-link" onclick='fsOpenDir(${JSON.stringify(it.rel_path)})'>📁 ${esc(it.name)}</span>`
+        :`<span>📄 ${esc(it.name)}</span>`;
+      const dlBtn=it.is_dir?'':`<a class="btn btn-sm" href="/api/ops/fs/download?root=${encodeURIComponent(root)}&path=${encodeURIComponent(it.rel_path)}" download="${esc(it.name)}">下载</a>`;
+      return `<tr>
+        <td>${nameHtml}</td>
+        <td>${it.is_dir?'目录':esc(fmtBytes(it.size_bytes))}</td>
+        <td>${esc(fmtUnix(it.mtime_unix))}</td>
+        <td class="row" style="gap:6px">
+          ${dlBtn}
+          <button class="btn-sm" onclick='fsRename(${JSON.stringify(it.rel_path)},${JSON.stringify(it.name)})'>重命名</button>
+          <button class="btn-sm btn-danger" onclick='fsDelete(${JSON.stringify(it.rel_path)},${JSON.stringify(it.name)})'>删除</button>
+        </td>
+      </tr>`;
+    }).join('');
+  }catch(e){toast('读取目录失败: '+e.message);}
+}
+
+function fsOpenDir(rel){gFsPath=rel;loadFsDir();}
+function fsGoUp(){
+  if(!gFsPath)return;
+  const parts=gFsPath.split('/').filter(Boolean);
+  parts.pop();
+  gFsPath=parts.join('/');
+  loadFsDir();
+}
+
+async function fsMkdir(){
+  const name=prompt('输入新文件夹名称：');
+  if(!name||!name.trim())return;
+  const root=document.getElementById('fs-root').value;
+  try{
+    await api('/api/ops/fs/mkdir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({root,path:gFsPath,name:name.trim()})});
+    toast('已创建文件夹 '+name.trim());
+    loadFsDir();
+  }catch(e){toast('创建失败: '+e.message);}
+}
+
+async function fsRename(rel,oldName){
+  const next=prompt('输入新名称：',oldName);
+  if(!next||!next.trim()||next.trim()===oldName)return;
+  const root=document.getElementById('fs-root').value;
+  try{
+    await api('/api/ops/fs/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({root,path:rel,new_name:next.trim()})});
+    toast('重命名成功');
+    loadFsDir();
+  }catch(e){toast('重命名失败: '+e.message);}
+}
+
+async function fsDelete(rel,name){
+  if(!confirm(`确认删除 ${name} ？（如果是目录将递归删除其内容）`))return;
+  const root=document.getElementById('fs-root').value;
+  try{
+    await api('/api/ops/fs',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({root,path:rel})});
+    toast('已删除 '+name);
+    loadFsDir();
+  }catch(e){toast('删除失败: '+e.message);}
+}
+
+async function fsUploadFiles(files){
+  const root=document.getElementById('fs-root').value;
+  const txt=document.getElementById('fs-upload-txt');
+  for(const f of files){
+    txt.textContent=`正在上传 ${f.name}...`;
+    try{
+      await new Promise((resolve,reject)=>{
+        const xhr=new XMLHttpRequest();
+        xhr.open('POST','/api/ops/fs/upload');
+        xhr.setRequestHeader('X-Fs-Root',encodeURIComponent(root));
+        xhr.setRequestHeader('X-Fs-Dir',encodeURIComponent(gFsPath));
+        xhr.setRequestHeader('X-Filename',encodeURIComponent(f.name));
+        xhr.upload.onprogress=e=>{
+          if(e.lengthComputable)txt.textContent=`上传 ${f.name}: ${Math.round(e.loaded/e.total*100)}%`;
+        };
+        xhr.onload=()=>{
+          if(xhr.status>=200&&xhr.status<300)resolve();
+          else reject(new Error(xhr.responseText||xhr.statusText));
+        };
+        xhr.onerror=()=>reject(new Error('网络错误'));
+        xhr.send(f);
+      });
+      toast('已上传 '+f.name);
+    }catch(e){toast('上传失败: '+e.message);}
+  }
+  txt.textContent='';
+  document.getElementById('fs-upload-inp').value='';
+  loadFsDir();
+}
+
+(function(){
+  const od=document.getElementById('ota-drop');
+  if(!od)return;
+  od.ondragover=e=>{e.preventDefault();od.classList.add('drag');};
+  od.ondragleave=()=>od.classList.remove('drag');
+  od.ondrop=e=>{
+    e.preventDefault();od.classList.remove('drag');
+    if(e.dataTransfer&&e.dataTransfer.files[0])uploadOtaZip(e.dataTransfer.files[0]);
+  };
+})();
+
 setTimeout(()=>{loadCloudConfig();loadCloudConflicts();}, 600);
 setTimeout(loadInstalledMods, 600);
 
@@ -1543,7 +1855,7 @@ function uploadModZip(file){
   dz.ondrop=e=>{
     e.preventDefault();
     dz.style.borderColor='#334155';
-    if(e.dataTransfer.files&&e.dataTransfer.files[0])uploadModZip(e.dataTransfer.files[0]);
+    if(e.dataTransfer&&e.dataTransfer.files[0])uploadModZip(e.dataTransfer.files[0]);
   };
 })();
 </script>
