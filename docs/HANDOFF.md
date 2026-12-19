@@ -1,6 +1,6 @@
 # FluxUI Handoff — M12.6 (干净 libSDL2 绕过 librkcrypto 打通 PSP/Ports/Saturn + 修复 DraStic 全部按键)
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `fix/m12.6-clean-sdl2-and-drastic-input` (based on `main` @ `e6a119ae`)
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
 
@@ -34,3 +34,20 @@ M12.5 `strace` 已定位：eMMC `/usr/lib/libSDL2-2.0.so.0` 链接了 `/usr/lib/
 2. 推送 `fix/m12.6-clean-sdl2-and-drastic-input` 到 GitHub，等待 GitHub Actions CI 全绿。
 3. 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS 实机验收 Task 1（PSP / Ports / Saturn）与 Task 2（DraStic 全部按键 + HOME 菜单）。
 4. 更新本文件 `docs/HANDOFF.md`（写明实机验收结果、CI Run 链接、提交 SHA，将 `Active Owner` 切回 `Gemini-Web`），打开指向 `main` 的 PR。
+
+## Execution Report (Antigravity — M12.6)
+
+- **PR**: https://github.com/dengzhan007/FluxUI/pull/18
+- **CI Run (latest verified)**: https://github.com/dengzhan007/FluxUI/actions/runs/50439062005 (all green; `cargo test -p flux-core -p flux-led -p flux-mod` 23 passed, 0 warnings)
+- **Device Deploy SHA256 (`fluxui-pocket-ais`)**: `224c461e4985cae61a3510a71a540fa56a8519da7e59fe213e7c48460d970a65`
+
+### 实机验收结果
+1. **Task 2 — NDS（DraStic / 《精灵宝可梦 黑2》）**：✅ **全部通过实机验收**
+   - 方向键、左摇杆、A/B/X/Y、L/R、START、SELECT 全部生效；短按 `HOME` 正常弹出 DraStic 菜单；长按 `BACK` 正常退出回 FluxUI。
+   - **根因与修复**：Weston 在无键盘/鼠标设备时不发送 `wl_keyboard.enter`，导致 SDL2 2.32.8 判定窗口无焦点并丢弃所有手柄事件；同时原 `flux-launch.sh` 中 `gptokeyb` 独占 `event4` 且晚于 Weston 启动、stock `drastic.cfg` 的 `controls_b` 键位与 `MENU` 偏移。现已在 `build_wayland_sandbox_script()` 导出 `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1` 与 `LIBDECOR_PLUGIN_DIR=/nonexistent`，移除 DraStic `flux-launch.sh` 中的 `gptokeyb`，并通过 `patch_drastic_cfg()` 将 `controls_a`/`controls_b` 直绑 `rk3562-joystick`。
+2. **Task 1 — 干净 `libSDL2`、`/run` tmpfs 空间与 PSP / Ports / Saturn**：
+   - **干净 `libSDL2` 选型**：实机验证 `/usr/config/drastic/lib/libSDL2-2.0.so.0.3200.8` 含 DraStic 专用 `/proc/self/maps` 内存补丁（被 `ppsspp` 加载会在 `0x97c30` 段错误）；`/usr/lib/compat/compat/libSDL2-2.0.so.0` 在 RK3562 Cortex-A53 触发 `SIGILL`。最终采用宿主机 Ubuntu `/usr/lib/aarch64-linux-gnu/libSDL2-2.0.so.0.3000.0` + `libsamplerate.so.0.2.2`（无 `librkcrypto.so` 依赖、支持 Wayland），在 `execute_launch_plan_cancellable()` 启动 Wayland 沙箱前拷入 `/run/emmc-sys/tmp/mali-wayland/`。
+   - **`/run` 32MB tmpfs 溢出修复**：此前 `cp -rf /usr/config/ppsspp` 拷贝 26.4 MB `assets` 导致 `/run` 100% 写满，改为符号链接 `ppsspp/assets` 与 `PortMaster/release`，实机 `/run` 占用降至 2%（520 KB）。
+   - **Ports（`Celeste64.sh`）**：已打通 `sdl_resolution.aarch64`（输出 `1024x768`）并修复了无 `/etc/os-release` 时 `PortMaster/mod_.txt` 的递归死循环；`Celeste64` 主进程已能拉起，但画面仍黑屏（长按 `BACK` 退出正常），待 M12.7 排查 `libFosterPlatform.so` GL/GLES 上下文。
+   - **PSP（`ppsspp`）**：`ldd /usr/bin/ppsspp` 确认 `/usr/bin/ppsspp` 二进制**自身**直接链接 `/usr/lib/librkcrypto.so`（即便替换干净 `libSDL2`，仍因 `/dev/tee0` 缺失循环输出 `Running in chroot, ignoring request.` 导致黑屏，长按 `BACK` 退出正常），后续需在 CI 编译无害 `librkcrypto.so` stub 绕过。
+   - **Saturn（独立版 `/usr/bin/yabasanshiro`）**：替换干净 `libSDL2` 后仍报 `Cannot initialize InternalBackup` 及 `Fail to yabauseinit Bye! (Failed loading udev_device_get_action: /tmp/mali-wayland/libSDL2-2.0.so.0: undefined symbol: _udev_device_get_action)`（`LD_PRELOAD=/usr/lib/libudev.so.1` 亦退出），按本单约定保留 `ss` 使用 `retroarch` + `yabasanshiro_libretro.so`。
