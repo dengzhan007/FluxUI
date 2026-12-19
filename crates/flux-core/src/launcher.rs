@@ -270,6 +270,67 @@ pub fn patch_flycast_mapping_cfg(raw: &str) -> String {
     out
 }
 
+pub fn patch_drastic_cfg(raw: &str) -> String {
+    const OVERRIDES: &[(&str, &str)] = &[
+        ("controls_a[CONTROL_INDEX_UP]", "1217"),
+        ("controls_a[CONTROL_INDEX_DOWN]", "1153"),
+        ("controls_a[CONTROL_INDEX_LEFT]", "1216"),
+        ("controls_a[CONTROL_INDEX_RIGHT]", "1152"),
+        ("controls_a[CONTROL_INDEX_A]", "1025"),
+        ("controls_a[CONTROL_INDEX_B]", "1024"),
+        ("controls_a[CONTROL_INDEX_X]", "1026"),
+        ("controls_a[CONTROL_INDEX_Y]", "1027"),
+        ("controls_a[CONTROL_INDEX_L]", "1028"),
+        ("controls_a[CONTROL_INDEX_R]", "1029"),
+        ("controls_a[CONTROL_INDEX_START]", "1033"),
+        ("controls_a[CONTROL_INDEX_SELECT]", "1032"),
+        ("controls_a[CONTROL_INDEX_UI_UP]", "1217"),
+        ("controls_a[CONTROL_INDEX_UI_DOWN]", "1153"),
+        ("controls_a[CONTROL_INDEX_UI_LEFT]", "1216"),
+        ("controls_a[CONTROL_INDEX_UI_RIGHT]", "1152"),
+        ("controls_b[CONTROL_INDEX_UP]", "1037"),
+        ("controls_b[CONTROL_INDEX_DOWN]", "1038"),
+        ("controls_b[CONTROL_INDEX_LEFT]", "1039"),
+        ("controls_b[CONTROL_INDEX_RIGHT]", "1040"),
+        ("controls_b[CONTROL_INDEX_MENU]", "1034"),
+        ("controls_b[CONTROL_INDEX_UI_UP]", "1037"),
+        ("controls_b[CONTROL_INDEX_UI_DOWN]", "1038"),
+        ("controls_b[CONTROL_INDEX_UI_LEFT]", "1039"),
+        ("controls_b[CONTROL_INDEX_UI_RIGHT]", "1040"),
+        ("controls_b[CONTROL_INDEX_UI_SELECT]", "1025"),
+        ("controls_b[CONTROL_INDEX_UI_BACK]", "1024"),
+        ("controls_b[CONTROL_INDEX_UI_EXIT]", "1034"),
+        ("controls_b[CONTROL_INDEX_UI_SWITCH]", "1034"),
+    ];
+    let mut seen = [false; 29];
+    let mut out = String::with_capacity(raw.len() + 256);
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((lhs, _)) = trimmed.split_once('=') {
+            let key = lhs.trim();
+            if let Some(idx) = OVERRIDES.iter().position(|(k, _)| *k == key) {
+                out.push_str(key);
+                out.push_str(" = ");
+                out.push_str(OVERRIDES[idx].1);
+                out.push('\n');
+                seen[idx] = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    for (idx, (key, val)) in OVERRIDES.iter().enumerate() {
+        if !seen[idx] {
+            out.push_str(key);
+            out.push_str(" = ");
+            out.push_str(val);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub fn patch_drastic_gptk(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
     let mut replaced = false;
@@ -448,6 +509,13 @@ if [ -f \"$MALI_WAYLAND_SO\" ]; then
   ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libGLESv2.so
   ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libGLESv2.so.2
 fi
+CLEAN_SDL2_SO=\"/usr/config/drastic/lib/libSDL2-2.0.so.0.3200.8\"
+if [ -f \"$CLEAN_SDL2_SO\" ]; then
+  mkdir -p /tmp/mali-wayland
+  ln -sf \"$CLEAN_SDL2_SO\" /tmp/mali-wayland/libSDL2-2.0.so.0
+  ln -sf \"$CLEAN_SDL2_SO\" /tmp/mali-wayland/libSDL2-2.0.so
+  ln -sf \"$CLEAN_SDL2_SO\" /tmp/mali-wayland/libSDL2.so
+fi
 WESTON_PID=\"\"
 cleanup() {
   killall -15 gptokeyb drastic_sense.sh 2>/dev/null || :
@@ -585,22 +653,33 @@ pub fn execute_launch_plan_cancellable(
         }
         if plan.platform_id == "ss" {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
-            let core_opts = Path::new("/run/emmc-storage/.config/retroarch/retroarch-core-options.cfg");
-            if let Some(parent) = core_opts.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let existing = std::fs::read_to_string(core_opts).unwrap_or_default();
-            let patched = upsert_retroarch_core_options(
-                &existing,
-                &[
-                    ("yabasanshiro_frameskip", "enabled"),
-                    ("yabasanshiro_resolution_mode", "original"),
-                    ("yabasanshiro_rbg_resolution_mode", "original"),
-                    ("yabasanshiro_sh2coretype", "dynarec"),
-                ],
-            );
-            if patched != existing {
-                let _ = std::fs::write(core_opts, patched);
+            if is_wayland_sandbox {
+                let dst = Path::new("/run/emmc-storage/.config/yabasanshiro");
+                let src = Path::new("/run/emmc-sys/usr/config/yabasanshiro");
+                if src.is_dir() {
+                    let _ = std::fs::create_dir_all(dst);
+                    if !dst.join(".config").exists() && src.join(".config").is_file() {
+                        let _ = std::fs::copy(src.join(".config"), dst.join(".config"));
+                    }
+                }
+            } else {
+                let core_opts = Path::new("/run/emmc-storage/.config/retroarch/retroarch-core-options.cfg");
+                if let Some(parent) = core_opts.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let existing = std::fs::read_to_string(core_opts).unwrap_or_default();
+                let patched = upsert_retroarch_core_options(
+                    &existing,
+                    &[
+                        ("yabasanshiro_frameskip", "enabled"),
+                        ("yabasanshiro_resolution_mode", "original"),
+                        ("yabasanshiro_rbg_resolution_mode", "original"),
+                        ("yabasanshiro_sh2coretype", "dynarec"),
+                    ],
+                );
+                if patched != existing {
+                    let _ = std::fs::write(core_opts, patched);
+                }
             }
         }
         if plan.platform_id == "n64" {
@@ -625,6 +704,13 @@ pub fn execute_launch_plan_cancellable(
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/nds");
             if !dst.join("config/drastic.cfg").exists() && src.join("config").is_dir() {
                 copy_missing_files(&src.join("config"), &dst.join("config"));
+            }
+            let drastic_cfg = dst.join("config/drastic.cfg");
+            if let Ok(raw) = std::fs::read_to_string(&drastic_cfg) {
+                let patched = patch_drastic_cfg(&raw);
+                if patched != raw {
+                    let _ = std::fs::write(&drastic_cfg, patched);
+                }
             }
             if src.join("system").is_dir() {
                 copy_missing_files(&src.join("system"), &dst.join("system"));
@@ -678,7 +764,7 @@ pub fn execute_launch_plan_cancellable(
                         dst.join("savestates"),
                     );
                 }
-                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=\"/storage/.config/drastic/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nexport SDL_GAMECONTROLLERCONFIG=\"1900a4dd726b333536322d6a6f797300,rk3562-joystick,a:b1,b:b0,x:b2,y:b3,back:b8,start:b9,guide:b10,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,\"\nGPTOKEYB_PID=\"\"\nif command -v gptokeyb >/dev/null 2>&1 && [ -e drastic.gptk ]; then\n  gptokeyb -k \"drastic\" -c \"drastic.gptk\" --killsignal 15 &\n  GPTOKEYB_PID=$!\nfi\n./drastic \"$@\"\nSTATUS=$?\nif [ -n \"$GPTOKEYB_PID\" ]; then\n  kill -9 \"$GPTOKEYB_PID\" 2>/dev/null || :\nfi\nexit \"$STATUS\"\n";
+                let script = "#!/bin/sh\ncd /storage/.config/drastic || exit 1\nexport LD_LIBRARY_PATH=\"/storage/.config/drastic/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nexport SDL_GAMECONTROLLERCONFIG=\"1900a4dd726b333536322d6a6f797300,rk3562-joystick,a:b1,b:b0,x:b2,y:b3,back:b8,start:b9,guide:b10,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,\"\nexec ./drastic \"$@\"\n";
                 write_exec_script_if_changed(&dst.join("flux-launch.sh"), script);
             }
         }
@@ -726,6 +812,13 @@ pub fn execute_launch_plan_cancellable(
     }
     let mut cmd = Command::new(&plan.command.program);
     cmd.args(&plan.command.args);
+    if plan.platform_id == "ss" && is_wayland_sandbox {
+        if Path::new("/run/emmc-storage/roms/bios/saturn_bios.bin").exists()
+            && !plan.command.args.iter().any(|a| a == "-b")
+        {
+            cmd.args(["-b", "/storage/roms/bios/saturn_bios.bin"]);
+        }
+    }
     if !plan.command.env.is_empty() {
         cmd.envs(&plan.command.env);
     }
@@ -995,6 +1088,7 @@ mod tests {
         assert!(script.contains("--shell=kiosk"));
         assert!(script.contains("SDL_VIDEODRIVER=wayland"));
         assert!(script.contains("AUDIODEV=plughw:0,0"));
+        assert!(script.contains("libSDL2-2.0.so.0.3200.8"));
         assert!(script.contains("trap cleanup EXIT INT TERM"));
     }
 
@@ -1036,6 +1130,14 @@ mod tests {
         let ra = build_chroot_retroarch_cfg("n64");
         assert!(ra.contains("input_enable_hotkey_btn = \"nul\""));
         assert!(ra.contains("input_menu_toggle_btn = \"10\""));
+
+        let dcfg = patch_drastic_cfg(
+            "controls_b[CONTROL_INDEX_UP] = 1038\ncontrols_b[CONTROL_INDEX_MENU] = 1035\n",
+        );
+        assert!(dcfg.contains("controls_b[CONTROL_INDEX_UP] = 1037"));
+        assert!(dcfg.contains("controls_b[CONTROL_INDEX_MENU] = 1034"));
+        assert!(dcfg.contains("controls_a[CONTROL_INDEX_A] = 1025"));
+        assert!(dcfg.contains("controls_b[CONTROL_INDEX_UI_SELECT] = 1025"));
 
         let gptk = patch_drastic_gptk("back = \\\nstart = \\\nb_hk = m\n");
         assert!(gptk.contains("guide = m"));
