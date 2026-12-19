@@ -26,7 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 16;
+const PAUSE_MENU_COUNT: usize = 15;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
@@ -523,7 +523,9 @@ pub fn run_ingame_loop(
     let mut fps_window_frames: u32 = 0;
     let mut fps_display_val: f32 = fps as f32;
 
-    // XOR-RLE Rewind ring buffer + FF (Hold + Locked Toggle) mutual-exclusion state
+    // XOR-RLE Rewind ring buffer (default: 2D ON / 3D OFF, configurable on Web UI)
+    // + FF (Hold + Locked Toggle) mutual-exclusion state
+    let mut rewind_active = state.user_prefs.effective_rewind_enabled(&platform.id);
     let mut rewind_buf = RewindBuffer::new(state.user_prefs.effective_rewind_buffer_mb());
     let mut rewind_frame_counter: u32 = 0;
     let mut last_rewind_pop = Instant::now();
@@ -883,21 +885,12 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             11 => {
-                                state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
-                                if !state.user_prefs.rewind_enabled {
-                                    rewind_buf.clear();
-                                }
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            12 => {
                                 state.user_prefs.cycle_fast_forward_speed(-1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            13 => {
+                            12 => {
                                 state.adjust_volume(-5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -947,21 +940,12 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             11 => {
-                                state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
-                                if !state.user_prefs.rewind_enabled {
-                                    rewind_buf.clear();
-                                }
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            12 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            13 => {
+                            12 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -1016,7 +1000,7 @@ pub fn run_ingame_loop(
                             }
                             2 => {
                                 // Push pre-load rewind anchor so accidental load can be undone via Rewind
-                                if state.user_prefs.rewind_enabled && !rewind_buf.is_disabled() {
+                                if rewind_active && !rewind_buf.is_disabled() {
                                     if let Some(anchor) = core.serialize() {
                                         let _ = rewind_buf.push(anchor);
                                     }
@@ -1135,31 +1119,22 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             11 => {
-                                state.user_prefs.rewind_enabled = !state.user_prefs.rewind_enabled;
-                                if !state.user_prefs.rewind_enabled {
-                                    rewind_buf.clear();
-                                }
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            12 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            13 => {
+                            12 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            14 => {
+                            13 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 suspend_session(core, audio, &sram_path);
                                 return Ok(InGameExit::Suspended);
                             }
-                            15 => {
+                            14 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 persist_sram_and_finish(core, audio, state, &sram_path);
                                 return Ok(InGameExit::Exited);
@@ -1233,9 +1208,6 @@ pub fn run_ingame_loop(
                         state.user_prefs.reflective_bezel,
                         cheat_set.entries.len(),
                         state.user_prefs.show_fps,
-                        state.user_prefs.rewind_enabled,
-                        rewind_buf.is_disabled(),
-                        state.user_prefs.effective_rewind_buffer_mb(),
                         state.user_prefs.effective_fast_forward_speed(),
                         state.system_volume,
                         &preview,
@@ -1318,7 +1290,7 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::QuickLoad => {
                     // Push pre-load rewind anchor so an accidental QuickLoad can be undone by rewinding
-                    if state.user_prefs.rewind_enabled && !rewind_buf.is_disabled() {
+                    if rewind_active && !rewind_buf.is_disabled() {
                         if let Some(anchor) = core.serialize() {
                             let _ = rewind_buf.push(anchor);
                         }
@@ -1447,9 +1419,7 @@ pub fn run_ingame_loop(
         let active_ctrl = state.user_prefs.effective_control_profile(&rom_key);
         core_joy = apply_controls(core_joy, active_ctrl, control_frame_counter, fps);
 
-        let rewinding = hk.rewind_held
-            && state.user_prefs.rewind_enabled
-            && !rewind_buf.is_disabled();
+        let rewinding = hk.rewind_held && rewind_active && !rewind_buf.is_disabled();
 
         // Effective FF combines locked Toggle FF (`session.fast_forward`) and Hold FF (`hk.fast_forward_held`),
         // mutually excluded while Rewind is actively held.
@@ -1510,15 +1480,14 @@ pub fn run_ingame_loop(
             }
 
             // Throttled XOR-RLE snapshot capture (1 tick per display frame so FF doesn't flood ring)
-            if state.user_prefs.rewind_enabled && !rewind_buf.is_disabled() {
+            if rewind_active && !rewind_buf.is_disabled() {
                 rewind_frame_counter = rewind_frame_counter.wrapping_add(1);
                 if rewind_frame_counter % REWIND_SAMPLE_INTERVAL_FRAMES == 0 {
                     if let Some(snap) = core.serialize() {
                         if rewind_buf.push(snap).is_err() {
-                            state.user_prefs.rewind_enabled = false;
-                            state.save_user_prefs();
+                            rewind_active = false;
                             ingame_toast = Some((
-                                "当前核心存档过大，已自动禁用回溯".to_string(),
+                                "当前核心存档过大，本次已自动禁用回溯".to_string(),
                                 Instant::now() + Duration::from_millis(2400),
                             ));
                         }
@@ -1848,9 +1817,6 @@ fn render_pause_menu(
     reflective_bezel: bool,
     cheat_count: usize,
     show_fps: bool,
-    rewind_enabled: bool,
-    rewind_tripped: bool,
-    rewind_mb: u32,
     ff_speed: u8,
     volume: u8,
     preview: &SlotPreviewInfo,
@@ -1912,13 +1878,6 @@ fn render_pause_menu(
     } else {
         "无 .cht 文件".to_string()
     };
-    let rewind_tag = if rewind_tripped {
-        "已熔断(>4MB)".to_string()
-    } else if rewind_enabled {
-        format!("◀ 开启 ({rewind_mb}MB 差分) ▶")
-    } else {
-        "◀ 关闭 ▶".to_string()
-    };
     let rows: [(&str, String); PAUSE_MENU_COUNT] = [
         ("继续游戏", "返回画面".to_string()),
         ("即时存档", format!("◀ 槽位 {save_slot} ▶")),
@@ -1931,7 +1890,6 @@ fn render_pause_menu(
         ("反射边框", if reflective_bezel { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
         ("金手指", cheat_tag),
         ("FPS 显示", if show_fps { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
-        ("实时回溯", rewind_tag),
         ("快进倍率", format!("◀ {ff_speed}× ▶")),
         ("系统音量", format!("◀ {}% ▶", volume)),
         ("挂起回主界面", "HOME · 0ms".to_string()),
@@ -1969,7 +1927,7 @@ fn render_pause_menu(
         canvas.draw_text(mx + list_w - 22 - vw, vy, val_sz, vcol, vw + 8, value);
     }
 
-    // Subtle scroll indicator for the 16-row pause menu
+    // Subtle scroll indicator for the 15-row pause menu
     let track_x = mx + list_w - 6;
     let track_y = start_y + 2;
     let track_h = vis_rows as i32 * row_h - 8;
@@ -2095,9 +2053,6 @@ mod tests {
             true,
             2,
             true,
-            true,
-            false,
-            48,
             4,
             75,
             &preview,
