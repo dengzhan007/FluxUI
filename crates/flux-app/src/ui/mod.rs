@@ -774,7 +774,7 @@ pub fn run_ui(
             }
 
             if state.show_sys_menu {
-                const SYS_MENU_COUNT: usize = 24;
+                const SYS_MENU_COUNT: usize = 25;
                 match action {
                     InputAction::Back | InputAction::Exit => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -908,11 +908,23 @@ pub fn run_ui(
                                 }
                             }
                             17 => {
+                                if let Some(row) = state.active_selected_row() {
+                                    if let Some(lbl) = state.cycle_game_core(
+                                        &row.platform.id,
+                                        &row.game.rom_path,
+                                        dir,
+                                    ) {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                        state.set_toast(format!("单游戏核心: {lbl}"));
+                                    }
+                                }
+                            }
+                            18 => {
                                 let mode = state.toggle_browse_mode();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 state.set_toast(format!("列表浏览模式: {}", mode.label()));
                             }
-                            18 => {
+                            19 => {
                                 state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
                                 state.save_user_prefs();
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
@@ -922,19 +934,19 @@ pub fn run_ui(
                                     "动态反射边框: 关闭".to_string()
                                 });
                             }
-                            19 if action == InputAction::Confirm => {
+                            20 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.wifi_idx = 0;
                                 state.network_page = NetworkPage::Wifi;
                                 net_mgr.send(NetworkCommand::RefreshWifi);
                             }
-                            20 if action == InputAction::Confirm => {
+                            21 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.bt_idx = 0;
                                 state.network_page = NetworkPage::Bluetooth;
                                 net_mgr.send(NetworkCommand::RefreshBt);
                             }
-                            21 if action == InputAction::Confirm => {
+                            22 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -944,7 +956,7 @@ pub fn run_ui(
                                 led.restore();
                                 return Ok(());
                             }
-                            22 if action == InputAction::Confirm => {
+                            23 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -959,7 +971,7 @@ pub fn run_ui(
                                 }
                                 return Ok(());
                             }
-                            23 if action == InputAction::Confirm => {
+                            24 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -1384,7 +1396,9 @@ fn launch_game_now(
 
     trigger_sfx(state, audio, SfxKind::Confirm);
     audio.stop_bgm();
-    let core_mod = state.resolved_core_mod(&platform.id).cloned();
+    let core_mod = state
+        .resolved_game_core_mod(&platform.id, &game.rom_path)
+        .cloned();
     hwctrl::apply_perf_profile_for_platform(
         state.user_prefs.perf_profile,
         state.user_prefs.platform_perf.get(&platform.id).copied(),
@@ -1393,8 +1407,27 @@ fn launch_game_now(
     );
     let mut launch_platform = platform.clone();
     if let Some(ref m) = core_mod {
-        if m.entry.runner == CoreRunnerPreference::Retroarch {
-            launch_platform.core = m.so_path.to_string_lossy().into_owned();
+        match m.entry.runner {
+            CoreRunnerPreference::Direct | CoreRunnerPreference::Retroarch => {
+                launch_platform.runner = RunnerKind::Retroarch;
+                launch_platform.core = m.so_path.to_string_lossy().into_owned();
+            }
+            CoreRunnerPreference::Standalone => {
+                launch_platform.runner = RunnerKind::Direct;
+                launch_platform.core = m.so_path.to_string_lossy().into_owned();
+                let (args, env) = m.expanded_args_and_env();
+                launch_platform.args = args;
+                launch_platform.env.extend(env);
+                launch_platform.wayland = m.entry.wayland;
+            }
+            CoreRunnerPreference::EmmcBridge => {
+                launch_platform.runner = RunnerKind::EmmcBridge;
+                launch_platform.core = m.so_path.to_string_lossy().into_owned();
+                let (args, env) = m.expanded_args_and_env();
+                launch_platform.args = args;
+                launch_platform.env.extend(env);
+                launch_platform.wayland = m.entry.wayland;
+            }
         }
     }
     let plan = build_launch_plan(&launch_platform, game);
@@ -1436,15 +1469,19 @@ fn launch_game_now(
         state.catalog.clone(),
     );
 
-    if platform.runner == RunnerKind::Retroarch {
+    let try_direct = launch_platform.runner == RunnerKind::Retroarch
+        && core_mod
+            .as_ref()
+            .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
+    if try_direct {
         let _ = cloud_hook.pre_launch(&plan);
         if let Some(msg) = cloud_hook.take_last_notice() {
             state.set_toast(msg);
         }
-        match try_load_direct_core(platform, game, core_mod.as_ref()) {
+        match try_load_direct_core(&launch_platform, game, core_mod.as_ref()) {
             Ok(core) => {
                 let mut sess = SuspendedSession {
-                    platform: platform.clone(),
+                    platform: launch_platform.clone(),
                     game: game.clone(),
                     core,
                     session: InGameSessionState {
@@ -1492,7 +1529,7 @@ fn launch_game_now(
             Err(err) => {
                 eprintln!(
                     "FluxUI direct libretro unavailable [{} / {}]: {err}; falling back to RetroArch",
-                    platform.id, platform.core
+                    launch_platform.id, launch_platform.core
                 );
             }
         }
