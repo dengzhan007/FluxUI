@@ -379,6 +379,20 @@ pub fn patch_ppsspp_controls_ini(raw: &str) -> String {
     out
 }
 
+pub fn patch_portmaster_device_info(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("RESOLUTION=") && trimmed.contains("sdl_resolution.") {
+            out.push_str("RESOLUTION=\"1024x768\"");
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn n64_core_options() -> &'static [(&'static str, &'static str)] {
     &[
         ("mupen64plus-cpucore", "dynamic_recompiler"),
@@ -923,6 +937,13 @@ pub fn execute_launch_plan_cancellable(
                     let _ = std::fs::write(&mod_empty, patched);
                 }
             }
+            let device_info = pm_dir.join("device_info.txt");
+            if let Ok(raw) = std::fs::read_to_string(&device_info) {
+                let patched = patch_portmaster_device_info(&raw);
+                if patched != raw {
+                    let _ = std::fs::write(&device_info, patched);
+                }
+            }
         }
     }
     let mut cmd = Command::new(&plan.command.program);
@@ -1310,5 +1331,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn patches_portmaster_device_info_sdl_resolution() {
+        let raw = "# get current resolution\nRESOLUTION=$(\"$SCRIPT_DIR/sdl_resolution.$DEVICE_ARCH\" 2> /dev/null | grep -a 'Current' | awk -F ': ' '{print $2}')\nunset SCRIPT_DIR\n";
+        let patched = patch_portmaster_device_info(raw);
+        assert!(patched.contains("RESOLUTION=\"1024x768\""));
+        assert!(!patched.contains("sdl_resolution."));
+        assert!(patched.contains("unset SCRIPT_DIR"));
     }
 }
