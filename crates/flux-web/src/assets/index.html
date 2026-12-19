@@ -440,6 +440,9 @@ document.querySelectorAll('.tab').forEach(btn=>{
   };
 });
 
+function esc(s){
+  return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function toast(msg){
   const t=document.getElementById('toast');
   t.textContent=msg;t.classList.add('show');
@@ -627,7 +630,7 @@ async function resetHotkeys(){
 
 function renderThemesAndCores(themes,cores){
   const sel=document.getElementById('pref-theme');
-  sel.innerHTML=themes.map(t=>`<option value="${t.id}" ${gPrefs.theme_id===t.id?'selected':''}>${t.name} (${t.variant})</option>`).join('');
+  sel.innerHTML=themes.map(t=>`<option value="${esc(t.id)}" ${gPrefs.theme_id===t.id?'selected':''}>${esc(t.name)} (${esc(t.variant)})</option>`).join('');
   document.getElementById('pref-font').value=String(gPrefs.font_scale||1);
   document.getElementById('pref-sfx').value=String(gPrefs.ui_sfx!==false);
   document.getElementById('pref-browse-mode').value=gPrefs.browse_mode||'flat';
@@ -635,15 +638,20 @@ function renderThemesAndCores(themes,cores){
   const byPlat={};
   for(const m of (cores.core_mods||[])){
     for(const pid of (m.platforms||[])){
-      (byPlat[pid]=byPlat[pid]||[]).push(m);
+      const key=String(pid).toLowerCase();
+      (byPlat[key]=byPlat[key]||[]).push(m);
     }
   }
   const box=document.getElementById('core-mods-list');
-  const pids=Object.keys(byPlat);
-  box.innerHTML=pids.length?pids.map(pid=>`<div><label>${pid.toUpperCase()}</label>
-    <select onchange="setPlatformCore('${pid}',this.value)">
+  const pids=Object.keys(byPlat).sort();
+  box.innerHTML=pids.length?pids.map(pid=>`<div><label>${esc(pid.toUpperCase())}</label>
+    <select onchange="setPlatformCore('${esc(pid)}',this.value)">
       <option value="default">默认核心</option>
-      ${byPlat[pid].map(m=>`<option value="${m.id}" ${(gPrefs.platform_cores||{})[pid]===m.id?'selected':''}>${m.name} (${m.runner})</option>`).join('')}
+      ${byPlat[pid].map(m=>{
+        const rlbl=m.runner_label||m.runner||'';
+        const wl=m.wayland?' · Wayland':'';
+        return `<option value="${esc(m.id)}" ${(gPrefs.platform_cores||{})[pid]===m.id?'selected':''}>${esc(m.name)} (${esc(rlbl)}${wl})</option>`;
+      }).join('')}
     </select></div>`).join(''):'<div style="color:var(--muted)">暂未发现 Core Mod</div>';
 }
 
@@ -745,17 +753,27 @@ async function loadLibrary(){
     const es=encodeURIComponent(game.stem);
     const coverHtml=game.has_cover
       ?`<img class="lib-thumb" src="/api/covers/file?platform=${ep}&stem=${es}&t=${gCoverNonce}" alt="">`
-      :`<div class="lib-thumb">${plat.platform_id.toUpperCase()} · 无封面</div>`;
+      :`<div class="lib-thumb">${esc(plat.platform_id.toUpperCase())} · 无封面</div>`;
     const favCls=game.favorite?'fav':'';
     const favIcon=game.favorite?'★':'☆';
+    const curCore=game.core_override||'';
+    const coreOpts=plat.available_cores||[];
+    const coreSelHtml=coreOpts.length
+      ?`<select style="font-size:11px;padding:4px 6px" title="单游戏核心覆盖" onchange='setGameCore(${JSON.stringify(game.rom_path)},this.value)'>
+          <option value="follow" ${!curCore?'selected':''}>核心: 跟随平台</option>
+          <option value="default" ${curCore==='default'?'selected':''}>内置核心 (${esc(plat.default_core||'default')})</option>
+          ${coreOpts.map(m=>`<option value="${esc(m.id)}" ${curCore===m.id?'selected':''}>${esc(m.name)} (${esc(m.runner_label||m.runner)})</option>`).join('')}
+        </select>`
+      :'';
     return `<div class="lib-card">
       ${coverHtml}
       <div class="lib-body">
         <div class="row" style="justify-content:space-between;flex-wrap:nowrap">
-          <div class="lib-title" title="${game.title}">${game.title}</div>
+          <div class="lib-title" title="${esc(game.title)}">${esc(game.title)}</div>
           <button class="star-btn ${favCls}" onclick='toggleLibFav(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.rom_path)},${JSON.stringify(game.title)})'>${favIcon}</button>
         </div>
-        <div style="font-size:11px;color:var(--muted)">${plat.platform_id.toUpperCase()} · ${fmtDur(game.play_seconds)}</div>
+        <div style="font-size:11px;color:var(--muted)">${esc(plat.platform_id.toUpperCase())} · ${fmtDur(game.play_seconds)}</div>
+        ${coreSelHtml}
         <div class="row" style="margin-top:auto;gap:6px">
           <button class="btn-sm" onclick='renameRom(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.rom_path)},${JSON.stringify(game.stem)})'>重命名</button>
           <button class="btn-sm" onclick='triggerCoverUpload(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.stem)})'>换封面</button>
@@ -764,6 +782,20 @@ async function loadLibrary(){
       </div>
     </div>`;
   }).join('');
+}
+
+async function setGameCore(rom_path,core_id){
+  try{
+    const res=await api('/api/library/game-core',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({rom_path,core_id})
+    });
+    toast(res.core_override?`已为该游戏指定核心: ${res.core_override}`:'已恢复跟随平台默认核心');
+  }catch(e){
+    toast('核心设置失败: '+e.message);
+    await loadLibrary();
+  }
 }
 
 async function renameRom(platform_id,rom_path,old_stem){
