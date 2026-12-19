@@ -1005,17 +1005,18 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default();
             zw.start_file("META-INF/container.xml", opts).unwrap();
             zw.write_all(
-                br#"<?xml version="1.0"?>
+                r#"<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
-</container>"#,
+</container>"#
+                    .as_bytes(),
             )
             .unwrap();
             zw.start_file("OEBPS/content.opf", opts).unwrap();
             zw.write_all(
-                br#"<?xml version="1.0" encoding="utf-8"?>
+                r#"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>晓月圆舞曲完全攻略</dc:title>
@@ -1029,18 +1030,20 @@ mod tests {
     <itemref idref="ch1"/>
     <itemref idref="ch2"/>
   </spine>
-</package>"#,
+</package>"#
+                    .as_bytes(),
             )
             .unwrap();
             zw.start_file("OEBPS/toc.ncx", opts).unwrap();
             zw.write_all(
-                br#"<?xml version="1.0" encoding="utf-8"?>
+                r#"<?xml version="1.0" encoding="utf-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/">
   <navMap>
     <navPoint id="n1"><navLabel><text>序章 起始</text></navLabel><content src="ch1.xhtml"/></navPoint>
     <navPoint id="n2"><navLabel><text>终章 真结局</text></navLabel><content src="ch2.xhtml"/></navPoint>
   </navMap>
-</ncx>"#,
+</ncx>"#
+                    .as_bytes(),
             )
             .unwrap();
             zw.start_file("OEBPS/ch1.xhtml", opts).unwrap();
