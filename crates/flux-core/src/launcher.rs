@@ -862,6 +862,13 @@ pub fn execute_launch_plan_cancellable(
                 let _ = std::fs::copy(cfg_src.join("control.txt"), pm_dir.join("control.txt"));
                 let _ = std::fs::copy(cfg_src.join("mapper.txt"), pm_dir.join("mapper.txt"));
             }
+            let mod_empty = pm_dir.join("mod_.txt");
+            if let Ok(raw) = std::fs::read_to_string(&mod_empty) {
+                if raw.contains("mod_${CFW_NAME}.txt") {
+                    let patched = raw.replace("mod_${CFW_NAME}.txt", "mod_JELOS.txt");
+                    let _ = std::fs::write(&mod_empty, patched);
+                }
+            }
         }
     }
     let mut cmd = Command::new(&plan.command.program);
