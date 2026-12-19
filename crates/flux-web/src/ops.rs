@@ -3,12 +3,16 @@
 //! - System & emulator log discovery, tail preview, ZIP bundle export, and safe truncation
 //! - Scoped online file manager with strict path-traversal & symlink-escape protection
 
-use serde::Serialize;
+use crate::{MAX_ROM_UPLOAD_BYTES, WebServerContext, sanitize_plain_filename};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
+use tiny_http::{Header, Method, Request, Response, StatusCode};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -194,12 +198,9 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
         return Err("ota zip archive is empty".to_string());
     }
     if archive.len() > MAX_OTA_ENTRIES {
-        return Err(format!(
-            "ota zip exceeds {MAX_OTA_ENTRIES} entries limit"
-        ));
+        return Err(format!("ota zip exceeds {MAX_OTA_ENTRIES} entries limit"));
     }
 
-    // First pass: validate entries, detect common `fluxui/` prefix, and inspect uncompressed size.
     let mut raw_paths: Vec<PathBuf> = Vec::with_capacity(archive.len());
     let mut total_uncompressed: u64 = 0;
     for i in 0..archive.len() {
@@ -280,7 +281,6 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
         return Err("ota zip does not contain bin/fluxui".to_string());
     };
 
-    // Backup current bin/fluxui before atomic swap.
     let current_bin = pkg_dir.join("bin/fluxui");
     let backup_bin = pkg_dir.join("bin/fluxui.bak");
     let backed_up = if current_bin.is_file() {
@@ -292,7 +292,6 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
         false
     };
 
-    // Swap staged files into pkg_dir using atomic rename (avoids ETXTBSY on running ELF).
     let mut updated = 0usize;
     for rel in &staged_rel_paths {
         let src = staging_dir.join(rel);
@@ -359,19 +358,17 @@ pub fn check_github_latest_release(current_version: &str) -> serde_json::Value {
                 let tag = v["tag_name"].as_str().unwrap_or("").to_string();
                 let url = v["html_url"].as_str().unwrap_or("").to_string();
                 let published_at = v["published_at"].as_str().unwrap_or("").to_string();
-                let zip_url = v["assets"]
-                    .as_array()
-                    .and_then(|arr| {
-                        arr.iter().find_map(|a| {
-                            let name = a["name"].as_str()?;
-                            if name.ends_with(".zip") {
-                                a["browser_download_url"].as_str().map(|s| s.to_string())
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                serde_json::json!({
+                let zip_url = v["assets"].as_array().and_then(|arr| {
+                    arr.iter().find_map(|a| {
+                        let name = a["name"].as_str()?;
+                        if name.ends_with(".zip") {
+                            a["browser_download_url"].as_str().map(|s| s.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                json!({
                     "ok": true,
                     "current_version": current_version,
                     "latest_tag": tag,
@@ -380,19 +377,19 @@ pub fn check_github_latest_release(current_version: &str) -> serde_json::Value {
                     "download_url": zip_url,
                 })
             } else {
-                serde_json::json!({
+                json!({
                     "ok": false,
                     "current_version": current_version,
                     "error": "invalid GitHub API JSON response"
                 })
             }
         }
-        Ok(res) => serde_json::json!({
+        Ok(res) => json!({
             "ok": false,
             "current_version": current_version,
             "error": format!("release check returned status {}", res.status)
         }),
-        Err(e) => serde_json::json!({
+        Err(e) => json!({
             "ok": false,
             "current_version": current_version,
             "error": format!("offline or curl unavailable: {e}")
@@ -484,13 +481,10 @@ pub fn discover_logs_in(tmp_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<LogEntry>
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                let is_log = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| {
-                        let l = n.to_ascii_lowercase();
-                        l.ends_with(".log") || l.ends_with(".txt")
-                    });
+                let is_log = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let l = n.to_ascii_lowercase();
+                    l.ends_with(".log") || l.ends_with(".txt")
+                });
                 if is_log {
                     push_file(p, &format!("extra{idx}"));
                 }
@@ -601,7 +595,6 @@ pub fn clear_logs_in(tmp_dir: &Path, extra_dirs: &[PathBuf]) -> ClearLogsResult 
 // Scoped Online File Manager
 // ---------------------------------------------------------------------------
 
-/// Sanitize a relative path under a file manager root (rejects `..`, backslashes, null bytes).
 pub fn sanitize_fs_rel_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_start_matches('/');
     if trimmed.is_empty() {
@@ -623,7 +616,6 @@ pub fn sanitize_fs_rel_path(raw: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Resolve `(root_dir, rel_path)` and verify canonicalized ancestor stays inside `root_dir`.
 pub fn resolve_fs_target(root_dir: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     if !root_dir.exists() {
         fs::create_dir_all(root_dir).map_err(|e| format!("create root dir failed: {e}"))?;
@@ -633,7 +625,6 @@ pub fn resolve_fs_target(root_dir: &Path, rel: &str) -> Result<(PathBuf, PathBuf
     let clean_rel = sanitize_fs_rel_path(rel)?;
     let candidate = canon_root.join(&clean_rel);
 
-    // Check existing path or nearest existing ancestor to block symlink escapes.
     let mut check = candidate.as_path();
     while !check.exists() {
         match check.parent() {
@@ -688,8 +679,8 @@ pub fn list_fs_dir(root_dir: &Path, rel: &str) -> Result<(String, Vec<FsEntry>),
 }
 
 pub fn mkdir_in_root(root_dir: &Path, rel_dir: &str, name: &str) -> Result<String, String> {
-    let safe_name = crate::sanitize_plain_filename(name)
-        .ok_or_else(|| "invalid directory name".to_string())?;
+    let safe_name =
+        sanitize_plain_filename(name).ok_or_else(|| "invalid directory name".to_string())?;
     let (parent, clean_parent) = resolve_fs_target(root_dir, rel_dir)?;
     if !parent.is_dir() {
         return Err("parent directory does not exist".to_string());
@@ -709,7 +700,7 @@ pub fn mkdir_in_root(root_dir: &Path, rel_dir: &str, name: &str) -> Result<Strin
 
 pub fn rename_in_root(root_dir: &Path, rel_path: &str, new_name: &str) -> Result<String, String> {
     let safe_name =
-        crate::sanitize_plain_filename(new_name).ok_or_else(|| "invalid new name".to_string())?;
+        sanitize_plain_filename(new_name).ok_or_else(|| "invalid new name".to_string())?;
     let (src, clean_rel) = resolve_fs_target(root_dir, rel_path)?;
     if clean_rel.as_os_str().is_empty() {
         return Err("cannot rename root directory".to_string());
@@ -745,9 +736,459 @@ pub fn delete_in_root(root_dir: &Path, rel_path: &str) -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// HTTP Route Dispatcher (`/api/ops/*`)
+// ---------------------------------------------------------------------------
+
+fn json_resp(status: u16, value: serde_json::Value) -> Response<Cursor<Vec<u8>>> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(h);
+    }
+    resp
+}
+
+fn err_resp(status: u16, msg: &str) -> Response<Cursor<Vec<u8>>> {
+    json_resp(status, json!({ "error": msg }))
+}
+
+fn url_decode_ops(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_val(raw_url: &str, key: &str) -> Option<String> {
+    let query = raw_url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode_ops(&v.replace('+', " ")));
+            }
+        }
+    }
+    None
+}
+
+fn header_val_ops(req: &Request, name: &'static str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| url_decode_ops(h.value.as_str()))
+}
+
+fn read_json_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> Result<T, String> {
+    let mut buf = Vec::new();
+    let mut limited = req.as_reader().take(64 * 1024 + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "failed to read request body".to_string())?;
+    if buf.len() > 64 * 1024 {
+        return Err("request body too large".to_string());
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("invalid json: {e}"))
+}
+
+fn resolve_named_fs_root(ctx: &WebServerContext, key: &str) -> Option<(&'static str, PathBuf)> {
+    match key {
+        "" | "sdcard" => {
+            let p = if Path::new("/mnt/sdcard").is_dir() {
+                PathBuf::from("/mnt/sdcard")
+            } else {
+                ctx.games_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| ctx.games_dir.clone())
+            };
+            Some(("sdcard", p))
+        }
+        "games" => Some(("games", ctx.games_dir.clone())),
+        "saves" => Some(("saves", ctx.saves_dir.clone())),
+        "mods" => Some((
+            "mods",
+            ctx.mods_roots
+                .last()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Mods")),
+        )),
+        "wallpapers" => Some(("wallpapers", ctx.wallpapers_dir.clone())),
+        "bezels" => Some(("bezels", ctx.bezels_dir.clone())),
+        "cheats" => Some(("cheats", ctx.cheats_dir.clone())),
+        _ => None,
+    }
+}
+
+fn extra_log_dirs(ctx: &WebServerContext) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = ctx.user_prefs_path.parent() {
+        let log_dir = parent.join("logs");
+        if log_dir.is_dir() {
+            dirs.push(log_dir);
+        }
+    }
+    dirs
+}
+
+pub(crate) fn handle_ops_request(
+    mut req: Request,
+    ctx: &WebServerContext,
+    raw_url: &str,
+    path: &str,
+) {
+    let method = req.method().clone();
+    let resp = match (method, path) {
+        // ---- OTA ----
+        (Method::Get, "/api/ops/ota/status") => {
+            let pkg = resolve_package_dir();
+            let st = ota_status(&ctx.version, pkg.as_deref());
+            json_resp(200, serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Get, "/api/ops/ota/check") => {
+            json_resp(200, check_github_latest_release(&ctx.version))
+        }
+        (Method::Post, "/api/ops/ota/upload") => {
+            let Some(pkg_dir) = resolve_package_dir() else {
+                let _ = req.respond(err_resp(
+                    400,
+                    "未检测到可写的 BaseOS 安装目录（BASEOS_PACKAGE_DIR / bin/fluxui）",
+                ));
+                return;
+            };
+            let tmp_zip = std::env::temp_dir().join(format!(
+                "fluxui_ota_{}.zip",
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let write_res = (|| -> Result<u64, String> {
+                let file =
+                    File::create(&tmp_zip).map_err(|e| format!("create tmp ota zip failed: {e}"))?;
+                let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                let mut limited = req.as_reader().take(MAX_OTA_ZIP_BYTES + 1);
+                let written = std::io::copy(&mut limited, &mut writer)
+                    .map_err(|e| format!("stream copy failed: {e}"))?;
+                writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                if written > MAX_OTA_ZIP_BYTES {
+                    return Err("OTA zip exceeds 128 MiB limit".to_string());
+                }
+                Ok(written)
+            })();
+            let out = match write_res {
+                Ok(_) => match apply_ota_zip(&tmp_zip, &pkg_dir) {
+                    Ok(res) => json_resp(
+                        200,
+                        json!({
+                            "ok": true,
+                            "files_updated": res.files_updated,
+                            "binary_arch": res.binary_arch,
+                            "backed_up": res.backed_up,
+                            "package_dir": res.package_dir,
+                        }),
+                    ),
+                    Err(e) => err_resp(400, &e),
+                },
+                Err(e) => err_resp(400, &e),
+            };
+            let _ = fs::remove_file(&tmp_zip);
+            out
+        }
+        (Method::Post, "/api/ops/ota/rollback") => {
+            let Some(pkg_dir) = resolve_package_dir() else {
+                let _ = req.respond(err_resp(400, "未检测到安装目录"));
+                return;
+            };
+            match rollback_ota(&pkg_dir) {
+                Ok(restored) => json_resp(200, json!({ "ok": true, "restored": restored })),
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        (Method::Post, "/api/ops/ota/restart") => {
+            if resolve_package_dir().is_none() {
+                err_resp(400, "当前运行环境不支持自动重启前端")
+            } else {
+                schedule_frontend_restart();
+                json_resp(
+                    200,
+                    json!({ "ok": true, "message": "FluxUI 正在重启以应用新版本..." }),
+                )
+            }
+        }
+
+        // ---- Logs ----
+        (Method::Get, "/api/ops/logs") => {
+            let extra = extra_log_dirs(ctx);
+            let logs = discover_logs_in(Path::new("/tmp"), &extra);
+            json_resp(200, json!({ "logs": logs }))
+        }
+        (Method::Get, "/api/ops/logs/tail") => {
+            let id = query_val(raw_url, "id").unwrap_or_default();
+            let lines = query_val(raw_url, "lines")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(120)
+                .clamp(10, 500);
+            let extra = extra_log_dirs(ctx);
+            let logs = discover_logs_in(Path::new("/tmp"), &extra);
+            if let Some(entry) = logs.into_iter().find(|l| l.id == id) {
+                match read_log_tail(Path::new(&entry.path), lines, 64 * 1024) {
+                    Ok(content) => json_resp(
+                        200,
+                        json!({
+                            "id": entry.id,
+                            "name": entry.name,
+                            "size_bytes": entry.size_bytes,
+                            "content": content,
+                        }),
+                    ),
+                    Err(e) => err_resp(500, &e),
+                }
+            } else {
+                err_resp(404, "log file not found")
+            }
+        }
+        (Method::Get, "/api/ops/logs/export") => {
+            let extra = extra_log_dirs(ctx);
+            match build_logs_zip(&ctx.version, Path::new("/tmp"), &extra) {
+                Ok(bytes) => {
+                    let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
+                    if let Ok(h) = Header::from_bytes("Content-Type", "application/zip") {
+                        resp.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes(
+                        "Content-Disposition",
+                        "attachment; filename=\"fluxui-logs.zip\"",
+                    ) {
+                        resp.add_header(h);
+                    }
+                    resp
+                }
+                Err(e) => err_resp(500, &e),
+            }
+        }
+        (Method::Post, "/api/ops/logs/clear") => {
+            let extra = extra_log_dirs(ctx);
+            let res = clear_logs_in(Path::new("/tmp"), &extra);
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "cleared_files": res.cleared_files,
+                    "freed_bytes": res.freed_bytes,
+                }),
+            )
+        }
+
+        // ---- File Manager ----
+        (Method::Get, "/api/ops/fs/list") => {
+            let root_key = query_val(raw_url, "root").unwrap_or_else(|| "sdcard".to_string());
+            let rel = query_val(raw_url, "path").unwrap_or_default();
+            let Some((canonical_key, root_dir)) = resolve_named_fs_root(ctx, &root_key) else {
+                let _ = req.respond(err_resp(400, "unknown fs root"));
+                return;
+            };
+            match list_fs_dir(&root_dir, &rel) {
+                Ok((clean_path, entries)) => json_resp(
+                    200,
+                    json!({
+                        "root": canonical_key,
+                        "path": clean_path,
+                        "entries": entries,
+                    }),
+                ),
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        (Method::Get, "/api/ops/fs/download") => {
+            let root_key = query_val(raw_url, "root").unwrap_or_else(|| "sdcard".to_string());
+            let rel = query_val(raw_url, "path").unwrap_or_default();
+            let Some((_, root_dir)) = resolve_named_fs_root(ctx, &root_key) else {
+                let _ = req.respond(err_resp(400, "unknown fs root"));
+                return;
+            };
+            match resolve_fs_target(&root_dir, &rel) {
+                Ok((target, clean_rel)) if target.is_file() && !clean_rel.as_os_str().is_empty() => {
+                    match File::open(&target) {
+                        Ok(file) => {
+                            let fname = target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("download.bin")
+                                .replace('"', "_");
+                            let mut resp = Response::from_file(file).with_status_code(StatusCode(200));
+                            if let Ok(h) = Header::from_bytes(
+                                "Content-Type",
+                                "application/octet-stream",
+                            ) {
+                                resp.add_header(h);
+                            }
+                            if let Ok(h) = Header::from_bytes(
+                                "Content-Disposition",
+                                format!("attachment; filename=\"{fname}\""),
+                            ) {
+                                resp.add_header(h);
+                            }
+                            let _ = req.respond(resp);
+                            return;
+                        }
+                        Err(e) => err_resp(500, &format!("open file failed: {e}")),
+                    }
+                }
+                Ok(_) => err_resp(404, "file not found"),
+                Err(e) => err_resp(403, &e),
+            }
+        }
+        (Method::Post, "/api/ops/fs/upload") => {
+            let root_key = header_val_ops(&req, "X-Fs-Root").unwrap_or_else(|| "sdcard".into());
+            let rel_dir = header_val_ops(&req, "X-Fs-Dir").unwrap_or_default();
+            let raw_name = header_val_ops(&req, "X-Filename").unwrap_or_default();
+            let Some((_, root_dir)) = resolve_named_fs_root(ctx, &root_key) else {
+                let _ = req.respond(err_resp(400, "unknown fs root"));
+                return;
+            };
+            let Some(filename) = sanitize_plain_filename(&raw_name) else {
+                let _ = req.respond(err_resp(400, "invalid filename"));
+                return;
+            };
+            let (target_dir, clean_dir) = match resolve_fs_target(&root_dir, &rel_dir) {
+                Ok(v) if v.0.is_dir() => v,
+                Ok(_) => {
+                    let _ = req.respond(err_resp(404, "target directory not found"));
+                    return;
+                }
+                Err(e) => {
+                    let _ = req.respond(err_resp(403, &e));
+                    return;
+                }
+            };
+            let dest = target_dir.join(&filename);
+            let tmp = target_dir.join(format!(".{filename}.uploading"));
+            let written_res = (|| -> Result<u64, String> {
+                let f = File::create(&tmp).map_err(|e| format!("create tmp failed: {e}"))?;
+                let mut writer = BufWriter::with_capacity(64 * 1024, f);
+                let mut limited = req.as_reader().take(MAX_ROM_UPLOAD_BYTES + 1);
+                let written = std::io::copy(&mut limited, &mut writer)
+                    .map_err(|e| format!("stream copy failed: {e}"))?;
+                writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                if written > MAX_ROM_UPLOAD_BYTES {
+                    return Err("file exceeds 2GB limit".to_string());
+                }
+                Ok(written)
+            })();
+            match written_res {
+                Ok(written) => {
+                    if let Err(e) = fs::rename(&tmp, &dest) {
+                        let _ = fs::remove_file(&tmp);
+                        err_resp(500, &format!("rename failed: {e}"))
+                    } else {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        let rel = if clean_dir.as_os_str().is_empty() {
+                            filename.clone()
+                        } else {
+                            format!("{}/{filename}", clean_dir.to_string_lossy())
+                        };
+                        json_resp(200, json!({ "ok": true, "rel_path": rel, "size_bytes": written }))
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    err_resp(400, &e)
+                }
+            }
+        }
+        (Method::Post, "/api/ops/fs/mkdir") => {
+            #[derive(Deserialize)]
+            struct MkdirReq {
+                #[serde(default)]
+                root: String,
+                #[serde(default)]
+                path: String,
+                name: String,
+            }
+            match read_json_body::<MkdirReq>(&mut req) {
+                Ok(r) => match resolve_named_fs_root(ctx, &r.root) {
+                    Some((_, root_dir)) => match mkdir_in_root(&root_dir, &r.path, &r.name) {
+                        Ok(rel) => {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_resp(200, json!({ "ok": true, "rel_path": rel }))
+                        }
+                        Err(e) => err_resp(400, &e),
+                    },
+                    None => err_resp(400, "unknown fs root"),
+                },
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        (Method::Post, "/api/ops/fs/rename") => {
+            #[derive(Deserialize)]
+            struct RenameReq {
+                #[serde(default)]
+                root: String,
+                path: String,
+                new_name: String,
+            }
+            match read_json_body::<RenameReq>(&mut req) {
+                Ok(r) => match resolve_named_fs_root(ctx, &r.root) {
+                    Some((_, root_dir)) => match rename_in_root(&root_dir, &r.path, &r.new_name) {
+                        Ok(rel) => {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_resp(200, json!({ "ok": true, "rel_path": rel }))
+                        }
+                        Err(e) => err_resp(400, &e),
+                    },
+                    None => err_resp(400, "unknown fs root"),
+                },
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        (Method::Delete, "/api/ops/fs") => {
+            #[derive(Deserialize)]
+            struct DeleteReq {
+                #[serde(default)]
+                root: String,
+                path: String,
+            }
+            match read_json_body::<DeleteReq>(&mut req) {
+                Ok(r) => match resolve_named_fs_root(ctx, &r.root) {
+                    Some((_, root_dir)) => match delete_in_root(&root_dir, &r.path) {
+                        Ok(()) => {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_resp(200, json!({ "ok": true }))
+                        }
+                        Err(e) => err_resp(400, &e),
+                    },
+                    None => err_resp(400, "unknown fs root"),
+                },
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        _ => err_resp(404, "unknown ops endpoint"),
+    };
+    let _ = req.respond(resp);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn_server_bind;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
 
     fn make_fake_elf_aarch64() -> Vec<u8> {
         let mut b = vec![0u8; 64];
@@ -767,6 +1208,47 @@ mod tests {
         zw.finish().unwrap();
     }
 
+    fn http_call_raw(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect test server");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let mut raw_body = Vec::new();
+        reader.read_to_end(&mut raw_body).unwrap();
+        (code, raw_body)
+    }
+
     #[test]
     fn ota_apply_backup_rollback_and_security() {
         let root = std::env::temp_dir().join(format!("fluxui_ops_ota_{}", std::process::id()));
@@ -776,7 +1258,6 @@ mod tests {
         let old_elf = b"\x7FELF_OLD_BIN_0000000000";
         fs::write(pkg.join("bin/fluxui"), old_elf).unwrap();
 
-        // 1. Valid OTA zip with fluxui/ prefix
         let new_elf = make_fake_elf_aarch64();
         let zip_ok = root.join("ota_ok.zip");
         make_zip_file(
@@ -797,16 +1278,13 @@ mod tests {
         let st = ota_status("0.1.0", Some(&pkg));
         assert!(st.has_backup);
 
-        // 2. Rollback restores old binary
         rollback_ota(&pkg).expect("rollback");
         assert_eq!(fs::read(pkg.join("bin/fluxui")).unwrap(), old_elf);
 
-        // 3. Reject non-ELF binary
         let zip_bad_elf = root.join("ota_bad.zip");
         make_zip_file(&zip_bad_elf, &[("fluxui/bin/fluxui", b"not-an-elf")]);
         assert!(apply_ota_zip(&zip_bad_elf, &pkg).is_err());
 
-        // 4. Reject Zip Slip
         let zip_slip = root.join("ota_slip.zip");
         make_zip_file(&zip_slip, &[("../evil", b"x"), ("bin/fluxui", &new_elf)]);
         assert!(apply_ota_zip(&zip_slip, &pkg).is_err());
@@ -861,13 +1339,130 @@ mod tests {
         assert_eq!(renamed, "GBA/hello.txt");
         assert!(root.join("GBA/hello.txt").is_file());
 
-        // Path traversal blocked
         assert!(resolve_fs_target(&root, "../etc/passwd").is_err());
         assert!(delete_in_root(&root, "").is_err());
 
         delete_in_root(&root, "GBA").unwrap();
         assert!(!root.join("GBA").exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn web_ops_http_api_roundtrip() {
+        let root = std::env::temp_dir().join(format!("fluxui_ops_http_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::write(root.join("logs/session.log"), "boot ok\nready\n").unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let ctx = WebServerContext {
+            version: "0.9.9-ops".into(),
+            reload_seq: Arc::new(AtomicU64::new(0)),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn server");
+        let port = handle.port;
+
+        // 1. OTA status
+        let (code, raw) = http_call_raw(port, "GET", "/api/ops/ota/status", &[], &[]);
+        assert_eq!(code, 200);
+        let body = String::from_utf8_lossy(&raw);
+        assert!(body.contains("0.9.9-ops"));
+
+        // 2. Logs list, tail, export zip
+        let (code, raw) = http_call_raw(port, "GET", "/api/ops/logs", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert!(v["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "session.log"));
+
+        let (code, zip_raw) = http_call_raw(port, "GET", "/api/ops/logs/export", &[], &[]);
+        assert_eq!(code, 200);
+        let mut zr = ZipArchive::new(Cursor::new(zip_raw)).unwrap();
+        assert!(zr.by_name("system_info.txt").is_ok());
+
+        // 3. File manager mkdir, upload, list, download, rename, delete + traversal rejection
+        let (code, _) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/fs/mkdir",
+            &[("Content-Type", "application/json")],
+            br#"{"root":"saves","path":"","name":"gba"}"#,
+        );
+        assert_eq!(code, 200);
+
+        let (code, _) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/fs/upload",
+            &[
+                ("X-Fs-Root", "saves"),
+                ("X-Fs-Dir", "gba"),
+                ("X-Filename", "zelda.srm"),
+            ],
+            b"SAVE_DATA_123",
+        );
+        assert_eq!(code, 200);
+
+        let (code, dl) = http_call_raw(
+            port,
+            "GET",
+            "/api/ops/fs/download?root=saves&path=gba/zelda.srm",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 200);
+        assert_eq!(dl, b"SAVE_DATA_123");
+
+        let (code, _) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/fs/rename",
+            &[("Content-Type", "application/json")],
+            br#"{"root":"saves","path":"gba/zelda.srm","new_name":"zelda_v2.srm"}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(root.join("Saves/gba/zelda_v2.srm").is_file());
+
+        // Path traversal rejected
+        let (code, _) = http_call_raw(
+            port,
+            "GET",
+            "/api/ops/fs/download?root=saves&path=../../etc/passwd",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 403);
+
+        let (code, _) = http_call_raw(
+            port,
+            "DELETE",
+            "/api/ops/fs",
+            &[("Content-Type", "application/json")],
+            br#"{"root":"saves","path":"gba"}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(!root.join("Saves/gba").exists());
+
+        drop(handle);
         let _ = fs::remove_dir_all(&root);
     }
 }
