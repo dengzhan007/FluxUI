@@ -484,7 +484,7 @@ pub fn render_frame_with_net(
                     let mut tags = vec![
                         plat.id.to_uppercase(),
                         media_tag.to_string(),
-                        plat.core.replace("_libretro.so", ""),
+                        state.active_game_core_label(plat, &game.rom_path),
                     ];
                     if let Some(m) = play_meta {
                         let dur = format_play_duration(m.play_seconds);
@@ -1263,7 +1263,17 @@ fn render_system_menu(
     } else {
         "无激活平台".to_string()
     };
-    let rows: [(&str, String); 24] = [
+    let game_core_label = if let Some(row) = state.active_selected_row() {
+        let lbl = state.game_core_override_label(&row.platform, &row.game.rom_path);
+        if state.platform_core_mods(&row.platform.id).is_empty() {
+            lbl
+        } else {
+            format!("◀  {lbl}  ▶")
+        }
+    } else {
+        "未选中游戏".to_string()
+    };
+    let rows: [(&str, String); 25] = [
         ("全库搜索", "A 打开 · 拼音/首字母".to_string()),
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         (
@@ -1299,6 +1309,7 @@ fn render_system_menu(
             format!("◀  {}  ▶", state.user_prefs.dpad_debounce.label()),
         ),
         ("当前平台核心", core_label),
+        ("当前游戏核心", game_core_label),
         (
             "列表浏览模式",
             format!("◀  {}  ▶", state.user_prefs.browse_mode.label()),
@@ -1324,12 +1335,12 @@ fn render_system_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 21 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 22 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 21 { 0xFFEF_4444 } else { accent }
+            if idx >= 22 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };
