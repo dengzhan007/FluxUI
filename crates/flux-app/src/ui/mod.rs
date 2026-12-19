@@ -108,6 +108,23 @@ fn clear_linux_fb0() {
     }
 }
 
+/// Edge detector for waking from soft sleep when external USB/AC power is unplugged.
+/// Tracks whether external power was observed during sleep so plugging in mid-sleep
+/// and unplugging later also triggers wake-up.
+pub(crate) fn should_wake_on_power_unplug(
+    was_external_power: &mut bool,
+    now_external_power: bool,
+) -> bool {
+    if *was_external_power && !now_external_power {
+        *was_external_power = false;
+        return true;
+    }
+    if now_external_power {
+        *was_external_power = true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enter_menu_sleep(
     state: &mut AppState,
@@ -252,6 +269,8 @@ pub fn run_ui(
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
     let mut suspended_session: Option<SuspendedSession> = None;
+    let mut sleep_was_on_external_power = false;
+    let mut last_sleep_power_poll = Instant::now();
     let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
     let mut bench_frames: u32 = 0;
     let mut bench_render_us: u64 = 0;
@@ -261,8 +280,25 @@ pub fn run_ui(
     loop {
         if state.sleeping {
             let wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
-            if !wake_actions.is_empty() {
+            let unplugged_wake = if last_sleep_power_poll.elapsed()
+                >= std::time::Duration::from_millis(250)
+            {
+                last_sleep_power_poll = Instant::now();
+                should_wake_on_power_unplug(
+                    &mut sleep_was_on_external_power,
+                    hwctrl::is_external_power_or_charging(),
+                )
+            } else {
+                false
+            };
+            if !wake_actions.is_empty() || unplugged_wake {
+                if unplugged_wake {
+                    eprintln!(
+                        "FluxUI sleep: external power unplugged during soft sleep, waking screen"
+                    );
+                }
                 state.sleeping = false;
+                sleep_was_on_external_power = false;
                 state.last_activity = Instant::now();
                 hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
                 hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
@@ -436,6 +472,11 @@ pub fn run_ui(
                 &mut dirty_frames,
                 allow_deep_sleep,
             );
+            if state.sleeping {
+                sleep_was_on_external_power =
+                    !allow_deep_sleep || hwctrl::is_external_power_or_charging();
+                last_sleep_power_poll = Instant::now();
+            }
             continue;
         }
         for action in actions {
@@ -454,6 +495,10 @@ pub fn run_ui(
                         &mut dirty_frames,
                         true,
                     );
+                    if state.sleeping {
+                        sleep_was_on_external_power = hwctrl::is_external_power_or_charging();
+                        last_sleep_power_poll = Instant::now();
+                    }
                     break;
                 }
                 InputAction::VolumeUp => {
@@ -1923,4 +1968,28 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
     }
 
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_wake_on_power_unplug;
+
+    #[test]
+    fn wakes_from_soft_sleep_on_external_power_unplug_edge() {
+        // Started plugged in: staying plugged does not wake; unplugging wakes.
+        let mut was_ext = true;
+        assert!(!should_wake_on_power_unplug(&mut was_ext, true));
+        assert!(was_ext);
+        assert!(should_wake_on_power_unplug(&mut was_ext, false));
+        assert!(!was_ext);
+        // Staying unplugged does not re-trigger.
+        assert!(!should_wake_on_power_unplug(&mut was_ext, false));
+
+        // Started unplugged: plugging in arms detector; later unplugging wakes.
+        let mut was_ext_later = false;
+        assert!(!should_wake_on_power_unplug(&mut was_ext_later, false));
+        assert!(!should_wake_on_power_unplug(&mut was_ext_later, true));
+        assert!(was_ext_later);
+        assert!(should_wake_on_power_unplug(&mut was_ext_later, false));
+    }
 }
