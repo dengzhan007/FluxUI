@@ -730,6 +730,16 @@ pub fn render_frame_with_net(
         );
     }
 
+    // 7.5. Game Detail Modal (TXT synopsis + looping MP4 preview + guide entry)
+    if state.game_detail.is_some() {
+        super::details::render_game_detail_modal(canvas, &theme, state, accent);
+    }
+
+    // 7.6. Guide Reader Overlay (TXT / EPUB, layered above Game Detail)
+    if let Some(reader) = state.guide_reader.as_mut() {
+        super::guide::render_guide_reader(canvas, &theme, reader, accent);
+    }
+
     // 8. Quick-Jump Initial Letter OSD (1.0s)
     if let Some((letter, _)) = state.jump_osd.as_ref() {
         render_jump_osd(canvas, &theme, letter, card_bg, txt_main, accent);
@@ -1273,8 +1283,9 @@ fn render_system_menu(
     } else {
         "未选中游戏".to_string()
     };
-    let rows: [(&str, String); 25] = [
+    let rows: [(&str, String); 26] = [
         ("全库搜索", "A 打开 · 拼音/首字母".to_string()),
+        ("游戏详情", "A 简介 / MP4 预览 / 攻略".to_string()),
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         (
             "屏幕亮度",
@@ -1335,12 +1346,12 @@ fn render_system_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 22 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 23 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 22 { 0xFFEF_4444 } else { accent }
+            if idx >= 23 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };
