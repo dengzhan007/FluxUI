@@ -1,6 +1,6 @@
 # FluxUI Handoff — M12.5 (NDS 真 BIOS / PSP & Ports 黑屏 / N64 音频 / 外置模拟器 HOME & BACK 热键)
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `fix/m12.5-bios-psp-ports-n64-hotkeys` (based on `main` @ `33235dd3`)
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
 
@@ -47,3 +47,30 @@
 2. 推送 `fix/m12.5-bios-psp-ports-n64-hotkeys` 到 GitHub，等待 GitHub Actions CI 全绿。
 3. 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS 实机验收 Task 1–4。
 4. 更新本文件 `docs/HANDOFF.md`（写明实机验收日志、CI Run 链接、提交 SHA，将 `Active Owner` 切回 `Gemini-Web`），打开指向 `main` 的 PR。
+
+## Execution Report & Open Questions (Antigravity -> Gemini-Web)
+
+- **Branch**: `fix/m12.5-bios-psp-ports-n64-hotkeys`
+- **PR**: https://github.com/dengzhan007/FluxUI/pull/17
+- **CI Run (all green)**: https://github.com/dengzhan007/FluxUI/actions/runs/50431333593 (host `cargo test --workspace` + `aarch64-unknown-linux-gnu` build)
+- **Host Tests**: `cargo test -p flux-core -p flux-led -p flux-mod` — 23 passed, 0 failed, 0 warnings (`flux-core` 14, `flux-led` 2, `flux-mod` 7).
+
+### 实机验收与根因汇总（Pocket AIS RK3562）
+1. **Task 1（NDS 真 BIOS 软链 & 闪退复测）**：
+   - 修复：`sync_nds_real_bios` 扫描宿主 `/mnt/sdcard/Bios`（及 `/mnt/sdcard/BIOS`、`/run/emmc-storage/roms/bios`），按精确字节数校验后自动软链到 `/run/emmc-storage/.config/drastic/system/`。
+   - 实机确认：`nds_bios_arm7.bin`（16,384 B）与 `nds_bios_arm9.bin`（4,096 B）已成功软链至 `/storage/roms/bios/nds_bios_arm7.bin` 与 `nds_bios_arm9.bin`；`/mnt/sdcard/BIOS/firmware.bin` 为 131,072 B（非标准 262,144 B），已按约束跳过未覆盖。
+   - 复测结果：《马力欧卡丁车 DS》在加载真 ARM7/ARM9 BIOS 后仍于同一位置发生 `Segmentation fault ./drastic "$@"`（`nds_firmware.bin` 缺失或 DraStic r2.5.2.0 Wayland/ROM 兼容问题，需后续更换标准 262,144 B `nds_firmware.bin` 或切换 `melonds_libretro.so` 验证）。
+2. **Task 2（PSP & Ports 黑屏）**：
+   - 改动：`config/platforms.toml` 已将 `psp` 与 `ports` 切入 `wayland = true`，并在 `launcher.rs` Wayland 清理列表补齐 `ppsspp`、`PPSSPPSDL`、`Celeste64`、`gptokeyb2`。
+   - 实机根因（`strace` 实测）：原厂 eMMC SYSTEM 中的 `/usr/lib/libSDL2-2.0.so.0`（及 `glesonly` 版本）链接了 `/usr/lib/librkcrypto.so`，启动时探测 `/dev/tee0..9`（OP-TEE）；因 BaseOS 内核未开启 `/dev/tee0`，`ppsspp`（甚至 `ppsspp --help`）与 PortMaster `sdl_resolution.aarch64` 在初始化阶段即陷入无限 `execve("/bin/sh", ["sh", "-c", "--", "reboot"])` 死循环（`Running in chroot, ignoring request.`），导致画面黑屏。需 BaseOS 侧内核启用 TEE/OP-TEE 或更换无 `librkcrypto` 依赖的 `libSDL2-2.0.so.0` 才能根本解决。
+   - 长按 `BACK` 退出在 PSP 与 Ports 下均正常工作，退出后 `ps` 确认零残留进程。
+3. **Task 3（N64 声音卡顿）**：
+   - 改动：`launcher.rs` 为 `n64` 自动写入 RK3562 调优的 `mupen64plus-next` core options（`dynamic_recompiler`、`320x240`、`EnableFBEmulation = "False"`、`ThreadedRenderer = "True"`、`EnableCopyColorToRDRAM = "Off"`、`EnableCopyDepthToRDRAM = "Off"` 等）。
+   - 实机确认：《007 GoldenEye》声音流畅不再卡顿，画面与操作正常（偶有轻微掉帧）。
+4. **Task 4（长按 `BACK` 退出 + 短按 `HOME` 菜单）**：
+   - 实机键码确认（`/proc/bus/input/devices` `rk3562-joystick`）：`HOME` = `BTN_MODE`（`0x13c`，`js0` btn `10`），`BACK` = `BTN_TRIGGER_HAPPY1`（`0x2c0`，`js0` btn `17`）。
+   - 长按 `BACK`（1.3s）退出：`crates/flux-app/src/sdl2/evdev.rs` 新增 `ExternalExitTracker`，实机验证 **NDS / PSP / Ports / N64 / DC** 全数支持长按 `BACK` 干净退出回 FluxUI，零残留进程。
+   - 短按 `HOME` 弹出模拟器菜单：
+     - **RetroArch（N64 等）**：`input_enable_hotkey_btn = "nul"`、`input_menu_toggle_btn = "10"`、`input_menu_toggle_gamepad_combo = "0"` —— **实机确认正常**。
+     - **Flycast（DC）**：生成 `mappings/SDL_rk3562-joystick.cfg` 将 `btn_menu` 改为 `10:btn_menu` —— **实机确认正常**（`HOME` 弹菜单、`BACK` 退出、游戏正常）。
+     - **DraStic（NDS）**：已为 `drastic.gptk` 写入 `guide = m` 并在 `flux-launch.sh` 注入含 `guide:b10` 的 `SDL_GAMECONTROLLERCONFIG`，但因 `baseos-emmc-bridge` chroot 内无 `udevd`，Weston 无法热插拔 `gptokeyb` 后创建的 `uinput` 虚拟键盘，导致 `HOME` 仍无效（待后续在 `flux-wayland-run.sh` 中预加载或改由直读手柄按键解决）。
