@@ -66,7 +66,7 @@
 - [x] **系统时钟与存储自愈**：SNTP 网络自动对时与时区配置、TF 卡只读挂载异常检测与 `fsck` 修复入口。
 
 ### 6. PortMaster GUI 适配（对标 dArkOS）
-- [ ] **PortMaster 图形界面适配**：优化 PortMaster GUI 在 Pocket AIS（1024×768 4:3）上的字体渲染与中英文排版，并统一 A/B 确认与返回按键映射。
+- [x] **PortMaster 图形界面适配**：优化 PortMaster GUI 在 Pocket AIS（1024×768 4:3）上的字体渲染与中英文排版，并统一 A/B 确认与返回按键映射。
 
 ## 里程碑路线图
 

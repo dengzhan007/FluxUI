@@ -380,15 +380,40 @@ pub fn patch_ppsspp_controls_ini(raw: &str) -> String {
 }
 
 pub fn patch_portmaster_device_info(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("RESOLUTION=") && trimmed.contains("sdl_resolution.") {
-            out.push_str("RESOLUTION=\"1024x768\"");
-        } else {
-            out.push_str(line);
+    crate::portmaster::patch_device_info(raw)
+}
+
+/// Injects Pocket AIS display geometry and unified `SDL_GAMECONTROLLERCONFIG` into
+/// `baseos-emmc-bridge exec ...` arguments for PortMaster launches.
+pub fn inject_portmaster_env_args(
+    args: &[String],
+    cfg: &crate::portmaster::PortMasterConfig,
+) -> Vec<String> {
+    if !cfg.enabled {
+        return args.to_vec();
+    }
+    let env_pairs = crate::portmaster::portmaster_launch_env(cfg);
+    let insert_at = if let Some(pos) = args.iter().position(|a| a == CHROOT_WAYLAND_RUN_SCRIPT) {
+        pos + 1
+    } else if args.first().map(String::as_str) == Some("exec") {
+        1
+    } else {
+        return args.to_vec();
+    };
+    let mut out = Vec::with_capacity(args.len() + env_pairs.len() + 1);
+    out.extend_from_slice(&args[..insert_at]);
+    if args.get(insert_at).map(String::as_str) == Some("/usr/bin/env") {
+        out.push("/usr/bin/env".to_string());
+        for (k, v) in env_pairs {
+            out.push(format!("{k}={v}"));
         }
-        out.push('\n');
+        out.extend_from_slice(&args[insert_at + 1..]);
+    } else {
+        out.push("/usr/bin/env".to_string());
+        for (k, v) in env_pairs {
+            out.push(format!("{k}={v}"));
+        }
+        out.extend_from_slice(&args[insert_at..]);
     }
     out
 }
@@ -920,12 +945,7 @@ pub fn execute_launch_plan_cancellable(
                     }
                 }
             }
-            let pm_candidates = [
-                "/mnt/sdcard/Roms/ports/PortMaster",
-                "/mnt/sdcard/Roms/PORTS/PortMaster",
-                "/mnt/sdcard/Games/Ports/PortMaster",
-                "/run/emmc-storage/roms/ports/PortMaster",
-            ];
+            let pm_candidates = crate::portmaster::DEFAULT_PORTMASTER_DIRS;
             let has_any_pm = pm_candidates
                 .iter()
                 .any(|p| Path::new(p).join("control.txt").exists());
@@ -957,18 +977,25 @@ pub fn execute_launch_plan_cancellable(
                         let _ = std::fs::write(&mod_empty, patched);
                     }
                 }
-                let device_info = pm_dir.join("device_info.txt");
-                if let Ok(raw) = std::fs::read_to_string(&device_info) {
-                    let patched = patch_portmaster_device_info(&raw);
-                    if patched != raw {
-                        let _ = std::fs::write(&device_info, patched);
-                    }
-                }
+            }
+            let pm_cfg = crate::portmaster::PortMasterConfig::load(
+                &crate::portmaster::PortMasterConfig::default_path(),
+            );
+            if pm_cfg.enabled {
+                let _ = crate::portmaster::apply_portmaster_adaptation(&pm_cfg);
             }
         }
     }
     let mut cmd = Command::new(&plan.command.program);
-    cmd.args(&plan.command.args);
+    if plan.platform_id == "ports" && plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
+        let pm_cfg = crate::portmaster::PortMasterConfig::load(
+            &crate::portmaster::PortMasterConfig::default_path(),
+        );
+        let launch_args = inject_portmaster_env_args(&plan.command.args, &pm_cfg);
+        cmd.args(&launch_args);
+    } else {
+        cmd.args(&plan.command.args);
+    }
     if plan.platform_id == "ss" && is_wayland_sandbox {
         if Path::new("/run/emmc-storage/roms/bios/saturn_bios.bin").exists()
             && !plan.command.args.iter().any(|a| a == "-b")
@@ -1360,6 +1387,29 @@ mod tests {
         let patched = patch_portmaster_device_info(raw);
         assert!(patched.contains("RESOLUTION=\"1024x768\""));
         assert!(!patched.contains("sdl_resolution."));
+        assert!(patched.contains("DISPLAY_WIDTH=1024"));
+        assert!(patched.contains("DISPLAY_HEIGHT=768"));
+        assert!(patched.contains("ASPECT_X=4"));
+        assert!(patched.contains("ASPECT_Y=3"));
         assert!(patched.contains("unset SCRIPT_DIR"));
+    }
+
+    #[test]
+    fn injects_portmaster_env_args_after_wayland_script() {
+        let base = vec![
+            "exec".to_string(),
+            CHROOT_WAYLAND_RUN_SCRIPT.to_string(),
+            "/bin/bash".to_string(),
+            "/storage/roms/ports/PortMaster.sh".to_string(),
+        ];
+        let cfg = crate::portmaster::PortMasterConfig::default();
+        let injected = inject_portmaster_env_args(&base, &cfg);
+        assert_eq!(injected[0], "exec");
+        assert_eq!(injected[1], CHROOT_WAYLAND_RUN_SCRIPT);
+        assert_eq!(injected[2], "/usr/bin/env");
+        assert!(injected.iter().any(|a| a.starts_with("SDL_GAMECONTROLLERCONFIG=") && a.contains("a:b1,b:b0")));
+        assert!(injected.iter().any(|a| a == "DISPLAY_WIDTH=1024"));
+        assert!(injected.iter().any(|a| a == "ASPECT_X=4"));
+        assert_eq!(injected.last().unwrap(), "/storage/roms/ports/PortMaster.sh");
     }
 }
