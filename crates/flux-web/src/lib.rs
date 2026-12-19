@@ -7,7 +7,8 @@ use flux_cloud::{
     sync_all_platforms, sync_platform, test_webdav_connection, SyncDirection,
 };
 use flux_core::{
-    PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, scan_library, scan_platform,
+    PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, find_platform_dir,
+    matches_query, scan_library, scan_platform,
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_mod::{
@@ -488,6 +489,136 @@ fn load_effective_catalog(ctx: &WebServerContext) -> Result<PlatformCatalog, Str
     PlatformCatalog::load_with_overlays(&ctx.base_platforms_path, &overlays)
 }
 
+#[derive(Debug, Default, Serialize)]
+struct RenameSyncSummary {
+    renamed_covers: usize,
+    renamed_saves: usize,
+    renamed_states: usize,
+    renamed_cheats: usize,
+    renamed_bezels: usize,
+    updated_stats: bool,
+}
+
+fn rename_if_present(src: &Path, dst: &Path) -> bool {
+    if src == dst || !src.is_file() || dst.exists() {
+        return false;
+    }
+    fs::rename(src, dst).is_ok()
+}
+
+/// Synchronize covers, SRAM saves, save states (with PNG thumbnails), cheats,
+/// per-game bezels, and `play_stats.toml` when a ROM is renamed on disk.
+fn sync_associated_files_on_rename(
+    ctx: &WebServerContext,
+    plat: &PlatformDef,
+    plat_dir: &Path,
+    old_rom_path: &Path,
+    new_rom_path: &Path,
+    old_stem: &str,
+    new_stem: &str,
+) -> RenameSyncSummary {
+    let mut sum = RenameSyncSummary::default();
+
+    // 1. Covers under <plat_dir>/{Imgs,imgs,images}
+    for folder in ["Imgs", "imgs", "images"] {
+        let dir = plat_dir.join(folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        for ext in ["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"] {
+            let src = dir.join(format!("{old_stem}.{ext}"));
+            let dst = dir.join(format!("{new_stem}.{ext}"));
+            if rename_if_present(&src, &dst) {
+                sum.renamed_covers += 1;
+            }
+        }
+    }
+
+    // 2. SRAM saves & Save states (+ state PNG thumbnails)
+    let mut save_dirs = vec![
+        ctx.saves_dir.join(&plat.id),
+        ctx.saves_dir.join(&plat.rom_dir),
+        ctx.saves_dir.join("states").join(&plat.id),
+    ];
+    save_dirs.dedup();
+    let sram_exts = [
+        "srm", "sav", "eep", "fla", "mpk", "mcr", "mcd", "dsv", "rtc", "SRM", "SAV",
+    ];
+    let state_prefix = format!("{old_stem}.state");
+
+    for dir in &save_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for ext in sram_exts {
+            let src = dir.join(format!("{old_stem}.{ext}"));
+            let dst = dir.join(format!("{new_stem}.{ext}"));
+            if rename_if_present(&src, &dst) {
+                sum.renamed_saves += 1;
+            }
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            let state_files: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_file() {
+                        return None;
+                    }
+                    let name = p.file_name()?.to_str()?.to_string();
+                    name.starts_with(&state_prefix).then_some(name)
+                })
+                .collect();
+            for fname in state_files {
+                let suffix = &fname[old_stem.len()..];
+                let src = dir.join(&fname);
+                let dst = dir.join(format!("{new_stem}{suffix}"));
+                if rename_if_present(&src, &dst) {
+                    sum.renamed_states += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Per-game cheats (<cheats_dir>/<platform_id>/<stem>.cht)
+    let cheat_dir = ctx.cheats_dir.join(&plat.id);
+    if cheat_dir.is_dir() {
+        for ext in ["cht", "CHT"] {
+            if rename_if_present(
+                &cheat_dir.join(format!("{old_stem}.{ext}")),
+                &cheat_dir.join(format!("{new_stem}.{ext}")),
+            ) {
+                sum.renamed_cheats += 1;
+            }
+        }
+    }
+
+    // 4. Per-game bezel (<bezels_dir>/<platform_id>/<stem>.png)
+    let bezel_dir = ctx.bezels_dir.join(&plat.id);
+    if bezel_dir.is_dir() {
+        for ext in ["png", "PNG"] {
+            if rename_if_present(
+                &bezel_dir.join(format!("{old_stem}.{ext}")),
+                &bezel_dir.join(format!("{new_stem}.{ext}")),
+            ) {
+                sum.renamed_bezels += 1;
+            }
+        }
+    }
+
+    // 5. PlayStatsStore (favorites, recent history, play duration)
+    let mut stats = PlayStatsStore::load(&ctx.play_stats_path);
+    let old_str = old_rom_path.to_string_lossy().into_owned();
+    let new_str = new_rom_path.to_string_lossy().into_owned();
+    if stats.rename_rom(&old_str, &new_str, new_stem) {
+        if stats.save(&ctx.play_stats_path).is_ok() {
+            sum.updated_stats = true;
+        }
+    }
+
+    sum
+}
+
 fn handle_request(
     mut req: Request,
     ctx: &WebServerContext,
@@ -875,10 +1006,7 @@ fn handle_request(
         }
         (Method::Get, "/api/library") => {
             let plat_filter = query_param(&raw_url, "platform").unwrap_or_default();
-            let kw_filter = query_param(&raw_url, "q")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
+            let kw_filter = query_param(&raw_url, "q").unwrap_or_default();
             let catalog = load_effective_catalog(ctx).unwrap_or_default();
             let stats = PlayStatsStore::load(&ctx.play_stats_path);
             let mut platforms_json = Vec::new();
@@ -895,9 +1023,8 @@ fn handle_request(
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_string();
-                    if !kw_filter.is_empty()
-                        && !g.title.to_ascii_lowercase().contains(&kw_filter)
-                        && !fname.to_ascii_lowercase().contains(&kw_filter)
+                    if !kw_filter.trim().is_empty()
+                        && !matches_query(&kw_filter, &g.title, &fname, &plat.id, &plat.name)
                     {
                         continue;
                     }
@@ -953,6 +1080,137 @@ fn handle_request(
                         }
                     }
                     Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+        (Method::Post, "/api/roms/rename") => {
+            #[derive(Deserialize)]
+            struct RenameRomReq {
+                platform_id: String,
+                #[serde(default)]
+                rom_path: Option<String>,
+                #[serde(default)]
+                filename: Option<String>,
+                new_stem: String,
+            }
+            match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<RenameRomReq>(&body) {
+                    Ok(ren) => {
+                        let catalog = load_effective_catalog(ctx).unwrap_or_default();
+                        let Some(plat) = find_platform(&catalog, &ren.platform_id).cloned() else {
+                            let _ = req.respond(err_response(400, "unknown platform_id"));
+                            return;
+                        };
+                        let Some(raw_new_stem) = sanitize_plain_filename(&ren.new_stem) else {
+                            let _ = req.respond(err_response(400, "invalid new_stem"));
+                            return;
+                        };
+                        let plat_dir = find_platform_dir(&ctx.games_dir, &plat.rom_dir)
+                            .unwrap_or_else(|| ctx.games_dir.join(&plat.rom_dir));
+                        let Ok(canon_plat) = fs::canonicalize(&plat_dir) else {
+                            let _ = req.respond(err_response(404, "platform directory not found"));
+                            return;
+                        };
+
+                        let old_rom_path = if let Some(rp) = ren.rom_path.as_deref().filter(|s| !s.is_empty()) {
+                            let candidate = PathBuf::from(rp);
+                            let Ok(canon_old) = fs::canonicalize(&candidate) else {
+                                let _ = req.respond(err_response(404, "rom not found"));
+                                return;
+                            };
+                            if !canon_old.starts_with(&canon_plat) {
+                                let _ = req.respond(err_response(403, "rom outside platform directory"));
+                                return;
+                            }
+                            candidate
+                        } else if let Some(fname) = ren.filename.as_deref().and_then(sanitize_plain_filename) {
+                            let candidate = plat_dir.join(fname);
+                            if !candidate.is_file() {
+                                let _ = req.respond(err_response(404, "rom not found"));
+                                return;
+                            }
+                            candidate
+                        } else {
+                            let _ = req.respond(err_response(400, "rom_path or filename is required"));
+                            return;
+                        };
+
+                        let old_stem = old_rom_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if old_stem.is_empty() {
+                            let _ = req.respond(err_response(400, "invalid source rom stem"));
+                            return;
+                        }
+                        let ext = old_rom_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("");
+                        // Allow user to type either bare stem or stem + original extension.
+                        let new_stem = if !ext.is_empty()
+                            && raw_new_stem
+                                .to_ascii_lowercase()
+                                .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+                        {
+                            raw_new_stem[..raw_new_stem.len() - ext.len() - 1].trim().to_string()
+                        } else {
+                            raw_new_stem
+                        };
+                        let Some(new_stem) = sanitize_plain_filename(&new_stem) else {
+                            let _ = req.respond(err_response(400, "invalid new_stem"));
+                            return;
+                        };
+
+                        let new_filename = if ext.is_empty() {
+                            new_stem.clone()
+                        } else {
+                            format!("{new_stem}.{ext}")
+                        };
+                        let parent_dir = old_rom_path.parent().unwrap_or(&plat_dir);
+                        let new_rom_path = parent_dir.join(&new_filename);
+
+                        if new_rom_path == old_rom_path {
+                            json_response(
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "unchanged": true,
+                                    "new_filename": new_filename,
+                                    "new_stem": new_stem,
+                                }),
+                            )
+                        } else if new_rom_path.exists() {
+                            err_response(409, "target filename already exists")
+                        } else if let Err(e) = fs::rename(&old_rom_path, &new_rom_path) {
+                            err_response(500, &format!("rename rom failed: {e}"))
+                        } else {
+                            let sync = sync_associated_files_on_rename(
+                                ctx,
+                                &plat,
+                                &plat_dir,
+                                &old_rom_path,
+                                &new_rom_path,
+                                &old_stem,
+                                &new_stem,
+                            );
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "old_stem": old_stem,
+                                    "new_stem": new_stem,
+                                    "new_filename": new_filename,
+                                    "new_rom_path": new_rom_path.to_string_lossy(),
+                                    "sync": sync,
+                                }),
+                            )
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid rename json: {e}")),
                 },
                 Err(e) => err_response(400, e),
             }
@@ -1691,7 +1949,7 @@ mod tests {
         );
         assert_eq!(code, 200);
 
-        // 8. M7: Favorite toggle + DELETE /api/roms
+        // 8. M7 + M14.1: Favorite toggle + synced ROM rename + Pinyin search + DELETE /api/roms
         let rom_path_str = root.join("Games/GBA/Metroid Fusion.gba").to_string_lossy().into_owned();
         let fav_req = serde_json::to_vec(&json!({
             "rom_path": rom_path_str,
@@ -1709,16 +1967,59 @@ mod tests {
         assert_eq!(code, 200);
         assert!(body.contains("\"favorite\":true"));
 
-        let del_req = br#"{"platform_id":"gba","filename":"Metroid Fusion.gba"}"#;
+        // Seed SRAM, state0, state0.png, cheat, and per-game bezel to verify synced rename
+        fs::create_dir_all(root.join("Saves/gba")).unwrap();
+        fs::write(root.join("Saves/gba/Metroid Fusion.srm"), b"SRAM").unwrap();
+        fs::write(root.join("Saves/gba/Metroid Fusion.state0"), b"STATE0").unwrap();
+        fs::write(root.join("Saves/gba/Metroid Fusion.state0.png"), b"THUMB").unwrap();
+        fs::create_dir_all(root.join("Cheats/gba")).unwrap();
+        fs::write(root.join("Cheats/gba/Metroid Fusion.cht"), b"cheats = 0\n").unwrap();
+        fs::create_dir_all(root.join("Bezels/gba")).unwrap();
+        fs::write(root.join("Bezels/gba/Metroid Fusion.png"), b"BEZEL").unwrap();
+
+        let rename_req = serde_json::to_vec(&json!({
+            "platform_id": "gba",
+            "rom_path": rom_path_str,
+            "new_stem": "银河战士 融合"
+        }))
+        .unwrap();
+        let (code, ren_body) = http_call(
+            port,
+            "POST",
+            "/api/roms/rename",
+            &[("Content-Type", "application/json")],
+            &rename_req,
+        );
+        assert_eq!(code, 200, "rename failed: {ren_body}");
+        assert!(root.join("Games/GBA/银河战士 融合.gba").is_file());
+        assert!(!root.join("Games/GBA/Metroid Fusion.gba").exists());
+        assert!(root.join("Games/GBA/Imgs/银河战士 融合.png").is_file());
+        assert!(root.join("Saves/gba/银河战士 融合.srm").is_file());
+        assert!(root.join("Saves/gba/银河战士 融合.state0").is_file());
+        assert!(root.join("Saves/gba/银河战士 融合.state0.png").is_file());
+        assert!(root.join("Cheats/gba/银河战士 融合.cht").is_file());
+        assert!(root.join("Bezels/gba/银河战士 融合.png").is_file());
+
+        // Pinyin initial search on GET /api/library finds renamed Chinese game & keeps favorite
+        let (code, py_body) = http_call(port, "GET", "/api/library?platform=gba&q=yhzs", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(py_body.contains("银河战士 融合"), "pinyin search failed: {py_body}");
+        assert!(py_body.contains("\"favorite\":true"));
+
+        let del_req = serde_json::to_vec(&json!({
+            "platform_id": "gba",
+            "filename": "银河战士 融合.gba"
+        }))
+        .unwrap();
         let (code, _) = http_call(
             port,
             "DELETE",
             "/api/roms",
             &[("Content-Type", "application/json")],
-            del_req,
+            &del_req,
         );
         assert_eq!(code, 200);
-        assert!(!root.join("Games/GBA/Metroid Fusion.gba").exists());
+        assert!(!root.join("Games/GBA/银河战士 融合.gba").exists());
 
         // 9. M10: Zip Mod install / list / uninstall + Zip Slip / Zip Bomb security
         let cores_dir = root.join("Cores");
