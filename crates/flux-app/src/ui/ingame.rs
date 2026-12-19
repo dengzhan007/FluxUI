@@ -622,10 +622,26 @@ pub fn run_ingame_loop(
                     eprintln!(
                         "FluxUI ingame sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep"
                     );
+                    let mut was_ext_power = super::hwctrl::is_external_power_or_charging();
+                    let mut last_power_poll = Instant::now();
                     loop {
                         sdl.delay(50);
                         let wake_actions = sdl.poll_actions(&mut axis_state);
-                        if !wake_actions.is_empty() {
+                        let unplugged_wake = if last_power_poll.elapsed() >= Duration::from_millis(250) {
+                            last_power_poll = Instant::now();
+                            super::should_wake_on_power_unplug(
+                                &mut was_ext_power,
+                                super::hwctrl::is_external_power_or_charging(),
+                            )
+                        } else {
+                            false
+                        };
+                        if !wake_actions.is_empty() || unplugged_wake {
+                            if unplugged_wake {
+                                eprintln!(
+                                    "FluxUI ingame sleep: external power unplugged during soft sleep, waking screen"
+                                );
+                            }
                             break;
                         }
                     }
