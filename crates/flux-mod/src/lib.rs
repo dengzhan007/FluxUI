@@ -1125,6 +1125,49 @@ fn default_rewind_buffer_mb() -> u32 {
     48
 }
 
+/// Global rewind policy configurable from the Web management UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindMode {
+    /// Enable automatically on 2D/classic platforms, disable on 3D/heavy-state platforms.
+    #[default]
+    Auto,
+    /// Force enable rewind on all platforms.
+    On,
+    /// Force disable rewind on all platforms.
+    Off,
+}
+
+/// Returns `true` for 3D or large-state platforms where per-frame `retro_serialize`
+/// can cause frame drops on RK3562, so `RewindMode::Auto` disables rewind by default.
+pub fn is_3d_or_heavy_platform(platform_id: &str) -> bool {
+    matches!(
+        platform_id.trim().to_ascii_lowercase().as_str(),
+        "ps1"
+            | "psx"
+            | "ps2"
+            | "psp"
+            | "psv"
+            | "n64"
+            | "nds"
+            | "3ds"
+            | "dc"
+            | "ss"
+            | "saturn"
+            | "naomi"
+            | "atomiswave"
+            | "3do"
+            | "sega32x"
+            | "32x"
+            | "jaguar"
+            | "gc"
+            | "wii"
+            | "dos"
+            | "scummvm"
+            | "pcfx"
+    )
+}
+
 fn default_sleep_timeout_secs() -> u32 {
     180
 }
@@ -1246,6 +1289,10 @@ pub struct UserPrefs {
     #[serde(default = "default_enabled")]
     pub reflective_bezel: bool,
     pub show_fps: bool,
+    /// Rewind policy (`auto` = 2D on / 3D off, `on` = always on, `off` = always off).
+    #[serde(default)]
+    pub rewind_mode: RewindMode,
+    /// Legacy boolean kept for backward compatibility with older `user.toml` files.
     pub rewind_enabled: bool,
     #[serde(default = "default_rewind_buffer_mb")]
     pub rewind_buffer_mb: u32,
@@ -1295,6 +1342,7 @@ impl Default for UserPrefs {
             bezel_enabled: true,
             reflective_bezel: true,
             show_fps: false,
+            rewind_mode: RewindMode::Auto,
             rewind_enabled: false,
             rewind_buffer_mb: default_rewind_buffer_mb(),
             brightness_pct: None,
@@ -1344,6 +1392,14 @@ impl UserPrefs {
             .get(platform_id)
             .map(String::as_str)
             .unwrap_or(self.aspect_mode.as_str())
+    }
+
+    pub fn effective_rewind_enabled(&self, platform_id: &str) -> bool {
+        match self.rewind_mode {
+            RewindMode::Auto => !is_3d_or_heavy_platform(platform_id),
+            RewindMode::On => true,
+            RewindMode::Off => false,
+        }
     }
 
     pub fn effective_rewind_buffer_mb(&self) -> u32 {
@@ -1567,6 +1623,28 @@ list_ratio = 0.44
 
         prof.reset();
         assert!(prof.is_default());
+    }
+
+    #[test]
+    fn rewind_mode_auto_enables_2d_and_disables_3d_platforms() {
+        let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.rewind_mode, RewindMode::Auto);
+        assert_eq!(prefs.effective_rewind_buffer_mb(), 48);
+
+        for id in ["gb", "gbc", "gba", "fc", "sfc", "md", "pce", "cps1", "neogeo", "fbneo"] {
+            assert!(prefs.effective_rewind_enabled(id), "2D {id} should default ON");
+        }
+        for id in ["ps1", "n64", "nds", "psp", "dc", "ss", "naomi", "3do", "sega32x"] {
+            assert!(!prefs.effective_rewind_enabled(id), "3D {id} should default OFF");
+        }
+
+        prefs.rewind_mode = RewindMode::On;
+        assert!(prefs.effective_rewind_enabled("ps1"));
+        assert!(prefs.effective_rewind_enabled("gba"));
+
+        prefs.rewind_mode = RewindMode::Off;
+        assert!(!prefs.effective_rewind_enabled("gba"));
+        assert!(!prefs.effective_rewind_enabled("ps1"));
     }
 
     #[test]
