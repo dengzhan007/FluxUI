@@ -1283,13 +1283,17 @@ fn render_system_menu(
     } else {
         "未选中游戏".to_string()
     };
-    let rows: [(&str, String); 26] = [
+    let rows: [(&str, String); 27] = [
         ("全库搜索", "A 打开 · 拼音/首字母".to_string()),
         ("游戏详情", "A 简介 / MP4 预览 / 攻略".to_string()),
         ("系统音量", format!("◀  {}%  ▶", state.system_volume)),
         (
             "屏幕亮度",
             format!("◀  {}%  ▶", state.user_prefs.effective_brightness_pct()),
+        ),
+        (
+            "护眼蓝光过滤",
+            format!("◀  {}  ▶", state.user_prefs.display_color.blue_light.label()),
         ),
         ("自动息屏", format!("◀  {}  ▶", state.sleep_timeout_label())),
         (
@@ -1346,12 +1350,12 @@ fn render_system_menu(
         if selected {
             canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, surface);
             canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 11, hairline);
-            let bar_col = if idx >= 23 { 0xFFEF_4444 } else { accent };
+            let bar_col = if idx >= 24 { 0xFFEF_4444 } else { accent };
             canvas.fill_round_rect(mx + 30, ry + 10, 4, row_h - 26, 2, bar_col);
         }
         let lcol = if selected { txt_main } else { txt_subtle };
         let vcol = if selected {
-            if idx >= 23 { 0xFFEF_4444 } else { accent }
+            if idx >= 24 { 0xFFEF_4444 } else { accent }
         } else {
             txt_subtle
         };

@@ -274,6 +274,72 @@ th{color:var(--muted);font-weight:600}
       </div>
     </div>
     <div class="card">
+      <h2>屏幕色彩校准与护眼（色温 / BCSH / 掌机校色）
+        <span class="row" style="gap:6px">
+          <button class="btn-sm" onclick="applyDisplayPreset('standard')">标准</button>
+          <button class="btn-sm" onclick="applyDisplayPreset('warm_eye_care')">暖色护眼</button>
+          <button class="btn-sm" onclick="applyDisplayPreset('vivid')">鲜艳</button>
+          <button class="btn-sm" onclick="applyDisplayPreset('retro_film')">复古胶片</button>
+        </span>
+      </h2>
+      <div class="form-grid">
+        <div>
+          <label>亮度偏移 (<strong id="dc-bri-val">0</strong>)</label>
+          <input type="range" id="dc-bri" min="-50" max="50" step="1" value="0" oninput="document.getElementById('dc-bri-val').textContent=this.value">
+        </div>
+        <div>
+          <label>对比度 (<strong id="dc-con-val">100%</strong>)</label>
+          <input type="range" id="dc-con" min="50" max="150" step="1" value="100" oninput="document.getElementById('dc-con-val').textContent=this.value+'%'">
+        </div>
+        <div>
+          <label>饱和度 (<strong id="dc-sat-val">100%</strong>)</label>
+          <input type="range" id="dc-sat" min="0" max="200" step="1" value="100" oninput="document.getElementById('dc-sat-val').textContent=this.value+'%'">
+        </div>
+        <div>
+          <label>色相旋转 (<strong id="dc-hue-val">0°</strong>)</label>
+          <input type="range" id="dc-hue" min="-180" max="180" step="1" value="0" oninput="document.getElementById('dc-hue-val').textContent=this.value+'°'">
+        </div>
+        <div>
+          <label>色温偏移 (<strong id="dc-temp-val">0</strong> · 负冷 / 正暖)</label>
+          <input type="range" id="dc-temp" min="-50" max="50" step="1" value="0" oninput="document.getElementById('dc-temp-val').textContent=this.value">
+        </div>
+        <div>
+          <label>护眼蓝光过滤</label>
+          <select id="dc-bluelight">
+            <option value="off">关闭</option>
+            <option value="light">轻度暖色</option>
+            <option value="medium">中度护眼</option>
+            <option value="strong">深度护眼</option>
+          </select>
+        </div>
+        <div>
+          <label>掌机液晶色彩校正（GB / GBC / GBA）</label>
+          <select id="dc-handheld">
+            <option value="auto">自动 (按平台)</option>
+            <option value="off">关闭 (原始)</option>
+            <option value="gba">GBA 液晶校色</option>
+            <option value="gbc">GBC 液晶校色</option>
+            <option value="gb">GB 液晶校色</option>
+          </select>
+        </div>
+        <div>
+          <label>GB 经典 4 色调色板</label>
+          <select id="dc-gbpal">
+            <option value="off">原始画面</option>
+            <option value="dmg_green">DMG 经典绿</option>
+            <option value="pocket_grey">Pocket 灰白</option>
+            <option value="gb_light">GB Light 蓝绿</option>
+            <option value="amber">复古琥珀</option>
+            <option value="sgb_warm">SGB 暖棕</option>
+          </select>
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px;gap:10px">
+        <button class="btn-primary" onclick="saveDisplayColor()">应用色彩校准（实时生效）</button>
+        <button class="btn-danger" onclick="resetDisplayColor()">一键恢复默认</button>
+      </div>
+    </div>
+    <div class="card">
       <h2>Mod 与资源包安装（.zip 一键安装与卸载）</h2>
       <div id="modzip-drop" style="border:2px dashed #334155;border-radius:10px;padding:22px;text-align:center;cursor:pointer;background:rgba(15,23,42,.35)" onclick="document.getElementById('modzip-file').click()">
         <div style="font-weight:600;margin-bottom:6px">拖拽 .zip 安装包到此处，或点击选择文件</div>
@@ -471,10 +537,10 @@ async function api(url,opt){
 }
 
 async function refreshAll(){
-  const [st,prefs,wps,themes,cores,plats,hw]=await Promise.all([
+  const [st,prefs,wps,themes,cores,plats,hw,dc]=await Promise.all([
     api('/api/status'),api('/api/prefs'),api('/api/wallpapers'),
     api('/api/themes'),api('/api/cores'),api('/api/platforms'),
-    api('/api/system/hardware')
+    api('/api/system/hardware'),api('/api/system/display')
   ]);
   gPrefs=prefs;gCores=cores;gPlatforms=plats.platforms||[];
   document.getElementById('st-url').textContent=st.lan_url;
@@ -492,6 +558,57 @@ async function refreshAll(){
   renderThemesAndCores(themes.themes||[],cores);
   renderPlatforms(gPlatforms,cores.emmc_cores||[]);
   renderHardware(hw);
+  renderDisplayColor(dc);
+}
+
+function renderDisplayColor(dc){
+  if(!dc)return;
+  const bri=dc.brightness??0;
+  const con=dc.contrast??100;
+  const sat=dc.saturation??100;
+  const hue=dc.hue??0;
+  const tmp=dc.color_temp??0;
+  document.getElementById('dc-bri').value=bri;
+  document.getElementById('dc-bri-val').textContent=String(bri);
+  document.getElementById('dc-con').value=con;
+  document.getElementById('dc-con-val').textContent=con+'%';
+  document.getElementById('dc-sat').value=sat;
+  document.getElementById('dc-sat-val').textContent=sat+'%';
+  document.getElementById('dc-hue').value=hue;
+  document.getElementById('dc-hue-val').textContent=hue+'°';
+  document.getElementById('dc-temp').value=tmp;
+  document.getElementById('dc-temp-val').textContent=String(tmp);
+  document.getElementById('dc-bluelight').value=dc.blue_light||'off';
+  document.getElementById('dc-handheld').value=dc.handheld_color||'auto';
+  document.getElementById('dc-gbpal').value=dc.gb_palette||'off';
+}
+
+async function saveDisplayColor(){
+  const body={
+    brightness:Number(document.getElementById('dc-bri').value),
+    contrast:Number(document.getElementById('dc-con').value),
+    saturation:Number(document.getElementById('dc-sat').value),
+    hue:Number(document.getElementById('dc-hue').value),
+    color_temp:Number(document.getElementById('dc-temp').value),
+    blue_light:document.getElementById('dc-bluelight').value,
+    handheld_color:document.getElementById('dc-handheld').value,
+    gb_palette:document.getElementById('dc-gbpal').value
+  };
+  const dc=await api('/api/system/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  renderDisplayColor(dc);
+  toast('屏幕色彩校准已热更新');
+}
+
+async function applyDisplayPreset(preset){
+  const dc=await api('/api/system/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})});
+  renderDisplayColor(dc);
+  toast('已应用色彩预设');
+}
+
+async function resetDisplayColor(){
+  const dc=await api('/api/system/display/reset',{method:'POST'});
+  renderDisplayColor(dc);
+  toast('已恢复默认屏幕色彩设置');
 }
 
 function renderHardware(hw){

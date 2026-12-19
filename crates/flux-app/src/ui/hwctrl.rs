@@ -2,6 +2,7 @@
 //! - PWM backlight discovery, 5..=100% mapping, and 0-off for sleep
 //! - RK3562 `cpufreq` & Mali-G52 `devfreq` governor switching (`PowerSave` / `Balanced` / `Performance`)
 //! - Linux S3 Suspend-to-RAM (`mem` / `deep`) ultra-low-power standby with graceful fallback
+//! - Power supply / charging detection so idle auto-sleep preserves USB/ADB while charging
 //! - CPU/GPU frequency & governor status reader for Web UI
 
 use flux_mod::PerfProfile;
@@ -85,8 +86,52 @@ impl PerfGovernorCache {
 const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 const DEFAULT_CPUFREQ_ROOT: &str = "/sys/devices/system/cpu/cpufreq";
 const DEFAULT_DEVFREQ_ROOT: &str = "/sys/class/devfreq";
+const DEFAULT_POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
 const DEFAULT_POWER_STATE_PATH: &str = "/sys/power/state";
 const DEFAULT_MEM_SLEEP_PATH: &str = "/sys/power/mem_sleep";
+
+pub fn power_supply_root() -> PathBuf {
+    std::env::var_os("FLUXUI_POWER_SUPPLY_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_POWER_SUPPLY_ROOT))
+}
+
+/// Returns `true` when the device is charging, full on external power, or connected to an
+/// online non-battery power supply (USB / AC). Used so idle auto-sleep falls back to soft sleep
+/// and avoids tearing down USB/ADB while plugged in.
+pub fn is_external_power_or_charging_in(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(status) = fs::read_to_string(dir.join("status")) {
+            let trimmed = status.trim();
+            if trimmed.eq_ignore_ascii_case("charging") || trimmed.eq_ignore_ascii_case("full") {
+                return true;
+            }
+        }
+        if let Ok(online) = fs::read_to_string(dir.join("online")) {
+            if online.trim() == "1" {
+                let is_battery = fs::read_to_string(dir.join("type"))
+                    .ok()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("battery"));
+                if !is_battery {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_external_power_or_charging() -> bool {
+    is_external_power_or_charging_in(&power_supply_root())
+}
 
 pub fn power_state_path() -> PathBuf {
     std::env::var_os("FLUXUI_POWER_STATE_PATH")
@@ -747,6 +792,37 @@ mod tests {
         enter_s3_mem_sleep_in(&state_file, &mode_file).unwrap();
         assert_eq!(fs::read_to_string(&mode_file).unwrap().trim(), "deep");
         assert_eq!(fs::read_to_string(&state_file).unwrap().trim(), "mem");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_charging_and_external_usb_power_for_safe_auto_sleep() {
+        let root = make_tmp_dir("power_supply");
+        let bat = root.join("rk817-battery");
+        let usb = root.join("rk817-charger");
+        fs::create_dir_all(&bat).unwrap();
+        fs::create_dir_all(&usb).unwrap();
+
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("status"), "Discharging\n").unwrap();
+        fs::write(bat.join("online"), "1\n").unwrap();
+        fs::write(usb.join("type"), "USB\n").unwrap();
+        fs::write(usb.join("online"), "0\n").unwrap();
+        assert!(!is_external_power_or_charging_in(&root));
+
+        // Battery reports Charging
+        fs::write(bat.join("status"), "Charging\n").unwrap();
+        assert!(is_external_power_or_charging_in(&root));
+
+        // Battery reports Full
+        fs::write(bat.join("status"), "Full\n").unwrap();
+        assert!(is_external_power_or_charging_in(&root));
+
+        // Battery reports Not charging / Discharging, but USB charger is online=1
+        fs::write(bat.join("status"), "Not charging\n").unwrap();
+        fs::write(usb.join("online"), "1\n").unwrap();
+        assert!(is_external_power_or_charging_in(&root));
 
         let _ = fs::remove_dir_all(&root);
     }

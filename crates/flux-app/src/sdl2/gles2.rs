@@ -4,6 +4,43 @@
 
 use flux_libretro::{AspectMode, VideoFilter, compute_dest_rect};
 
+/// GPU uniform parameters for display panel BCSH, color temperature, eye-care blue-light filter,
+/// handheld LCD color correction, and monochrome GB 4-shade palette.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayColorUniforms {
+    /// `(brightness_offset, contrast_scale, saturation_scale, hue_rad)`
+    pub bcsh: [f32; 4],
+    /// `(r_gain, g_gain, b_gain, 1.0)` combining color temperature and blue-light filter
+    pub tint: [f32; 4],
+    /// `0=Off, 1=GBA, 2=GBC, 3=GB`
+    pub handheld_mode: i32,
+    /// `0=Off, 1=DMG Green, 2=Pocket Grey, 3=GB Light, 4=Amber, 5=SGB Warm`
+    pub gb_palette: i32,
+}
+
+impl Default for DisplayColorUniforms {
+    fn default() -> Self {
+        Self {
+            bcsh: [0.0, 1.0, 1.0, 0.0],
+            tint: [1.0, 1.0, 1.0, 1.0],
+            handheld_mode: 0,
+            gb_palette: 0,
+        }
+    }
+}
+
+impl DisplayColorUniforms {
+    pub fn from_prefs(prefs: &flux_mod::DisplayColorPrefs, platform_id: Option<&str>) -> Self {
+        let pid = platform_id.unwrap_or("");
+        Self {
+            bcsh: prefs.bcsh_uniform(),
+            tint: prefs.tint_uniform(),
+            handheld_mode: prefs.effective_handheld_mode(pid),
+            gb_palette: prefs.effective_gb_palette(pid),
+        }
+    }
+}
+
 pub const VERTEX_SHADER_SRC: &str = "\
 attribute vec2 a_pos;\n\
 attribute vec2 a_uv;\n\
@@ -16,19 +53,53 @@ void main() {\n\
 pub const UI_FRAGMENT_SHADER_SRC: &str = "\
 precision mediump float;\n\
 uniform sampler2D u_tex;\n\
+uniform vec4 u_bcsh;\n\
+uniform vec4 u_color_tint;\n\
 varying vec2 v_uv;\n\
+vec3 apply_bcsh_tint(vec3 col) {\n\
+  col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  col = mix(vec3(luma), col, u_bcsh.z);\n\
+  float angle = u_bcsh.w;\n\
+  if (abs(angle) > 0.001) {\n\
+    float ca = cos(angle);\n\
+    float sa = sin(angle);\n\
+    vec3 k = vec3(0.57735027);\n\
+    col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
+  }\n\
+  col *= u_color_tint.rgb;\n\
+  return clamp(col, 0.0, 1.0);\n\
+}\n\
 void main() {\n\
   vec4 c = texture2D(u_tex, v_uv);\n\
-  gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n\
+  vec3 rgb = apply_bcsh_tint(vec3(c.b, c.g, c.r));\n\
+  gl_FragColor = vec4(rgb, 1.0);\n\
 }\n";
 
 pub const OVERLAY_FRAGMENT_SHADER_SRC: &str = "\
 precision mediump float;\n\
 uniform sampler2D u_tex;\n\
+uniform vec4 u_bcsh;\n\
+uniform vec4 u_color_tint;\n\
 varying vec2 v_uv;\n\
+vec3 apply_bcsh_tint(vec3 col) {\n\
+  col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  col = mix(vec3(luma), col, u_bcsh.z);\n\
+  float angle = u_bcsh.w;\n\
+  if (abs(angle) > 0.001) {\n\
+    float ca = cos(angle);\n\
+    float sa = sin(angle);\n\
+    vec3 k = vec3(0.57735027);\n\
+    col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
+  }\n\
+  col *= u_color_tint.rgb;\n\
+  return clamp(col, 0.0, 1.0);\n\
+}\n\
 void main() {\n\
   vec4 c = texture2D(u_tex, v_uv);\n\
-  gl_FragColor = vec4(c.b, c.g, c.r, c.a);\n\
+  vec3 rgb = apply_bcsh_tint(vec3(c.b, c.g, c.r));\n\
+  gl_FragColor = vec4(rgb, c.a);\n\
 }\n";
 
 pub const GAME_FRAGMENT_SHADER_SRC: &str = "\
@@ -41,7 +112,79 @@ uniform sampler2D u_tex;\n\
 uniform int u_filter;\n\
 uniform vec2 u_src_size;\n\
 uniform vec2 u_dst_size;\n\
+uniform vec4 u_bcsh;\n\
+uniform vec4 u_color_tint;\n\
+uniform int u_handheld_mode;\n\
+uniform int u_gb_palette;\n\
 varying vec2 v_uv;\n\
+vec3 sample_gb_palette(float g, int pal) {\n\
+  vec3 c0 = vec3(0.059, 0.220, 0.059);\n\
+  vec3 c1 = vec3(0.188, 0.384, 0.188);\n\
+  vec3 c2 = vec3(0.545, 0.675, 0.059);\n\
+  vec3 c3 = vec3(0.608, 0.737, 0.059);\n\
+  if (pal == 2) {\n\
+    c0 = vec3(0.106, 0.118, 0.106);\n\
+    c1 = vec3(0.337, 0.369, 0.337);\n\
+    c2 = vec3(0.604, 0.651, 0.588);\n\
+    c3 = vec3(0.863, 0.894, 0.839);\n\
+  } else if (pal == 3) {\n\
+    c0 = vec3(0.039, 0.165, 0.176);\n\
+    c1 = vec3(0.114, 0.369, 0.388);\n\
+    c2 = vec3(0.314, 0.647, 0.620);\n\
+    c3 = vec3(0.608, 0.898, 0.831);\n\
+  } else if (pal == 4) {\n\
+    c0 = vec3(0.149, 0.071, 0.016);\n\
+    c1 = vec3(0.431, 0.204, 0.039);\n\
+    c2 = vec3(0.788, 0.471, 0.102);\n\
+    c3 = vec3(0.973, 0.800, 0.400);\n\
+  } else if (pal == 5) {\n\
+    c0 = vec3(0.137, 0.090, 0.063);\n\
+    c1 = vec3(0.420, 0.298, 0.208);\n\
+    c2 = vec3(0.722, 0.580, 0.431);\n\
+    c3 = vec3(0.949, 0.894, 0.788);\n\
+  }\n\
+  float t = clamp(g, 0.0, 1.0) * 3.0;\n\
+  if (t < 1.0) return mix(c0, c1, t);\n\
+  if (t < 2.0) return mix(c1, c2, t - 1.0);\n\
+  return mix(c2, c3, t - 2.0);\n\
+}\n\
+vec3 apply_handheld_color(vec3 rgb, int mode) {\n\
+  if (mode == 1) {\n\
+    vec3 lin = pow(max(clamp(rgb, 0.0, 1.0), vec3(0.00001)), vec3(2.6));\n\
+    vec3 corr = vec3(\n\
+      0.84 * lin.r + 0.14 * lin.g + 0.02 * lin.b,\n\
+      0.08 * lin.r + 0.78 * lin.g + 0.14 * lin.b,\n\
+      0.06 * lin.r + 0.16 * lin.g + 0.78 * lin.b\n\
+    );\n\
+    return pow(max(clamp(corr, 0.0, 1.0), vec3(0.00001)), vec3(1.0 / 2.2));\n\
+  } else if (mode == 2) {\n\
+    vec3 lin = pow(max(clamp(rgb, 0.0, 1.0), vec3(0.00001)), vec3(2.4));\n\
+    vec3 corr = vec3(\n\
+      0.82 * lin.r + 0.16 * lin.g + 0.02 * lin.b,\n\
+      0.06 * lin.r + 0.76 * lin.g + 0.18 * lin.b,\n\
+      0.10 * lin.r + 0.14 * lin.g + 0.76 * lin.b\n\
+    );\n\
+    return pow(max(clamp(corr, 0.0, 1.0), vec3(0.00001)), vec3(1.0 / 2.2));\n\
+  } else if (mode == 3) {\n\
+    vec3 soft = pow(max(clamp(rgb, 0.0, 1.0), vec3(0.00001)), vec3(1.12));\n\
+    return mix(vec3(0.06, 0.07, 0.05), vec3(0.94, 0.96, 0.90), soft);\n\
+  }\n\
+  return rgb;\n\
+}\n\
+vec3 apply_bcsh_tint(vec3 col) {\n\
+  col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  col = mix(vec3(luma), col, u_bcsh.z);\n\
+  float angle = u_bcsh.w;\n\
+  if (abs(angle) > 0.001) {\n\
+    float ca = cos(angle);\n\
+    float sa = sin(angle);\n\
+    vec3 k = vec3(0.57735027);\n\
+    col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
+  }\n\
+  col *= u_color_tint.rgb;\n\
+  return clamp(col, 0.0, 1.0);\n\
+}\n\
 void main() {\n\
   vec2 uv = v_uv;\n\
   if (u_filter == 1 || u_filter == 3) {\n\
@@ -53,6 +196,12 @@ void main() {\n\
   }\n\
   vec4 c = texture2D(u_tex, uv);\n\
   vec3 rgb = vec3(c.b, c.g, c.r);\n\
+  if (u_gb_palette > 0) {\n\
+    float g = dot(rgb, vec3(0.299, 0.587, 0.114));\n\
+    rgb = sample_gb_palette(g, u_gb_palette);\n\
+  } else if (u_handheld_mode > 0) {\n\
+    rgb = apply_handheld_color(rgb, u_handheld_mode);\n\
+  }\n\
   if (u_filter == 1) {\n\
     float lum = dot(rgb, vec3(0.299, 0.587, 0.114));\n\
     float fy = fract(v_uv.y * u_src_size.y) - 0.5;\n\
@@ -71,6 +220,7 @@ void main() {\n\
       rgb *= mix(0.76, 1.0, grid);\n\
     }\n\
   }\n\
+  rgb = apply_bcsh_tint(rgb);\n\
   gl_FragColor = vec4(rgb, 1.0);\n\
 }\n";
 
@@ -82,10 +232,26 @@ precision mediump float;\n\
 #endif\n\
 uniform sampler2D u_tex;\n\
 uniform vec4 u_rect;\n\
+uniform vec4 u_bcsh;\n\
+uniform vec4 u_color_tint;\n\
 varying vec2 v_uv;\n\
 vec3 sample_swizzled(vec2 uv) {\n\
   vec4 c = texture2D(u_tex, clamp(uv, 0.0, 1.0));\n\
   return vec3(c.b, c.g, c.r);\n\
+}\n\
+vec3 apply_bcsh_tint(vec3 col) {\n\
+  col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  col = mix(vec3(luma), col, u_bcsh.z);\n\
+  float angle = u_bcsh.w;\n\
+  if (abs(angle) > 0.001) {\n\
+    float ca = cos(angle);\n\
+    float sa = sin(angle);\n\
+    vec3 k = vec3(0.57735027);\n\
+    col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
+  }\n\
+  col *= u_color_tint.rgb;\n\
+  return clamp(col, 0.0, 1.0);\n\
 }\n\
 void main() {\n\
   vec2 p = v_uv;\n\
@@ -104,6 +270,7 @@ void main() {\n\
   float falloff = exp(-dist * 7.5);\n\
   float rim = exp(-dist * 120.0) * 0.055;\n\
   vec3 bezel_rgb = col * (0.24 * falloff) + vec3(0.015, 0.017, 0.022) + vec3(rim) * (0.35 + 0.65 * col);\n\
+  bezel_rgb = apply_bcsh_tint(bezel_rgb);\n\
   gl_FragColor = vec4(bezel_rgb, 1.0);\n\
 }\n";
 
@@ -329,11 +496,13 @@ mod unix_gles2 {
         loc_pos: c_int,
         loc_uv: c_int,
         loc_tex: c_int,
+        loc_bcsh: c_int,
+        loc_tint: c_int,
         width: i32,
         height: i32,
         win_w: i32,
         win_h: i32,
-        // Native game texture + GPU filter pipeline
+        // Native game texture + GPU filter + handheld color/palette pipeline
         game_tex_id: c_uint,
         game_program: c_uint,
         game_loc_pos: c_int,
@@ -342,6 +511,10 @@ mod unix_gles2 {
         game_loc_filter: c_int,
         game_loc_src_size: c_int,
         game_loc_dst_size: c_int,
+        game_loc_bcsh: c_int,
+        game_loc_tint: c_int,
+        game_loc_handheld_mode: c_int,
+        game_loc_gb_palette: c_int,
         game_w: i32,
         game_h: i32,
         game_linear: Option<bool>,
@@ -351,11 +524,15 @@ mod unix_gles2 {
         br_loc_uv: c_int,
         br_loc_tex: c_int,
         br_loc_rect: c_int,
+        br_loc_bcsh: c_int,
+        br_loc_tint: c_int,
         // Bezel & overlay alpha-blended pipeline
         overlay_program: c_uint,
         ov_loc_pos: c_int,
         ov_loc_uv: c_int,
         ov_loc_tex: c_int,
+        ov_loc_bcsh: c_int,
+        ov_loc_tint: c_int,
         bezel_tex_id: c_uint,
         bezel_w: i32,
         bezel_h: i32,
@@ -408,6 +585,8 @@ mod unix_gles2 {
             let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
             let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
             let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
+            let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
 
             let game_program = compile_program(&lib, VERTEX_SHADER_SRC, GAME_FRAGMENT_SHADER_SRC)?;
             let game_loc_pos = get_attrib(game_program, b"a_pos\0".as_ptr() as *const c_char);
@@ -418,6 +597,12 @@ mod unix_gles2 {
                 get_unif(game_program, b"u_src_size\0".as_ptr() as *const c_char);
             let game_loc_dst_size =
                 get_unif(game_program, b"u_dst_size\0".as_ptr() as *const c_char);
+            let game_loc_bcsh = get_unif(game_program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let game_loc_tint = get_unif(game_program, b"u_color_tint\0".as_ptr() as *const c_char);
+            let game_loc_handheld_mode =
+                get_unif(game_program, b"u_handheld_mode\0".as_ptr() as *const c_char);
+            let game_loc_gb_palette =
+                get_unif(game_program, b"u_gb_palette\0".as_ptr() as *const c_char);
 
             let bezel_reflect_program =
                 compile_program(&lib, VERTEX_SHADER_SRC, BEZEL_REFLECT_FRAGMENT_SHADER_SRC)?;
@@ -425,12 +610,19 @@ mod unix_gles2 {
             let br_loc_uv = get_attrib(bezel_reflect_program, b"a_uv\0".as_ptr() as *const c_char);
             let br_loc_tex = get_unif(bezel_reflect_program, b"u_tex\0".as_ptr() as *const c_char);
             let br_loc_rect = get_unif(bezel_reflect_program, b"u_rect\0".as_ptr() as *const c_char);
+            let br_loc_bcsh =
+                get_unif(bezel_reflect_program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let br_loc_tint =
+                get_unif(bezel_reflect_program, b"u_color_tint\0".as_ptr() as *const c_char);
 
             let overlay_program =
                 compile_program(&lib, VERTEX_SHADER_SRC, OVERLAY_FRAGMENT_SHADER_SRC)?;
             let ov_loc_pos = get_attrib(overlay_program, b"a_pos\0".as_ptr() as *const c_char);
             let ov_loc_uv = get_attrib(overlay_program, b"a_uv\0".as_ptr() as *const c_char);
             let ov_loc_tex = get_unif(overlay_program, b"u_tex\0".as_ptr() as *const c_char);
+            let ov_loc_bcsh = get_unif(overlay_program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let ov_loc_tint =
+                get_unif(overlay_program, b"u_color_tint\0".as_ptr() as *const c_char);
 
             let mut tex_ids = [0 as c_uint; 4];
             gen_tex(4, tex_ids.as_mut_ptr());
@@ -478,6 +670,8 @@ mod unix_gles2 {
                 loc_pos,
                 loc_uv,
                 loc_tex,
+                loc_bcsh,
+                loc_tint,
                 width,
                 height,
                 win_w,
@@ -490,6 +684,10 @@ mod unix_gles2 {
                 game_loc_filter,
                 game_loc_src_size,
                 game_loc_dst_size,
+                game_loc_bcsh,
+                game_loc_tint,
+                game_loc_handheld_mode,
+                game_loc_gb_palette,
                 game_w: 0,
                 game_h: 0,
                 game_linear: Some(false),
@@ -498,10 +696,14 @@ mod unix_gles2 {
                 br_loc_uv,
                 br_loc_tex,
                 br_loc_rect,
+                br_loc_bcsh,
+                br_loc_tint,
                 overlay_program,
                 ov_loc_pos,
                 ov_loc_uv,
                 ov_loc_tex,
+                ov_loc_bcsh,
+                ov_loc_tint,
                 bezel_tex_id,
                 bezel_w: 0,
                 bezel_h: 0,
@@ -511,6 +713,32 @@ mod unix_gles2 {
                 overlay_h: 0,
                 has_overlay: false,
             })
+        }
+
+        unsafe fn set_bcsh_tint(
+            &self,
+            loc_bcsh: c_int,
+            loc_tint: c_int,
+            color: DisplayColorUniforms,
+        ) {
+            if loc_bcsh >= 0 {
+                (self.gl.uniform_4f)(
+                    loc_bcsh,
+                    color.bcsh[0],
+                    color.bcsh[1],
+                    color.bcsh[2],
+                    color.bcsh[3],
+                );
+            }
+            if loc_tint >= 0 {
+                (self.gl.uniform_4f)(
+                    loc_tint,
+                    color.tint[0],
+                    color.tint[1],
+                    color.tint[2],
+                    color.tint[3],
+                );
+            }
         }
 
         unsafe fn draw_quad(&self, loc_pos: c_int, loc_uv: c_int, verts: &[f32; 16]) {
@@ -540,7 +768,11 @@ mod unix_gles2 {
             (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
         }
 
-        pub unsafe fn draw_argb(&self, argb: &[u32]) -> Result<(), String> {
+        pub unsafe fn draw_argb(
+            &self,
+            argb: &[u32],
+            color: DisplayColorUniforms,
+        ) -> Result<(), String> {
             if argb.len() < (self.width * self.height) as usize {
                 return Err("framebuffer smaller than texture dimensions".into());
             }
@@ -567,6 +799,7 @@ mod unix_gles2 {
             if self.loc_tex >= 0 {
                 (self.gl.uniform_1i)(self.loc_tex, 0);
             }
+            self.set_bcsh_tint(self.loc_bcsh, self.loc_tint, color);
             self.draw_quad(self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
             Ok(())
         }
@@ -671,6 +904,7 @@ mod unix_gles2 {
             draw_bezel: bool,
             reflective_bezel: bool,
             draw_overlay: bool,
+            color: DisplayColorUniforms,
         ) -> Result<(), String> {
             (self.gl.viewport)(0, 0, self.win_w, self.win_h);
             (self.gl.disable)(GL_BLEND);
@@ -736,6 +970,7 @@ mod unix_gles2 {
                             (rect.1 + rect.3) as f32 / dst_h as f32,
                         );
                     }
+                    self.set_bcsh_tint(self.br_loc_bcsh, self.br_loc_tint, color);
                     self.draw_quad(self.br_loc_pos, self.br_loc_uv, &FULLSCREEN_VERTS);
                 }
 
@@ -767,6 +1002,13 @@ mod unix_gles2 {
                         rect.3.max(1) as f32,
                     );
                 }
+                self.set_bcsh_tint(self.game_loc_bcsh, self.game_loc_tint, color);
+                if self.game_loc_handheld_mode >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_handheld_mode, color.handheld_mode);
+                }
+                if self.game_loc_gb_palette >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_gb_palette, color.gb_palette);
+                }
                 self.draw_quad(self.game_loc_pos, self.game_loc_uv, &verts);
             }
 
@@ -780,6 +1022,7 @@ mod unix_gles2 {
                 if self.ov_loc_tex >= 0 {
                     (self.gl.uniform_1i)(self.ov_loc_tex, 0);
                 }
+                self.set_bcsh_tint(self.ov_loc_bcsh, self.ov_loc_tint, color);
                 if show_bezel {
                     (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
                     self.draw_quad(self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
@@ -832,17 +1075,33 @@ mod tests {
 
         assert!(VERTEX_SHADER_SRC.contains("a_pos"));
         assert!(VERTEX_SHADER_SRC.contains("a_uv"));
+        assert!(UI_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
+        assert!(UI_FRAGMENT_SHADER_SRC.contains("u_color_tint"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("GL_FRAGMENT_PRECISION_HIGH"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("precision highp float;"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_filter"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_src_size"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_dst_size"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_color_tint"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_handheld_mode"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_gb_palette"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("smoothstep"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
         assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("GL_FRAGMENT_PRECISION_HIGH"));
         assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_rect"));
         assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_tex"));
+        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
+        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_color_tint"));
         assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
-        assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r, c.a"));
+        assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
+        assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("u_color_tint"));
+        assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
+
+        let u = DisplayColorUniforms::from_prefs(&flux_mod::DisplayColorPrefs::default(), Some("gba"));
+        assert_eq!(u.handheld_mode, 1);
+        assert_eq!(u.gb_palette, 0);
+        assert_eq!(u.bcsh, [0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(u.tint, [1.0, 1.0, 1.0, 1.0]);
     }
 }

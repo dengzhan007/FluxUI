@@ -794,6 +794,31 @@ impl AppState {
         self.save_user_prefs();
     }
 
+    pub fn cycle_blue_light(&mut self, dir: i8) {
+        self.user_prefs.display_color.blue_light =
+            self.user_prefs.display_color.blue_light.cycle(dir);
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_handheld_color(&mut self, dir: i8) {
+        self.user_prefs.display_color.handheld_color =
+            self.user_prefs.display_color.handheld_color.cycle(dir);
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_gb_palette(&mut self, dir: i8) {
+        self.user_prefs.display_color.gb_palette =
+            self.user_prefs.display_color.gb_palette.cycle(dir);
+        self.save_user_prefs();
+    }
+
+    pub fn display_color_uniforms(
+        &self,
+        platform_id: Option<&str>,
+    ) -> crate::sdl2::DisplayColorUniforms {
+        crate::sdl2::DisplayColorUniforms::from_prefs(&self.user_prefs.display_color, platform_id)
+    }
+
     pub fn cycle_sleep_timeout(&mut self, dir: i8) {
         let presets = UserPrefs::SLEEP_TIMEOUT_PRESETS;
         let idx = presets

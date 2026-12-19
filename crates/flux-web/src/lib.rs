@@ -12,8 +12,9 @@ use flux_core::{
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_mod::{
-    DpadDebounceTier, HotkeyConfig, LedColorSource, PerfProfile, RewindMode, UserPrefs,
-    discover_core_mods, discover_themes, discover_wallpapers, is_supported_wallpaper_ext,
+    BlueLightFilter, DpadDebounceTier, GbPalette, HandheldColorMode, HotkeyConfig, LedColorSource,
+    PerfProfile, RewindMode, UserPrefs, discover_core_mods, discover_themes, discover_wallpapers,
+    is_supported_wallpaper_ext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -384,6 +385,39 @@ struct HardwarePrefsPatch {
     bgm_volume: Option<u8>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct DisplayColorPatch {
+    preset: Option<String>,
+    brightness: Option<i32>,
+    contrast: Option<i32>,
+    saturation: Option<i32>,
+    hue: Option<i32>,
+    color_temp: Option<i32>,
+    blue_light: Option<BlueLightFilter>,
+    handheld_color: Option<HandheldColorMode>,
+    gb_palette: Option<GbPalette>,
+}
+
+fn display_color_json(prefs: &UserPrefs) -> serde_json::Value {
+    let dc = prefs.display_color.clamped();
+    json!({
+        "brightness": dc.brightness,
+        "contrast": dc.contrast,
+        "saturation": dc.saturation,
+        "hue": dc.hue,
+        "color_temp": dc.color_temp,
+        "blue_light": dc.blue_light,
+        "handheld_color": dc.handheld_color,
+        "gb_palette": dc.gb_palette,
+        "presets": [
+            { "id": "standard", "label": "标准" },
+            { "id": "warm_eye_care", "label": "暖色护眼" },
+            { "id": "vivid", "label": "鲜艳" },
+            { "id": "retro_film", "label": "复古胶片" }
+        ]
+    })
+}
+
 fn read_cpufreq_summary() -> (String, Option<u32>) {
     let pol = Path::new("/sys/devices/system/cpu/cpufreq/policy0");
     let gov = fs::read_to_string(pol.join("scaling_governor"))
@@ -742,8 +776,68 @@ fn handle_request(
                 }
                 Err(e) => err_response(400, &format!("invalid hardware json: {e}")),
             },
-            Err(e) => err_response(400, &e),
+            Err(e) => err_response(400, e),
         },
+        (Method::Get, "/api/system/display") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            json_response(200, display_color_json(&prefs))
+        }
+        (Method::Post, "/api/system/display") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(body) => match serde_json::from_slice::<DisplayColorPatch>(&body) {
+                Ok(patch) => {
+                    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                    if let Some(ref preset) = patch.preset {
+                        if !prefs.display_color.apply_preset(preset) {
+                            let _ = req.respond(err_response(400, "unknown display preset"));
+                            return;
+                        }
+                    }
+                    if let Some(b) = patch.brightness {
+                        prefs.display_color.brightness = b.clamp(-50, 50) as i8;
+                    }
+                    if let Some(c) = patch.contrast {
+                        prefs.display_color.contrast = c.clamp(50, 150) as u8;
+                    }
+                    if let Some(s) = patch.saturation {
+                        prefs.display_color.saturation = s.clamp(0, 200) as u8;
+                    }
+                    if let Some(h) = patch.hue {
+                        prefs.display_color.hue = h.clamp(-180, 180) as i16;
+                    }
+                    if let Some(t) = patch.color_temp {
+                        prefs.display_color.color_temp = t.clamp(-50, 50) as i8;
+                    }
+                    if let Some(bl) = patch.blue_light {
+                        prefs.display_color.blue_light = bl;
+                    }
+                    if let Some(hc) = patch.handheld_color {
+                        prefs.display_color.handheld_color = hc;
+                    }
+                    if let Some(gp) = patch.gb_palette {
+                        prefs.display_color.gb_palette = gp;
+                    }
+                    prefs.display_color = prefs.display_color.clamped();
+                    if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                        err_response(500, &e)
+                    } else {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(200, display_color_json(&prefs))
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid display json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/system/display/reset") => {
+            let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+            prefs.display_color.reset();
+            if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                err_response(500, &e)
+            } else {
+                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                json_response(200, display_color_json(&prefs))
+            }
+        }
         (Method::Get, "/api/prefs") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
             json_response(200, serde_json::to_value(prefs).unwrap_or_default())
@@ -754,6 +848,7 @@ fn handle_request(
                     if let Some(dim) = prefs.wallpaper_dim {
                         prefs.wallpaper_dim = Some(dim.clamp(0.0, 0.85));
                     }
+                    prefs.display_color = prefs.display_color.clamped();
                     if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
                         err_response(500, &e)
                     } else {
@@ -1854,6 +1949,128 @@ mod tests {
             writer.write_image_data(&data).unwrap();
         }
         out
+    }
+
+    #[test]
+    fn display_color_api_roundtrip_clamping_presets_and_reset() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_web_display_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // Default GET
+        let (code, body) = http_call(port, "GET", "/api/system/display", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["brightness"], 0);
+        assert_eq!(v["contrast"], 100);
+        assert_eq!(v["saturation"], 100);
+        assert_eq!(v["hue"], 0);
+        assert_eq!(v["color_temp"], 0);
+        assert_eq!(v["blue_light"], "off");
+        assert_eq!(v["handheld_color"], "auto");
+        assert_eq!(v["gb_palette"], "off");
+
+        // POST with out-of-range BCSH values -> clamped
+        let patch = serde_json::to_vec(&json!({
+            "brightness": 120,
+            "contrast": 10,
+            "saturation": 350,
+            "hue": -220,
+            "color_temp": 99,
+            "blue_light": "strong",
+            "handheld_color": "gba",
+            "gb_palette": "dmg_green"
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/system/display",
+            &[("Content-Type", "application/json")],
+            &patch,
+        );
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["brightness"], 50);
+        assert_eq!(v["contrast"], 50);
+        assert_eq!(v["saturation"], 200);
+        assert_eq!(v["hue"], -180);
+        assert_eq!(v["color_temp"], 50);
+        assert_eq!(v["blue_light"], "strong");
+        assert_eq!(v["handheld_color"], "gba");
+        assert_eq!(v["gb_palette"], "dmg_green");
+        assert_eq!(reload_seq.load(Ordering::Acquire), 1);
+
+        // POST preset
+        let preset = serde_json::to_vec(&json!({ "preset": "warm_eye_care" })).unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/system/display",
+            &[("Content-Type", "application/json")],
+            &preset,
+        );
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["color_temp"], 22);
+        assert_eq!(v["blue_light"], "medium");
+        assert_eq!(v["gb_palette"], "dmg_green");
+        assert_eq!(reload_seq.load(Ordering::Acquire), 2);
+
+        // Unknown preset rejected
+        let bad = serde_json::to_vec(&json!({ "preset": "nonexistent" })).unwrap();
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/system/display",
+            &[("Content-Type", "application/json")],
+            &bad,
+        );
+        assert_eq!(code, 400);
+
+        // POST reset
+        let (code, body) = http_call(port, "POST", "/api/system/display/reset", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["brightness"], 0);
+        assert_eq!(v["contrast"], 100);
+        assert_eq!(v["saturation"], 100);
+        assert_eq!(v["hue"], 0);
+        assert_eq!(v["color_temp"], 0);
+        assert_eq!(v["blue_light"], "off");
+        assert_eq!(v["handheld_color"], "auto");
+        assert_eq!(v["gb_palette"], "off");
+        assert_eq!(reload_seq.load(Ordering::Acquire), 3);
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

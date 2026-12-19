@@ -63,6 +63,302 @@ impl BrowseMode {
     }
 }
 
+/// Global eye-care warm blue-light attenuation filter applied in Mali-G52 GLES2 shaders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlueLightFilter {
+    #[default]
+    Off,
+    Light,
+    Medium,
+    Strong,
+}
+
+impl BlueLightFilter {
+    pub const ALL: [BlueLightFilter; 4] = [Self::Off, Self::Light, Self::Medium, Self::Strong];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Light => "轻度暖色",
+            Self::Medium => "中度护眼",
+            Self::Strong => "深度护眼",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let len = Self::ALL.len() as i32;
+        let next = (idx as i32 + dir as i32).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+
+    pub fn rgb_tint(self) -> [f32; 3] {
+        match self {
+            Self::Off => [1.0, 1.0, 1.0],
+            Self::Light => [1.0, 0.94, 0.84],
+            Self::Medium => [1.0, 0.87, 0.70],
+            Self::Strong => [1.0, 0.78, 0.54],
+        }
+    }
+}
+
+/// Handheld LCD color/gamma correction profile applied in the in-game GLES2 shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandheldColorMode {
+    #[default]
+    Auto,
+    Off,
+    Gba,
+    Gbc,
+    Gb,
+}
+
+impl HandheldColorMode {
+    pub const ALL: [HandheldColorMode; 5] =
+        [Self::Auto, Self::Off, Self::Gba, Self::Gbc, Self::Gb];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动 (按平台)",
+            Self::Off => "关闭 (原始)",
+            Self::Gba => "GBA 液晶校色",
+            Self::Gbc => "GBC 液晶校色",
+            Self::Gb => "GB 液晶校色",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let len = Self::ALL.len() as i32;
+        let next = (idx as i32 + dir as i32).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+
+    /// Resolve to shader uniform ID: 0=Off, 1=GBA, 2=GBC, 3=GB.
+    pub fn effective_shader_id(self, platform_id: &str) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Gba => 1,
+            Self::Gbc => 2,
+            Self::Gb => 3,
+            Self::Auto => match platform_id.trim().to_ascii_lowercase().as_str() {
+                "gba" => 1,
+                "gbc" => 2,
+                "gb" => 3,
+                _ => 0,
+            },
+        }
+    }
+}
+
+/// Classic Game Boy (DMG / Pocket / Light / Amber / SGB) 4-shade colorization palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GbPalette {
+    #[default]
+    Off,
+    DmgGreen,
+    PocketGrey,
+    GbLight,
+    Amber,
+    SgbWarm,
+}
+
+impl GbPalette {
+    pub const ALL: [GbPalette; 6] = [
+        Self::Off,
+        Self::DmgGreen,
+        Self::PocketGrey,
+        Self::GbLight,
+        Self::Amber,
+        Self::SgbWarm,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "原始画面",
+            Self::DmgGreen => "DMG 经典绿",
+            Self::PocketGrey => "Pocket 灰白",
+            Self::GbLight => "GB Light 蓝绿",
+            Self::Amber => "复古琥珀",
+            Self::SgbWarm => "SGB 暖棕",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let len = Self::ALL.len() as i32;
+        let next = (idx as i32 + dir as i32).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+
+    pub fn shader_id(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::DmgGreen => 1,
+            Self::PocketGrey => 2,
+            Self::GbLight => 3,
+            Self::Amber => 4,
+            Self::SgbWarm => 5,
+        }
+    }
+}
+
+fn default_contrast() -> u8 {
+    100
+}
+
+fn default_saturation() -> u8 {
+    100
+}
+
+/// Display panel BCSH (Brightness / Contrast / Saturation / Hue), color temperature,
+/// eye-care blue-light filter, and handheld LCD color/palette correction preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayColorPrefs {
+    /// Brightness offset in `-50..=50` (0 = neutral).
+    pub brightness: i8,
+    /// Contrast percentage in `50..=150` (100 = neutral).
+    #[serde(default = "default_contrast")]
+    pub contrast: u8,
+    /// Saturation percentage in `0..=200` (100 = neutral).
+    #[serde(default = "default_saturation")]
+    pub saturation: u8,
+    /// Hue rotation in degrees `-180..=180` (0 = neutral).
+    pub hue: i16,
+    /// Color temperature offset in `-50..=50` (positive = warmer, negative = cooler, 0 = neutral).
+    pub color_temp: i8,
+    /// Eye-care blue-light filter strength.
+    pub blue_light: BlueLightFilter,
+    /// Handheld LCD color/gamma correction (`Auto` applies GBA/GBC/GB automatically).
+    pub handheld_color: HandheldColorMode,
+    /// Monochrome GB 4-shade palette override (applied on `gb` platform).
+    pub gb_palette: GbPalette,
+}
+
+impl Default for DisplayColorPrefs {
+    fn default() -> Self {
+        Self {
+            brightness: 0,
+            contrast: default_contrast(),
+            saturation: default_saturation(),
+            hue: 0,
+            color_temp: 0,
+            blue_light: BlueLightFilter::Off,
+            handheld_color: HandheldColorMode::Auto,
+            gb_palette: GbPalette::Off,
+        }
+    }
+}
+
+impl DisplayColorPrefs {
+    pub fn clamped(&self) -> Self {
+        Self {
+            brightness: self.brightness.clamp(-50, 50),
+            contrast: self.contrast.clamp(50, 150),
+            saturation: self.saturation.clamp(0, 200),
+            hue: self.hue.clamp(-180, 180),
+            color_temp: self.color_temp.clamp(-50, 50),
+            blue_light: self.blue_light,
+            handheld_color: self.handheld_color,
+            gb_palette: self.gb_palette,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Apply a named BCSH / color-temperature preset while preserving handheld color & GB palette
+    /// choices (except `"standard"` / `"default"` which resets all display color parameters).
+    pub fn apply_preset(&mut self, name: &str) -> bool {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" => {
+                self.reset();
+                true
+            }
+            "warm_eye_care" | "warm" => {
+                self.brightness = 0;
+                self.contrast = 98;
+                self.saturation = 96;
+                self.hue = 0;
+                self.color_temp = 22;
+                self.blue_light = BlueLightFilter::Medium;
+                true
+            }
+            "vivid" => {
+                self.brightness = 3;
+                self.contrast = 112;
+                self.saturation = 125;
+                self.hue = 0;
+                self.color_temp = -5;
+                self.blue_light = BlueLightFilter::Off;
+                true
+            }
+            "retro_film" | "retro" => {
+                self.brightness = -2;
+                self.contrast = 108;
+                self.saturation = 88;
+                self.hue = 4;
+                self.color_temp = 14;
+                self.blue_light = BlueLightFilter::Light;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Shader uniform `u_bcsh = (brightness_offset, contrast_scale, saturation_scale, hue_rad)`.
+    pub fn bcsh_uniform(&self) -> [f32; 4] {
+        let c = self.clamped();
+        [
+            c.brightness as f32 / 100.0,
+            c.contrast as f32 / 100.0,
+            c.saturation as f32 / 100.0,
+            (c.hue as f32).to_radians(),
+        ]
+    }
+
+    /// Shader uniform `u_color_tint = (r_gain, g_gain, b_gain, 1.0)` combining color temperature
+    /// and blue-light filter into a single zero-overhead multiplicative pass.
+    pub fn tint_uniform(&self) -> [f32; 4] {
+        let c = self.clamped();
+        let t = c.color_temp as f32 / 50.0;
+        let temp_r = if t >= 0.0 {
+            1.0 + 0.08 * t
+        } else {
+            1.0 + 0.16 * t
+        };
+        let temp_g = if t >= 0.0 {
+            1.0 - 0.02 * t
+        } else {
+            1.0 + 0.03 * t
+        };
+        let temp_b = if t >= 0.0 {
+            1.0 - 0.24 * t
+        } else {
+            1.0 - 0.10 * t
+        };
+        let bl = c.blue_light.rgb_tint();
+        [temp_r * bl[0], temp_g * bl[1], temp_b * bl[2], 1.0]
+    }
+
+    pub fn effective_handheld_mode(&self, platform_id: &str) -> i32 {
+        self.handheld_color.effective_shader_id(platform_id)
+    }
+
+    pub fn effective_gb_palette(&self, platform_id: &str) -> i32 {
+        if platform_id.trim().eq_ignore_ascii_case("gb") {
+            self.gb_palette.shader_id()
+        } else {
+            0
+        }
+    }
+}
+
 /// All 16 libretro digital joypad buttons, every one individually remappable and turbo-capable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1320,6 +1616,8 @@ pub struct UserPrefs {
     pub platform_aspect: BTreeMap<String, String>,
     #[serde(default)]
     pub browse_mode: BrowseMode,
+    #[serde(default)]
+    pub display_color: DisplayColorPrefs,
 }
 
 impl Default for UserPrefs {
@@ -1357,6 +1655,7 @@ impl Default for UserPrefs {
             aspect_mode: default_aspect_mode(),
             platform_aspect: BTreeMap::new(),
             browse_mode: BrowseMode::Flat,
+            display_color: DisplayColorPrefs::default(),
         }
     }
 }
@@ -1561,6 +1860,16 @@ list_ratio = 0.44
             font_scale: Some(1.15),
             ui_sfx: Some(false),
             browse_mode: BrowseMode::Folder,
+            display_color: DisplayColorPrefs {
+                brightness: 5,
+                contrast: 108,
+                saturation: 112,
+                hue: -6,
+                color_temp: 18,
+                blue_light: BlueLightFilter::Medium,
+                handheld_color: HandheldColorMode::Gba,
+                gb_palette: GbPalette::DmgGreen,
+            },
             game_cores,
             game_controls,
             ..UserPrefs::default()
@@ -1569,6 +1878,8 @@ list_ratio = 0.44
         let mut loaded = UserPrefs::load(&path);
         assert_eq!(loaded, prefs);
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
+        assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
+        assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
         assert_eq!(
             loaded.effective_control_profile("/mnt/sdcard/Games/GBA/Aria.gba"),
             &ctrl
@@ -1595,6 +1906,50 @@ list_ratio = 0.44
             &ctrl
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_color_prefs_clamping_presets_and_platform_resolution() {
+        let def = DisplayColorPrefs::default();
+        assert_eq!(def.bcsh_uniform(), [0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(def.tint_uniform(), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(def.effective_handheld_mode("gba"), 1);
+        assert_eq!(def.effective_handheld_mode("gbc"), 2);
+        assert_eq!(def.effective_handheld_mode("gb"), 3);
+        assert_eq!(def.effective_handheld_mode("sfc"), 0);
+        assert_eq!(def.effective_gb_palette("gb"), 0);
+
+        let mut custom = DisplayColorPrefs {
+            brightness: 99,
+            contrast: 10,
+            saturation: 250,
+            hue: -240,
+            color_temp: 80,
+            blue_light: BlueLightFilter::Strong,
+            handheld_color: HandheldColorMode::Off,
+            gb_palette: GbPalette::DmgGreen,
+        };
+        let clamped = custom.clamped();
+        assert_eq!(clamped.brightness, 50);
+        assert_eq!(clamped.contrast, 50);
+        assert_eq!(clamped.saturation, 200);
+        assert_eq!(clamped.hue, -180);
+        assert_eq!(clamped.color_temp, 50);
+        assert_eq!(clamped.effective_handheld_mode("gba"), 0);
+        assert_eq!(clamped.effective_gb_palette("gb"), 1);
+        assert_eq!(clamped.effective_gb_palette("gba"), 0);
+        // Strong warm tint attenuates blue significantly below green/red
+        let tint = clamped.tint_uniform();
+        assert!(tint[0] > tint[1] && tint[1] > tint[2]);
+
+        assert!(custom.apply_preset("warm_eye_care"));
+        assert_eq!(custom.blue_light, BlueLightFilter::Medium);
+        assert_eq!(custom.gb_palette, GbPalette::DmgGreen);
+        assert!(custom.apply_preset("vivid"));
+        assert_eq!(custom.saturation, 125);
+        assert!(!custom.apply_preset("nonexistent"));
+        assert!(custom.apply_preset("standard"));
+        assert_eq!(custom, DisplayColorPrefs::default());
     }
 
     #[test]
