@@ -43,7 +43,7 @@ pub fn scan_library(catalog: &PlatformCatalog, games_root: &Path) -> Vec<Platfor
         .collect()
 }
 
-fn find_platform_dir(games_root: &Path, rom_dir: &str) -> Option<PathBuf> {
+pub fn find_platform_dir(games_root: &Path, rom_dir: &str) -> Option<PathBuf> {
     let exact = games_root.join(rom_dir);
     if exact.is_dir() {
         return Some(exact);
@@ -62,6 +62,28 @@ fn find_platform_dir(games_root: &Path, rom_dir: &str) -> Option<PathBuf> {
     None
 }
 
+/// Return the normalized relative subdirectory of `rom_path` inside `platform_dir`,
+/// or `None` when the ROM sits directly at the platform root.
+pub fn game_rel_dir(rom_path: &Path, platform_dir: &Path) -> Option<String> {
+    let parent = rom_path.parent()?;
+    let rel = parent.strip_prefix(platform_dir).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(s) = comp {
+            if let Some(st) = s.to_str() {
+                if !st.is_empty() {
+                    parts.push(st);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
 fn should_skip_subdir(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
@@ -70,14 +92,40 @@ fn should_skip_subdir(name: &str) -> bool {
         )
 }
 
-/// Scan one platform directory (up to 1 subdirectory deep) with multi-disc folding and optional gamelist.xml metadata.
+fn collect_rom_files_recursive(
+    dir: &Path,
+    allowed: &HashSet<String>,
+    depth_left: u8,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| allowed.contains(&e.to_ascii_lowercase()))
+            {
+                out.push(p);
+            }
+        } else if p.is_dir() && depth_left > 0 {
+            let skip = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(should_skip_subdir);
+            if !skip {
+                collect_rom_files_recursive(&p, allowed, depth_left - 1, out);
+            }
+        }
+    }
+}
+
+/// Scan one platform directory (up to 2 subdirectories deep) with multi-disc folding and optional gamelist.xml metadata.
 pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry> {
     let Some(dir) = find_platform_dir(games_root, &platform.rom_dir) else {
         return Vec::new();
-    };
-    let entries = match fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(_) => return Vec::new(),
     };
 
     let allowed: HashSet<String> = platform
@@ -89,38 +137,7 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
     let meta = load_gamelist_xml(&dir);
 
     let mut files: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            if p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| allowed.contains(&e.to_ascii_lowercase()))
-            {
-                files.push(p);
-            }
-        } else if p.is_dir() {
-            let skip = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(should_skip_subdir);
-            if skip {
-                continue;
-            }
-            if let Ok(sub_entries) = fs::read_dir(&p) {
-                for sub in sub_entries.flatten() {
-                    let sp = sub.path();
-                    if sp.is_file()
-                        && sp
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| allowed.contains(&e.to_ascii_lowercase()))
-                    {
-                        files.push(sp);
-                    }
-                }
-            }
-        }
-    }
+    collect_rom_files_recursive(&dir, &allowed, 2, &mut files);
     files.sort();
 
     // Hide raw .bin/.img tracks when a .cue/.chd/.m3u with the same stem exists in the same directory.
@@ -142,7 +159,7 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
         })
         .collect();
 
-    let mut grouped: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(PathBuf, String), Vec<PathBuf>> = BTreeMap::new();
     for path in files {
         let ext = path
             .extension()
@@ -155,16 +172,16 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
             .unwrap_or_default();
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
         if matches!(ext.as_str(), "bin" | "img")
-            && preferred_stems.contains(&(parent, stem.to_ascii_lowercase()))
+            && preferred_stems.contains(&(parent.clone(), stem.to_ascii_lowercase()))
         {
             continue;
         }
         let base_key = strip_disc_suffix(stem);
-        grouped.entry(base_key).or_default().push(path);
+        grouped.entry((parent, base_key)).or_default().push(path);
     }
 
     let mut result = Vec::with_capacity(grouped.len());
-    for (base_title, mut paths) in grouped {
+    for ((_, base_title), mut paths) in grouped {
         paths.sort();
         let primary = paths[0].clone();
         let rel_key = primary
@@ -186,6 +203,12 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
             disc_paths: paths,
         });
     }
+    result.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+            .then_with(|| a.title.cmp(&b.title))
+    });
     result
 }
 
@@ -323,15 +346,17 @@ mod tests {
     }
 
     #[test]
-    fn scans_one_subdir_depth_skips_media_and_matches_platform_case_insensitively() {
+    fn scans_nested_subdirs_skips_media_and_extracts_rel_dir() {
         let root = temp_dir("scanner-subdir");
         let ports_dir = root.join("PORTS");
         let celeste_sub = ports_dir.join("celeste64");
+        let nested_sub = celeste_sub.join("cn");
         let images_sub = ports_dir.join("images");
-        fs::create_dir_all(&celeste_sub).unwrap();
+        fs::create_dir_all(&nested_sub).unwrap();
         fs::create_dir_all(&images_sub).unwrap();
         fs::write(ports_dir.join("Celeste64.sh"), b"").unwrap();
         fs::write(celeste_sub.join("SubGame.sh"), b"").unwrap();
+        fs::write(nested_sub.join("DeepGame.sh"), b"").unwrap();
         fs::write(images_sub.join("ignored.sh"), b"").unwrap();
 
         let ports = PlatformDef {
@@ -353,7 +378,16 @@ mod tests {
 
         let games = scan_platform(&ports, &root);
         let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
-        assert_eq!(titles, vec!["Celeste64", "SubGame"]);
+        assert_eq!(titles, vec!["Celeste64", "DeepGame", "SubGame"]);
+        assert_eq!(game_rel_dir(&games[0].rom_path, &ports_dir), None);
+        assert_eq!(
+            game_rel_dir(&games[1].rom_path, &ports_dir).as_deref(),
+            Some("celeste64/cn")
+        );
+        assert_eq!(
+            game_rel_dir(&games[2].rom_path, &ports_dir).as_deref(),
+            Some("celeste64")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

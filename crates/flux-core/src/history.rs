@@ -102,6 +102,20 @@ impl PlayStatsStore {
         entry.favorite
     }
 
+    /// Re-key an existing play stats record when a ROM is renamed on disk.
+    pub fn rename_rom(&mut self, old_rom_path: &str, new_rom_path: &str, new_title: &str) -> bool {
+        if let Some(mut meta) = self.entries.remove(old_rom_path) {
+            meta.rom_path = new_rom_path.to_string();
+            if !new_title.is_empty() {
+                meta.title = new_title.to_string();
+            }
+            self.entries.insert(new_rom_path.to_string(), meta);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn record_session(
         &mut self,
         platform_id: &str,
@@ -203,6 +217,14 @@ mod tests {
         assert_eq!(favs.len(), 2);
         assert_eq!(favs[0].title, "Final Fantasy VII");
         assert_eq!(favs[1].title, "Zelda");
+
+        let mut renamed = loaded;
+        assert!(renamed.rename_rom("/roms/gba/zelda.gba", "/roms/gba/minish.gba", "Minish Cap"));
+        assert!(renamed.get("/roms/gba/zelda.gba").is_none());
+        let minish = renamed.get("/roms/gba/minish.gba").unwrap();
+        assert!(minish.favorite);
+        assert_eq!(minish.play_seconds, 180);
+        assert_eq!(minish.title, "Minish Cap");
 
         let _ = fs::remove_file(&path);
     }

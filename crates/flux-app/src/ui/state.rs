@@ -1,18 +1,20 @@
 //! UI application state, category tabs, non-blocking LED pulse state machine,
-//! and deterministic snapshot library builder.
+//! folder browse projection, cross-platform search, and deterministic snapshot library builder.
 
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
 use flux_core::{
     GameEntry, PlayStatsStore, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary,
-    default_play_stats_path, now_unix_secs, scan_library,
+    default_play_stats_path, find_platform_dir, game_rel_dir, match_score, now_unix_secs,
+    scan_library,
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs, default_mods_roots,
-    default_wallpapers_dir, discover_core_mods, discover_themes, discover_wallpapers,
+    BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs,
+    default_mods_roots, default_wallpapers_dir, discover_core_mods, discover_themes,
+    discover_wallpapers,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,59 @@ impl CategoryTab {
 pub struct ActiveGameRow {
     pub platform: PlatformDef,
     pub game: GameEntry,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrowseItem {
+    Folder {
+        name: String,
+        rel_path: String,
+        game_count: usize,
+    },
+    Game(ActiveGameRow),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFocus {
+    Keyboard,
+    Results,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchModalState {
+    pub query: String,
+    pub osk_row: usize,
+    pub osk_col: usize,
+    pub focus: SearchFocus,
+    pub result_idx: usize,
+}
+
+impl SearchModalState {
+    pub fn new() -> Self {
+        Self {
+            query: String::new(),
+            osk_row: 1,
+            osk_col: 0,
+            focus: SearchFocus::Keyboard,
+            result_idx: 0,
+        }
+    }
+
+    pub fn rows(&self) -> [&'static [&'static str]; 5] {
+        [
+            &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+            &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+            &["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+            &["Z", "X", "C", "V", "B", "N", "M"],
+            &["空格", "退格", "清空", "结果"],
+        ]
+    }
+}
+
+impl Default for SearchModalState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +201,8 @@ pub struct AppState {
     pub cat_idx: usize,
     pub platform_idx: usize,
     pub game_idx: usize,
+    pub current_folder: Option<String>,
+    pub search_modal: Option<SearchModalState>,
     pub show_grid: bool,
     pub grid_idx: usize,
     pub show_sys_menu: bool,
@@ -273,6 +330,8 @@ impl AppState {
             cat_idx: 0,
             platform_idx: 0,
             game_idx: 0,
+            current_folder: None,
+            search_modal: None,
             show_grid: false,
             grid_idx: 0,
             show_sys_menu: false,
@@ -405,6 +464,8 @@ impl AppState {
             cat_idx: 0,
             platform_idx: 0,
             game_idx: 0,
+            current_folder: None,
+            search_modal: None,
             show_grid: false,
             grid_idx: 0,
             show_sys_menu: false,
@@ -531,6 +592,17 @@ impl AppState {
         let next = !self.effective_ui_sfx();
         self.user_prefs.ui_sfx = Some(next);
         self.save_user_prefs();
+    }
+
+    pub fn toggle_browse_mode(&mut self) -> BrowseMode {
+        self.user_prefs.browse_mode = self.user_prefs.browse_mode.toggle();
+        self.current_folder = None;
+        self.game_idx = 0;
+        self.cursor_y_anim = 0.0;
+        self.cover_fade = 0.25;
+        self.reset_marquee();
+        self.save_user_prefs();
+        self.user_prefs.browse_mode
     }
 
     pub fn platform_core_mods(&self, platform_id: &str) -> Vec<&DiscoveredCoreMod> {
@@ -767,6 +839,144 @@ impl AppState {
         }
     }
 
+    /// Project the current platform/tab list into visible `BrowseItem` rows.
+    /// In `BrowseMode::Folder` on a real platform tab, immediate subdirectories under
+    /// `current_folder` appear first, followed by games directly inside `current_folder`.
+    pub fn active_browse_items(&self) -> Vec<BrowseItem> {
+        if self.is_virtual_tab() || self.user_prefs.browse_mode == BrowseMode::Flat {
+            return self
+                .active_games()
+                .into_iter()
+                .map(BrowseItem::Game)
+                .collect();
+        }
+        let Some(lib) = self.active_library() else {
+            return Vec::new();
+        };
+        let plat_dir = find_platform_dir(&self.games_dir, &lib.platform.rom_dir)
+            .unwrap_or_else(|| self.games_dir.join(&lib.platform.rom_dir));
+        let prefix = self.current_folder.as_deref();
+
+        let mut folders: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut games: Vec<BrowseItem> = Vec::new();
+
+        for g in &lib.games {
+            let rel = game_rel_dir(&g.rom_path, &plat_dir);
+            match (prefix, rel.as_deref()) {
+                (None, None) => {
+                    games.push(BrowseItem::Game(ActiveGameRow {
+                        platform: lib.platform.clone(),
+                        game: g.clone(),
+                    }));
+                }
+                (None, Some(r)) => {
+                    let top = r.split('/').next().unwrap_or(r);
+                    let entry = folders
+                        .entry(top.to_string())
+                        .or_insert_with(|| (top.to_string(), 0));
+                    entry.1 += 1;
+                }
+                (Some(cur), Some(r)) if r == cur => {
+                    games.push(BrowseItem::Game(ActiveGameRow {
+                        platform: lib.platform.clone(),
+                        game: g.clone(),
+                    }));
+                }
+                (Some(cur), Some(r))
+                    if r.starts_with(cur) && r.as_bytes().get(cur.len()) == Some(&b'/') =>
+                {
+                    let rest = &r[cur.len() + 1..];
+                    let next_seg = rest.split('/').next().unwrap_or(rest);
+                    let full = format!("{cur}/{next_seg}");
+                    let entry = folders
+                        .entry(next_seg.to_string())
+                        .or_insert_with(|| (full, 0));
+                    entry.1 += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let mut out: Vec<BrowseItem> = folders
+            .into_iter()
+            .map(|(name, (rel_path, game_count))| BrowseItem::Folder {
+                name,
+                rel_path,
+                game_count,
+            })
+            .collect();
+        out.extend(games);
+        out
+    }
+
+    pub fn active_selected_browse_item(&self) -> Option<BrowseItem> {
+        self.active_browse_items().get(self.game_idx).cloned()
+    }
+
+    pub fn enter_folder(&mut self, rel_path: String) {
+        self.current_folder = Some(rel_path);
+        self.game_idx = 0;
+        self.cursor_y_anim = 0.0;
+        self.cover_fade = 0.25;
+        self.reset_marquee();
+    }
+
+    pub fn leave_folder(&mut self) -> bool {
+        let Some(cur) = self.current_folder.take() else {
+            return false;
+        };
+        let prev_name = if let Some((parent, child)) = cur.rsplit_once('/') {
+            self.current_folder = Some(parent.to_string());
+            child.to_string()
+        } else {
+            self.current_folder = None;
+            cur
+        };
+        let items = self.active_browse_items();
+        self.game_idx = items
+            .iter()
+            .position(|it| matches!(it, BrowseItem::Folder { name, .. } if name == &prev_name))
+            .unwrap_or(0);
+        self.cursor_y_anim = visible_selected_row(self) as f32;
+        self.cover_fade = 0.25;
+        self.reset_marquee();
+        true
+    }
+
+    /// Cross-platform ROM search using Pinyin initials, ASCII acronyms, and multi-token matching.
+    pub fn search_all_games(&self, query: &str) -> Vec<ActiveGameRow> {
+        let mut scored: Vec<(u32, ActiveGameRow)> = Vec::new();
+        for lib in &self.libraries {
+            for game in &lib.games {
+                let fname = game
+                    .rom_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if let Some(score) = match_score(
+                    query,
+                    &game.title,
+                    fname,
+                    &lib.platform.id,
+                    &lib.platform.name,
+                ) {
+                    scored.push((
+                        score,
+                        ActiveGameRow {
+                            platform: lib.platform.clone(),
+                            game: game.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.game.title.to_lowercase().cmp(&b.1.game.title.to_lowercase()))
+        });
+        scored.into_iter().map(|(_, row)| row).collect()
+    }
+
     fn find_game_by_rom_path(&self, rom_path: &str) -> Option<(&PlatformLibrary, &GameEntry)> {
         for lib in &self.libraries {
             for game in &lib.games {
@@ -779,7 +989,10 @@ impl AppState {
     }
 
     pub fn active_selected_row(&self) -> Option<ActiveGameRow> {
-        self.active_games().get(self.game_idx).cloned()
+        match self.active_selected_browse_item() {
+            Some(BrowseItem::Game(row)) => Some(row),
+            _ => None,
+        }
     }
 
     pub fn save_play_stats(&self) {
@@ -796,7 +1009,7 @@ impl AppState {
             .toggle_favorite(&row.platform.id, &rom_str, &row.game.title);
         self.save_play_stats();
         if self.current_category() == CategoryTab::Favorite && !fav {
-            let new_len = self.active_games().len();
+            let new_len = self.active_browse_items().len();
             self.game_idx = if new_len == 0 {
                 0
             } else {
@@ -822,8 +1035,14 @@ impl AppState {
     }
 
     pub fn jump_game_initial(&mut self, forward: bool) -> Option<String> {
-        let games = self.active_games();
-        let titles: Vec<&str> = games.iter().map(|r| r.game.title.as_str()).collect();
+        let items = self.active_browse_items();
+        let titles: Vec<&str> = items
+            .iter()
+            .map(|it| match it {
+                BrowseItem::Folder { name, .. } => name.as_str(),
+                BrowseItem::Game(r) => r.game.title.as_str(),
+            })
+            .collect();
         let (next_idx, key) = compute_initial_jump(&titles, self.game_idx, forward)?;
         self.game_idx = next_idx;
         self.cover_fade = 0.35;
@@ -1009,9 +1228,13 @@ impl AppState {
             if flen == 0 {
                 self.platform_idx = 0;
                 self.game_idx = 0;
+                self.current_folder = None;
             } else {
                 self.platform_idx = self.platform_idx.min(flen - 1);
-                let glen = self.active_games().len();
+                if self.current_folder.is_some() && self.active_browse_items().is_empty() {
+                    self.current_folder = None;
+                }
+                let glen = self.active_browse_items().len();
                 self.game_idx = if glen == 0 { 0 } else { self.game_idx.min(glen - 1) };
             }
         }
@@ -1108,8 +1331,8 @@ pub fn visible_window(total: usize, selected: usize, visible: usize) -> (usize, 
 }
 
 pub fn visible_selected_row(state: &AppState) -> usize {
-    let visible = state.theme().visible_rows.clamp(5, 12);
-    let total = state.active_games().len();
+    let visible = state.theme().visible_rows.clamp(4, 8);
+    let total = state.active_browse_items().len();
     if total > 0 {
         let (start, _) = visible_window(total, state.game_idx, visible);
         state.game_idx.saturating_sub(start)
@@ -1121,6 +1344,11 @@ pub fn visible_selected_row(state: &AppState) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_catalog() -> PlatformCatalog {
+        PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
+            .expect("valid platforms.toml")
+    }
 
     #[test]
     fn initial_jump_groups_and_wraps() {
@@ -1168,5 +1396,104 @@ mod tests {
         assert_eq!(opts[0].rom_path, PathBuf::from("/roms/PS/FF7.m3u"));
         assert_eq!(opts[1].label, "Disc 1 — FF7 (Disc 1).cue");
         assert_eq!(opts[2].label, "Disc 2 — FF7 (Disc 2).cue");
+    }
+
+    #[test]
+    fn folder_browse_mode_lists_subdirs_and_navigates_two_levels() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        let gba = state
+            .catalog
+            .platforms
+            .iter()
+            .find(|p| p.id == "gba")
+            .unwrap()
+            .clone();
+        state.libraries = vec![PlatformLibrary {
+            platform: gba,
+            games: vec![
+                GameEntry {
+                    id: "root".into(),
+                    title: "Root Game".into(),
+                    rom_path: PathBuf::from("/mnt/sdcard/Games/GBA/Root.gba"),
+                    cover_path: None,
+                    disc_paths: vec![],
+                },
+                GameEntry {
+                    id: "sub1".into(),
+                    title: "RPG One".into(),
+                    rom_path: PathBuf::from("/mnt/sdcard/Games/GBA/RPG/One.gba"),
+                    cover_path: None,
+                    disc_paths: vec![],
+                },
+                GameEntry {
+                    id: "sub2".into(),
+                    title: "RPG Deep".into(),
+                    rom_path: PathBuf::from("/mnt/sdcard/Games/GBA/RPG/CN/Deep.gba"),
+                    cover_path: None,
+                    disc_paths: vec![],
+                },
+            ],
+        }];
+
+        // Flat mode lists all 3 games
+        assert_eq!(state.active_browse_items().len(), 3);
+
+        // Folder mode lists RPG folder (2 games) + Root Game
+        state.toggle_browse_mode();
+        assert_eq!(state.user_prefs.browse_mode, BrowseMode::Folder);
+        let root_items = state.active_browse_items();
+        assert_eq!(root_items.len(), 2);
+        match &root_items[0] {
+            BrowseItem::Folder {
+                name,
+                rel_path,
+                game_count,
+            } => {
+                assert_eq!(name, "RPG");
+                assert_eq!(rel_path, "RPG");
+                assert_eq!(*game_count, 2);
+            }
+            _ => panic!("expected folder first"),
+        }
+
+        // Enter RPG -> CN folder (1 game) + RPG One
+        state.enter_folder("RPG".into());
+        let lvl1 = state.active_browse_items();
+        assert_eq!(lvl1.len(), 2);
+        assert!(matches!(&lvl1[0], BrowseItem::Folder { name, rel_path, game_count } if name == "CN" && rel_path == "RPG/CN" && *game_count == 1));
+
+        // Enter RPG/CN -> RPG Deep
+        state.enter_folder("RPG/CN".into());
+        let lvl2 = state.active_browse_items();
+        assert_eq!(lvl2.len(), 1);
+        assert!(matches!(&lvl2[0], BrowseItem::Game(r) if r.game.title == "RPG Deep"));
+
+        // Leave RPG/CN -> back to RPG with CN selected
+        assert!(state.leave_folder());
+        assert_eq!(state.current_folder.as_deref(), Some("RPG"));
+        assert_eq!(state.game_idx, 0);
+
+        // Leave RPG -> back to root with RPG selected
+        assert!(state.leave_folder());
+        assert_eq!(state.current_folder, None);
+        assert_eq!(state.game_idx, 0);
+        assert!(!state.leave_folder());
+    }
+
+    #[test]
+    fn search_all_games_ranks_pinyin_and_platform_queries() {
+        let state = AppState::new_for_snapshot(test_catalog());
+
+        let r1 = state.search_all_games("emc");
+        assert_eq!(r1.len(), 1);
+        assert!(r1[0].game.title.contains("恶魔城"));
+
+        let r2 = state.search_all_games("ps1 zzhx");
+        assert_eq!(r2.len(), 1);
+        assert!(r2[0].game.title.contains("最终幻想"));
+
+        let r3 = state.search_all_games("hjdt");
+        assert_eq!(r3.len(), 1);
+        assert!(r3[0].game.title.contains("合金弹头"));
     }
 }

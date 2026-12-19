@@ -170,6 +170,13 @@ th{color:var(--muted);font-weight:600}
             <option value="false">关闭</option>
           </select>
         </div>
+        <div>
+          <label>游戏列表浏览模式</label>
+          <select id="pref-browse-mode">
+            <option value="flat">平铺模式（显示全部 ROM）</option>
+            <option value="folder">文件夹模式（按子目录层级浏览）</option>
+          </select>
+        </div>
       </div>
       <div style="margin-top:14px">
         <button class="btn-primary" onclick="saveThemePrefs()">保存外观设置</button>
@@ -349,8 +356,8 @@ th{color:var(--muted);font-weight:600}
           <select id="lib-plat" onchange="loadLibrary()"></select>
         </div>
         <div>
-          <label>关键词搜索</label>
-          <input type="text" id="lib-search" placeholder="输入游戏标题或文件名..." oninput="loadLibrary()">
+          <label>全库搜索（支持拼音首字母如 bkm / zhhx / emc）</label>
+          <input type="text" id="lib-search" placeholder="输入游戏标题、拼音首字母或文件名..." oninput="loadLibrary()">
         </div>
       </div>
       <div class="dropzone" id="rom-drop" onclick="document.getElementById('rom-file').click()">
@@ -436,7 +443,7 @@ document.querySelectorAll('.tab').forEach(btn=>{
 function toast(msg){
   const t=document.getElementById('toast');
   t.textContent=msg;t.classList.add('show');
-  setTimeout(()=>t.classList.remove('show'),2400);
+  setTimeout(()=>t.classList.remove('show'),2600);
 }
 async function api(url,opt){
   const r=await fetch(url,opt);
@@ -623,6 +630,7 @@ function renderThemesAndCores(themes,cores){
   sel.innerHTML=themes.map(t=>`<option value="${t.id}" ${gPrefs.theme_id===t.id?'selected':''}>${t.name} (${t.variant})</option>`).join('');
   document.getElementById('pref-font').value=String(gPrefs.font_scale||1);
   document.getElementById('pref-sfx').value=String(gPrefs.ui_sfx!==false);
+  document.getElementById('pref-browse-mode').value=gPrefs.browse_mode||'flat';
 
   const byPlat={};
   for(const m of (cores.core_mods||[])){
@@ -643,8 +651,9 @@ async function saveThemePrefs(){
   gPrefs.theme_id=document.getElementById('pref-theme').value;
   gPrefs.font_scale=Number(document.getElementById('pref-font').value);
   gPrefs.ui_sfx=document.getElementById('pref-sfx').value==='true';
+  gPrefs.browse_mode=document.getElementById('pref-browse-mode').value;
   await api('/api/prefs',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(gPrefs)});
-  toast('外观设置已热更新');
+  toast('外观与浏览模式已热更新');
   await refreshAll();
 }
 
@@ -747,13 +756,35 @@ async function loadLibrary(){
           <button class="star-btn ${favCls}" onclick='toggleLibFav(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.rom_path)},${JSON.stringify(game.title)})'>${favIcon}</button>
         </div>
         <div style="font-size:11px;color:var(--muted)">${plat.platform_id.toUpperCase()} · ${fmtDur(game.play_seconds)}</div>
-        <div class="row" style="margin-top:auto">
-          <button onclick='triggerCoverUpload(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.stem)})'>更换封面</button>
-          <button class="btn-danger" onclick='deleteRom(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.filename)})'>删除</button>
+        <div class="row" style="margin-top:auto;gap:6px">
+          <button class="btn-sm" onclick='renameRom(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.rom_path)},${JSON.stringify(game.stem)})'>重命名</button>
+          <button class="btn-sm" onclick='triggerCoverUpload(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.stem)})'>换封面</button>
+          <button class="btn-sm btn-danger" onclick='deleteRom(${JSON.stringify(plat.platform_id)},${JSON.stringify(game.filename)})'>删除</button>
         </div>
       </div>
     </div>`;
   }).join('');
+}
+
+async function renameRom(platform_id,rom_path,old_stem){
+  const next=prompt('输入新游戏名称（将自动联动同步存档、即时存档、封面、金手指与收藏记录）：',old_stem);
+  if(next===null)return;
+  const trimmed=next.trim();
+  if(!trimmed||trimmed===old_stem)return;
+  try{
+    const res=await api('/api/roms/rename',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({platform_id,rom_path,new_stem:trimmed})
+    });
+    const s=res.sync||{};
+    const synced=(s.renamed_covers||0)+(s.renamed_saves||0)+(s.renamed_states||0)+(s.renamed_cheats||0)+(s.renamed_bezels||0);
+    gCoverNonce=Date.now();
+    toast(`已重命名为 ${res.new_filename}`+(synced?`（联动同步 ${synced} 个关联文件）`:''));
+    await loadLibrary();
+  }catch(e){
+    toast('重命名失败: '+e.message);
+  }
 }
 
 async function toggleLibFav(platform_id,rom_path,title){
