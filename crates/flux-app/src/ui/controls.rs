@@ -1,6 +1,6 @@
 //! In-game full 16-button remapping, frame-accurate Turbo rapid-fire engine,
-//! and linkSlot/dArkOS-inspired two-tab Remap & Game Hotkeys submenu with
-//! Press-A 5-second countdown physical button capture.
+//! and two-tab Remap & Game Hotkeys submenu with Press-A 5-second countdown
+//! physical button capture.
 
 use super::hotkeys::{
     ALL_HOTKEY_BUTTONS, HOTKEY_BUTTON_COUNT, hotkey_button_index, snapshot_physical_buttons,
@@ -172,7 +172,7 @@ pub const GAME_BUTTON_ROWS: usize = 18;
 /// - `9`: 切换画面比例 (default Modifier + Up)
 /// - `10`: 打开游戏攻略 (default Modifier + X)
 /// - `11`: 切换 FPS 显示 (default Modifier + Y)
-/// - `12`: 一键恢复 linkSlot 默认快捷键
+/// - `12`: 一键恢复默认快捷键
 pub const HOTKEY_ROWS: usize = 13;
 
 fn hotkey_row_label(idx: usize) -> &'static str {
@@ -189,7 +189,7 @@ fn hotkey_row_label(idx: usize) -> &'static str {
         9 => "切换画面比例",
         10 => "打开游戏攻略",
         11 => "切换 FPS 显示",
-        _ => "恢复 linkSlot 默认快捷键",
+        _ => "恢复默认快捷键",
     }
 }
 
@@ -237,10 +237,9 @@ fn default_trigger_for_button(row_idx: usize, btn: HotkeyButton, current: &Hotke
             button: btn,
             hold_ms: *hold_ms,
         },
-        HotkeyTrigger::ModifierCombo { .. } | HotkeyTrigger::Combo { .. } => {
-            HotkeyTrigger::ModifierCombo { key: btn }
-        }
-        HotkeyTrigger::Disabled => match row_idx {
+        HotkeyTrigger::ModifierCombo { .. }
+        | HotkeyTrigger::Combo { .. }
+        | HotkeyTrigger::Disabled => match row_idx {
             2 | 4 => HotkeyTrigger::Hold { button: btn },
             3 => HotkeyTrigger::DoubleTap {
                 button: btn,
@@ -645,7 +644,7 @@ impl RemapMenuState {
                         RemapActionOutcome {
                             modified: true,
                             hotkeys_changed: true,
-                            toast: Some("已恢复 linkSlot 默认快捷键方案".into()),
+                            toast: Some("已恢复默认快捷键方案".into()),
                             ..RemapActionOutcome::none()
                         }
                     } else {
@@ -670,9 +669,16 @@ impl RemapMenuState {
                         RemapActionOutcome::none()
                     }
                     RemapTab::Hotkeys => {
-                        // Left/Right on a function row cycles trigger mode (Hold / DoubleTap / Combo / ShortPress / Disabled)
+                        // Left/Right on a bound function row cycles trigger mode (Hold / DoubleTap / Combo / ShortPress)
+                        // while strictly keeping the captured button unchanged.
                         if let Some(slot) = hotkey_trigger_mut(&mut prefs.hotkeys, self.selected_idx)
                         {
+                            if matches!(slot, HotkeyTrigger::Disabled) {
+                                return RemapActionOutcome {
+                                    toast: Some("请先按 A 指定按键".into()),
+                                    ..RemapActionOutcome::none()
+                                };
+                            }
                             *slot = slot.cycle_mode(dir);
                             let lbl = slot.display_label();
                             return RemapActionOutcome {
@@ -740,7 +746,7 @@ pub fn render_remap_submenu(
             RemapScope::Game => "单游戏专属 · 跟随全局",
             RemapScope::Global => "全局默认配置",
         },
-        RemapTab::Hotkeys => "linkSlot / dArkOS 风格",
+        RemapTab::Hotkeys => "全局快捷键配置",
     };
     let bw = canvas.measure_text(sub_sz, badge_txt) + 20;
     let bx = mx + mw - 28 - bw;
@@ -1193,5 +1199,78 @@ mod tests {
         menu.start_capture(JoypadState::default(), SystemButtons::default(), t0);
         render_remap_submenu(&mut canvas, &theme, "恶魔城", &menu, &prefs, t0, 0xFF38_BDF8);
         assert_eq!(canvas.pixels.len(), SCREEN_W * SCREEN_H);
+    }
+
+    #[test]
+    fn rewind_l2_capture_binds_hold_and_left_right_preserves_l2() {
+        let mut prefs = UserPrefs::default();
+        // Simulate legacy user.toml where rewind was ModifierCombo { key: L1 }
+        prefs.hotkeys.rewind = HotkeyTrigger::ModifierCombo {
+            key: HotkeyButton::L1,
+        };
+        let mut menu = RemapMenuState::new("/roms/gba/aria.gba".into(), false);
+        menu.tab = RemapTab::Hotkeys;
+        menu.selected_idx = 4; // 按住回溯 / 倒带
+        let t0 = Instant::now();
+
+        // Press A then bare L2 -> must bind Hold { button: L2 }
+        menu.start_capture(JoypadState::default(), SystemButtons::default(), t0);
+        let bound = menu.poll_capture(
+            JoypadState {
+                l2: true,
+                ..JoypadState::default()
+            },
+            SystemButtons::default(),
+            t0 + Duration::from_millis(100),
+            &mut prefs,
+        );
+        assert!(matches!(bound, CapturePollResult::Bound { hotkeys_changed: true, .. }));
+        assert_eq!(
+            prefs.hotkeys.rewind,
+            HotkeyTrigger::Hold {
+                button: HotkeyButton::L2
+            }
+        );
+
+        // Press Right 5 times and Left 5 times: bound button must ALWAYS remain L2 (never revert to R1/L1)
+        for _ in 0..5 {
+            menu.handle_action(
+                InputAction::Right,
+                JoypadState::default(),
+                SystemButtons::default(),
+                t0,
+                &mut prefs,
+            );
+            assert_eq!(prefs.hotkeys.rewind.primary_button(), Some(HotkeyButton::L2));
+        }
+        for _ in 0..5 {
+            menu.handle_action(
+                InputAction::Left,
+                JoypadState::default(),
+                SystemButtons::default(),
+                t0,
+                &mut prefs,
+            );
+            assert_eq!(prefs.hotkeys.rewind.primary_button(), Some(HotkeyButton::L2));
+        }
+
+        // Press Y to clear -> Disabled; Left/Right on Disabled prompts to press A first and stays Disabled
+        menu.handle_action(
+            InputAction::PlatformMenu,
+            JoypadState::default(),
+            SystemButtons::default(),
+            t0,
+            &mut prefs,
+        );
+        assert_eq!(prefs.hotkeys.rewind, HotkeyTrigger::Disabled);
+        let out = menu.handle_action(
+            InputAction::Right,
+            JoypadState::default(),
+            SystemButtons::default(),
+            t0,
+            &mut prefs,
+        );
+        assert_eq!(prefs.hotkeys.rewind, HotkeyTrigger::Disabled);
+        assert_eq!(out.toast.as_deref(), Some("请先按 A 指定按键"));
     }
 }
