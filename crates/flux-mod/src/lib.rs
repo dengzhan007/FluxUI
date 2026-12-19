@@ -39,6 +39,47 @@ impl Default for ThemeVariant {
     }
 }
 
+/// Visual style for procedural placeholder covers when a ROM has no cover image.
+/// Mod authors can select a style in `scheme.toml` via `silhouette_style = "..."`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SilhouetteStyle {
+    /// Hardware-inspired tactile cartridge / optical disc / arcade cabinet silhouette.
+    #[default]
+    Tactile,
+    /// Clean minimalist editorial poster card with bold accent rule.
+    Minimal,
+    /// High-contrast dark retro-tech silhouette with double neon outline and scanlines.
+    RetroNeon,
+    /// Archival print-sleeve aesthetic with double inset frame and stamped platform seal.
+    PaperPrint,
+}
+
+impl SilhouetteStyle {
+    pub const ALL: [SilhouetteStyle; 4] = [
+        Self::Tactile,
+        Self::Minimal,
+        Self::RetroNeon,
+        Self::PaperPrint,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tactile => "实体卡带",
+            Self::Minimal => "极简海报",
+            Self::RetroNeon => "复古霓虹",
+            Self::PaperPrint => "纸质典藏",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let len = Self::ALL.len() as i32;
+        let next = (idx as i32 + dir as i32).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseMode {
@@ -685,6 +726,13 @@ pub struct ThemeScheme {
     pub card_radius: i32,
     pub item_radius: i32,
 
+    // Placeholder cover / media silhouette customization (Mod-customizable)
+    pub silhouette_style: SilhouetteStyle,
+    pub silhouette_shell_color: Option<String>,
+    pub silhouette_label_color: Option<String>,
+    pub silhouette_accent_color: Option<String>,
+    pub silhouette_palette: BTreeMap<String, String>,
+
     // Layout geometry (Mod-customizable)
     pub list_ratio: f32,
     pub visible_rows: usize,
@@ -726,6 +774,11 @@ impl ThemeScheme {
             hairline_alpha: 0.14,
             card_radius: 18,
             item_radius: 11,
+            silhouette_style: SilhouetteStyle::Tactile,
+            silhouette_shell_color: None,
+            silhouette_label_color: None,
+            silhouette_accent_color: None,
+            silhouette_palette: BTreeMap::new(),
             list_ratio: 0.55,
             visible_rows: 6,
             font_scale: 1.0,
@@ -764,6 +817,11 @@ impl ThemeScheme {
             hairline_alpha: 0.12,
             card_radius: 18,
             item_radius: 11,
+            silhouette_style: SilhouetteStyle::PaperPrint,
+            silhouette_shell_color: None,
+            silhouette_label_color: None,
+            silhouette_accent_color: None,
+            silhouette_palette: BTreeMap::new(),
             list_ratio: 0.55,
             visible_rows: 6,
             font_scale: 1.0,
@@ -777,6 +835,42 @@ impl ThemeScheme {
             bgm_file: None,
             ui_sfx: true,
         }
+    }
+
+    /// Resolve effective accent hex color for a platform's placeholder silhouette:
+    /// `silhouette_palette[platform_id]` > `silhouette_accent_color` > `fallback_color`.
+    pub fn resolve_silhouette_accent<'a>(
+        &'a self,
+        platform_id: &str,
+        fallback_color: &'a str,
+    ) -> &'a str {
+        let needle = platform_id.trim();
+        if !needle.is_empty() {
+            if let Some(exact) = self
+                .silhouette_palette
+                .get(needle)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return exact;
+            }
+            for (k, v) in &self.silhouette_palette {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && k.trim().eq_ignore_ascii_case(needle) {
+                    return trimmed;
+                }
+            }
+        }
+        if let Some(global) = self
+            .silhouette_accent_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return global;
+        }
+        fallback_color
     }
 
     pub fn clamped_font_scale(&self) -> f32 {
@@ -1559,6 +1653,7 @@ fn default_aspect_mode() -> String {
 pub struct UserPrefs {
     pub theme_id: Option<String>,
     pub font_scale: Option<f32>,
+    pub silhouette_style: Option<SilhouetteStyle>,
     pub ui_sfx: Option<bool>,
     pub hotkeys: HotkeyConfig,
     pub platform_cores: BTreeMap<String, String>,
@@ -1625,6 +1720,7 @@ impl Default for UserPrefs {
         Self {
             theme_id: None,
             font_scale: None,
+            silhouette_style: None,
             ui_sfx: None,
             hotkeys: HotkeyConfig::default(),
             platform_cores: BTreeMap::new(),
@@ -1824,9 +1920,42 @@ list_ratio = 0.44
         assert_eq!(scheme.variant, ThemeVariant::Light);
         assert_eq!(scheme.visible_rows, 6);
         assert!((scheme.font_scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(scheme.silhouette_style, SilhouetteStyle::Tactile);
+        assert!(scheme.silhouette_palette.is_empty());
         assert!(scheme.show_status_bar);
         assert!(scheme.ui_sfx);
         assert!(scheme.bgm_file.is_none());
+    }
+
+    #[test]
+    fn parses_silhouette_style_and_palette_overrides() {
+        let raw = r##"
+id = "cyber-neon"
+name = "Cyber Neon"
+variant = "dark"
+silhouette_style = "retro_neon"
+silhouette_shell_color = "#090D16"
+silhouette_label_color = "#111827"
+silhouette_accent_color = "#F472B6"
+
+[silhouette_palette]
+gba = "#818CF8"
+PS1 = "#22D3EE"
+"##;
+        let scheme: ThemeScheme = toml::from_str(raw).expect("scheme should parse");
+        assert_eq!(scheme.silhouette_style, SilhouetteStyle::RetroNeon);
+        assert_eq!(scheme.silhouette_shell_color.as_deref(), Some("#090D16"));
+        assert_eq!(scheme.silhouette_label_color.as_deref(), Some("#111827"));
+        assert_eq!(scheme.resolve_silhouette_accent("gba", "#111111"), "#818CF8");
+        assert_eq!(scheme.resolve_silhouette_accent("ps1", "#111111"), "#22D3EE");
+        assert_eq!(scheme.resolve_silhouette_accent("sfc", "#111111"), "#F472B6");
+
+        let default_dark = ThemeScheme::editorial_dark();
+        assert_eq!(default_dark.silhouette_style, SilhouetteStyle::Tactile);
+        assert_eq!(default_dark.resolve_silhouette_accent("sfc", "#A855F7"), "#A855F7");
+        assert_eq!(ThemeScheme::editorial_paper().silhouette_style, SilhouetteStyle::PaperPrint);
+        assert_eq!(SilhouetteStyle::Tactile.cycle(1), SilhouetteStyle::Minimal);
+        assert_eq!(SilhouetteStyle::Tactile.cycle(-1), SilhouetteStyle::PaperPrint);
     }
 
     #[test]
@@ -1858,6 +1987,7 @@ list_ratio = 0.44
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
+            silhouette_style: Some(SilhouetteStyle::RetroNeon),
             ui_sfx: Some(false),
             browse_mode: BrowseMode::Folder,
             display_color: DisplayColorPrefs {
@@ -1878,6 +2008,7 @@ list_ratio = 0.44
         let mut loaded = UserPrefs::load(&path);
         assert_eq!(loaded, prefs);
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
+        assert_eq!(loaded.silhouette_style, Some(SilhouetteStyle::RetroNeon));
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
         assert_eq!(
