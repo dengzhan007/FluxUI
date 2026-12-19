@@ -593,6 +593,7 @@ pub fn run_ingame_loop(
         if actions.contains(&InputAction::PowerButton) {
             audio.clear_game_stream();
             audio.end_game_stream();
+            audio.pause_and_release();
             let _ = core.save_sram(&sram_path);
             super::hwctrl::apply_perf_profile_for_platform(
                 state.user_prefs.perf_profile,
@@ -603,13 +604,31 @@ pub fn run_ingame_loop(
             super::hwctrl::set_backlight_off();
             let led = flux_led::LedClient::from_env();
             led.brightness(0);
-            loop {
-                sdl.delay(50);
-                let wake_actions = sdl.poll_actions(&mut axis_state);
-                if !wake_actions.is_empty() {
-                    break;
+
+            // Wait briefly so power button release completes before entering S3 mem sleep.
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = sdl.poll_ingame(&mut axis_state);
+
+            match super::hwctrl::enter_s3_mem_sleep() {
+                Ok(()) => {
+                    // Drain residual wake-key events so wakeup press doesn't re-trigger sleep.
+                    std::thread::sleep(Duration::from_millis(180));
+                    let _ = sdl.poll_ingame(&mut axis_state);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "FluxUI ingame sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep"
+                    );
+                    loop {
+                        sdl.delay(50);
+                        let wake_actions = sdl.poll_actions(&mut axis_state);
+                        if !wake_actions.is_empty() {
+                            break;
+                        }
+                    }
                 }
             }
+
             super::hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
             let wake_ctx = if paused {
                 super::hwctrl::PerfContext::Paused
@@ -629,12 +648,16 @@ pub fn run_ingame_loop(
                 let lcol = state.active_led_color().to_string();
                 led.mode(&lcol);
             }
+            audio.resume();
+            audio.begin_game_stream();
             let (w_joy, _, w_sys) = sdl.poll_ingame(&mut axis_state);
             hotkeys.reset_with_held(w_joy, w_sys);
             next_frame = Instant::now();
             last_flip_start = next_frame - frame_dur;
             if paused {
                 pause_dirty = pause_dirty.max(2);
+            } else {
+                overlay_dirty = true;
             }
             continue;
         }
