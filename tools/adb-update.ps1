@@ -160,7 +160,7 @@ try {
     & $adbExe push "$packageDir\." "$TargetDir/"
     if ($LASTEXITCODE -ne 0) { throw "adb push failed." }
 
-    & $adbExe shell "chmod 0755 '$TargetDir/bin/fluxui' '$TargetDir/launch.sh'"
+    & $adbExe shell "chmod 0755 '$TargetDir/bin/fluxui' '$TargetDir/launch.sh'; if [ -f '$TargetDir/lib/librkcrypto.so' ]; then chmod 0755 '$TargetDir/lib/librkcrypto.so'; fi"
     if ($LASTEXITCODE -ne 0) { throw "Failed to chmod executables on device." }
 
     # 5. Verify checksum and sync

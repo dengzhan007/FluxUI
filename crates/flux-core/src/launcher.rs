@@ -564,6 +564,41 @@ pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i
     execute_launch_plan_cancellable(plan, hook, None)
 }
 
+fn resolve_rkcrypto_stub_from(
+    package_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    fallback_path: &Path,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(pkg) = package_dir {
+        candidates.push(pkg.join("lib").join("librkcrypto.so"));
+    }
+    if let Some(exe_dir) = exe_path.and_then(|p| p.parent()) {
+        if let Some(parent) = exe_dir.parent() {
+            candidates.push(parent.join("lib").join("librkcrypto.so"));
+        }
+        candidates.push(exe_dir.join("librkcrypto.so"));
+    }
+    candidates.push(fallback_path.to_path_buf());
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn copy_file_if_changed(src: &Path, dst: &Path) {
+    let needs_copy = match (std::fs::metadata(src), std::fs::metadata(dst)) {
+        (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    };
+    if needs_copy {
+        let _ = std::fs::copy(src, dst);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
 pub fn execute_launch_plan_cancellable(
     plan: &LaunchPlan,
     hook: &dyn LaunchHook,
@@ -585,17 +620,36 @@ pub fn execute_launch_plan_cancellable(
             let _ = std::fs::create_dir_all("/run/emmc-storage/.config/fluxui");
             let mali_dir = Path::new("/run/emmc-sys/tmp/mali-wayland");
             let _ = std::fs::create_dir_all(mali_dir);
-            let host_sdl2 = Path::new("/usr/lib/aarch64-linux-gnu/libSDL2-2.0.so.0.3000.0");
-            if host_sdl2.is_file() {
-                let dst_sdl2 = mali_dir.join("libSDL2-2.0.so.0");
-                if !dst_sdl2.is_file() {
-                    let _ = std::fs::copy(host_sdl2, &dst_sdl2);
+            let pkg_dir = std::env::var_os("BASEOS_PACKAGE_DIR").map(PathBuf::from);
+            let exe_path = std::env::current_exe().ok();
+            let stub_src = resolve_rkcrypto_stub_from(
+                pkg_dir.as_deref(),
+                exe_path.as_deref(),
+                Path::new("/mnt/sdcard/Frontends/fluxui/lib/librkcrypto.so"),
+            );
+            if let Some(src_rk) = stub_src {
+                copy_file_if_changed(&src_rk, &mali_dir.join("librkcrypto.so"));
+                // With the harmless librkcrypto.so stub in place, stock /usr/lib/libSDL2-2.0.so.0
+                // (SDL 2.32.8 with Wayland + _udev_device_get_action) works without rebooting.
+                for stale in ["libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so"] {
+                    let p = mali_dir.join(stale);
+                    if std::fs::symlink_metadata(&p).is_ok() {
+                        let _ = std::fs::remove_file(&p);
+                    }
                 }
-                #[cfg(unix)]
-                for alias in ["libSDL2-2.0.so", "libSDL2.so"] {
-                    let link = mali_dir.join(alias);
-                    if !link.exists() {
-                        let _ = std::os::unix::fs::symlink("libSDL2-2.0.so.0", link);
+            } else {
+                let host_sdl2 = Path::new("/usr/lib/aarch64-linux-gnu/libSDL2-2.0.so.0.3000.0");
+                if host_sdl2.is_file() {
+                    let dst_sdl2 = mali_dir.join("libSDL2-2.0.so.0");
+                    if !dst_sdl2.is_file() {
+                        let _ = std::fs::copy(host_sdl2, &dst_sdl2);
+                    }
+                    #[cfg(unix)]
+                    for alias in ["libSDL2-2.0.so", "libSDL2.so"] {
+                        let link = mali_dir.join(alias);
+                        if !link.exists() {
+                            let _ = std::os::unix::fs::symlink("libSDL2-2.0.so.0", link);
+                        }
                     }
                 }
             }
@@ -1219,5 +1273,42 @@ mod tests {
         assert!(n64.contains("mupen64plus-EnableFBEmulation = \"False\""));
         assert!(n64.contains("mupen64plus-43screensize = \"320x240\""));
         assert!(n64.contains("mupen64plus-ThreadedRenderer = \"True\""));
+    }
+
+    #[test]
+    fn resolves_rkcrypto_stub_path_by_priority() {
+        let tmp = std::env::temp_dir().join("fluxui_test_rkcrypto_stub");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pkg_lib = tmp.join("pkg").join("lib");
+        let exe_dir = tmp.join("other").join("bin");
+        let exe_parent_lib = tmp.join("other").join("lib");
+        let fallback = tmp.join("fallback").join("librkcrypto.so");
+        std::fs::create_dir_all(&pkg_lib).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&exe_parent_lib).unwrap();
+        std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+
+        std::fs::write(fallback.as_path(), b"fb").unwrap();
+        let exe_path = exe_dir.join("fluxui");
+        assert_eq!(
+            resolve_rkcrypto_stub_from(None, Some(&exe_path), &fallback),
+            Some(fallback.clone())
+        );
+
+        let exe_stub = exe_parent_lib.join("librkcrypto.so");
+        std::fs::write(&exe_stub, b"exe").unwrap();
+        assert_eq!(
+            resolve_rkcrypto_stub_from(None, Some(&exe_path), &fallback),
+            Some(exe_stub)
+        );
+
+        let pkg_stub = pkg_lib.join("librkcrypto.so");
+        std::fs::write(&pkg_stub, b"pkg").unwrap();
+        assert_eq!(
+            resolve_rkcrypto_stub_from(Some(&tmp.join("pkg")), Some(&exe_path), &fallback),
+            Some(pkg_stub)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
