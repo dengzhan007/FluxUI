@@ -489,6 +489,8 @@ if [ \"${FLUX_WAYLAND_INNER:-0}\" = \"1\" ]; then
   export SDL_VIDEODRIVER=wayland
   export SDL_AUDIODRIVER=alsa
   export AUDIODEV=plughw:0,0
+  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1
+  export LIBDECOR_PLUGIN_DIR=/nonexistent
   exec \"$@\"
 fi
 if [ \"$#\" -eq 0 ]; then
@@ -508,13 +510,6 @@ if [ -f \"$MALI_WAYLAND_SO\" ]; then
   ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libEGL.so.1
   ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libGLESv2.so
   ln -sf \"$MALI_WAYLAND_SO\" /tmp/mali-wayland/libGLESv2.so.2
-fi
-CLEAN_SDL2_SO=\"/usr/config/drastic/lib/libSDL2-2.0.so.0.3200.8\"
-if [ -f \"$CLEAN_SDL2_SO\" ]; then
-  mkdir -p /tmp/mali-wayland
-  ln -sf \"$CLEAN_SDL2_SO\" /tmp/mali-wayland/libSDL2-2.0.so.0
-  ln -sf \"$CLEAN_SDL2_SO\" /tmp/mali-wayland/libSDL2-2.0.so
-  ln -sf \"$CLEAN_SDL2_SO\" /tmp/mali-wayland/libSDL2.so
 fi
 WESTON_PID=\"\"
 cleanup() {
@@ -588,6 +583,29 @@ pub fn execute_launch_plan_cancellable(
         if is_wayland_sandbox {
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
             let _ = std::fs::create_dir_all("/run/emmc-storage/.config/fluxui");
+            let mali_dir = Path::new("/run/emmc-sys/tmp/mali-wayland");
+            let _ = std::fs::create_dir_all(mali_dir);
+            let host_sdl2 = Path::new("/usr/lib/aarch64-linux-gnu/libSDL2-2.0.so.0.3000.0");
+            if host_sdl2.is_file() {
+                let dst_sdl2 = mali_dir.join("libSDL2-2.0.so.0");
+                if !dst_sdl2.is_file() {
+                    let _ = std::fs::copy(host_sdl2, &dst_sdl2);
+                }
+                #[cfg(unix)]
+                for alias in ["libSDL2-2.0.so", "libSDL2.so"] {
+                    let link = mali_dir.join(alias);
+                    if !link.exists() {
+                        let _ = std::os::unix::fs::symlink("libSDL2-2.0.so.0", link);
+                    }
+                }
+            }
+            let host_sr = Path::new("/usr/lib/aarch64-linux-gnu/libsamplerate.so.0.2.2");
+            if host_sr.is_file() {
+                let dst_sr = mali_dir.join("libsamplerate.so.0");
+                if !dst_sr.is_file() {
+                    let _ = std::fs::copy(host_sr, &dst_sr);
+                }
+            }
             #[cfg(unix)]
             write_exec_script_if_changed(
                 Path::new(HOST_WAYLAND_RUN_SCRIPT),
@@ -772,9 +790,27 @@ pub fn execute_launch_plan_cancellable(
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
             let dst = Path::new("/run/emmc-storage/.config/ppsspp");
             let src = Path::new("/run/emmc-sys/usr/config/ppsspp");
-            if !dst.exists() && src.is_dir() {
-                let _ = std::fs::create_dir_all("/run/emmc-storage/.config");
-                let _ = Command::new("cp").args(["-rf"]).arg(src).arg(dst).status();
+            if src.is_dir() {
+                let _ = std::fs::create_dir_all(dst);
+                if !dst.join("PSP").exists() && src.join("PSP").is_dir() {
+                    let _ = Command::new("cp")
+                        .args(["-rf"])
+                        .arg(src.join("PSP"))
+                        .arg(dst.join("PSP"))
+                        .status();
+                }
+                #[cfg(unix)]
+                {
+                    let assets_dst = dst.join("assets");
+                    let is_real_dir = std::fs::symlink_metadata(&assets_dst)
+                        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+                    if is_real_dir {
+                        let _ = std::fs::remove_dir_all(&assets_dst);
+                    }
+                    if std::fs::symlink_metadata(&assets_dst).is_err() {
+                        let _ = std::os::unix::fs::symlink("/usr/config/ppsspp/assets", &assets_dst);
+                    }
+                }
             }
             let controls_ini = dst.join("PSP/SYSTEM/controls.ini");
             if let Ok(raw) = std::fs::read_to_string(&controls_ini) {
@@ -788,9 +824,27 @@ pub fn execute_launch_plan_cancellable(
             let _ = Command::new(EMMC_BRIDGE_BIN).arg("mount").status();
             let cfg_dst = Path::new("/run/emmc-storage/.config/PortMaster");
             let cfg_src = Path::new("/run/emmc-sys/usr/config/PortMaster");
-            if !cfg_dst.join("mapper.txt").exists() && cfg_src.is_dir() {
-                let _ = std::fs::create_dir_all("/run/emmc-storage/.config");
-                let _ = Command::new("cp").args(["-rf"]).arg(cfg_src).arg(cfg_dst).status();
+            if cfg_src.is_dir() {
+                let _ = std::fs::create_dir_all(cfg_dst);
+                for name in ["control.txt", "mapper.txt", "gamecontrollerdb.txt"] {
+                    let s = cfg_src.join(name);
+                    let d = cfg_dst.join(name);
+                    if s.is_file() && !d.exists() {
+                        let _ = std::fs::copy(&s, &d);
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    let rel_dst = cfg_dst.join("release");
+                    let is_real_dir = std::fs::symlink_metadata(&rel_dst)
+                        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+                    if is_real_dir {
+                        let _ = std::fs::remove_dir_all(&rel_dst);
+                    }
+                    if std::fs::symlink_metadata(&rel_dst).is_err() {
+                        let _ = std::os::unix::fs::symlink("/usr/config/PortMaster/release", &rel_dst);
+                    }
+                }
             }
             let pm_dir = Path::new("/run/emmc-storage/roms/ports/PortMaster");
             if !pm_dir.join("control.txt").exists() {
@@ -1088,7 +1142,8 @@ mod tests {
         assert!(script.contains("--shell=kiosk"));
         assert!(script.contains("SDL_VIDEODRIVER=wayland"));
         assert!(script.contains("AUDIODEV=plughw:0,0"));
-        assert!(script.contains("libSDL2-2.0.so.0.3200.8"));
+        assert!(script.contains("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1"));
+        assert!(script.contains("LIBDECOR_PLUGIN_DIR=/nonexistent"));
         assert!(script.contains("trap cleanup EXIT INT TERM"));
     }
 
