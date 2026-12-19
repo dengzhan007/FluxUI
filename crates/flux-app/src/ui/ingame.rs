@@ -21,12 +21,15 @@ use flux_libretro::{
     AspectMode, CheatSet, LibretroCore, LoadError, REWIND_SAMPLE_INTERVAL_FRAMES, RewindThread,
     VideoFilter, default_cheats_dir, find_cheat_file, resolve_core_path,
 };
-use flux_mod::{CoreRunnerPreference, DiscoveredCoreMod, ThemeScheme, ThemeVariant};
+use flux_mod::{
+    BlueLightFilter, CoreRunnerPreference, DiscoveredCoreMod, GbPalette, HandheldColorMode,
+    ThemeScheme, ThemeVariant,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 15;
+const PAUSE_MENU_COUNT: usize = 18;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
@@ -902,19 +905,34 @@ pub fn run_ingame_loop(
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
+                            9 => {
+                                state.cycle_blue_light(-1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
                             10 => {
+                                state.cycle_handheld_color(-1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            11 => {
+                                state.cycle_gb_palette(-1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            13 => {
                                 state.user_prefs.show_fps = !state.user_prefs.show_fps;
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            11 => {
+                            14 => {
                                 state.user_prefs.cycle_fast_forward_speed(-1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            12 => {
+                            15 => {
                                 state.adjust_volume(-5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -957,19 +975,34 @@ pub fn run_ingame_loop(
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
+                            9 => {
+                                state.cycle_blue_light(1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
                             10 => {
+                                state.cycle_handheld_color(1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            11 => {
+                                state.cycle_gb_palette(1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            13 => {
                                 state.user_prefs.show_fps = !state.user_prefs.show_fps;
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            11 => {
+                            14 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            12 => {
+                            15 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
@@ -1123,6 +1156,21 @@ pub fn run_ingame_loop(
                                 pause_dirty = 2;
                             }
                             9 => {
+                                state.cycle_blue_light(1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            10 => {
+                                state.cycle_handheld_color(1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            11 => {
+                                state.cycle_gb_palette(1);
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                                pause_dirty = 2;
+                            }
+                            12 => {
                                 if cheat_set.entries.is_empty() {
                                     trigger_sfx(state, audio, SfxKind::Back);
                                     ingame_toast = Some((
@@ -1136,29 +1184,29 @@ pub fn run_ingame_loop(
                                 }
                                 pause_dirty = 2;
                             }
-                            10 => {
+                            13 => {
                                 state.user_prefs.show_fps = !state.user_prefs.show_fps;
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            11 => {
+                            14 => {
                                 state.user_prefs.cycle_fast_forward_speed(1);
                                 state.save_user_prefs();
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            12 => {
+                            15 => {
                                 state.adjust_volume(5);
                                 trigger_sfx(state, audio, SfxKind::Tick);
                                 pause_dirty = 2;
                             }
-                            13 => {
+                            16 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 suspend_session(core, audio, &sram_path);
                                 return Ok(InGameExit::Suspended);
                             }
-                            14 => {
+                            17 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 persist_sram_and_finish(core, audio, state, &sram_path);
                                 return Ok(InGameExit::Exited);
@@ -1230,6 +1278,9 @@ pub fn run_ingame_loop(
                         active_filter,
                         state.user_prefs.bezel_enabled,
                         state.user_prefs.reflective_bezel,
+                        state.user_prefs.display_color.blue_light,
+                        state.user_prefs.display_color.handheld_color,
+                        state.user_prefs.display_color.gb_palette,
                         cheat_set.entries.len(),
                         state.user_prefs.show_fps,
                         state.user_prefs.effective_fast_forward_speed(),
@@ -1245,7 +1296,7 @@ pub fn run_ingame_loop(
                     render_ingame_volume_osd(canvas, &theme, vol, accent);
                 }
                 last_flip_start = Instant::now();
-                presenter.present_canvas_sync(&canvas.pixels)?;
+                presenter.present_canvas_sync(&canvas.pixels, state.display_color_uniforms(None))?;
                 pause_dirty -= 1;
             } else if paused {
                 sdl.delay(16);
@@ -1635,6 +1686,7 @@ pub fn run_ingame_loop(
                 draw_bezel: state.user_prefs.bezel_enabled,
                 reflective_bezel: state.user_prefs.reflective_bezel,
                 draw_overlay: has_overlay,
+                color: state.display_color_uniforms(Some(&platform.id)),
             },
         );
         let t3 = Instant::now();
@@ -1926,6 +1978,9 @@ fn render_pause_menu(
     video_filter: VideoFilter,
     bezel_enabled: bool,
     reflective_bezel: bool,
+    blue_light: BlueLightFilter,
+    handheld_color: HandheldColorMode,
+    gb_palette: GbPalette,
     cheat_count: usize,
     show_fps: bool,
     ff_speed: u8,
@@ -1999,6 +2054,9 @@ fn render_pause_menu(
         ("画面滤镜", format!("◀ {} ▶", video_filter.label())),
         ("边框覆盖", if bezel_enabled { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
         ("反射边框", if reflective_bezel { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
+        ("护眼蓝光", format!("◀ {} ▶", blue_light.label())),
+        ("掌机校色", format!("◀ {} ▶", handheld_color.label())),
+        ("GB 调色板", format!("◀ {} ▶", gb_palette.label())),
         ("金手指", cheat_tag),
         ("FPS 显示", if show_fps { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
         ("快进倍率", format!("◀ {ff_speed}× ▶")),
@@ -2038,7 +2096,7 @@ fn render_pause_menu(
         canvas.draw_text(mx + list_w - 22 - vw, vy, val_sz, vcol, vw + 8, value);
     }
 
-    // Subtle scroll indicator for the 15-row pause menu
+    // Subtle scroll indicator for the 18-row pause menu
     let track_x = mx + list_w - 6;
     let track_y = start_y + 2;
     let track_h = vis_rows as i32 * row_h - 8;
@@ -2162,6 +2220,9 @@ mod tests {
             VideoFilter::Scanline,
             true,
             true,
+            BlueLightFilter::Medium,
+            HandheldColorMode::Auto,
+            GbPalette::DmgGreen,
             2,
             true,
             4,
