@@ -235,13 +235,30 @@ impl LoadedTheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreRunnerPreference {
+    /// In-process `flux-libretro` direct execution of a custom `.so` core.
     Direct,
+    /// External RetroArch execution of a custom `.so` core.
     Retroarch,
+    /// Standalone host binary or launcher script (e.g. Vita3K-Plus, custom emulator).
+    Standalone,
+    /// Chroot eMMC bridge binary or launcher script.
+    EmmcBridge,
 }
 
 impl Default for CoreRunnerPreference {
     fn default() -> Self {
         Self::Direct
+    }
+}
+
+impl CoreRunnerPreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "直启核心",
+            Self::Retroarch => "RetroArch",
+            Self::Standalone => "独立模拟器",
+            Self::EmmcBridge => "eMMC 桥接",
+        }
     }
 }
 
@@ -251,11 +268,25 @@ pub struct CoreModEntry {
     pub name: String,
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// Path to libretro `.so` core or standalone emulator binary/script
+    /// (relative to the Mod root directory or absolute).
+    #[serde(alias = "binary", alias = "launcher")]
     pub core_so: String,
     #[serde(default)]
     pub runner: CoreRunnerPreference,
     #[serde(default)]
     pub priority: i32,
+    /// Optional argument template for `Standalone` / `EmmcBridge` runners.
+    /// Supports `{mod_dir}`, `{rom}`, `{chroot_rom}`, `{core}`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional environment variables for `Standalone` / `EmmcBridge` runners.
+    /// Values support `{mod_dir}` expansion.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Whether the standalone/bridge launcher requires a Wayland (Weston) sandbox.
+    #[serde(default)]
+    pub wayland: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +320,26 @@ pub struct DiscoveredCoreMod {
     pub mod_root: PathBuf,
     pub entry: CoreModEntry,
     pub so_path: PathBuf,
+}
+
+impl DiscoveredCoreMod {
+    /// Expand `{mod_dir}` placeholders in `entry.args` and `entry.env` values.
+    pub fn expanded_args_and_env(&self) -> (Vec<String>, BTreeMap<String, String>) {
+        let mod_dir = self.mod_root.to_string_lossy();
+        let args = self
+            .entry
+            .args
+            .iter()
+            .map(|a| a.replace("{mod_dir}", &mod_dir))
+            .collect();
+        let env = self
+            .entry
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.replace("{mod_dir}", &mod_dir)))
+            .collect();
+        (args, env)
+    }
 }
 
 pub fn default_mods_roots(pkg_dir: &Path) -> Vec<PathBuf> {
@@ -667,6 +718,12 @@ pub struct UserPrefs {
     pub ui_sfx: Option<bool>,
     pub hotkeys: HotkeyConfig,
     pub platform_cores: BTreeMap<String, String>,
+    /// Per-game core override keyed by ROM path:
+    /// - absent => follow platform core
+    /// - `"default"` => force built-in platform core
+    /// - `<core_mod_id>` => use the specified Mod core/launcher
+    #[serde(default)]
+    pub game_cores: BTreeMap<String, String>,
     pub wallpaper: Option<String>,
     pub wallpaper_dim: Option<f32>,
     pub led_color_source: LedColorSource,
@@ -715,6 +772,7 @@ impl Default for UserPrefs {
             ui_sfx: None,
             hotkeys: HotkeyConfig::default(),
             platform_cores: BTreeMap::new(),
+            game_cores: BTreeMap::new(),
             wallpaper: None,
             wallpaper_dim: None,
             led_color_source: LedColorSource::default(),
@@ -827,6 +885,19 @@ impl UserPrefs {
         self.bgm_volume.min(100)
     }
 
+    /// Migrate a per-game core override entry when its ROM file is renamed on disk.
+    pub fn rename_game_core_key(&mut self, old_path: &str, new_path: &str) -> bool {
+        if old_path == new_path {
+            return false;
+        }
+        if let Some(val) = self.game_cores.remove(old_path) {
+            self.game_cores.insert(new_path.to_string(), val);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn load(path: &Path) -> Self {
         fs::read_to_string(path)
             .ok()
@@ -885,18 +956,94 @@ list_ratio = 0.44
     fn roundtrips_user_prefs_toml() {
         let dir = std::env::temp_dir().join(format!("fluxui_prefs_test_{}", std::process::id()));
         let path = dir.join("user.toml");
+        let mut game_cores = BTreeMap::new();
+        game_cores.insert("/mnt/sdcard/Games/GBA/Aria.gba".into(), "armgba".into());
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
             ui_sfx: Some(false),
             browse_mode: BrowseMode::Folder,
+            game_cores,
             ..UserPrefs::default()
         };
         prefs.save(&path).expect("save user prefs");
-        let loaded = UserPrefs::load(&path);
+        let mut loaded = UserPrefs::load(&path);
         assert_eq!(loaded, prefs);
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
+        assert!(loaded.rename_game_core_key(
+            "/mnt/sdcard/Games/GBA/Aria.gba",
+            "/mnt/sdcard/Games/GBA/恶魔城.gba"
+        ));
+        assert!(!loaded.game_cores.contains_key("/mnt/sdcard/Games/GBA/Aria.gba"));
+        assert_eq!(
+            loaded
+                .game_cores
+                .get("/mnt/sdcard/Games/GBA/恶魔城.gba")
+                .map(String::as_str),
+            Some("armgba")
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_standalone_and_emmc_bridge_emulator_mods() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_standalone_mods_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mod_vita = root.join("vita3k-plus");
+        fs::create_dir_all(mod_vita.join("bin")).unwrap();
+        fs::write(mod_vita.join("bin/launch_vita3k.sh"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            mod_vita.join("mod.toml"),
+            r#"
+id = "vita3k-plus"
+name = "Vita3K-Plus Mod"
+version = "0.2.0"
+enabled = true
+
+[[cores]]
+id = "vita3k_plus"
+name = "Vita3K-Plus"
+platforms = ["psv", "psp"]
+binary = "bin/launch_vita3k.sh"
+runner = "standalone"
+priority = 50
+wayland = true
+args = ["--config", "{mod_dir}/config.yml", "{rom}"]
+
+[cores.env]
+VITA3K_HOME = "{mod_dir}/data"
+SDL_AUDIODRIVER = "alsa"
+"#,
+        )
+        .unwrap();
+
+        let found = discover_core_mods(&[root.clone()]);
+        assert_eq!(found.len(), 1);
+        let m = &found[0];
+        assert_eq!(m.entry.id, "vita3k_plus");
+        assert_eq!(m.entry.runner, CoreRunnerPreference::Standalone);
+        assert_eq!(m.entry.runner.label(), "独立模拟器");
+        assert!(m.entry.wayland);
+        let (args, env) = m.expanded_args_and_env();
+        let mod_dir_str = mod_vita.to_string_lossy();
+        assert_eq!(
+            args,
+            vec![
+                "--config".to_string(),
+                format!("{mod_dir_str}/config.yml"),
+                "{rom}".to_string()
+            ]
+        );
+        assert_eq!(
+            env.get("VITA3K_HOME").map(String::as_str),
+            Some(format!("{mod_dir_str}/data").as_str())
+        );
+        assert_eq!(env.get("SDL_AUDIODRIVER").map(String::as_str), Some("alsa"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
