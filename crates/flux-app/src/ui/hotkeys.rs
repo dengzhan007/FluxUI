@@ -186,20 +186,20 @@ impl HotkeyStateMachine {
         }
     }
 
-    fn triggers(&self) -> [(HotkeyCommand, &HotkeyTrigger); 12] {
+    fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 12] {
         [
-            (HotkeyCommand::PauseMenu, &self.config.pause_menu),
-            (HotkeyCommand::ExitGame, &self.config.exit_game),
-            (HotkeyCommand::SuspendHome, &self.config.suspend_home),
-            (HotkeyCommand::QuickSave, &self.config.quick_save),
-            (HotkeyCommand::QuickLoad, &self.config.quick_load),
-            (HotkeyCommand::SlotPrev, &self.config.slot_prev),
-            (HotkeyCommand::SlotNext, &self.config.slot_next),
-            (HotkeyCommand::AspectCycle, &self.config.aspect_cycle),
-            (HotkeyCommand::FastForward, &self.config.fast_forward),
-            (HotkeyCommand::Rewind, &self.config.rewind),
-            (HotkeyCommand::OpenGuide, &self.config.open_guide),
-            (HotkeyCommand::ToggleFps, &self.config.toggle_fps),
+            (HotkeyCommand::PauseMenu, self.config.pause_menu),
+            (HotkeyCommand::ExitGame, self.config.exit_game),
+            (HotkeyCommand::SuspendHome, self.config.suspend_home),
+            (HotkeyCommand::QuickSave, self.config.quick_save),
+            (HotkeyCommand::QuickLoad, self.config.quick_load),
+            (HotkeyCommand::SlotPrev, self.config.slot_prev),
+            (HotkeyCommand::SlotNext, self.config.slot_next),
+            (HotkeyCommand::AspectCycle, self.config.aspect_cycle),
+            (HotkeyCommand::FastForward, self.config.fast_forward),
+            (HotkeyCommand::Rewind, self.config.rewind),
+            (HotkeyCommand::OpenGuide, self.config.open_guide),
+            (HotkeyCommand::ToggleFps, self.config.toggle_fps),
         ]
     }
 
@@ -238,8 +238,8 @@ impl HotkeyStateMachine {
             match trig {
                 HotkeyTrigger::ModifierCombo { .. } => has_shared_combo = true,
                 HotkeyTrigger::Combo { modifier, .. } => {
-                    if is_game_button(*modifier) {
-                        active[hotkey_button_index(*modifier)] = true;
+                    if is_game_button(modifier) {
+                        active[hotkey_button_index(modifier)] = true;
                     }
                 }
                 _ => {}
@@ -314,25 +314,25 @@ impl HotkeyStateMachine {
         for (cmd, trig) in self.triggers() {
             match trig {
                 HotkeyTrigger::ModifierCombo { key } => {
-                    let key_idx = hotkey_button_index(*key);
+                    let key_idx = hotkey_button_index(key);
                     if rising[key_idx] {
                         for &modifier in &self.config.modifiers {
-                            if modifier == *key {
+                            if modifier == key {
                                 continue;
                             }
                             let mod_idx = hotkey_button_index(modifier);
                             if curr[mod_idx] {
-                                combo_pairs.push((cmd, modifier, *key));
+                                combo_pairs.push((cmd, modifier, key));
                                 break;
                             }
                         }
                     }
                 }
                 HotkeyTrigger::Combo { modifier, key } => {
-                    let mod_idx = hotkey_button_index(*modifier);
-                    let key_idx = hotkey_button_index(*key);
+                    let mod_idx = hotkey_button_index(modifier);
+                    let key_idx = hotkey_button_index(key);
                     if curr[mod_idx] && rising[key_idx] {
-                        combo_pairs.push((cmd, *modifier, *key));
+                        combo_pairs.push((cmd, modifier, key));
                     }
                 }
                 _ => {}
@@ -355,10 +355,10 @@ impl HotkeyStateMachine {
         let mut dt_cmds = Vec::new();
         for (cmd, trig) in self.triggers() {
             if let HotkeyTrigger::DoubleTap { button, window_ms } = trig {
-                let idx = hotkey_button_index(*button);
+                let idx = hotkey_button_index(button);
                 if rising[idx] && !self.masked_until_release[idx] {
                     if let Some(prev_tap) = self.last_tap_at[idx] {
-                        if now.duration_since(prev_tap) <= Duration::from_millis(*window_ms) {
+                        if now.duration_since(prev_tap) <= Duration::from_millis(window_ms) {
                             dt_cmds.push((cmd, idx));
                             self.last_tap_at[idx] = None;
                             continue;
@@ -378,10 +378,10 @@ impl HotkeyStateMachine {
         let mut long_cmds = Vec::new();
         for (cmd, trig) in self.triggers() {
             if let HotkeyTrigger::LongPress { button, hold_ms } = trig {
-                let idx = hotkey_button_index(*button);
+                let idx = hotkey_button_index(button);
                 if curr[idx] && !self.combo_consumed[idx] && !self.long_fired[idx] {
                     if let Some(t0) = self.press_start[idx] {
-                        if now.duration_since(t0) >= Duration::from_millis(*hold_ms) {
+                        if now.duration_since(t0) >= Duration::from_millis(hold_ms) {
                             long_cmds.push((cmd, idx));
                         }
                     }
@@ -397,10 +397,10 @@ impl HotkeyStateMachine {
         let mut short_cmds = Vec::new();
         for (cmd, trig) in self.triggers() {
             if let HotkeyTrigger::ShortPress { button } = trig {
-                let idx = hotkey_button_index(*button);
+                let idx = hotkey_button_index(button);
                 if falling[idx] && !self.combo_consumed[idx] && !self.long_fired[idx] {
                     let within_short = match self.press_start[idx] {
-                        Some(t0) if *button == HotkeyButton::Back => {
+                        Some(t0) if button == HotkeyButton::Back => {
                             now.duration_since(t0)
                                 < Duration::from_millis(self.config.back_short_max_ms)
                         }
