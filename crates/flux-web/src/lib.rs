@@ -497,6 +497,7 @@ struct RenameSyncSummary {
     renamed_cheats: usize,
     renamed_bezels: usize,
     updated_stats: bool,
+    updated_game_core: bool,
 }
 
 fn rename_if_present(src: &Path, dst: &Path) -> bool {
@@ -507,7 +508,7 @@ fn rename_if_present(src: &Path, dst: &Path) -> bool {
 }
 
 /// Synchronize covers, SRAM saves, save states (with PNG thumbnails), cheats,
-/// per-game bezels, and `play_stats.toml` when a ROM is renamed on disk.
+/// per-game bezels, `play_stats.toml`, and `user_prefs.game_cores` when a ROM is renamed on disk.
 fn sync_associated_files_on_rename(
     ctx: &WebServerContext,
     plat: &PlatformDef,
@@ -613,6 +614,14 @@ fn sync_associated_files_on_rename(
     if stats.rename_rom(&old_str, &new_str, new_stem) {
         if stats.save(&ctx.play_stats_path).is_ok() {
             sum.updated_stats = true;
+        }
+    }
+
+    // 6. Per-game core override in UserPrefs
+    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+    if prefs.rename_game_core_key(&old_str, &new_str) {
+        if save_prefs_atomic(&prefs, &ctx.user_prefs_path).is_ok() {
+            sum.updated_game_core = true;
         }
     }
 
@@ -920,9 +929,15 @@ fn handle_request(
                 .map(|m| {
                     json!({
                         "id": m.entry.id,
+                        "mod_id": m.mod_id,
                         "name": m.entry.name,
                         "platforms": m.entry.platforms,
                         "runner": m.entry.runner,
+                        "runner_label": m.entry.runner.label(),
+                        "priority": m.entry.priority,
+                        "wayland": m.entry.wayland,
+                        "args": m.entry.args,
+                        "env": m.entry.env,
                         "so_path": m.so_path.to_string_lossy(),
                     })
                 })
@@ -1009,11 +1024,31 @@ fn handle_request(
             let kw_filter = query_param(&raw_url, "q").unwrap_or_default();
             let catalog = load_effective_catalog(ctx).unwrap_or_default();
             let stats = PlayStatsStore::load(&ctx.play_stats_path);
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let all_core_mods = discover_core_mods(&ctx.mods_roots);
             let mut platforms_json = Vec::new();
             for plat in &catalog.platforms {
                 if !plat_filter.is_empty() && plat.id != plat_filter {
                     continue;
                 }
+                let available_cores: Vec<serde_json::Value> = all_core_mods
+                    .iter()
+                    .filter(|m| {
+                        m.entry
+                            .platforms
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(&plat.id))
+                    })
+                    .map(|m| {
+                        json!({
+                            "id": m.entry.id,
+                            "name": m.entry.name,
+                            "runner": m.entry.runner,
+                            "runner_label": m.entry.runner.label(),
+                            "priority": m.entry.priority,
+                        })
+                    })
+                    .collect();
                 let games = scan_platform(plat, &ctx.games_dir);
                 let mut games_json = Vec::new();
                 for g in games {
@@ -1030,6 +1065,11 @@ fn handle_request(
                     }
                     let rom_str = g.rom_path.to_string_lossy().into_owned();
                     let meta = stats.get(&rom_str);
+                    let core_override = prefs
+                        .game_cores
+                        .get(&rom_str)
+                        .cloned()
+                        .unwrap_or_default();
                     let stem = g
                         .rom_path
                         .file_stem()
@@ -1046,6 +1086,7 @@ fn handle_request(
                         "play_seconds": meta.map_or(0, |m| m.play_seconds),
                         "last_played_unix": meta.map_or(0, |m| m.last_played_unix),
                         "disc_count": g.disc_paths.len(),
+                        "core_override": core_override,
                     }));
                 }
                 platforms_json.push(json!({
@@ -1053,10 +1094,55 @@ fn handle_request(
                     "platform_name": plat.name,
                     "rom_dir": plat.rom_dir,
                     "extensions": plat.extensions,
+                    "default_core": plat.core.trim_end_matches("_libretro.so"),
+                    "available_cores": available_cores,
                     "games": games_json,
                 }));
             }
             json_response(200, json!({ "platforms": platforms_json }))
+        }
+        (Method::Post, "/api/library/game-core") => {
+            #[derive(Deserialize)]
+            struct GameCoreReq {
+                rom_path: String,
+                #[serde(default)]
+                core_id: String,
+            }
+            match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<GameCoreReq>(&body) {
+                    Ok(gc) => {
+                        let rom_key = gc.rom_path.trim().to_string();
+                        if rom_key.is_empty() {
+                            err_response(400, "rom_path is required")
+                        } else {
+                            let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                            let cid = gc.core_id.trim().to_string();
+                            let effective = if cid.is_empty() || cid == "follow" {
+                                prefs.game_cores.remove(&rom_key);
+                                String::new()
+                            } else {
+                                prefs.game_cores.insert(rom_key.clone(), cid.clone());
+                                cid
+                            };
+                            if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                                err_response(500, &format!("failed to save prefs: {e}"))
+                            } else {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "rom_path": rom_key,
+                                        "core_override": effective,
+                                    }),
+                                )
+                            }
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            }
         }
         (Method::Post, "/api/library/favorite") => {
             #[derive(Deserialize)]
@@ -1766,6 +1852,31 @@ mod tests {
         let base_plat = root.join("platforms.toml");
         fs::write(&base_plat, "platforms = []\n").unwrap();
 
+        // Seed a standalone Mod declaring support for gba so /api/cores & /api/library expose it
+        let mod_dir = root.join("Mods/gpsp-plus");
+        fs::create_dir_all(mod_dir.join("bin")).unwrap();
+        fs::write(mod_dir.join("bin/launch.sh"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            mod_dir.join("mod.toml"),
+            r#"
+id = "gpsp-plus"
+name = "gpSP Plus Mod"
+version = "1.0.0"
+enabled = true
+
+[[cores]]
+id = "gpsp_plus"
+name = "gpSP Plus"
+platforms = ["gba"]
+binary = "bin/launch.sh"
+runner = "standalone"
+priority = 20
+wayland = true
+args = ["--mod", "{mod_dir}", "{rom}"]
+"#,
+        )
+        .unwrap();
+
         let reload_seq = Arc::new(AtomicU64::new(0));
         let ctx = WebServerContext {
             version: "0.1.0-test".into(),
@@ -1792,6 +1903,13 @@ mod tests {
         let (code, body) = http_call(port, "GET", "/api/status", &[], &[]);
         assert_eq!(code, 200);
         assert!(body.contains("0.1.0-test"));
+
+        // 1b. GET /api/cores exposes standalone Mod metadata
+        let (code, cores_body) = http_call(port, "GET", "/api/cores", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(cores_body.contains("gpsp_plus"));
+        assert!(cores_body.contains("\"runner\":\"standalone\""));
+        assert!(cores_body.contains("\"wayland\":true"));
 
         // 2. GET & PUT /api/prefs
         let (code, _) = http_call(port, "GET", "/api/prefs", &[], &[]);
@@ -1939,6 +2057,7 @@ mod tests {
         assert_eq!(code, 200);
         assert!(body.contains("Metroid Fusion"));
         assert!(body.contains("\"has_cover\":true"));
+        assert!(body.contains("gpsp_plus"));
 
         let (code, _) = http_call(
             port,
@@ -1949,7 +2068,7 @@ mod tests {
         );
         assert_eq!(code, 200);
 
-        // 8. M7 + M14.1: Favorite toggle + synced ROM rename + Pinyin search + DELETE /api/roms
+        // 8. M7 + M14.1 + M14.2: Favorite toggle + per-game core override + synced ROM rename + Pinyin search
         let rom_path_str = root.join("Games/GBA/Metroid Fusion.gba").to_string_lossy().into_owned();
         let fav_req = serde_json::to_vec(&json!({
             "rom_path": rom_path_str,
@@ -1966,6 +2085,21 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert!(body.contains("\"favorite\":true"));
+
+        let gc_req = serde_json::to_vec(&json!({
+            "rom_path": rom_path_str,
+            "core_id": "gpsp_plus"
+        }))
+        .unwrap();
+        let (code, gc_body) = http_call(
+            port,
+            "POST",
+            "/api/library/game-core",
+            &[("Content-Type", "application/json")],
+            &gc_req,
+        );
+        assert_eq!(code, 200);
+        assert!(gc_body.contains("\"core_override\":\"gpsp_plus\""));
 
         // Seed SRAM, state0, state0.png, cheat, and per-game bezel to verify synced rename
         fs::create_dir_all(root.join("Saves/gba")).unwrap();
@@ -1991,6 +2125,7 @@ mod tests {
             &rename_req,
         );
         assert_eq!(code, 200, "rename failed: {ren_body}");
+        assert!(ren_body.contains("\"updated_game_core\":true"));
         assert!(root.join("Games/GBA/银河战士 融合.gba").is_file());
         assert!(!root.join("Games/GBA/Metroid Fusion.gba").exists());
         assert!(root.join("Games/GBA/Imgs/银河战士 融合.png").is_file());
@@ -2000,11 +2135,29 @@ mod tests {
         assert!(root.join("Cheats/gba/银河战士 融合.cht").is_file());
         assert!(root.join("Bezels/gba/银河战士 融合.png").is_file());
 
-        // Pinyin initial search on GET /api/library finds renamed Chinese game & keeps favorite
+        // Pinyin initial search on GET /api/library finds renamed Chinese game & keeps favorite + core_override
         let (code, py_body) = http_call(port, "GET", "/api/library?platform=gba&q=yhzs", &[], &[]);
         assert_eq!(code, 200);
         assert!(py_body.contains("银河战士 融合"), "pinyin search failed: {py_body}");
         assert!(py_body.contains("\"favorite\":true"));
+        assert!(py_body.contains("\"core_override\":\"gpsp_plus\""));
+
+        // Reset per-game core back to follow platform
+        let new_rom_str = root.join("Games/GBA/银河战士 融合.gba").to_string_lossy().into_owned();
+        let gc_clear = serde_json::to_vec(&json!({
+            "rom_path": new_rom_str,
+            "core_id": "follow"
+        }))
+        .unwrap();
+        let (code, gc_clear_body) = http_call(
+            port,
+            "POST",
+            "/api/library/game-core",
+            &[("Content-Type", "application/json")],
+            &gc_clear,
+        );
+        assert_eq!(code, 200);
+        assert!(gc_clear_body.contains("\"core_override\":\"\""));
 
         let del_req = serde_json::to_vec(&json!({
             "platform_id": "gba",
