@@ -1256,6 +1256,13 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::ExitGame => {
                     trigger_sfx(state, audio, SfxKind::Confirm);
+                    let st_path = rom_save_state_path(
+                        &saves_root,
+                        &platform.id,
+                        &game.rom_path,
+                        session.save_slot,
+                    );
+                    auto_save_state_on_exit(core, state, &st_path, session.save_slot);
                     persist_sram_and_finish(core, audio, state, &sram_path);
                     return Ok(InGameExit::Exited);
                 }
@@ -1675,6 +1682,26 @@ pub fn persist_sram_for_suspended(suspended: &SuspendedSession) {
     }
 }
 
+fn auto_save_state_on_exit(
+    core: &LibretroCore,
+    state: &mut AppState,
+    state_path: &Path,
+    slot: u8,
+) {
+    match save_state_file(core, state_path) {
+        Ok(bytes) => {
+            eprintln!(
+                "FluxUI libretro: auto-saved state{slot} on exit ({bytes} bytes) -> {}",
+                state_path.display()
+            );
+            state.set_toast(format!("已自动保存即时存档 (槽位 {slot})"));
+        }
+        Err(err) => {
+            eprintln!("FluxUI libretro: auto-save state on exit skipped: {err}");
+        }
+    }
+}
+
 fn persist_sram_and_finish(
     core: &LibretroCore,
     audio: &mut AudioEngine,
@@ -1915,7 +1942,7 @@ fn render_pause_menu(
         sub_sz,
         txt_subtle,
         mw - 60,
-        "BACK 菜单 / 长按退出 · HOME 挂起 · ◀▶ 调整选项 · A 进入子菜单",
+        "BACK 菜单 / 长按存档退出 · HOME 挂起 · ◀▶ 调整选项 · A 进入子菜单",
     );
     canvas.fill_rect(mx + 28, my + 82, mw - 56, 1, with_alpha(divider, 160));
 
