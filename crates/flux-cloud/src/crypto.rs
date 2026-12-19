@@ -23,6 +23,12 @@ pub struct Sha256 {
     total_len: u64,
 }
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256 {
     pub fn new() -> Self {
         Self {
@@ -34,6 +40,12 @@ impl Sha256 {
             buf_len: 0,
             total_len: 0,
         }
+    }
+
+    pub fn digest_hex(data: &[u8]) -> String {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize_hex()
     }
 
     pub fn update(&mut self, mut data: &[u8]) {

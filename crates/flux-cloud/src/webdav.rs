@@ -6,6 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub fn basic_auth_header(username: &str, password: &str) -> String {
+    let token = base64_encode(format!("{username}:{password}").as_bytes());
+    format!("Basic {token}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
     pub name: String,
@@ -32,8 +37,7 @@ impl WebDavClient {
         let auth_header = if username.is_empty() && password.is_empty() {
             None
         } else {
-            let token = base64_encode(format!("{username}:{password}").as_bytes());
-            Some(format!("Basic {token}"))
+            Some(basic_auth_header(username, password))
         };
         Self {
             agent,

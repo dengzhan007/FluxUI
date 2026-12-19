@@ -39,7 +39,7 @@ button:hover{border-color:var(--accent)}
 .btn-primary{background:var(--accent);color:#081018;border-color:var(--accent)}
 .btn-danger{color:#FCA5A5;border-color:#7F1D1D;background:#2A1215}
 .btn-sm{padding:5px 10px;font-size:12px}
-input[type=text],input[type=number],select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:13px;width:100%}
+input[type=text],input[type=number],input[type=password],select,textarea{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:13px;width:100%}
 label{font-size:13px;color:var(--muted);display:block;margin-bottom:4px}
 .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
 .check-group{display:flex;flex-wrap:wrap;gap:8px}
@@ -49,6 +49,7 @@ th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border)}
 th{color:var(--muted);font-weight:600}
 .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
 .badge.overlay{color:var(--accent);border-color:var(--accent)}
+.badge.warn{color:#FDE047;border-color:#854D0E;background:#2A200A}
 .toast{position:fixed;bottom:20px;right:20px;background:var(--surface);border:1px solid var(--accent);color:var(--text);padding:10px 16px;border-radius:12px;font-size:13px;opacity:0;pointer-events:none;transition:.2s;z-index:99}
 .toast.show{opacity:1}
 .dropzone{border:2px dashed var(--border);border-radius:12px;padding:22px;text-align:center;color:var(--muted);cursor:pointer;transition:.15s;margin-top:10px}
@@ -61,6 +62,12 @@ th{color:var(--muted);font-weight:600}
 .lib-title{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .star-btn{background:none;border:none;font-size:18px;padding:0 4px;cursor:pointer;color:var(--muted)}
 .star-btn.fav{color:#facc15}
+.cloud-prof{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-width:220px;flex:1}
+.cloud-prof.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.conflict-card{background:var(--panel);border:1px solid #854D0E;border-radius:12px;padding:12px 14px;margin-top:10px}
+.conflict-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:10px 0}
+.conflict-side{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:12px;color:var(--muted)}
+.conflict-side strong{color:var(--text);display:block;margin-bottom:4px;font-size:13px}
 </style>
 </head>
 <body>
@@ -451,32 +458,84 @@ th{color:var(--muted);font-weight:600}
     </div>
   </div>
 
-  <!-- Tab 6: Cloud Save, Bezels & Cheats -->
+  <!-- Tab 6: Multi-Cloud Save, Conflict Resolution, Bezels & Cheats -->
   <div class="panel" id="tab-cloud">
     <div class="card">
-      <h2>WebDAV 云存档同步 <span class="badge" id="cloud-pw-badge">未设置密码</span></h2>
-      <div class="row" style="gap:12px;margin-bottom:10px">
+      <h2>多云存档同步（WebDAV / 官方 LinkSave CLI · ROM SHA-256）
+        <span class="row" style="gap:8px">
+          <span class="badge" id="cloud-ls-badge">LinkSave CLI: 检测中</span>
+          <span class="badge" id="cloud-pw-badge">未设置密码</span>
+          <button class="btn-sm" onclick="startNewCloudProfile()">+ 新建云配置</button>
+        </span>
+      </h2>
+      <div id="cl-profiles-list" class="row" style="gap:10px;margin-bottom:14px"></div>
+      <div class="row" style="gap:12px;margin-bottom:12px">
         <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-enabled"> 启用云同步</label>
+        <label style="display:flex;align-items:center;gap:6px" title="通过 ROM 文件 SHA-256 关联云端存档，不同设备/不同中英文文件名无缝同步"><input type="checkbox" id="cl-sha256" checked> ROM SHA-256 跨文件名识别</label>
         <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-states"> 同步即时存档(.state)</label>
         <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-launch"> 启动前拉取</label>
         <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="cl-exit"> 退出后上传</label>
       </div>
-      <div class="row" style="gap:12px">
-        <div style="flex:2;min-width:220px"><label>WebDAV 地址</label><input id="cl-endpoint" placeholder="https://dav.example.com/dav/"></div>
-        <div style="flex:1;min-width:140px"><label>远端目录</label><input id="cl-root" placeholder="FluxUI/Saves"></div>
+      <input type="hidden" id="cl-prof-id" value="">
+      <div class="form-grid">
+        <div><label>云配置名称</label><input type="text" id="cl-name" placeholder="例如：坚果云 / 家里 LinkSave"></div>
+        <div><label>服务提供商</label>
+          <select id="cl-provider" onchange="toggleCloudProviderFields()">
+            <option value="webdav">WebDAV (内置轻量)</option>
+            <option value="linksave">LinkSave (官方 CLI)</option>
+          </select>
+        </div>
+        <div><label>远端根目录</label><input type="text" id="cl-root" placeholder="FluxUI/Saves"></div>
+      </div>
+      <div id="cl-linksave-row" class="form-grid" style="margin-top:8px;display:none">
+        <div><label>LinkSave 后端协议</label>
+          <select id="cl-ls-kind" onchange="toggleCloudProviderFields()">
+            <option value="http">linksave-server HTTP</option>
+            <option value="webdav">WebDAV (via LinkSave)</option>
+            <option value="s3">S3 兼容存储 (R2 / MinIO / OSS)</option>
+          </select>
+        </div>
+        <div><label>LinkSave App 命名空间（与 linkSlot 互通填 linkSlot）</label>
+          <input type="text" id="cl-ls-app" placeholder="linksave">
+        </div>
       </div>
       <div class="row" style="gap:12px;margin-top:8px">
-        <div style="flex:1;min-width:140px"><label>用户名</label><input id="cl-user"></div>
-        <div style="flex:1;min-width:140px"><label>密码 / 应用授权码</label><input id="cl-pass" type="password" placeholder="留空表示保留原密码"></div>
-        <div style="width:110px"><label>超时(秒)</label><input id="cl-timeout" type="number" min="1" max="30" value="4"></div>
+        <div style="flex:2;min-width:220px"><label id="cl-endpoint-lbl">WebDAV 地址</label><input type="text" id="cl-endpoint" placeholder="https://dav.example.com/dav/"></div>
+        <div id="cl-user-wrap" style="flex:1;min-width:130px"><label>用户名</label><input type="text" id="cl-user"></div>
+        <div id="cl-pass-wrap" style="flex:1;min-width:130px"><label>密码 / 应用授权码</label><input type="password" id="cl-pass" placeholder="留空表示保留原密码"></div>
+        <div style="width:100px"><label>超时(秒)</label><input type="number" id="cl-timeout" min="1" max="30" value="4"></div>
+      </div>
+      <div id="cl-s3-row" class="form-grid" style="margin-top:8px;display:none">
+        <div><label>S3 Bucket</label><input type="text" id="cl-s3-bucket" placeholder="my-saves-bucket"></div>
+        <div><label>S3 Region</label><input type="text" id="cl-s3-region" placeholder="auto / us-east-1"></div>
+        <div><label>S3 Access Key</label><input type="text" id="cl-s3-ak" placeholder="AKIA..."></div>
+        <div><label>S3 Secret Key</label><input type="password" id="cl-s3-sk" placeholder="留空表示保留原密钥"></div>
+        <div><label>S3 Path Style</label>
+          <select id="cl-s3-pathstyle">
+            <option value="auto">auto (自动)</option>
+            <option value="on">on (路径风格 / MinIO)</option>
+            <option value="off">off (虚拟主机风格)</option>
+          </select>
+        </div>
       </div>
       <div class="row" style="gap:10px;margin-top:12px">
-        <button onclick="saveCloudConfig()">保存配置</button>
-        <button class="secondary" onclick="testCloudConn()">测试连接</button>
+        <button class="btn-primary" onclick="saveCloudProfile()">保存云配置与开关</button>
+        <button onclick="testCloudConn()">测试连接</button>
         <button onclick="triggerCloudSync()">立即全平台同步</button>
       </div>
       <div id="cloud-status" style="font-size:13px;color:var(--muted);margin-top:10px"></div>
     </div>
+
+    <div class="card">
+      <h2>同步冲突处理（双向修改自动保留 .conflict 备份）
+        <span class="row" style="gap:8px">
+          <span class="badge" id="conflict-count-badge">0 个待处理</span>
+          <button class="btn-sm" onclick="loadCloudConflicts()">刷新冲突列表</button>
+        </span>
+      </h2>
+      <div id="cloud-conflicts-box" style="font-size:13px;color:var(--muted)">暂无同步冲突</div>
+    </div>
+
     <div class="card">
       <h2>自定义边框 (Bezel) 与金手指 (.cht) 上传</h2>
       <div class="row" style="gap:16px">
@@ -510,13 +569,14 @@ const ACTIONS=[
   ["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],
   ["open_guide","打开攻略"],["toggle_fps","切换 FPS"]
 ];
-let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[];
+let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=null;
 
 document.querySelectorAll('.tab').forEach(btn=>{
   btn.onclick=()=>{
     document.querySelectorAll('.tab,.panel').forEach(e=>e.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById('tab-'+btn.dataset.tab).classList.add('active');
+    if(btn.dataset.tab==='cloud'){loadCloudConfig();loadCloudConflicts();}
   };
 });
 
@@ -1052,19 +1112,164 @@ dropEl.addEventListener('drop',(e)=>{
   if(e.dataTransfer&&e.dataTransfer.files.length)handleRomFiles(e.dataTransfer.files);
 });
 
+function fmtUnix(ts){
+  if(!ts)return '--';
+  try{return new Date(ts*1000).toLocaleString('zh-CN',{hour12:false});}catch(_){return String(ts);}
+}
+function fmtBytes(n){
+  if(!n)return '0 B';
+  if(n<1024)return n+' B';
+  if(n<1048576)return (n/1024).toFixed(1)+' KB';
+  return (n/1048576).toFixed(2)+' MB';
+}
+
+function toggleCloudProviderFields(){
+  const prov=document.getElementById('cl-provider').value;
+  const lsKind=document.getElementById('cl-ls-kind').value||'http';
+  const isLs=prov==='linksave';
+  const isS3=isLs&&lsKind==='s3';
+  document.getElementById('cl-linksave-row').style.display=isLs?'grid':'none';
+  document.getElementById('cl-s3-row').style.display=isS3?'grid':'none';
+  document.getElementById('cl-user-wrap').style.display=isS3?'none':'block';
+  document.getElementById('cl-pass-wrap').style.display=isS3?'none':'block';
+  const epLbl=document.getElementById('cl-endpoint-lbl');
+  const epInp=document.getElementById('cl-endpoint');
+  if(!isLs){
+    epLbl.textContent='WebDAV 地址';
+    epInp.placeholder='https://dav.example.com/dav/';
+  }else if(lsKind==='s3'){
+    epLbl.textContent='S3 Endpoint 地址';
+    epInp.placeholder='https://s3.example.com';
+  }else if(lsKind==='webdav'){
+    epLbl.textContent='WebDAV 地址 (LinkSave)';
+    epInp.placeholder='https://dav.example.com/dav/';
+  }else{
+    epLbl.textContent='linksave-server 地址';
+    epInp.placeholder='http://192.168.1.10:8080';
+  }
+}
+
+function renderLinkSaveCliBadge(ls){
+  const b=document.getElementById('cloud-ls-badge');
+  if(!b)return;
+  if(ls&&ls.installed){
+    b.textContent=`LinkSave CLI ${ls.version||'已就绪'}`;
+    b.className='badge overlay';
+    b.title=ls.bin_path||'linksave';
+  }else{
+    b.textContent='LinkSave CLI 未安装';
+    b.className='badge warn';
+    b.title=(ls&&ls.error)||'未在系统路径或 bin/linksave 找到二进制';
+  }
+}
+
+function renderCloudProfiles(c){
+  gCloudConfig=c;
+  const list=document.getElementById('cl-profiles-list');
+  const profiles=c.profiles||[];
+  if(!profiles.length){
+    list.innerHTML='<div style="font-size:12px;color:var(--muted)">尚未保存云配置档，请填写下方表单并点击保存</div>';
+  }else{
+    list.innerHTML=profiles.map(p=>{
+      const isAct=p.id===c.active_profile_id;
+      const provLbl=p.provider==='linksave'
+        ?`LinkSave · ${(p.linksave_kind||'http').toUpperCase()}${p.linksave_app&&p.linksave_app!=='linksave'?' ('+p.linksave_app+')':''}`
+        :'WebDAV';
+      return `<div class="cloud-prof ${isAct?'active':''}">
+        <div class="row" style="justify-content:space-between;gap:6px">
+          <strong style="font-size:13px">${esc(p.name)}</strong>
+          <span class="badge ${isAct?'overlay':''}">${esc(provLbl)}${isAct?' · 当前':''}</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);word-break:break-all">${esc(p.endpoint)}</div>
+        <div class="row" style="gap:6px;margin-top:4px">
+          ${isAct?`<button class="btn-sm" onclick='editCloudProfile(${JSON.stringify(p.id)})'>编辑</button>`:`<button class="btn-sm btn-primary" onclick='activateCloudProfile(${JSON.stringify(p.id)})'>切换启用</button><button class="btn-sm" onclick='editCloudProfile(${JSON.stringify(p.id)})'>编辑</button>`}
+          <button class="btn-sm btn-danger" onclick='deleteCloudProfile(${JSON.stringify(p.id)})'>删除</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+}
+
+function fillCloudProfileForm(p){
+  document.getElementById('cl-prof-id').value=p?p.id:'';
+  document.getElementById('cl-name').value=p?p.name:'';
+  document.getElementById('cl-provider').value=(p&&p.provider)||'webdav';
+  document.getElementById('cl-ls-kind').value=(p&&p.linksave_kind)||'http';
+  document.getElementById('cl-ls-app').value=(p&&p.linksave_app)||'linksave';
+  document.getElementById('cl-endpoint').value=(p&&p.endpoint)||'';
+  document.getElementById('cl-root').value=(p&&p.remote_root)||'FluxUI/Saves';
+  document.getElementById('cl-user').value=(p&&p.username)||'';
+  document.getElementById('cl-pass').value='';
+  document.getElementById('cl-s3-bucket').value=(p&&p.s3_bucket)||'';
+  document.getElementById('cl-s3-region').value=(p&&p.s3_region)||'';
+  document.getElementById('cl-s3-ak').value=(p&&p.s3_access_key)||'';
+  document.getElementById('cl-s3-sk').value='';
+  document.getElementById('cl-s3-pathstyle').value=(p&&p.s3_path_style)||'auto';
+  document.getElementById('cl-timeout').value=(p&&p.timeout_secs)||4;
+  const isS3=((p&&p.provider)==='linksave')&&((p&&p.linksave_kind)==='s3');
+  document.getElementById('cloud-pw-badge').textContent=isS3
+    ?((p&&p.has_s3_secret)?'已设置 S3 密钥':'未设置 S3 密钥')
+    :((p&&p.has_password)?'已设置密码':'未设置密码');
+  toggleCloudProviderFields();
+}
+
+function startNewCloudProfile(){
+  fillCloudProfileForm(null);
+  document.getElementById('cl-name').focus();
+  toast('请填写新云端配置并点击保存');
+}
+
+function editCloudProfile(id){
+  if(!gCloudConfig)return;
+  const p=(gCloudConfig.profiles||[]).find(x=>x.id===id);
+  if(p)fillCloudProfileForm(p);
+}
+
+async function activateCloudProfile(id){
+  try{
+    const r=await api('/api/cloud/profiles/'+encodeURIComponent(id)+'/activate',{method:'POST'});
+    if(r.config){
+      renderCloudProfiles(r.config);
+      const act=(r.config.profiles||[]).find(x=>x.id===r.config.active_profile_id);
+      fillCloudProfileForm(act||r.config);
+    }
+    toast('已切换当前云端配置');
+  }catch(e){toast('切换失败: '+e.message);}
+}
+
+async function deleteCloudProfile(id){
+  if(!confirm(`确认删除云配置 ${id} ？`))return;
+  try{
+    const r=await api('/api/cloud/profiles/'+encodeURIComponent(id),{method:'DELETE'});
+    if(r.config){
+      renderCloudProfiles(r.config);
+      const act=(r.config.profiles||[]).find(x=>x.id===r.config.active_profile_id);
+      fillCloudProfileForm(act||null);
+    }
+    toast('已删除云配置');
+  }catch(e){toast('删除失败: '+e.message);}
+}
+
 async function loadCloudConfig(){
   try{
-    const c=await api('/api/cloud/config');
+    const [c,pl]=await Promise.all([
+      api('/api/cloud/config'),
+      api('/api/cloud/profiles').catch(()=>null)
+    ]);
+    if(pl&&pl.linksave_cli)renderLinkSaveCliBadge(pl.linksave_cli);
     document.getElementById('cl-enabled').checked=!!c.enabled;
+    document.getElementById('cl-sha256').checked=c.rom_sha256_identity!==false;
     document.getElementById('cl-states').checked=!!c.sync_states;
     document.getElementById('cl-launch').checked=c.auto_sync_on_launch!==false;
     document.getElementById('cl-exit').checked=c.auto_sync_on_exit!==false;
-    document.getElementById('cl-endpoint').value=c.endpoint||'';
-    document.getElementById('cl-root').value=c.remote_root||'FluxUI/Saves';
-    document.getElementById('cl-user').value=c.username||'';
-    document.getElementById('cl-pass').value='';
-    document.getElementById('cl-timeout').value=c.timeout_secs||4;
-    document.getElementById('cloud-pw-badge').textContent=c.has_password?'已设置密码':'未设置密码';
+    renderCloudProfiles(c);
+    const act=(c.profiles||[]).find(x=>x.id===c.active_profile_id);
+    fillCloudProfileForm(act||{
+      id:'',name:'',provider:c.provider,endpoint:c.endpoint,
+      remote_root:c.remote_root,username:c.username,
+      has_password:c.has_password,timeout_secs:c.timeout_secs,
+      linksave_kind:'http',linksave_app:'linksave',s3_path_style:'auto'
+    });
   }catch(e){}
   const bp=document.getElementById('bez-plat');
   const cp=document.getElementById('cht-plat');
@@ -1077,33 +1282,85 @@ async function loadCloudConfig(){
 function readCloudForm(){
   return {
     enabled:document.getElementById('cl-enabled').checked,
+    rom_sha256_identity:document.getElementById('cl-sha256').checked,
     sync_states:document.getElementById('cl-states').checked,
     auto_sync_on_launch:document.getElementById('cl-launch').checked,
     auto_sync_on_exit:document.getElementById('cl-exit').checked,
+    provider:document.getElementById('cl-provider').value,
+    linksave_kind:document.getElementById('cl-ls-kind').value||'http',
+    linksave_app:document.getElementById('cl-ls-app').value.trim()||'linksave',
     endpoint:document.getElementById('cl-endpoint').value.trim(),
     remote_root:document.getElementById('cl-root').value.trim()||'FluxUI/Saves',
     username:document.getElementById('cl-user').value.trim(),
     password:document.getElementById('cl-pass').value,
+    s3_bucket:document.getElementById('cl-s3-bucket').value.trim(),
+    s3_region:document.getElementById('cl-s3-region').value.trim(),
+    s3_access_key:document.getElementById('cl-s3-ak').value.trim(),
+    s3_secret_key:document.getElementById('cl-s3-sk').value,
+    s3_path_style:document.getElementById('cl-s3-pathstyle').value||'auto',
     timeout_secs:parseInt(document.getElementById('cl-timeout').value||'4',10)
   };
 }
 
-async function saveCloudConfig(){
+async function saveCloudProfile(){
   try{
-    const r=await api('/api/cloud/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readCloudForm())});
-    document.getElementById('cloud-pw-badge').textContent=r.config&&r.config.has_password?'已设置密码':'未设置密码';
+    const f=readCloudForm();
+    const profId=document.getElementById('cl-prof-id').value.trim();
+    const profName=document.getElementById('cl-name').value.trim();
+    if(f.endpoint){
+      const pr=await api('/api/cloud/profiles',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          id:profId||null,
+          name:profName||null,
+          provider:f.provider,
+          linksave_kind:f.linksave_kind,
+          linksave_app:f.linksave_app,
+          endpoint:f.endpoint,
+          remote_root:f.remote_root,
+          username:f.username,
+          password:f.password,
+          s3_bucket:f.s3_bucket,
+          s3_region:f.s3_region,
+          s3_access_key:f.s3_access_key,
+          s3_secret_key:f.s3_secret_key,
+          s3_path_style:f.s3_path_style,
+          timeout_secs:f.timeout_secs,
+          activate:true
+        })
+      });
+      if(pr.profile)document.getElementById('cl-prof-id').value=pr.profile.id;
+    }
+    const r=await api('/api/cloud/config',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        enabled:f.enabled,
+        rom_sha256_identity:f.rom_sha256_identity,
+        sync_states:f.sync_states,
+        auto_sync_on_launch:f.auto_sync_on_launch,
+        auto_sync_on_exit:f.auto_sync_on_exit
+      })
+    });
+    if(r.config){
+      renderCloudProfiles(r.config);
+      const act=(r.config.profiles||[]).find(x=>x.id===r.config.active_profile_id);
+      if(act)fillCloudProfileForm(act);
+    }
     document.getElementById('cl-pass').value='';
-    toast('云同步配置已保存');
+    document.getElementById('cl-s3-sk').value='';
+    toast('多云配置与同步策略已保存');
   }catch(e){toast('保存失败: '+e.message);}
 }
 
 async function testCloudConn(){
   const st=document.getElementById('cloud-status');
-  st.textContent='正在测试 WebDAV 连接...';
+  st.textContent='正在测试云端连接...';
   try{
     const r=await api('/api/cloud/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readCloudForm())});
-    st.textContent=`连接成功！远端目录已有 ${r.entries} 个条目。`;
-    toast('WebDAV 连接测试成功');
+    st.textContent=(r.entries&&r.entries>0)?`连接成功！远端目录已有 ${r.entries} 个条目。`:'连接成功！云端存储可正常访问。';
+    toast('云端连接测试成功');
   }catch(e){
     st.textContent='连接失败: '+e.message;
     toast('连接失败: '+e.message);
@@ -1115,12 +1372,74 @@ async function triggerCloudSync(){
   st.textContent='正在全平台同步存档...';
   try{
     const r=await api('/api/cloud/sync',{method:'POST'});
-    st.textContent=`同步完成：上传 ${r.uploaded}，下载 ${r.downloaded}，跳过 ${r.skipped}，备份 ${r.backups}`+(r.errors&&r.errors.length?`；错误: ${r.errors.join('; ')}`:'');
-    toast('云存档同步完成');
+    const cPart=r.conflicts?`，冲突 ${r.conflicts}（已生成 .conflict 备份）`:'';
+    const sPart=r.sha256_matched?`，SHA-256 匹配 ${r.sha256_matched}`:'';
+    st.textContent=`同步完成：上传 ${r.uploaded}，下载 ${r.downloaded}，跳过 ${r.skipped}，备份 ${r.backups}${cPart}${sPart}`+(r.errors&&r.errors.length?`；错误: ${r.errors.join('; ')}`:'');
+    toast(r.conflicts?`发现 ${r.conflicts} 个存档冲突，请在下方处理`:'云存档同步完成');
+    await loadCloudConflicts();
   }catch(e){
     st.textContent='同步失败: '+e.message;
     toast('同步失败: '+e.message);
   }
+}
+
+async function loadCloudConflicts(){
+  try{
+    const d=await api('/api/cloud/conflicts');
+    const list=d.conflicts||[];
+    const badge=document.getElementById('conflict-count-badge');
+    badge.textContent=`${list.length} 个待处理`;
+    badge.className='badge'+(list.length?' warn':'');
+    const box=document.getElementById('cloud-conflicts-box');
+    if(!list.length){
+      box.innerHTML='<div style="color:var(--muted)">暂无同步冲突（双端同时修改时会自动保留本地，并将云端保存为 .conflict 安全副本）</div>';
+      return;
+    }
+    box.innerHTML=list.map(c=>`
+      <div class="conflict-card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <strong>${esc(c.platform_id.toUpperCase())} / ${esc(c.rel_path)}</strong>
+            ${c.rom_sha256?`<span class="badge overlay" style="margin-left:6px">ROM SHA-256: ${esc(c.rom_sha256.slice(0,12))}</span>`:''}
+          </div>
+          <span class="badge">配置: ${esc(c.profile_id)} · 检测于 ${esc(fmtUnix(c.detected_at))}</span>
+        </div>
+        <div class="conflict-cols">
+          <div class="conflict-side">
+            <strong>本地版本（当前生效）</strong>
+            <div>大小: ${esc(fmtBytes(c.local_size))}</div>
+            <div>修改时间: ${esc(fmtUnix(c.local_mtime))}</div>
+            <div>SHA-256: <code>${esc((c.local_sha256||'').slice(0,16))}</code></div>
+          </div>
+          <div class="conflict-side">
+            <strong>云端版本（已备份为 .conflict）</strong>
+            <div>大小: ${esc(fmtBytes(c.remote_size))}</div>
+            <div>修改时间: ${esc(fmtUnix(c.remote_mtime))}</div>
+            <div>SHA-256: <code>${esc((c.remote_sha256||'').slice(0,16))}</code></div>
+            <div style="word-break:break-all;margin-top:4px">备份文件: <code>${esc(c.conflict_backup_path)}</code></div>
+          </div>
+        </div>
+        <div class="row" style="gap:8px">
+          <button class="btn-sm btn-primary" onclick='resolveCloudConflict(${JSON.stringify(c.id)},"keep_local")'>保留本地（覆盖云端）</button>
+          <button class="btn-sm" onclick='resolveCloudConflict(${JSON.stringify(c.id)},"keep_remote")'>采用云端（备份旧本地）</button>
+          <button class="btn-sm" onclick='resolveCloudConflict(${JSON.stringify(c.id)},"keep_both")'>两者保留（保留 .conflict）</button>
+        </div>
+      </div>
+    `).join('');
+  }catch(_){}
+}
+
+async function resolveCloudConflict(id,resolution){
+  try{
+    await api('/api/cloud/conflicts/resolve',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({id,resolution})
+    });
+    const lbl={keep_local:'已保留本地并上传',keep_remote:'已采用云端存档',keep_both:'已保留本地并留存 .conflict 副本'}[resolution]||'已处理';
+    toast(lbl);
+    await loadCloudConflicts();
+  }catch(e){toast('处理冲突失败: '+e.message);}
 }
 
 async function uploadBezel(){
@@ -1145,7 +1464,7 @@ async function uploadCheat(){
   }catch(e){toast('上传失败: '+e.message);}
 }
 
-setTimeout(loadCloudConfig, 600);
+setTimeout(()=>{loadCloudConfig();loadCloudConflicts();}, 600);
 setTimeout(loadInstalledMods, 600);
 
 async function loadInstalledMods(){
