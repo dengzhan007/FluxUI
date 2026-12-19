@@ -144,7 +144,7 @@ pub fn hanzi_pinyin_initial(ch: char) -> Option<char> {
 }
 
 /// Extract searchable initials from a title or filename:
-/// - Each CJK character maps to its Pinyin initial (`"最终幻想"` -> `"zhhx"`).
+/// - Each CJK character maps to its Pinyin initial (`"最终幻想"` -> `"zzhx"`).
 /// - Each ASCII word contributes its leading letter (`"Final Fantasy"` -> `"ff"`).
 /// - ASCII digits are preserved verbatim (`"拳皇97"` -> `"qh97"`, `"FF7"` -> `"f7"` / `"ff7"`).
 pub fn text_initials(input: &str) -> String {
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn extracts_chinese_pinyin_and_ascii_initials() {
-        assert_eq!(text_initials("最终幻想 VII"), "zhhxv");
+        assert_eq!(text_initials("最终幻想 VII"), "zzhxv");
         assert_eq!(text_initials("恶魔城：晓月圆舞曲"), "emcxyywq");
         assert_eq!(text_initials("精灵宝可梦 绿宝石"), "jlbkmlbs");
         assert_eq!(text_initials("合金弹头 3"), "hjdt3");
