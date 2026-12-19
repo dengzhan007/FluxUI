@@ -1,6 +1,7 @@
 pub mod history;
 pub mod launcher;
 pub mod platform;
+pub mod portmaster;
 pub mod scanner;
 pub mod search;
 
@@ -14,6 +15,10 @@ pub use launcher::{
 pub use platform::{
     MediaType, PlatformCatalog, PlatformCategory, PlatformDef, PlatformSaveRule, RunnerKind,
     default_platforms_overlay_dir, discover_emmc_cores,
+};
+pub use portmaster::{
+    PortMasterApplyReport, PortMasterConfig, PortMasterStatus, apply_portmaster_adaptation,
+    inspect_portmaster_status, portmaster_launch_env,
 };
 pub use scanner::{
     GameEntry, PlatformLibrary, find_platform_dir, game_rel_dir, scan_library, scan_platform,
