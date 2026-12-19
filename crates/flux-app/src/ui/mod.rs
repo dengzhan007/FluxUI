@@ -108,6 +108,63 @@ fn clear_linux_fb0() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn enter_menu_sleep(
+    state: &mut AppState,
+    sdl: &mut SdlVideo,
+    audio: &mut AudioEngine,
+    led: &LedClient,
+    led_state: &mut LedPulseState,
+    suspended_session: Option<&SuspendedSession>,
+    axis_state: &mut (i8, i8),
+    dirty_frames: &mut u8,
+) {
+    if let Some(sess) = suspended_session {
+        persist_sram_for_suspended(sess);
+    }
+    hwctrl::set_backlight_off();
+    hwctrl::apply_perf_profile_for_context(
+        state.user_prefs.perf_profile,
+        None,
+        hwctrl::PerfContext::Sleep,
+    );
+    led.brightness(0);
+    audio.pause_and_release();
+
+    // Wait briefly so power button release completes before entering S3 mem sleep.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let _ = sdl.poll_actions(axis_state);
+
+    match hwctrl::enter_s3_mem_sleep() {
+        Ok(()) => {
+            // Drain residual wake-key events so the wakeup press doesn't immediately re-sleep.
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            let _ = sdl.poll_actions(axis_state);
+            let _ = sdl.poll_actions(axis_state);
+            state.sleeping = false;
+            state.last_activity = Instant::now();
+            hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+            hwctrl::apply_perf_profile_for_context(
+                state.user_prefs.perf_profile,
+                None,
+                hwctrl::PerfContext::Menu,
+            );
+            if state.user_prefs.led_enabled {
+                led.brightness(state.user_prefs.effective_led_brightness());
+                let lcol = state.active_led_color().to_string();
+                led_state.set_color(led, &lcol);
+            }
+            audio.resume();
+            sync_theme_bgm(state, audio);
+            *dirty_frames = 2;
+        }
+        Err(err) => {
+            eprintln!("FluxUI sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep");
+            state.sleeping = true;
+        }
+    }
+}
+
 pub fn run_ui(
     catalog: PlatformCatalog,
     base_platforms_path: PathBuf,
@@ -201,6 +258,7 @@ pub fn run_ui(
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                 }
+                audio.resume();
                 sync_theme_bgm(&state, &mut audio);
                 dirty_frames = 2;
                 // Swallow the wakeup input so we don't accidentally launch a game.
@@ -349,11 +407,16 @@ pub fn run_ui(
             && state.last_activity.elapsed()
                 >= std::time::Duration::from_secs(state.user_prefs.sleep_timeout_secs as u64)
         {
-            hwctrl::set_backlight_off();
-            hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Sleep);
-            led.brightness(0);
-            audio.pause_and_release();
-            state.sleeping = true;
+            enter_menu_sleep(
+                &mut state,
+                sdl_slot.as_mut().unwrap(),
+                &mut audio,
+                &led,
+                &mut led_state,
+                suspended_session.as_ref(),
+                &mut axis_state,
+                &mut dirty_frames,
+            );
             continue;
         }
         for action in actions {
@@ -361,11 +424,16 @@ pub fn run_ui(
 
             match action {
                 InputAction::PowerButton => {
-                    hwctrl::set_backlight_off();
-                    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Sleep);
-                    led.brightness(0);
-                    audio.pause_and_release();
-                    state.sleeping = true;
+                    enter_menu_sleep(
+                        &mut state,
+                        sdl_slot.as_mut().unwrap(),
+                        &mut audio,
+                        &led,
+                        &mut led_state,
+                        suspended_session.as_ref(),
+                        &mut axis_state,
+                        &mut dirty_frames,
+                    );
                     break;
                 }
                 InputAction::VolumeUp => {
