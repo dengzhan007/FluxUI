@@ -6,6 +6,8 @@
 pub mod evdev;
 mod gles2;
 
+pub use gles2::DisplayColorUniforms;
+
 #[cfg(unix)]
 use evdev::EvdevDevice;
 #[cfg(unix)]
@@ -31,6 +33,7 @@ pub struct GameFrameMeta {
     pub draw_bezel: bool,
     pub reflective_bezel: bool,
     pub draw_overlay: bool,
+    pub color: DisplayColorUniforms,
 }
 
 #[derive(Default)]
@@ -39,7 +42,7 @@ pub struct SharedFrameState {
     pub pending_meta: Option<GameFrameMeta>,
     pub pending_bezel: Option<Option<(Vec<u32>, i32, i32)>>,
     pub pending_overlay: Option<(Vec<u32>, i32, i32)>,
-    pub pending_canvas: Option<Vec<u32>>,
+    pub pending_canvas: Option<(Vec<u32>, DisplayColorUniforms)>,
     pub canvas_seq: u64,
     pub canvas_done_seq: u64,
     pub last_error: Option<String>,
@@ -59,6 +62,7 @@ pub enum RenderWork {
         bezel: Option<Option<(Vec<u32>, i32, i32)>>,
         overlay: Option<(Vec<u32>, i32, i32)>,
         pixels: Vec<u32>,
+        color: DisplayColorUniforms,
         seq: u64,
     },
     UploadOnly {
@@ -121,7 +125,11 @@ impl SharedFrameSlot {
         work_cv.notify_one();
     }
 
-    pub fn present_canvas_sync(&self, pixels: &[u32]) -> Result<(), String> {
+    pub fn present_canvas_sync(
+        &self,
+        pixels: &[u32],
+        color: DisplayColorUniforms,
+    ) -> Result<(), String> {
         let (lock, work_cv, done_cv) = &*self.inner;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
@@ -129,7 +137,7 @@ impl SharedFrameSlot {
         }
         st.canvas_seq += 1;
         let seq = st.canvas_seq;
-        st.pending_canvas = Some(pixels.to_vec());
+        st.pending_canvas = Some((pixels.to_vec(), color));
         work_cv.notify_one();
         while !st.shutdown && st.canvas_done_seq < seq {
             st = done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -166,11 +174,12 @@ impl SharedFrameSlot {
         }
         let bezel = st.pending_bezel.take();
         let overlay = st.pending_overlay.take();
-        if let Some(pixels) = st.pending_canvas.take() {
+        if let Some((pixels, color)) = st.pending_canvas.take() {
             return RenderWork::Canvas {
                 bezel,
                 overlay,
                 pixels,
+                color,
                 seq: st.canvas_seq,
             };
         }
@@ -354,6 +363,7 @@ impl GlRenderTarget {
 pub struct SdlVideo {
     sdl: Library,
     gl_target: Option<GlRenderTarget>,
+    ui_color: DisplayColorUniforms,
     set_swap_interval: Option<unsafe extern "C" fn(c_int) -> c_int>,
     poll_event: Option<unsafe extern "C" fn(*mut SdlEventRaw) -> c_int>,
     sdl_delay: Option<unsafe extern "C" fn(u32)>,
@@ -516,6 +526,7 @@ impl SdlVideo {
                     swap_window,
                     gl_make_current,
                 }),
+                ui_color: DisplayColorUniforms::default(),
                 set_swap_interval,
                 poll_event,
                 sdl_delay,
@@ -544,13 +555,17 @@ impl SdlVideo {
         }
     }
 
+    pub fn set_display_color(&mut self, color: DisplayColorUniforms) {
+        self.ui_color = color;
+    }
+
     pub fn present(&self, argb: &[u32]) -> Result<(), String> {
         let target = self
             .gl_target
             .as_ref()
             .ok_or_else(|| "GL render target is currently detached".to_string())?;
         unsafe {
-            target.gles.draw_argb(argb)?;
+            target.gles.draw_argb(argb, self.ui_color)?;
             (target.swap_window)(target.window);
         }
         Ok(())
@@ -620,6 +635,7 @@ impl SdlVideo {
         draw_bezel: bool,
         reflective_bezel: bool,
         draw_overlay: bool,
+        color: DisplayColorUniforms,
     ) -> Result<(), String> {
         let target = self
             .gl_target
@@ -636,6 +652,7 @@ impl SdlVideo {
                 draw_bezel,
                 reflective_bezel,
                 draw_overlay,
+                color,
             )?;
             (target.swap_window)(target.window);
         }
@@ -868,12 +885,13 @@ impl AsyncGamePresenter {
                             bezel,
                             overlay,
                             pixels,
+                            color,
                             seq,
                         } => {
                             apply_uploads(&mut target, bezel, overlay);
                             pace_kmsdrm(&mut last_flip_start);
                             let res = unsafe {
-                                target.gles.draw_argb(&pixels).map(|()| {
+                                target.gles.draw_argb(&pixels, color).map(|()| {
                                     (target.swap_window)(target.window);
                                 })
                             };
@@ -897,6 +915,7 @@ impl AsyncGamePresenter {
                                     meta.draw_bezel,
                                     meta.reflective_bezel,
                                     meta.draw_overlay,
+                                    meta.color,
                                 ) {
                                     eprintln!("FluxUI render thread draw_game_frame error: {err}");
                                 } else {
@@ -938,8 +957,12 @@ impl AsyncGamePresenter {
         self.slot.upload_overlay(pixels, width, height);
     }
 
-    pub fn present_canvas_sync(&self, pixels: &[u32]) -> Result<(), String> {
-        self.slot.present_canvas_sync(pixels)
+    pub fn present_canvas_sync(
+        &self,
+        pixels: &[u32],
+        color: DisplayColorUniforms,
+    ) -> Result<(), String> {
+        self.slot.present_canvas_sync(pixels, color)
     }
 
     pub fn finish(mut self, sdl: &mut SdlVideo) {
@@ -976,6 +999,8 @@ impl SdlVideo {
 
     pub fn set_swap_interval(&self, _interval: i32) {}
 
+    pub fn set_display_color(&mut self, _color: DisplayColorUniforms) {}
+
     pub fn present(&self, _argb: &[u32]) -> Result<(), String> {
         Ok(())
     }
@@ -1007,6 +1032,7 @@ impl SdlVideo {
         _draw_bezel: bool,
         _reflective_bezel: bool,
         _draw_overlay: bool,
+        _color: DisplayColorUniforms,
     ) -> Result<(), String> {
         Ok(())
     }
@@ -1067,7 +1093,11 @@ impl AsyncGamePresenter {
         self.slot.upload_overlay(pixels, width, height);
     }
 
-    pub fn present_canvas_sync(&self, _pixels: &[u32]) -> Result<(), String> {
+    pub fn present_canvas_sync(
+        &self,
+        _pixels: &[u32],
+        _color: DisplayColorUniforms,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -1093,6 +1123,7 @@ mod tests {
             draw_bezel: false,
             reflective_bezel: true,
             draw_overlay: false,
+            color: DisplayColorUniforms::default(),
         };
         let meta2 = GameFrameMeta {
             src_w: 2,
@@ -1103,6 +1134,7 @@ mod tests {
             draw_bezel: true,
             reflective_bezel: false,
             draw_overlay: true,
+            color: DisplayColorUniforms::default(),
         };
 
         // Submit two frames before consumer wakes up -> old frame is overwritten (Zero-Backpressure)
