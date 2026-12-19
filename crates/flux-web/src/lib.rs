@@ -3,8 +3,10 @@
 pub mod modzip;
 
 use flux_cloud::{
-    CloudSyncConfig as RealCloudSyncConfig, CloudSyncConfigUpdate, CloudSyncConfigView,
-    sync_all_platforms, sync_platform, test_webdav_connection, SyncDirection,
+    CloudProfileUpsert, CloudProfileView, CloudSyncConfig as RealCloudSyncConfig,
+    CloudSyncConfigUpdate, CloudSyncConfigView, ConflictResolution, SyncDirection,
+    list_conflicts, resolve_conflict, sync_all_platforms_with_games, sync_platform_with_games,
+    test_webdav_connection,
 };
 use flux_core::{
     PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, find_platform_dir,
@@ -1585,6 +1587,117 @@ fn handle_request(
             },
             Err(e) => err_response(400, e),
         },
+        (Method::Get, "/api/cloud/profiles") => {
+            let cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+            let view = CloudSyncConfigView::from(&cfg);
+            json_response(
+                200,
+                json!({
+                    "active_profile_id": view.active_profile_id,
+                    "profiles": view.profiles,
+                }),
+            )
+        }
+        (Method::Post, "/api/cloud/profiles") => match read_body_limited(&mut req, 128 * 1024) {
+            Ok(body) => match serde_json::from_slice::<CloudProfileUpsert>(&body) {
+                Ok(upsert) => {
+                    let mut cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+                    match cfg.upsert_profile(upsert) {
+                        Ok(prof) => {
+                            if let Err(e) = cfg.save(&ctx.cloud_config_path) {
+                                err_response(500, &e)
+                            } else {
+                                let view = CloudSyncConfigView::from(&cfg);
+                                let prof_view = CloudProfileView::from(&prof);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "profile": prof_view,
+                                        "config": view,
+                                    }),
+                                )
+                            }
+                        }
+                        Err(e) => err_response(400, &e),
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid cloud profile json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, p) if p.starts_with("/api/cloud/profiles/") && p.ends_with("/activate") => {
+            let trimmed = &p["/api/cloud/profiles/".len()..p.len() - "/activate".len()];
+            let id = url_decode(trimmed);
+            let mut cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+            match cfg.activate_profile(&id) {
+                Ok(prof) => {
+                    if let Err(e) = cfg.save(&ctx.cloud_config_path) {
+                        err_response(500, &e)
+                    } else {
+                        let view = CloudSyncConfigView::from(&cfg);
+                        json_response(
+                            200,
+                            json!({
+                                "ok": true,
+                                "active_profile_id": prof.id,
+                                "config": view,
+                            }),
+                        )
+                    }
+                }
+                Err(e) => err_response(404, &e),
+            }
+        }
+        (Method::Delete, p) if p.starts_with("/api/cloud/profiles/") => {
+            let id = url_decode(&p["/api/cloud/profiles/".len()..]);
+            let mut cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+            match cfg.delete_profile(&id) {
+                Ok(()) => {
+                    if let Err(e) = cfg.save(&ctx.cloud_config_path) {
+                        err_response(500, &e)
+                    } else {
+                        let view = CloudSyncConfigView::from(&cfg);
+                        json_response(200, json!({ "ok": true, "config": view }))
+                    }
+                }
+                Err(e) => err_response(404, &e),
+            }
+        }
+        (Method::Get, "/api/cloud/conflicts") => {
+            let conflicts = list_conflicts(&ctx.saves_dir);
+            json_response(200, json!({ "conflicts": conflicts }))
+        }
+        (Method::Post, "/api/cloud/conflicts/resolve") => {
+            #[derive(Deserialize)]
+            struct ResolveReq {
+                id: String,
+                resolution: ConflictResolution,
+            }
+            match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<ResolveReq>(&body) {
+                    Ok(r) => {
+                        let cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
+                        match resolve_conflict(&cfg, &ctx.saves_dir, &r.id, r.resolution) {
+                            Ok(resolved) => {
+                                let remaining = list_conflicts(&ctx.saves_dir);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "resolved": resolved,
+                                        "remaining": remaining,
+                                    }),
+                                )
+                            }
+                            Err(e) => err_response(400, &e),
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid conflict resolve json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
         (Method::Post, "/api/cloud/test") => {
             let mut cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
             if let Ok(body) = read_body_limited(&mut req, 128 * 1024) {
@@ -1605,12 +1718,18 @@ fn handle_request(
             let plat_filter = query_param(&raw_url, "platform").unwrap_or_default();
             let res = if !plat_filter.is_empty() {
                 if let Some(plat) = find_platform(&catalog, &plat_filter) {
-                    sync_platform(&cfg, &ctx.saves_dir, plat, SyncDirection::Both)
+                    sync_platform_with_games(
+                        &cfg,
+                        &ctx.saves_dir,
+                        Some(&ctx.games_dir),
+                        plat,
+                        SyncDirection::Both,
+                    )
                 } else {
                     Err(format!("platform '{plat_filter}' not found"))
                 }
             } else {
-                sync_all_platforms(&cfg, &ctx.saves_dir, &catalog)
+                sync_all_platforms_with_games(&cfg, &ctx.saves_dir, Some(&ctx.games_dir), &catalog)
             };
             match res {
                 Ok(summary) => json_response(200, serde_json::to_value(summary).unwrap_or_else(|_| json!({}))),
@@ -1949,6 +2068,115 @@ mod tests {
             writer.write_image_data(&data).unwrap();
         }
         out
+    }
+
+    #[test]
+    fn cloud_multicloud_profiles_and_conflicts_api() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_web_cloud_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::new(AtomicU64::new(0)),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // 1. Add two cloud profiles (WebDAV + LinkSave)
+        let p1 = serde_json::to_vec(&json!({
+            "id": "jianguoyun",
+            "name": "坚果云 WebDAV",
+            "provider": "webdav",
+            "endpoint": "https://dav.jianguoyun.com/dav",
+            "remote_root": "FluxUI/Saves",
+            "username": "user1",
+            "password": "secret1",
+            "activate": true
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cloud/profiles",
+            &[("Content-Type", "application/json")],
+            &p1,
+        );
+        assert_eq!(code, 200, "create p1 failed: {body}");
+        assert!(body.contains("\"jianguoyun\""));
+        assert!(!body.contains("secret1"));
+
+        let p2 = serde_json::to_vec(&json!({
+            "id": "home-linksave",
+            "name": "家里 LinkSave",
+            "provider": "linksave",
+            "endpoint": "http://192.168.1.9:8088/dav",
+            "remote_root": "LinkSave/Saves",
+            "username": "admin",
+            "password": "secret2"
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cloud/profiles",
+            &[("Content-Type", "application/json")],
+            &p2,
+        );
+        assert_eq!(code, 200, "create p2 failed: {body}");
+
+        // 2. List profiles & activate p2
+        let (code, body) = http_call(port, "GET", "/api/cloud/profiles", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["active_profile_id"], "jianguoyun");
+        assert_eq!(v["profiles"].as_array().unwrap().len(), 2);
+
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cloud/profiles/home-linksave/activate",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 200, "activate failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["active_profile_id"], "home-linksave");
+        assert_eq!(v["config"]["provider"], "linksave");
+
+        // 3. Delete jianguoyun profile
+        let (code, body) = http_call(port, "DELETE", "/api/cloud/profiles/jianguoyun", &[], &[]);
+        assert_eq!(code, 200, "delete failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["config"]["profiles"].as_array().unwrap().len(), 1);
+
+        // 4. GET /api/cloud/conflicts returns empty list cleanly
+        let (code, body) = http_call(port, "GET", "/api/cloud/conflicts", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v["conflicts"].as_array().unwrap().is_empty());
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
