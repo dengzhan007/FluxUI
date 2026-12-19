@@ -358,6 +358,17 @@ impl Drop for RewindThread {
 mod tests {
     use super::*;
 
+    fn prng_bytes(mut seed: u32, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            out.push((seed >> 16) as u8);
+        }
+        out
+    }
+
     #[test]
     fn xor_lz4_roundtrips_losslessly_including_unaligned_tail_bytes() {
         let mut rb = RewindBuffer::from_max_bytes(256 * 1024);
@@ -412,10 +423,10 @@ mod tests {
     #[test]
     fn ring_eviction_strictly_respects_memory_budget() {
         let mut rb = RewindBuffer::from_max_bytes(1024);
-        // Distinct pseudo-random 400-byte states so each LZ4 delta stays near full size
-        let s1: Vec<u8> = (0..400u32).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
-        let s2: Vec<u8> = (0..400u32).map(|i| ((i * 131 + 29) & 0xFF) as u8).collect();
-        let s3: Vec<u8> = (0..400u32).map(|i| ((i * 197 + 53) & 0xFF) as u8).collect();
+        // High-entropy 400-byte states so each incompressible LZ4 delta is ~420 bytes
+        let s1 = prng_bytes(0x1234_5678, 400);
+        let s2 = prng_bytes(0x9ABC_DEF1, 400);
+        let s3 = prng_bytes(0xCAFE_BABE, 400);
 
         rb.push(s1).unwrap();
         rb.push(s2.clone()).unwrap();
