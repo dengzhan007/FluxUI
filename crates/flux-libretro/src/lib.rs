@@ -15,6 +15,7 @@ pub use core::{
 };
 pub use rewind::{
     MAX_REWIND_STATE_BYTES, REWIND_SAMPLE_INTERVAL_FRAMES, RewindBuffer, RewindCircuitBreak,
+    RewindThread,
 };
 pub use video::{
     AspectMode, PixelFormat, VideoFilter, blit_to_canvas, blit_to_canvas_filtered,
