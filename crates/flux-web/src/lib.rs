@@ -1,6 +1,7 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
 pub mod modzip;
+pub mod ops;
 
 use flux_cloud::{
     CloudProfileUpsert, CloudProfileView, CloudSyncConfig as RealCloudSyncConfig,
@@ -561,7 +562,6 @@ fn sync_associated_files_on_rename(
 ) -> RenameSyncSummary {
     let mut sum = RenameSyncSummary::default();
 
-    // 1. Covers under <plat_dir>/{Imgs,imgs,images}
     for folder in ["Imgs", "imgs", "images"] {
         let dir = plat_dir.join(folder);
         if !dir.is_dir() {
@@ -576,7 +576,6 @@ fn sync_associated_files_on_rename(
         }
     }
 
-    // 2. SRAM saves & Save states (+ state PNG thumbnails)
     let mut save_dirs = vec![
         ctx.saves_dir.join(&plat.id),
         ctx.saves_dir.join(&plat.rom_dir),
@@ -622,7 +621,6 @@ fn sync_associated_files_on_rename(
         }
     }
 
-    // 3. Per-game cheats (<cheats_dir>/<platform_id>/<stem>.cht)
     let cheat_dir = ctx.cheats_dir.join(&plat.id);
     if cheat_dir.is_dir() {
         for ext in ["cht", "CHT"] {
@@ -635,7 +633,6 @@ fn sync_associated_files_on_rename(
         }
     }
 
-    // 4. Per-game bezel (<bezels_dir>/<platform_id>/<stem>.png)
     let bezel_dir = ctx.bezels_dir.join(&plat.id);
     if bezel_dir.is_dir() {
         for ext in ["png", "PNG"] {
@@ -648,7 +645,6 @@ fn sync_associated_files_on_rename(
         }
     }
 
-    // 5. PlayStatsStore (favorites, recent history, play duration)
     let mut stats = PlayStatsStore::load(&ctx.play_stats_path);
     let old_str = old_rom_path.to_string_lossy().into_owned();
     let new_str = new_rom_path.to_string_lossy().into_owned();
@@ -658,7 +654,6 @@ fn sync_associated_files_on_rename(
         }
     }
 
-    // 6. Per-game core override & control profile in UserPrefs
     let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
     let changed_core = prefs.rename_game_core_key(&old_str, &new_str);
     let changed_ctrl = prefs.rename_game_controls_key(&old_str, &new_str);
@@ -679,6 +674,11 @@ fn handle_request(
     let method = req.method().clone();
     let raw_url = req.url().to_string();
     let path = raw_url.split('?').next().unwrap_or("/");
+
+    if path.starts_with("/api/ops/") {
+        ops::handle_ops_request(req, ctx, &raw_url, path);
+        return;
+    }
 
     let resp = match (method, path) {
         (Method::Get, "/") => html_response(INDEX_HTML),
@@ -1344,7 +1344,6 @@ fn handle_request(
                             .extension()
                             .and_then(|e| e.to_str())
                             .unwrap_or("");
-                        // Allow user to type either bare stem or stem + original extension.
                         let new_stem = if !ext.is_empty()
                             && raw_new_stem
                                 .to_ascii_lowercase()
@@ -2104,7 +2103,6 @@ mod tests {
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
         let port = handle.port;
 
-        // 1. Add two cloud profiles (WebDAV + LinkSave HTTP)
         let p1 = serde_json::to_vec(&json!({
             "id": "jianguoyun",
             "name": "坚果云 WebDAV",
@@ -2148,7 +2146,6 @@ mod tests {
         );
         assert_eq!(code, 200, "create p2 failed: {body}");
 
-        // 2. List profiles & activate p2 (also includes linksave_cli probe object)
         let (code, body) = http_call(port, "GET", "/api/cloud/profiles", &[], &[]);
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2168,13 +2165,11 @@ mod tests {
         assert_eq!(v["active_profile_id"], "home-linksave");
         assert_eq!(v["config"]["provider"], "linksave");
 
-        // 3. Delete jianguoyun profile
         let (code, body) = http_call(port, "DELETE", "/api/cloud/profiles/jianguoyun", &[], &[]);
         assert_eq!(code, 200, "delete failed: {body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["config"]["profiles"].as_array().unwrap().len(), 1);
 
-        // 4. GET /api/cloud/conflicts returns empty list cleanly
         let (code, body) = http_call(port, "GET", "/api/cloud/conflicts", &[], &[]);
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2217,7 +2212,6 @@ mod tests {
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
         let port = handle.port;
 
-        // Default GET
         let (code, body) = http_call(port, "GET", "/api/system/display", &[], &[]);
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2230,7 +2224,6 @@ mod tests {
         assert_eq!(v["handheld_color"], "auto");
         assert_eq!(v["gb_palette"], "off");
 
-        // POST with out-of-range BCSH values -> clamped
         let patch = serde_json::to_vec(&json!({
             "brightness": 120,
             "contrast": 10,
@@ -2261,7 +2254,6 @@ mod tests {
         assert_eq!(v["gb_palette"], "dmg_green");
         assert_eq!(reload_seq.load(Ordering::Acquire), 1);
 
-        // POST preset
         let preset = serde_json::to_vec(&json!({ "preset": "warm_eye_care" })).unwrap();
         let (code, body) = http_call(
             port,
@@ -2277,7 +2269,6 @@ mod tests {
         assert_eq!(v["gb_palette"], "dmg_green");
         assert_eq!(reload_seq.load(Ordering::Acquire), 2);
 
-        // Unknown preset rejected
         let bad = serde_json::to_vec(&json!({ "preset": "nonexistent" })).unwrap();
         let (code, _) = http_call(
             port,
@@ -2288,7 +2279,6 @@ mod tests {
         );
         assert_eq!(code, 400);
 
-        // POST reset
         let (code, body) = http_call(port, "POST", "/api/system/display/reset", &[], &[]);
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2314,7 +2304,6 @@ mod tests {
         let base_plat = root.join("platforms.toml");
         fs::write(&base_plat, "platforms = []\n").unwrap();
 
-        // Seed a standalone Mod declaring support for gba so /api/cores & /api/library expose it
         let mod_dir = root.join("Mods/gpsp-plus");
         fs::create_dir_all(mod_dir.join("bin")).unwrap();
         fs::write(mod_dir.join("bin/launch.sh"), b"#!/bin/sh\n").unwrap();
@@ -2361,19 +2350,16 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
         let port = handle.port;
 
-        // 1. GET /api/status
         let (code, body) = http_call(port, "GET", "/api/status", &[], &[]);
         assert_eq!(code, 200);
         assert!(body.contains("0.1.0-test"));
 
-        // 1b. GET /api/cores exposes standalone Mod metadata
         let (code, cores_body) = http_call(port, "GET", "/api/cores", &[], &[]);
         assert_eq!(code, 200);
         assert!(cores_body.contains("gpsp_plus"));
         assert!(cores_body.contains("\"runner\":\"standalone\""));
         assert!(cores_body.contains("\"wayland\":true"));
 
-        // 2. GET & PUT /api/prefs
         let (code, _) = http_call(port, "GET", "/api/prefs", &[], &[]);
         assert_eq!(code, 200);
         let prefs_json = serde_json::to_vec(&UserPrefs {
@@ -2392,7 +2378,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(code, 200);
         assert_eq!(reload_seq.load(Ordering::Acquire), 1);
 
-        // 2b. GET & POST /api/system/hardware
         let (code, hw_body) = http_call(port, "GET", "/api/system/hardware", &[], &[]);
         assert_eq!(code, 200);
         let hw_v: serde_json::Value = serde_json::from_str(&hw_body).unwrap();
@@ -2429,7 +2414,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(hw_post_v["rewind_buffer_mb"], 64);
         assert_eq!(hw_post_v["sleep_timeout_secs"], 300);
 
-        // 3. POST /api/wallpapers/upload -> returns dominant color & led_color
         let png_bytes = make_solid_png(34, 197, 94);
         let (code, body) = http_call(
             port,
@@ -2445,11 +2429,9 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert!(body.contains("\"green\""));
         assert_eq!(reload_seq.load(Ordering::Acquire), 3);
 
-        // 4. Path traversal rejected
         let (code, _) = http_call(port, "GET", "/api/wallpapers/file/..%2Fuser.toml", &[], &[]);
         assert!(code == 400 || code == 403);
 
-        // 5. POST /api/platforms -> writes custom.toml & increments reload_seq
         let plat_json = br##"{"id":"pico8","name":"PICO-8","category":"handheld","media_type":"cart","theme_color":"#EF4444","led_color":"red","rom_dir":"PICO8","extensions":["p8"],"runner":"direct","core":"/usr/bin/pico8"}"##;
         let (code, _) = http_call(
             port,
@@ -2462,7 +2444,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert!(root.join("platforms.d/custom.toml").is_file());
         assert_eq!(reload_seq.load(Ordering::Acquire), 4);
 
-        // 6. M7: Streaming ROM upload + extension check + path traversal rejection
         let gba_plat = br##"{"id":"gba","name":"Game Boy Advance","category":"handheld","media_type":"cart","theme_color":"#8B5CF6","led_color":"magenta","rom_dir":"GBA","extensions":["gba","zip"],"runner":"retroarch","core":"mgba_libretro.so"}"##;
         let (code, _) = http_call(
             port,
@@ -2473,7 +2454,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         );
         assert_eq!(code, 200);
 
-        // Reject path traversal
         let (code, _) = http_call(
             port,
             "POST",
@@ -2483,7 +2463,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         );
         assert_eq!(code, 400);
 
-        // Reject mismatched extension
         let (code, _) = http_call(
             port,
             "POST",
@@ -2493,7 +2472,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         );
         assert_eq!(code, 400);
 
-        // Upload valid GBA ROM
         let (code, body) = http_call(
             port,
             "POST",
@@ -2505,7 +2483,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert!(body.contains("\"ok\":true"));
         assert!(root.join("Games/GBA/Metroid Fusion.gba").is_file());
 
-        // 7. M7: Cover upload (PNG) & GET /api/library filter & GET /api/covers/file
         let cover_png = make_solid_png(56, 189, 248);
         let (code, _) = http_call(
             port,
@@ -2536,7 +2513,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         );
         assert_eq!(code, 200);
 
-        // 8. M7 + M14.1 + M14.2: Favorite toggle + per-game core override + synced ROM rename + Pinyin search
         let rom_path_str = root.join("Games/GBA/Metroid Fusion.gba").to_string_lossy().into_owned();
         let fav_req = serde_json::to_vec(&json!({
             "rom_path": rom_path_str,
@@ -2569,7 +2545,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(code, 200);
         assert!(gc_body.contains("\"core_override\":\"gpsp_plus\""));
 
-        // Seed SRAM, state0, state0.png, cheat, and per-game bezel to verify synced rename
         fs::create_dir_all(root.join("Saves/gba")).unwrap();
         fs::write(root.join("Saves/gba/Metroid Fusion.srm"), b"SRAM").unwrap();
         fs::write(root.join("Saves/gba/Metroid Fusion.state0"), b"STATE0").unwrap();
@@ -2603,14 +2578,12 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert!(root.join("Cheats/gba/银河战士 融合.cht").is_file());
         assert!(root.join("Bezels/gba/银河战士 融合.png").is_file());
 
-        // Pinyin initial search on GET /api/library finds renamed Chinese game & keeps favorite + core_override
         let (code, py_body) = http_call(port, "GET", "/api/library?platform=gba&q=yhzs", &[], &[]);
         assert_eq!(code, 200);
         assert!(py_body.contains("银河战士 融合"), "pinyin search failed: {py_body}");
         assert!(py_body.contains("\"favorite\":true"));
         assert!(py_body.contains("\"core_override\":\"gpsp_plus\""));
 
-        // Reset per-game core back to follow platform
         let new_rom_str = root.join("Games/GBA/银河战士 融合.gba").to_string_lossy().into_owned();
         let gc_clear = serde_json::to_vec(&json!({
             "rom_path": new_rom_str,
@@ -2642,7 +2615,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(code, 200);
         assert!(!root.join("Games/GBA/银河战士 融合.gba").exists());
 
-        // 9. M10: Zip Mod install / list / uninstall + Zip Slip / Zip Bomb security
         let cores_dir = root.join("Cores");
         fs::create_dir_all(&cores_dir).unwrap();
         let make_zip = |files: &[(&str, &[u8])]| -> Vec<u8> {
@@ -2660,7 +2632,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             buf.into_inner()
         };
 
-        // 9a. Valid Mod zip with redundant top-level folder -> stripped and installed
         let mod_zip = make_zip(&[
             ("cool-theme/theme.toml", b"id = \"cool\"\nname = \"Cool\"\n"),
             ("cool-theme/readme.txt", b"hello"),
@@ -2676,12 +2647,10 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert!(body.contains("\"kind\":\"mod\""));
         assert!(root.join("Mods/cool-theme/theme.toml").is_file());
 
-        // 9b. GET /api/mods/installed lists cool-theme
         let (code, body) = http_call(port, "GET", "/api/mods/installed", &[], &[]);
         assert_eq!(code, 200);
         assert!(body.contains("cool-theme"));
 
-        // 9c. DELETE /api/mods/installed removes cool-theme
         let (code, _) = http_call(
             port,
             "DELETE",
@@ -2692,7 +2661,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(code, 200);
         assert!(!root.join("Mods/cool-theme").exists());
 
-        // 9d. Zip Slip (../evil.txt) blocked with 400
         let slip_zip = make_zip(&[("../evil.txt", b"pwned")]);
         let (code, body) = http_call(
             port,
@@ -2703,7 +2671,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         );
         assert_eq!(code, 400, "expected 400 for zip slip, got {code}: {body}");
 
-        // 9e. Zip Bomb (> 2000 entries) blocked with 400
         let many_names: Vec<String> = (0..2005).map(|i| format!("f{i}.png")).collect();
         let many_files: Vec<(&str, &[u8])> = many_names.iter().map(|s| (s.as_str(), &b"x"[..])).collect();
         let bomb_zip = make_zip(&many_files);
@@ -2716,7 +2683,6 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         );
         assert_eq!(code, 400, "expected 400 for zip bomb, got {code}: {body}");
 
-        // 9f. Core zip unit test directly with isolated cores_dir
         let core_zip_bytes = make_zip(&[("custom_libretro.so", b"ELF")]);
         let core_zip_path = root.join("core_test.zip");
         fs::write(&core_zip_path, core_zip_bytes).unwrap();
