@@ -1,8 +1,9 @@
-//! Web Ops Suite (M14.5b / M14.5c):
+//! Web Ops Suite (M14.5b / M14.5c / M14.6):
 //! - OTA package validation, atomic staging/swap, rollback, and GitHub release check
 //! - System & emulator log discovery, tail preview, ZIP bundle export, and safe truncation
 //! - Scoped online file manager with strict path-traversal & symlink-escape protection
 //! - System clock (SNTP + timezone) & TF card storage health / fsck self-healing
+//! - PortMaster GUI adaptation (1024x768 4:3, CJK/English typography, unified A/B mapping)
 
 #[path = "syshealth.rs"]
 pub mod syshealth;
@@ -945,6 +946,88 @@ pub(crate) fn handle_ops_request(
             }
         }
 
+        // ---- PortMaster GUI Adaptation (1024x768 4:3, CJK, A/B) ----
+        (Method::Get, "/api/ops/portmaster") => {
+            let cfg_path = flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
+            let cfg = flux_core::PortMasterConfig::load(&cfg_path);
+            let st = flux_core::inspect_portmaster_status(&cfg);
+            json_resp(200, serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Post, "/api/ops/portmaster/config") => {
+            #[derive(Deserialize)]
+            struct PmPatch {
+                enabled: Option<bool>,
+                swap_ab: Option<bool>,
+                language: Option<String>,
+                font_scale: Option<f32>,
+                line_height_scale: Option<f32>,
+                use_pocket_ais_theme: Option<bool>,
+                color_scheme: Option<String>,
+            }
+            match read_json_body::<PmPatch>(&mut req) {
+                Ok(p) => {
+                    let cfg_path =
+                        flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
+                    let mut cfg = flux_core::PortMasterConfig::load(&cfg_path);
+                    if let Some(v) = p.enabled {
+                        cfg.enabled = v;
+                    }
+                    if let Some(v) = p.swap_ab {
+                        cfg.swap_ab = v;
+                    }
+                    if let Some(v) = p.language {
+                        cfg.language = v;
+                    }
+                    if let Some(v) = p.font_scale {
+                        cfg.font_scale = v;
+                    }
+                    if let Some(v) = p.line_height_scale {
+                        cfg.line_height_scale = v;
+                    }
+                    if let Some(v) = p.use_pocket_ais_theme {
+                        cfg.use_pocket_ais_theme = v;
+                    }
+                    if let Some(v) = p.color_scheme {
+                        cfg.color_scheme = v;
+                    }
+                    let cfg = cfg.sanitized();
+                    if let Err(e) = cfg.save(&cfg_path) {
+                        err_resp(500, &e)
+                    } else {
+                        let report = if cfg.enabled {
+                            Some(flux_core::apply_portmaster_adaptation(&cfg))
+                        } else {
+                            None
+                        };
+                        let st = flux_core::inspect_portmaster_status(&cfg);
+                        json_resp(
+                            200,
+                            json!({
+                                "ok": true,
+                                "status": st,
+                                "report": report,
+                            }),
+                        )
+                    }
+                }
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        (Method::Post, "/api/ops/portmaster/apply") => {
+            let cfg_path = flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
+            let cfg = flux_core::PortMasterConfig::load(&cfg_path);
+            let report = flux_core::apply_portmaster_adaptation(&cfg);
+            let st = flux_core::inspect_portmaster_status(&cfg);
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "status": st,
+                    "report": report,
+                }),
+            )
+        }
+
         // ---- System Clock (SNTP + Timezone) ----
         (Method::Get, "/api/ops/clock") => {
             let cfg_path = syshealth::ClockConfig::path_for_prefs(&ctx.user_prefs_path);
@@ -1510,6 +1593,34 @@ mod tests {
         assert_eq!(code, 200);
         let body = String::from_utf8_lossy(&raw);
         assert!(body.contains("0.9.9-ops"));
+
+        // 1b. PortMaster GUI adaptation status, config update & apply
+        let (code, raw) = http_call_raw(port, "GET", "/api/ops/portmaster", &[], &[]);
+        assert_eq!(code, 200);
+        let pm: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(pm["config"]["language"], "zh_CN");
+        assert_eq!(pm["config"]["swap_ab"], false);
+        assert!(pm["sdl_gamecontrollerconfig"].as_str().unwrap().contains("a:b1,b:b0"));
+
+        let (code, raw) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/portmaster/config",
+            &[("Content-Type", "application/json")],
+            br#"{"swap_ab":true,"font_scale":1.65,"color_scheme":"Day","language":"en_US"}"#,
+        );
+        assert_eq!(code, 200);
+        let pm2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(pm2["status"]["config"]["swap_ab"], true);
+        assert_eq!(pm2["status"]["config"]["color_scheme"], "Day");
+        assert_eq!(pm2["status"]["config"]["language"], "en_US");
+        assert!(pm2["status"]["sdl_gamecontrollerconfig"]
+            .as_str()
+            .unwrap()
+            .contains("a:b0,b:b1"));
+
+        let (code, _) = http_call_raw(port, "POST", "/api/ops/portmaster/apply", &[], &[]);
+        assert_eq!(code, 200);
 
         // 2. Clock status & config update
         let (code, raw) = http_call_raw(port, "GET", "/api/ops/clock", &[], &[]);
