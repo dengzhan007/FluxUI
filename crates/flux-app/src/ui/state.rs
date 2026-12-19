@@ -1488,7 +1488,7 @@ mod tests {
         assert_eq!(r1.len(), 1);
         assert!(r1[0].game.title.contains("恶魔城"));
 
-        let r2 = state.search_all_games("ps1 zhhx");
+        let r2 = state.search_all_games("ps1 zzhx");
         assert_eq!(r2.len(), 1);
         assert!(r2[0].game.title.contains("最终幻想"));
 
