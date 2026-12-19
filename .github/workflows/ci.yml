@@ -33,12 +33,18 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app
+      - name: Cross-compile librkcrypto stub for aarch64
+        run: |
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wl,-soname,librkcrypto.so \
+            -o target/librkcrypto.so tools/rkcrypto-stub/rkcrypto_stub.c
       - name: Stage BaseOS frontend package
         run: |
           STAGE=dist/fluxui
-          mkdir -p "$STAGE/bin" "$STAGE/config" "$STAGE/profiles"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/config" "$STAGE/profiles"
           cp target/aarch64-unknown-linux-gnu/device/fluxui "$STAGE/bin/fluxui"
           chmod 0755 "$STAGE/bin/fluxui"
+          cp target/librkcrypto.so "$STAGE/lib/librkcrypto.so"
+          chmod 0755 "$STAGE/lib/librkcrypto.so"
           cp config/platforms.toml "$STAGE/config/platforms.toml"
           cp packaging/baseos/baseos-frontend.conf "$STAGE/baseos-frontend.conf"
           cp packaging/baseos/profiles/pocket-ais.conf "$STAGE/profiles/pocket-ais.conf"
