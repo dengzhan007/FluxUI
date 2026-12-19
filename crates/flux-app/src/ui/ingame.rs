@@ -1,6 +1,6 @@
 //! In-process libretro game loop, data-driven hotkey state machine, native pause menu,
-//! full 16-button remap/Turbo & linkSlot/dArkOS hotkeys with Press-A 5s countdown capture,
-//! in-game TXT/EPUB guide reader, XOR-RLE Rewind/FF coordination,
+//! full 16-button remap/Turbo & game hotkeys with Press-A 5s countdown capture,
+//! in-game TXT/EPUB guide reader, smooth 60 FPS XOR-RLE Rewind / FF coordination,
 //! and `HOME` background suspend / 0ms resume.
 //!
 //! Reuses FluxUI's existing KMSDRM/GLES2 `SdlVideo`, `Canvas`, `AudioEngine`, and `evdev`
@@ -528,7 +528,6 @@ pub fn run_ingame_loop(
     let mut rewind_active = state.user_prefs.effective_rewind_enabled(&platform.id);
     let mut rewind_buf = RewindBuffer::new(state.user_prefs.effective_rewind_buffer_mb());
     let mut rewind_frame_counter: u32 = 0;
-    let mut last_rewind_pop = Instant::now();
     let mut prev_ff_active = session.fast_forward;
     let mut axis_state = (0i8, 0i8);
     let mut hotkeys = HotkeyStateMachine::new(state.user_prefs.hotkeys.clone());
@@ -1443,17 +1442,19 @@ pub fn run_ingame_loop(
         let ff_speed = state.user_prefs.effective_fast_forward_speed();
         let mut frames_advanced: u32 = 1;
         if rewinding {
-            if now.duration_since(last_rewind_pop) >= Duration::from_millis(90) {
-                last_rewind_pop = now;
-                if let Some(snap) = rewind_buf.pop() {
-                    let _ = core.unserialize(&snap);
-                    audio.clear_game_stream();
-                } else {
-                    ingame_toast = Some((
-                        "已回溯到缓冲起点".to_string(),
-                        Instant::now() + Duration::from_millis(1000),
-                    ));
+            if let Some(snap) = rewind_buf.pop() {
+                if core.unserialize(&snap) {
+                    // Advance 1 neutral frame so the libretro core immediately renders
+                    // the restored state into its video framebuffer (smooth 60 FPS reverse playback).
+                    core.run_frame(&flux_libretro::JoypadState::default());
                 }
+                audio.clear_game_stream();
+            } else {
+                audio.clear_game_stream();
+                ingame_toast = Some((
+                    "已回溯到缓冲起点".to_string(),
+                    Instant::now() + Duration::from_millis(1000),
+                ));
             }
         } else {
             let steps = if ff_active { ff_speed.max(1) } else { 1 };
