@@ -39,6 +39,30 @@ impl Default for ThemeVariant {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseMode {
+    #[default]
+    Flat,
+    Folder,
+}
+
+impl BrowseMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "平铺模式",
+            Self::Folder => "文件夹模式",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Flat => Self::Folder,
+            Self::Folder => Self::Flat,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeScheme {
@@ -679,6 +703,8 @@ pub struct UserPrefs {
     pub aspect_mode: String,
     #[serde(default)]
     pub platform_aspect: BTreeMap<String, String>,
+    #[serde(default)]
+    pub browse_mode: BrowseMode,
 }
 
 impl Default for UserPrefs {
@@ -711,6 +737,7 @@ impl Default for UserPrefs {
             bgm_volume: default_bgm_volume(),
             aspect_mode: default_aspect_mode(),
             platform_aspect: BTreeMap::new(),
+            browse_mode: BrowseMode::Flat,
         }
     }
 }
@@ -862,11 +889,13 @@ list_ratio = 0.44
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
             ui_sfx: Some(false),
+            browse_mode: BrowseMode::Folder,
             ..UserPrefs::default()
         };
         prefs.save(&path).expect("save user prefs");
         let loaded = UserPrefs::load(&path);
         assert_eq!(loaded, prefs);
+        assert_eq!(loaded.browse_mode, BrowseMode::Folder);
         let _ = fs::remove_dir_all(&dir);
     }
 
