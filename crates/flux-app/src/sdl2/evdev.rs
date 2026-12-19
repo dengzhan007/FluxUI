@@ -721,9 +721,11 @@ impl InGameVolumeWatcher {
         const EV_KEY: u16 = 0x01;
         const KEY_VOLUMEDOWN: u16 = 114;
         const KEY_VOLUMEUP: u16 = 115;
+        const KEY_BACK: u16 = 158;
         const BTN_SOUTH: u16 = 0x130;
         const BTN_START: u16 = 0x13b;
         const BTN_MODE: u16 = 0x13c;
+        const BTN_TRIGGER_HAPPY1: u16 = 0x2c0;
         const EVIOCGBIT_KEY_96: libc::c_ulong = 0x8060_4521;
 
         #[repr(C)]
@@ -787,9 +789,10 @@ impl InGameVolumeWatcher {
                 code: 0,
                 value: 0,
             };
+            let mut back_held = false;
             let mut home_held = false;
             let mut start_held = false;
-            let mut combo_since: Option<Instant> = None;
+            let mut exit_tracker = ExternalExitTracker::default();
 
             while !stop_bg.load(Ordering::Relaxed) {
                 for &fd in &fds {
@@ -800,6 +803,7 @@ impl InGameVolumeWatcher {
                         }
                         if ev.ev_type == EV_KEY {
                             match ev.code {
+                                BTN_TRIGGER_HAPPY1 | KEY_BACK => back_held = ev.value != 0,
                                 BTN_MODE => home_held = ev.value != 0,
                                 BTN_START => start_held = ev.value != 0,
                                 KEY_VOLUMEUP | KEY_VOLUMEDOWN if ev.value == 1 || ev.value == 2 => {
@@ -814,13 +818,8 @@ impl InGameVolumeWatcher {
                         }
                     }
                 }
-                if home_held && start_held {
-                    let t0 = combo_since.get_or_insert_with(Instant::now);
-                    if t0.elapsed() >= Duration::from_millis(1500) {
-                        force_bg.store(true, Ordering::Relaxed);
-                    }
-                } else {
-                    combo_since = None;
+                if exit_tracker.update(back_held, home_held, start_held, Instant::now()) {
+                    force_bg.store(true, Ordering::Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -856,6 +855,39 @@ impl InGameVolumeWatcher {
             }
         }
         self.volume.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Tracks long-press `BACK` (1.3s) or `HOME+START` (1.5s) to cleanly exit external emulators.
+#[derive(Default)]
+struct ExternalExitTracker {
+    back_since: Option<Instant>,
+    combo_since: Option<Instant>,
+}
+
+impl ExternalExitTracker {
+    const BACK_EXIT_MS: u64 = 1300;
+    const COMBO_EXIT_MS: u64 = 1500;
+
+    fn update(&mut self, back_held: bool, home_held: bool, start_held: bool, now: Instant) -> bool {
+        let mut trigger = false;
+        if back_held {
+            let t0 = self.back_since.get_or_insert(now);
+            if now.duration_since(*t0) >= Duration::from_millis(Self::BACK_EXIT_MS) {
+                trigger = true;
+            }
+        } else {
+            self.back_since = None;
+        }
+        if home_held && start_held {
+            let t0 = self.combo_since.get_or_insert(now);
+            if now.duration_since(*t0) >= Duration::from_millis(Self::COMBO_EXIT_MS) {
+                trigger = true;
+            }
+        } else {
+            self.combo_since = None;
+        }
+        trigger
     }
 }
 
@@ -895,5 +927,29 @@ mod tests {
         assert!(f.is_pressed(DpadDir::Left));
         f.flush(t0 + Duration::from_millis(71)); // 21ms >= 20ms
         assert!(!f.is_pressed(DpadDir::Left));
+    }
+
+    #[test]
+    fn external_exit_tracker_requires_long_press_back_or_home_start_combo() {
+        let mut tr = ExternalExitTracker::default();
+        let t0 = Instant::now();
+
+        // Short press BACK (< 1.3s) never triggers exit
+        assert!(!tr.update(true, false, false, t0));
+        assert!(!tr.update(true, false, false, t0 + Duration::from_millis(900)));
+        assert!(!tr.update(false, false, false, t0 + Duration::from_millis(950)));
+
+        // Re-press BACK and hold >= 1.3s -> triggers exit
+        let t1 = t0 + Duration::from_millis(1000);
+        assert!(!tr.update(true, false, false, t1));
+        assert!(!tr.update(true, false, false, t1 + Duration::from_millis(1299)));
+        assert!(tr.update(true, false, false, t1 + Duration::from_millis(1300)));
+
+        // Reset and test HOME+START fallback (>= 1.5s)
+        assert!(!tr.update(false, false, false, t1 + Duration::from_millis(1400)));
+        let t2 = t1 + Duration::from_millis(1500);
+        assert!(!tr.update(false, true, true, t2));
+        assert!(!tr.update(false, true, true, t2 + Duration::from_millis(1400)));
+        assert!(tr.update(false, true, true, t2 + Duration::from_millis(1500)));
     }
 }

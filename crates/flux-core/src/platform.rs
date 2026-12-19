@@ -213,10 +213,11 @@ mod tests {
         assert_eq!(nds.core, "/storage/.config/drastic/flux-launch.sh");
         let psp = catalog.by_id("psp").expect("psp present");
         assert_eq!(psp.runner, RunnerKind::EmmcBridge);
-        assert!(!psp.wayland);
+        assert!(psp.wayland);
         assert_eq!(psp.args, vec!["--pause-menu-exit", "{chroot_rom}"]);
         let ports = catalog.by_id("ports").expect("ports present");
         assert_eq!(ports.runner, RunnerKind::EmmcBridge);
+        assert!(ports.wayland);
         assert_eq!(ports.core, "/bin/bash");
         assert_eq!(ports.args, vec!["{chroot_rom}"]);
         let gba = catalog.by_id("gba").expect("gba present");

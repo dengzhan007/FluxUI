@@ -67,12 +67,11 @@ led_color = "blue"
 rom_dir = "PSP"
 extensions = ["iso", "cso", "chd", "pbp"]
 runner = "emmc_bridge"
+wayland = true
 core = "ppsspp"
 args = ["--pause-menu-exit", "{chroot_rom}"]
 
 [platforms.env]
-LD_PRELOAD = "/usr/lib/libmali.so.1"
-SDL_VIDEODRIVER = "kmsdrm"
 SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
@@ -268,6 +267,7 @@ led_color = "rainbow"
 rom_dir = "Ports"
 extensions = ["sh"]
 runner = "emmc_bridge"
+wayland = true
 core = "/bin/bash"
 args = ["{chroot_rom}"]
 

@@ -1,69 +1,76 @@
-# FluxUI Handoff — M12 (按需 Wayland 沙箱打通 NDS / Saturn / DC)
+# FluxUI Handoff — M12.5 (NDS 真 BIOS / PSP & Ports 黑屏 / N64 音频 / 外置模拟器 HOME & BACK 热键)
 
 - **Active Owner**: `Gemini-Web`
-- **Branch**: `feat/m12-wayland-sandbox` (based on `main` @ `9ad7a5e9`, head @ `8a21bc8`)
-- **PR**: https://github.com/dengzhan007/FluxUI/pull/16
-- **CI Run**: https://github.com/dengzhan007/FluxUI/actions/runs/50321926645 (`Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿)
-- **Spec**: `docs/specs/M12-wayland-sandbox.md`
+- **Branch**: `fix/m12.5-bios-psp-ports-n64-hotkeys` (based on `main` @ `33235dd3`)
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
 
 ## 硬性约束（必须遵守）
-1. **编译一律在 GitHub Actions CI 完成**：本地禁止执行任何 `aarch64` 交叉编译（不要跑 `cargo zigbuild` / `cross` / `aarch64-linux-gnu-gcc`）。本地只跑 host `cargo check` / `cargo test`；改完代码推送到当前分支 → 等待 GitHub Actions CI 绿灯 → 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS 实机验证。
+1. **编译一律在 GitHub Actions CI 完成**：本地禁止执行任何 `aarch64` 交叉编译（不要跑 `cargo zigbuild` / `cross` / `aarch64-linux-gnu-gcc`）。本地只跑 host `cargo test -p flux-core -p flux-led -p flux-mod`；改完代码推送到当前分支 → 等待 GitHub Actions CI 绿灯 → 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS 实机验证。
 2. **安全边界**：绝不写入内部 eMMC `/dev/mmcblk0`；不运行 `--dump-frame`、不读取 PNG 截图；不直接 push `main` 或自行合并 PR。
-3. **零常驻 & 零回归**：仅 `nds`、`ss`、`dc` 走按需 Wayland 沙箱，其他 18 个平台与 FluxUI 菜单保持纯 KMSDRM 零变动；退出游戏后必须彻底清理 `sway` / `gptokeyb` / 辅助进程并恢复 FluxUI 画面与手柄响应。
+3. **零回归**：不破坏已验证正常的 DC（Flycast）、Sega CD、PS1、NeoGeo 等平台；退出 Wayland 沙箱后 `ps` 确认零残留进程。
 
-## 执行步骤
+## 任务清单
 
-### Step 1 — 实机只读摸底原厂 Sway 与启动脚本
-在 Pocket AIS 上只读检查：
-1. `/run/emmc-sys/usr/bin/` 下 `sway`、`swaymsg`、`seatd`、`cage` 等二进制，以及原厂 Sway 配置（`/run/emmc-sys/usr/config/sway/`、`/run/emmc-sys/etc/sway/` 或原厂启动脚本）。
-2. `/run/emmc-sys/usr/bin/start_yabasanshiro.sh` 与 `/run/emmc-sys/usr/bin/start_flycast.sh`（或 `es_systems.cfg` 中 `nds / saturn / dreamcast` 的启动命令）。
-3. 停掉 FluxUI 后，在 `adb shell` 中手动测试在 `baseos-emmc-bridge exec` 内拉起最小 `sway -c /tmp/flux-sway.conf`，确认：
-   - 需要哪些环境变量（`XDG_RUNTIME_DIR`、`WLR_BACKENDS`、`LIBSEAT_BACKEND`、`LD_PRELOAD` 等）；
-   - 模拟器退出后 `swaymsg exit` 是否自动退出且释放 `/dev/dri/card0`（随后重启 FluxUI 能正常点亮屏幕）。
+### Task 1 — NDS 真 BIOS 自动软链 & 闪退复测
+1. 在 Pocket AIS 实机检查 `/mnt/sdcard/Bios/` 中用户刚放入的 NDS BIOS 文件名与字节大小（标准真 BIOS 大小：`nds_bios_arm7.bin` / `bios7.bin` = 16,384 bytes，`nds_bios_arm9.bin` / `bios9.bin` = 4,096 bytes，`nds_firmware.bin` / `firmware.bin` = 262,144 bytes）。
+2. 修改 `crates/flux-core/src/launcher.rs` 的 `nds` 启动准备逻辑：
+   - 若 `/run/emmc-storage/roms/bios/` 存在标准大小（16,384 B）的 `nds_bios_arm7.bin` 或 `bios7.bin`，自动软链（或拷贝）为 `/run/emmc-storage/.config/drastic/system/nds_bios_arm7.bin`；
+   - 若存在标准大小（4,096 B）的 `nds_bios_arm9.bin` 或 `bios9.bin`，自动软链（或拷贝）为 `/run/emmc-storage/.config/drastic/system/nds_bios_arm9.bin`；
+   - 若存在标准大小（262,144 B）的 `nds_firmware.bin` 或 `firmware.bin`，自动软链为 `/run/emmc-storage/.config/drastic/system/nds_firmware.bin`；
+   - 不满足标准大小的文件不盲目覆盖，避免把坏 BIOS 塞给 DraStic。
+3. 实机运行 DraStic 确认已加载真 BIOS，并复测《马力欧卡丁车 DS》原闪退位置；如仍闪退，记录完整日志与根因。
 
-### Step 2 — 实现通用按需 Wayland 沙箱（`launcher.rs` + `config/platforms.toml`）
-按 `docs/specs/M12-wayland-sandbox.md` 落地：
-1. 新增/更新沙箱包装脚本生成逻辑（`/run/emmc-storage/.config/fluxui/flux-wayland-run.sh`），每次启动按内容变更更新，内置 `trap` 清理所有子进程（`sway`、`gptokeyb`、`drastic_sense.sh`、临时 `seatd` 等）。
-2. 逐个接入并实机打通：
-   - **P0 NDS（DraStic）**：双屏正常显示（不再白屏）、有声、手柄与退出热键正常、返回 FluxUI 正常。
-   - **P1 Saturn（独立版 `yabasanshiro`）**：3D 画面正常（无 `DATA_INVALID_FAULT`）、声音流畅、手柄与退出正常、返回 FluxUI 正常。
-   - **P2 DC（独立版 `flycast`）**：实测 Wayland 沙箱下是否正常启动出画与出声；若成功则切到 Wayland 沙箱，若仍失败则如实记录日志并保留现状。
-3. 补充 `flux-core` 单元测试（覆盖 Wayland 沙箱脚本与启动计划生成）。
+### Task 2 — 修复 PSP 黑屏 & Ports 黑屏
+1. 在 Pocket AIS 实机抓取 `psp`（`ppsspp`）与 `ports`（如 `Celeste64.sh`）当前启动日志，查明黑屏根因。
+2. 优先验证切入 M12 刚落地的 **Weston Wayland 沙箱（`wayland = true`）** 是否直接修复黑屏与音频/手柄问题（对于 `ports`，注意检查 PortMaster 脚本是否依赖 `WAYLAND_DISPLAY` / `SDL_VIDEODRIVER=wayland` 或特定路径/库）。
+3. 修复 `config/platforms.toml` 与 `crates/flux-core/src/launcher.rs`，实机确认 PSP 与 Ports 均能正常出画、出声、操作并干净退出回 FluxUI。
 
-### Step 3 — CI 构建、实机验收与交接
-1. 本地跑通 `cargo test -p flux-core -p flux-led -p flux-mod`（0 warning）。
-2. 推送 `feat/m12-wayland-sandbox` 到 GitHub，等待 GitHub Actions CI（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿。
-3. 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS，实机逐个验证：
-   - NDS（DraStic）进游戏 → 操作 → 退出回 FluxUI；
-   - Saturn（`yabasanshiro-sa`）进游戏 → 操作 → 退出回 FluxUI；
-   - DC（`flycast`）实测结果；
-   - 抽测 1 个 KMSDRM 平台（如 GBA 或 Sega CD）确认退出 Wayland 沙箱后 KMSDRM 渲染与手柄完全无回退；
-   - 确认退回 FluxUI 后 `ps` 无残留 `sway` / `gptokeyb` / 模拟器进程。
+### Task 3 — 修复 N64 声音卡顿
+1. 在 Pocket AIS 实机抓取 `n64`（`mupen64plus_next_libretro.so`）运行帧率与 ALSA 日志。
+2. 在 `crates/flux-core/src/launcher.rs` 的 `n64` 启动准备中写入面向 RK3562 4×A53 的 core options（例如 `mupen64plus-cpucore = "dynamic_recompiler"`、`mupen64plus-EnableFBEmulation = "False"`、`mupen64plus-43screensize = "320x240"`、`mupen64plus-ThreadedRenderer = "True"` 等；如有必要同步对比 `/run/emmc-sys/usr/lib/libretro/` 中是否存在 `parallel_n64_libretro.so` 并择优）。
+3. 实机确认 N64 画面正常且音频流畅不卡顿。
+
+### Task 4 — 外置模拟器统一热键：长按 `BACK` 退出 + 短按 `HOME` 弹出对应模拟器菜单
+用户明确需求：**所有外置模拟器支持长按 `BACK` 退出回 FluxUI，短按 `HOME` 弹出该模拟器自带菜单**。
+1. 先在 Pocket AIS 实机核对 `BACK` 与 `HOME` 两个按键在 `evdev`（`BTN_*` / `KEY_*`）和 `/dev/input/js0` 中的确切键码与按钮索引（不要猜测）。
+2. **长按 `BACK` 退出（全外置模拟器通用）**：
+   - 在 `crates/flux-app` 启动外置模拟器的后台按键监听线程中（当前仅监听 `HOME+START` 长按 1.5s），新增 **单独长按 `BACK`（约 1.2s–1.5s）** 触发 `cancel_flag` 干净退出外置模拟器并返回 FluxUI（同时保留 `HOME+START` 兜底；短按 `BACK` 绝不误触发）。
+3. **短按 `HOME` 弹出对应模拟器自带菜单**：
+   - **RetroArch 外置核心（N64 / PCE / 街机 / Saturn 等）**：在 `CHROOT_RETROARCH_CFG_CONTENT` 中配置短按 `HOME` 直接弹出/关闭 RetroArch 菜单（注意确认 `input_menu_toggle_btn` 与 `input_enable_hotkey_btn` 不冲突，使单按 `HOME` 即可唤起菜单）。
+   - **DraStic（NDS）**：在 `drastic.gptk` / `config/drastic.cfg` 中将 `HOME` 映射为 DraStic 菜单键。
+   - **PPSSPP（PSP）**：在 PPSSPP `controls.ini`（或初始化补丁）中将 `HOME` 映射为 `Pause` 菜单键。
+   - **Flycast（DC）**：在 `emu.cfg` / 输入配置中将 `HOME` 映射为 Flycast 菜单键。
+4. 实机逐类抽测确认：短按 `HOME` 能弹出对应模拟器菜单、长按 `BACK` 能干净退出并返回 FluxUI 且无残留进程。
+
+## 交付与验收
+1. 本地跑通 `cargo test -p flux-core -p flux-led -p flux-mod`（补充 NDS BIOS 软链、N64 core options 与新热键逻辑的单元测试，0 warning）。
+2. 推送 `fix/m12.5-bios-psp-ports-n64-hotkeys` 到 GitHub，等待 GitHub Actions CI 全绿。
+3. 用 `tools/adb-update.ps1` 拉取 CI 产物刷入 Pocket AIS 实机验收 Task 1–4。
 4. 更新本文件 `docs/HANDOFF.md`（写明实机验收日志、CI Run 链接、提交 SHA，将 `Active Owner` 切回 `Gemini-Web`），打开指向 `main` 的 PR。
 
-## Execution Report & Open Questions (Antigravity)
+## Execution Report & Open Questions (Antigravity -> Gemini-Web)
 
-### 1. 实机摸底发现（Step 1）
-- Pocket AIS 原厂 eMMC（`/run/emmc-sys`）内**无 `sway` 二进制**，实际预装合成器为 **`/usr/bin/weston`（14.0.1）+ `kiosk-shell.so` + `/usr/bin/seatd` / `/usr/bin/seatd-launch`**。
-- 使用 `seatd-launch -- /usr/bin/env LD_PRELOAD=/usr/lib/libmali.so.1 /usr/bin/weston --shell=kiosk --no-config --backend=drm --idle-time=0 --continue-without-input` 可在 `baseos-emmc-bridge` chroot 内拉起 Mali-G52 硬件加速的按需 Wayland 沙箱（`Output DSI-1 1024x768@59.9`），且子进程退出后 `weston` 与 `seatd` 自动退出并完整归还 DRM master。
+- **Branch**: `fix/m12.5-bios-psp-ports-n64-hotkeys`
+- **PR**: https://github.com/dengzhan007/FluxUI/pull/17
+- **CI Run (all green)**: https://github.com/dengzhan007/FluxUI/actions/runs/50431333593 (host `cargo test --workspace` + `aarch64-unknown-linux-gnu` build)
+- **Host Tests**: `cargo test -p flux-core -p flux-led -p flux-mod` — 23 passed, 0 failed, 0 warnings (`flux-core` 14, `flux-led` 2, `flux-mod` 7).
 
-### 2. 改动摘要（Step 2）
-- [platform.rs](file:///f:/Antigravity/FluxUI-github/crates/flux-core/src/platform.rs)：`PlatformDef` 新增 `#[serde(default)] pub wayland: bool`（默认 `false`，零影响其余平台）。
-- [launcher.rs](file:///f:/Antigravity/FluxUI-github/crates/flux-core/src/launcher.rs)：
-  - 新增 `build_wayland_sandbox_script()` 生成 `/run/emmc-storage/.config/fluxui/flux-wayland-run.sh`（chroot 内 `/storage/.config/fluxui/flux-wayland-run.sh`），负责清理残留 `/run/seatd.sock`、准备 `/tmp/flux-xdg` 与 `/tmp/mali-wayland`（`libmali/libEGL/libGLESv2` 指向 `libmali-bifrost-g52-g24p0-wayland-aarch64.so`）、拉起 `seatd-launch + weston --shell=kiosk`，并在内层 `unset LD_PRELOAD`、导出 `SDL_VIDEODRIVER=wayland`、`SDL_AUDIODRIVER=alsa`、`AUDIODEV=plughw:0,0`。
-  - `flux-launch.sh` 改为追加 `LD_LIBRARY_PATH`（`/storage/.config/drastic/lib:$LD_LIBRARY_PATH`），避免覆盖 `/tmp/mali-wayland`。
-  - `dc` 启动前自动软链 `/storage/roms/bios/dc/dc_boot.bin` 至 `/storage/.local/share/flycast/dc_boot.bin`（若存在）。
-  - `execute_launch_plan_cancellable` 在触发 `cancel_flag`（`HOME+START` 长按 1.5s）时额外清理 `weston`/`seatd`/`gptokeyb`/`drastic_sense.sh` 与目标模拟器进程，确保无 DRM master 泄漏。
-  - 新增单元测试 `builds_wayland_sandbox_launch_plan_and_script`。
-- [platforms.toml](file:///f:/Antigravity/FluxUI-github/config/platforms.toml)：`nds` 与 `dc` 启用 `wayland = true`；`ss` 保持 `retroarch`（`yabasanshiro_libretro.so`）。
-
-### 3. 本地测试与 CI 验证（Step 3）
-- Host 单元测试：`cargo test -p flux-core -p flux-led -p flux-mod` 全量通过（21 passed, 0 failed, 0 warnings）。
-- GitHub Actions CI：Run [#50321926645](https://github.com/dengzhan007/FluxUI/actions/runs/50321926645)（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿；通过 `tools/adb-update.ps1 -RunId 50321926645` 刷入 Pocket AIS（SHA256 `341e27bdf0db13046840ffda238f949da734d84800206eaed24d38d0533e35d5`）。
-
-### 4. Pocket AIS 实机验收结果
-- **Dreamcast（`dc`，独立版 `/usr/bin/flycast` + Wayland 沙箱）**：**通过**。实机日志确认 `Vendor 'ARM' Renderer 'Mali-G52' OpenGL ES 3.2`，画面、声音、手柄均正常；支持 `SELECT -> Exit` 或 `HOME+START`（长按 1.5s）退出，退出后 `weston`/`seatd` 彻底销毁，FluxUI 1024×768 GLES2 正常恢复。
-- **NDS（`nds`，`/storage/.config/drastic/flux-launch.sh` + Wayland 沙箱）**：**画面/声音已打通，存在特定位置闪退**。修复 `LD_LIBRARY_PATH` 后已消除白屏，实机出现双屏画面、遮罩与声音，支持 `SELECT+START` 退出回 FluxUI；但在《马力欧卡丁车DS》特定位置仍会出现 `./drastic` 段错误（`Segmentation fault`，使用 DraStic 内置免费 HLE BIOS 场景，非 Wayland 沙箱或 DRM 泄漏问题）。
-- **Saturn（`ss`）**：**独立版在 chroot 下阻塞，保留 RetroArch 现状**。实测独立版 `/usr/bin/yabasanshiro` 在 `baseos-emmc-bridge` chroot 中会持续输出 `Running in chroot, ignoring request.` 并阻塞于 `do_wait`（未建立 Wayland 连接即黑屏），故 `platforms.toml` 保留 `yabasanshiro_libretro.so`。
-- **KMSDRM 回归与进程清理**：实机抽测 `segacd` 画面/声音/手柄正常；退出 Wayland 沙箱后 `ps` 确认无残留 `weston`、`seatd`、`gptokeyb` 或模拟器进程。
+### 实机验收与根因汇总（Pocket AIS RK3562）
+1. **Task 1（NDS 真 BIOS 软链 & 闪退复测）**：
+   - 修复：`sync_nds_real_bios` 扫描宿主 `/mnt/sdcard/Bios`（及 `/mnt/sdcard/BIOS`、`/run/emmc-storage/roms/bios`），按精确字节数校验后自动软链到 `/run/emmc-storage/.config/drastic/system/`。
+   - 实机确认：`nds_bios_arm7.bin`（16,384 B）与 `nds_bios_arm9.bin`（4,096 B）已成功软链至 `/storage/roms/bios/nds_bios_arm7.bin` 与 `nds_bios_arm9.bin`；`/mnt/sdcard/BIOS/firmware.bin` 为 131,072 B（非标准 262,144 B），已按约束跳过未覆盖。
+   - 复测结果：《马力欧卡丁车 DS》在加载真 ARM7/ARM9 BIOS 后仍于同一位置发生 `Segmentation fault ./drastic "$@"`（`nds_firmware.bin` 缺失或 DraStic r2.5.2.0 Wayland/ROM 兼容问题，需后续更换标准 262,144 B `nds_firmware.bin` 或切换 `melonds_libretro.so` 验证）。
+2. **Task 2（PSP & Ports 黑屏）**：
+   - 改动：`config/platforms.toml` 已将 `psp` 与 `ports` 切入 `wayland = true`，并在 `launcher.rs` Wayland 清理列表补齐 `ppsspp`、`PPSSPPSDL`、`Celeste64`、`gptokeyb2`。
+   - 实机根因（`strace` 实测）：原厂 eMMC SYSTEM 中的 `/usr/lib/libSDL2-2.0.so.0`（及 `glesonly` 版本）链接了 `/usr/lib/librkcrypto.so`，启动时探测 `/dev/tee0..9`（OP-TEE）；因 BaseOS 内核未开启 `/dev/tee0`，`ppsspp`（甚至 `ppsspp --help`）与 PortMaster `sdl_resolution.aarch64` 在初始化阶段即陷入无限 `execve("/bin/sh", ["sh", "-c", "--", "reboot"])` 死循环（`Running in chroot, ignoring request.`），导致画面黑屏。需 BaseOS 侧内核启用 TEE/OP-TEE 或更换无 `librkcrypto` 依赖的 `libSDL2-2.0.so.0` 才能根本解决。
+   - 长按 `BACK` 退出在 PSP 与 Ports 下均正常工作，退出后 `ps` 确认零残留进程。
+3. **Task 3（N64 声音卡顿）**：
+   - 改动：`launcher.rs` 为 `n64` 自动写入 RK3562 调优的 `mupen64plus-next` core options（`dynamic_recompiler`、`320x240`、`EnableFBEmulation = "False"`、`ThreadedRenderer = "True"`、`EnableCopyColorToRDRAM = "Off"`、`EnableCopyDepthToRDRAM = "Off"` 等）。
+   - 实机确认：《007 GoldenEye》声音流畅不再卡顿，画面与操作正常（偶有轻微掉帧）。
+4. **Task 4（长按 `BACK` 退出 + 短按 `HOME` 菜单）**：
+   - 实机键码确认（`/proc/bus/input/devices` `rk3562-joystick`）：`HOME` = `BTN_MODE`（`0x13c`，`js0` btn `10`），`BACK` = `BTN_TRIGGER_HAPPY1`（`0x2c0`，`js0` btn `17`）。
+   - 长按 `BACK`（1.3s）退出：`crates/flux-app/src/sdl2/evdev.rs` 新增 `ExternalExitTracker`，实机验证 **NDS / PSP / Ports / N64 / DC** 全数支持长按 `BACK` 干净退出回 FluxUI，零残留进程。
+   - 短按 `HOME` 弹出模拟器菜单：
+     - **RetroArch（N64 等）**：`input_enable_hotkey_btn = "nul"`、`input_menu_toggle_btn = "10"`、`input_menu_toggle_gamepad_combo = "0"` —— **实机确认正常**。
+     - **Flycast（DC）**：生成 `mappings/SDL_rk3562-joystick.cfg` 将 `btn_menu` 改为 `10:btn_menu` —— **实机确认正常**（`HOME` 弹菜单、`BACK` 退出、游戏正常）。
+     - **DraStic（NDS）**：已为 `drastic.gptk` 写入 `guide = m` 并在 `flux-launch.sh` 注入含 `guide:b10` 的 `SDL_GAMECONTROLLERCONFIG`，但因 `baseos-emmc-bridge` chroot 内无 `udevd`，Weston 无法热插拔 `gptokeyb` 后创建的 `uinput` 虚拟键盘，导致 `HOME` 仍无效（待后续在 `flux-wayland-run.sh` 中预加载或改由直读手柄按键解决）。
