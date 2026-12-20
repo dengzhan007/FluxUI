@@ -1,189 +1,150 @@
-# FluxUI Handoff — M16 实现与实机验收（Web 合集 ZIP + `.fxp` 扩展包 + Lua 5.4 脚本 Mod 沙箱）
+# FluxUI Handoff — M17 实现与实机验收（直启核心局域网联机 LAN Netplay）
 
-- **Active Owner**: `Gemini-Web`
-- **Branch**: `feat/m16-collection-fxp-lua` (based on `main` @ `223dcbdf0ead26c4e58f6911913b9ad25312cf1d`)
-- **Spec / Backlog**: `docs/BACKLOG.md`（M16 章节）
+- **Active Owner**: `Antigravity`
+- **Branch**: `feat/m17-lan-netplay` (based on `main` @ `e74d92655c66bfa8f80c7735288935e02ad3f5c2`)
+- **Spec / Backlog**: `docs/BACKLOG.md`（M17 章节）
 - **Review / Merge Owner**: `Gemini-Web`（PR 仅在用户明确批准后合并）
 
 ## 硬性约束
-- **禁止本地交叉编译 `aarch64`**：本地运行 `cargo test --workspace` 验证 Host 单测；`aarch64` 产物统一推送至 `feat/m16-collection-fxp-lua`，等待 GitHub Actions CI（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿后，再用 `tools/adb-update.ps1 -RunId <run_id> -NoReboot` 部署实机验收。
-  - **特别注意 `mlua` 交叉编译**：引入 `mlua`（`features = ["lua54", "vendored", "serialize"]`）后会在 `build.rs` 调用 C 编译器编译 Lua 5.4；请核查 `.github/workflows/ci.yml` 中 `Build Pocket AIS (aarch64)` 步骤是否已设置 `CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc`（必要时补充，确保 `aarch64` 编译一次通过）。
-- **严禁写入内部 eMMC `/dev/mmcblk0`**：所有合集暂存、分片上传目录、`.fxp` 安装记录 `installed.json`、Lua Mod 权限表 `mod_permissions.toml` 均落在 TF 卡配置目录或 `/tmp`（分片临时目录优先放 TF 卡或按空间安全落盘并及时清理，注意 `/run` 仅 32 MB `tmpfs`）。
-- **保持掌机界面简洁**：M16 所有导入/导出、`.fxp` 扩展包管理、Lua 权限开关与手动动作卡片均放在 **Web 管理端**（`:8080`）；掌机端不新增 START 菜单项。
+- **禁止本地交叉编译 `aarch64`**：`aarch64` 产物统一推送至 `feat/m17-lan-netplay`，等待 GitHub Actions CI（`Host Check & Test` + `Build Pocket AIS (aarch64)`）双绿后，再用 `tools/adb-update.ps1 -RunId <run_id> -NoReboot` 部署到 Pocket AIS 实机验收。
+- **严禁写入内部 eMMC `/dev/mmcblk0`**：所有联机配置、房间临时状态仅存于内存或 TF 卡配置目录 / `/tmp`（注意 `/run` 仅 32 MB `tmpfs`）。
+- **保持掌机界面简洁**：不膨胀主设置或 START 菜单；掌机端仅在游戏动作菜单/暂停菜单提供极简联机状态/建房/加入入口（或在 Web 管理端 `:8080` 提供完整房间管理、局域网扫描、状态监控与诊断面板）。
 - **不得直接 push `main` 或自行合并 PR**；无需 `--dump-frame` 或截屏检查。
+- **热点直连暂不实现**：本次专注「同 Wi-Fi 局域网联机」，仅在实机验收阶段对 Pocket AIS `aic8800_fdrv` 无线驱动做只读 AP 模式能力探测（`iw list` 等，不改动系统网络配置）并回填结果，供后续决策。
 
 ---
 
-## 模块 A：Web 合集导入 / 导出（Collection ZIP）
+## 模块 A：`flux-libretro` 多手柄端口与 Netpacket FFI 扩展
 
-建议新增模块：`crates/flux-web/src/collection.rs`
+涉及文件：`crates/flux-libretro/src/ffi.rs`、`crates/flux-libretro/src/core.rs`
 
-### A1. 导出格式（`fluxui-collection.json` + ZIP 容器）
-- **路由**：`GET /api/collections/export?platform=<platform_id>[&include_saves=0]`
-  - 默认 `include_saves=0`（**默认绝不包含存档**，防止跨机导入误覆盖用户存档）；仅显式传 `include_saves=1` 时才可选附带。
-- **打包内容**（按单个平台流式写入临时 ZIP 后流式响应 `Content-Disposition: attachment; filename="fluxui-collection-<platform_id>.zip"`，响应完清理临时文件）：
-  - 根目录 `fluxui-collection.json`：
-    ```json
-    {
-      "schema_version": 1,
-      "exported_at_unix": 1766200000,
-      "platform_id": "gba",
-      "platform_name": "Game Boy Advance",
-      "rom_dir": "GBA",
-      "include_saves": false,
-      "items": [
-        {
-          "title": "Metroid Fusion",
-          "rom_rel": "roms/Metroid Fusion.gba",
-          "rom_sha256": "<64-hex>",
-          "rom_size": 8388608,
-          "cover_rel": "covers/Metroid Fusion.png",
-          "info_txt_rel": "info/Metroid Fusion.txt",
-          "video_rel": "videos/Metroid Fusion.mp4",
-          "guide_rels": ["guides/Metroid Fusion.epub"],
-          "cheat_rel": "cheats/Metroid Fusion.cht"
-        }
-      ]
-    }
-    ```
-  - 对应文件目录：`roms/`、`covers/`、`info/`（TXT 简介）、`videos/`（MP4 预览）、`guides/`（TXT/EPUB 攻略）、`cheats/`（`.cht` 金手指）。
-- **SHA-256 计算**：复用或新增纯 Rust 轻量 SHA-256 工具函数（不引入重型 OpenSSL 依赖，可复用 `flux-cloud` 已有 SHA-256 或引入 `sha2` crate）。
+### A1. 2P–4P 多手柄端口支持
+- 将 `CallbackContext` 中的单端口 `input: JoypadState` 扩展为 `inputs: [JoypadState; 4]`（支持端口 `0..4`，即 `1P–4P`）；
+- `input_state_cb(port, device, index, id)` 按 `port < 4` 读取 `ctx.inputs[port as usize]`（`port >= 4` 返回 `0`）；
+- 保留现有 `LibretroCore::run_frame(&mut self, input: &JoypadState)` 向后兼容（仅更新 `inputs[0]`，其余端口清零）；
+- 新增 `LibretroCore::run_frame_multi(&mut self, inputs: &[JoypadState; 4])` 与 `LibretroCore::set_controller_port_device(&mut self, port: u32, device: u32)`（初始化或联机入座时为参与端口调用 `retro_set_controller_port_device(port, RETRO_DEVICE_JOYPAD)`）。
 
-### A2. 8 MiB 分片上传导入与 SHA-256 自动去重
-- **分片上传 API**（适配大合集 ZIP，支持断点/顺序分片，单片上限 `8 MiB`）：
-  1. `POST /api/collections/import/init` → body `{"filename":"...","total_size":123456,"chunk_size":8388608}` → 返回 `{"upload_id":"...","chunk_size":8388608}`；
-  2. `POST /api/collections/import/chunk?upload_id=<id>&index=<n>`（body 为原始二进制分片，单块校验 `<= 8 MiB`，落盘到 `<saves/config同级tmp>/fluxui_col_upload_<id>.part` 指定偏移或按序拼接）；
-  3. `POST /api/collections/import/commit` → body `{"upload_id":"...","target_platform":"<可选覆盖>"}` → 校验 ZIP（Zip Slip / 符号链接 / 路径白名单拦截）、解析 `fluxui-collection.json`、执行按 ROM SHA-256 去重导入：
-     - 扫描目标平台现有 ROM 计算 SHA-256（大文件流式分块哈希）；
-     - 若待导入 ROM 的 `sha256` 已存在：**跳过 ROM 写入**（计数 `skipped_duplicates`），仅补齐缺失的封面 / 简介 / 视频 / 攻略 / 金手指（不覆盖已有文件）；
-     - 若不存在：原子写入 ROM 与全部关联资源（重名但不同 SHA-256 时自动加短哈希后缀防覆盖）；
-     - 导入完成后递增 `ctx.reload_seq`、清理临时分片文件，返回 JSON 摘要：`{"ok":true,"platform_id":"...","imported":N,"skipped_duplicates":M,"assets_added":K,"errors":[]}`。
-  4. `DELETE /api/collections/import/<upload_id>`：取消并清理未完成分片。
-- **Web 管理端**：在「游戏库 / ROM 管理」或独立卡片提供「导出当前平台合集 ZIP」按钮，以及支持进度条显示的 8 MiB 自动分片上传导入器。
+### A2. Libretro `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE`（GBA 联机电缆 / `gpSP` & `mGBA`）
+- 在 `crates/flux-libretro/src/ffi.rs` 补充标准 libretro Netpacket C ABI 定义：
+  - `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE: c_uint = 78`；
+  - 标志常量：`RETRO_NETPACKET_UNRELIABLE = 0`、`RETRO_NETPACKET_RELIABLE = 1 << 0`、`RETRO_NETPACKET_UNSEQUENCED = 1 << 1`、`RETRO_NETPACKET_FLUSH_HINT = 1 << 2`、`RETRO_NETPACKET_BROADCAST: u16 = 0xFFFF`；
+  - `#[repr(C)] pub struct RetroNetpacketCallback`（`start`、`receive`、`stop`、`poll`、`connected`、`disconnected`、`protocol_version`）；
+  - 宿主侧回调类型：`RetroNetpacketSendFn`、`RetroNetpacketPollReceiveFn`。
+- 在 `environment_cb` 中响应 `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE`：保存核心注册的 `RetroNetpacketCallback` 到 `CallbackContext`，提供 `core.supports_netpacket() -> bool` 及 `start_netpacket` / `poll_netpacket` / `stop_netpacket` / `notify_netpacket_peer_connected` / `notify_netpacket_peer_disconnected` 封装，供联机会话驱动 GBA 联机核心（`gpsp_libretro.so` / `mgba_libretro.so`）。
 
 ---
 
-## 模块 B：`.fxp` 扩展包（FluxUI Pack）
+## 模块 B：局域网发现、房间座位、锁步同步与 Netpacket 中继
 
-建议新增模块：`crates/flux-web/src/fxp.rs`
+建议新增模块：`crates/flux-libretro/src/netplay.rs`（并在 `crates/flux-libretro/src/lib.rs` 导出）
 
-### B1. 包规范与安全校验
-- **命名约定**：`fluxui-pack-<id>-v<version>.fxp`（ZIP 容器，根目录必须含 `pack.json`）。
-- **`pack.json` Schema**：
+### B1. 局域网 UDP 广播发现（同 Wi-Fi）
+- 默认发现端口 `55435`（支持测试自定义端口与 `127.0.0.1` loopback）；
+- **主机广播（每 1s 一次）**：UDP 广播（`255.255.255.255:<discovery_port>`，支持 `SO_REUSEADDR`）发送紧凑 JSON `RoomBeacon`：
   ```json
   {
-    "schema_version": 1,
-    "id": "psx-extras",
-    "name": "PS1 扩展资源包",
-    "version": "1.0.0",
-    "kind": "platform",
-    "description": "包含 PS1 平台覆盖与 DAT",
-    "files": [
-      {
-        "src": "payload/platforms/psx.toml",
-        "dest": "platforms.d/psx.toml",
-        "size": 512,
-        "sha256": "<64-hex>",
-        "no_overwrite": false
-      }
+    "protocol_version": 1,
+    "room_id": "<short-id>",
+    "host_name": "Pocket-AIS",
+    "tcp_port": 55436,
+    "platform_id": "fc",
+    "game_title": "Contra",
+    "rom_sha256": "<64-hex>",
+    "core_name": "fceumm_libretro.so",
+    "mode": "lockstep",
+    "players_count": 1,
+    "max_players": 2,
+    "seats": [
+      { "seat": 0, "nickname": "Host", "connected": true }
     ]
   }
   ```
-- **`kind` 枚举**：`"core"` | `"platform"` | `"theme"`。
-- **强制安全守卫**：
-  1. 复用 `modzip` 的 Zip Slip / 符号链接 / Zip Bomb 校验；
-  2. **逐文件 `size` 与 `sha256` 严格校验**：在 staging 目录解压时实时校验，任一文件不匹配则整包回滚（零残留）；
-  3. **目标路径白名单**（`dest` 必须为相对路径且无 `..`）：
-     - `kind = "core"`：仅允许写入 `Cores/`（`*_libretro.so` 或核心运行文件）与 `Mods/<id>/`；
-     - `kind = "platform"`：仅允许写入 `platforms.d/`、`BIOS/`（**强制不覆盖用户已有 BIOS 文件**，无论 `no_overwrite` 字段如何）、`DAT/`、`Mods/<id>/`；
-     - `kind = "theme"`：仅允许写入 `Mods/<id>/` 或 `Themes/<id>/`；
-     - **严禁写入** `Games/`、`Saves/`、`user.toml`、`cloud_sync.toml`、`play_stats.toml`、`mod_permissions.toml` 或任何绝对路径。
-- **安装记录 `installed.json`**（存放于配置目录 `<config_dir>/fxp/installed.json`）：
-  - 记录每个已安装包的 `id`、`name`、`version`、`kind`、`installed_at_unix`、`files_installed`（实际新写入的文件相对路径列表，跳过未覆盖的 BIOS 不记入待删列表，保证卸载时绝不误删用户原有 BIOS）。
-- **一键卸载安全边界**：
-  - 仅删除 `installed.json` 中记录的该包实际安装文件，清理空目录，并从 `installed.json` 移除条目；**绝不触碰 ROM、存档、用户原有 BIOS 与 `user.toml`**。
+- **客户端发现器**：后台非阻塞监听 UDP 广播，维护 `DiscoveredRoom` 列表（自动记录对端源 IP `addr.ip()`），超过 `4s` 未收到心跳自动过期淘汰。
 
-### B2. Web API 与前端
-- `GET /api/fxp/installed`：列出已安装 `.fxp` 扩展包（`id`, `name`, `version`, `kind`, `files_count`, `installed_at_unix`）。
-- `POST /api/fxp/install`：支持上传单个 `.fxp` 文件（`X-Filename` 或 multipart，支持前端循环批量上传多个 `.fxp`）；校验安装完成后递增 `ctx.reload_seq`，返回安装结果（含跳过的已有 BIOS 列表）。
-- `DELETE /api/fxp/<id>`：一键卸载指定扩展包并递增 `ctx.reload_seq`。
-- **Web 管理端**：在 Mod/扩展管理标签页新增「`.fxp` 扩展包」区域，支持多选 `.fxp` 批量上传安装、查看已安装列表（带 `core` / `platform` / `theme` 徽章）与一键卸载。
+### B2. TCP 房间协议与 2P–4P 座位管理
+- 默认房间 TCP 端口 `55436`（开启 `TCP_NODELAY = true`），采用 4 字节大端长度前缀 + 紧凑二进制/JSON 帧（单帧上限如 `32 MiB`，防畸形包 OOM）。
+- **同卡 SHA-256 严格校验**：
+  - 客户端连接后发送 `JoinRequest { client_id, nickname, rom_sha256, core_name, requested_seat: Option<u8> }`；
+  - 主机严格比对 `rom_sha256`（区分大小写归一化为小写 64-hex）与 `core_name`（归一化文件名）：
+    - 不一致时立即返回 `JoinRejected { reason: "rom_mismatch" | "core_mismatch" | "room_full" | "protocol_mismatch", expected_rom_sha256, expected_core_name }` 并断开；
+    - 一致时分配最小空闲座位（`1..max_players`，主机固定占 `0` 号即 `1P`，上限 `4`）并返回 `JoinAccepted { assigned_seat, client_id, mode, input_delay, current_frame, seats }`，同时向全房间广播 `RoomRosterUpdate`。
+
+### B3. 锁步同步（FC / SFC / MD 等）与 `lz4_flex` 初始状态同步
+- **入房同步**：新成员入座或重连时，主机调用 `core.serialize()` 并复用 workspace 已有 `lz4_flex::compress_prepend_size` 压缩，下发 `StateSync { frame, lz4_bytes }`；客户端解压并调用 `core.unserialize()` 对齐帧号。
+- **逐帧锁步输入同步**：
+  - 紧凑输入编码 `JoypadWire`：`buttons: u16`（16 个 libretro 按键位掩码）+ `lx/ly/rx/ry: i16`；
+  - 支持可配 `input_delay`（默认 `2` 帧，范围 `0..=6`）：各座位每帧发送 `InputFrame { frame: current_frame + input_delay, seat, input }`，主机汇总当前帧所有已入座玩家输入后广播 `FrameBundle { frame, inputs: [JoypadWire; 4] }`，各方收齐后推进 `core.run_frame_multi(&inputs)`；
+  - **可选轻量失步检测**：每 `120` 帧主机可附带状态摘要（如 FNV-1a 64-bit）供客户端比对，失步时客户端请求主机补发一次 `StateSync` 自动拉齐。
+- **断线短时宽限（Grace Window）**：
+  - 默认宽限 **`5s`**（可配置，单测可设短值如 `300ms`）；
+  - 当某已入座客户端 TCP 断连时，主机将该座位标记为 `GraceWait { deadline }`，暂停锁步推进并向其余成员广播 `PeerGraceWait { seat, remaining_ms }`；
+  - 若原 `client_id` 在宽限期内重连：恢复原座位并下发最新 `StateSync` 继续游戏；
+  - 若宽限期超时：释放该座位、广播 `RoomRosterUpdate` 并恢复剩余玩家运行（若仅剩主机一人则保持房间开放继续单人运行）。
+- **主机换卡通知（Host ROM Swap）**：
+  - 当主机在房间开启期间切换游戏时，主机广播 `HostRomSwap { platform_id, game_title, rom_sha256, core_name }`；
+  - 客户端收到后立即校验本地是否存在同 `rom_sha256` ROM：若不匹配或无法自动切换则优雅退房并提示原因，避免不同卡强行同步。
+
+### B4. GBA Netpacket 模式（`gpSP` / `mGBA` 电缆联机）
+- 当直启核心注册了 `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE` 时，房间模式切换为 `mode = "netpacket"`：
+  - 主机在房间就绪时调用 `core.start_netpacket(client_id = 0, ...)`，客户端接入后调用 `core.start_netpacket(client_id = seat as u16, ...)` 并触发 `connected(peer_id)`；
+  - 核心通过 `send_fn(flags, buf, len, target_client_id)` 发包 → 封装为 `NetpacketFrame { from_id, to_id, flags, payload }` 经 TCP 发送给主机，主机按 `to_id == 0xFFFF`（广播给其他全部成员）或指定 `to_id` 单播转发；
+  - 每帧 `poll_receive_fn` 将收到的 `NetpacketFrame` 投递给核心的 `receive` 回调。
 
 ---
 
-## 模块 C：Lua 5.4 脚本 Mod 沙箱
+## 模块 C：安全护栏、游戏主循环集成与 Web 管理端
 
-建议新增模块：`crates/flux-mod/src/lua_sandbox.rs`（`flux-mod` 引入 `mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }`）
+涉及文件：`crates/flux-app/`（直启主循环与状态管理）、`crates/flux-web/`（Web API 与前端面板）
 
-### C1. Mod 目录结构（`action.json` + `main.lua`）
-脚本 Mod 位于现有 Mod 搜索目录（如 `/mnt/sdcard/Mods/<mod_id>/`），包含：
-- `action.json`：
-  ```json
-  {
-    "id": "rom-cleaner",
-    "name": "合集整理助手",
-    "version": "1.0.0",
-    "description": "整理重复封面与空目录",
-    "entry": "main.lua",
-    "hooks": ["after_boot", "after_upload", "manual"],
-    "permissions": ["fs_read_roms", "log"],
-    "manual_actions": [
-      { "id": "scan_orphans", "label": "扫描孤立封面", "confirm": false }
-    ]
-  }
-  ```
-- **支持的生命周期钩子**：`after_boot`、`before_upload`、`after_upload`、`before_download`、`after_download`、`after_sync`、`manual`（由 Web 端手动动作卡片触发，传入 `action_id`）。
+### C1. 联机期间强制安全护栏
+联机状态激活（`Host` 或 `Client`）期间必须自动生效：
+1. **自动禁用金手指**：进入联机立即调用 `core.reset_cheats()`，并阻止在联机期间启用或加载 `.cht` 金手指（防止确定性失步）；
+2. **自动禁用云同步**：拦截退出/定时/手动触发的云存档上传与下载，并在状态 API 明确返回 `cloud_sync_disabled: true`，待联机结束后自动恢复；
+3. **锁步期间禁用快进（FF）与倒带（Rewind）**：避免帧号漂移与状态回退破坏锁步；
+4. **客机存档保护**：客机（Client）端联机结束默认不覆写本地单人 SRAM 存档（主机端正常落盘），防止串档。
 
-### C2. 权限表 `mod_permissions.toml` 与沙箱隔离
-- 配置文件：`<config_dir>/mod_permissions.toml`，按 `mod_id` 持久化记录：
-  - `enabled: bool`（**新发现的脚本 Mod 默认 `enabled = false`，且所有敏感权限默认拒绝**，需用户在 Web 端显式开启/授权）
-  - `granted: Vec<String>`（细粒度权限集合：`log`、`notify`、`fs_read_roms`、`fs_write_roms`、`fs_read_config`、`read_status`）。
-- **Lua 5.4 沙箱硬隔离**：
-  - 使用 `Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8, LuaOptions::default())`（**彻底禁用 `io`、`os`、`package`、`debug`、`dofile`、`loadfile`**）；
-  - 设置内存上限（如 `set_memory_limit(16 * 1024 * 1024)`，16 MiB）与指令数/超时钩子（如每 10,000 条指令检查执行耗时 `> 3s` 立即中止，防止死循环卡死主线程/Web 线程）；
-  - 仅暴露受控的全局 `flux` 表：
-    - `flux.log(msg)`（记录到受限缓冲，返回给 Web 调用结果）
-    - `flux.list_dir(rel_path)` / `flux.read_text(rel_path)` / `flux.write_text(rel_path, content)`：仅在对应权限已授予时放行，且路径严格限制在授权根目录内（`canonicalize` + 防 `..` 与符号链接逃逸）；
-    - `flux.status()`：返回只读平台数/版本等基本信息（需 `read_status` 权限）。
-- **钩子接入点**：
-  - 启动完成后异步/非阻塞触发 `after_boot`；
-  - `flux-web` 在 ROM 上传前后触发 `before_upload` / `after_upload`，云同步后触发 `after_sync`（任一脚本异常只记录日志，**绝不阻塞或导致核心业务崩溃**）。
-
-### C3. Web API 与前端权限/动作卡片
-- `GET /api/mods/scripts`：发现并返回所有带 `action.json` 的 Lua 脚本 Mod（含元数据、声明的 `hooks`/`permissions`/`manual_actions`、当前 `enabled` 与已授权 `granted` 列表）。
-- `POST /api/mods/scripts/permissions`：body `{"mod_id":"...","enabled":true,"granted":["log","fs_read_roms"]}`，持久化写入 `mod_permissions.toml`。
-- `POST /api/mods/scripts/run`：body `{"mod_id":"...","action_id":"..."}`，在沙箱中执行 `manual` 动作，返回 `{"ok":true,"logs":[...],"result":...,"duration_ms":...}`（未启用或越权返回 `403`）。
-- **Web 管理端**：新增「脚本 Mod 与权限」区块，展示每个脚本 Mod 的启用开关、权限勾选框，以及已启用 Mod 的手动动作触发按钮与执行日志输出。
+### C2. Web API 与前端面板（`crates/flux-web`）
+在 Web 管理端（`:8080`）新增局域网联机 API 与轻量管理卡片：
+- `GET /api/netplay/status`：返回当前联机状态（`state`: `idle` | `hosting` | `connected` | `grace_wait`、`mode`: `lockstep` | `netpacket`、`room_id`、`local_seat`、`seats`、`rom_sha256`、`core_name`、`frame`、`rtt_ms`、`cheats_disabled`、`cloud_sync_disabled`、`last_event`）；
+- `GET /api/netplay/rooms`：返回局域网 UDP 发现的房间列表（含本地 ROM 匹配状态）；
+- `POST /api/netplay/host`：创建/启动局域网主机（支持 `platform_id`、`rom_path` 或 `rom_sha256`、`core_name`、`nickname`、`max_players` `2..=4`、`input_delay` `0..=6`、`tcp_port`、`discovery_port`）；
+- `POST /api/netplay/join`：加入指定房间（`host_ip`、`tcp_port`、`nickname`、`rom_sha256`、`core_name`）；
+- `POST /api/netplay/stop`：退出或关闭当前联机房间并恢复金手指/云同步许可；
+- **Web 管理页**：新增「局域网联机（LAN Netplay）」卡片，显示当前房间状态、护栏状态（金手指/云同步自动禁用徽章）、扫描到的局域网房间列表，以及创建主机 / 加入房间 / 关闭房间按钮。
+- **掌机端直启循环（`flux-app`）**：对接 `NetplaySession`（当活动会话存在时，在直启循环中驱动锁步帧或 Netpacket 轮询，暂停菜单底部展示简洁联机状态与「断开联机」项，退出时自动清理房间）。
 
 ---
 
 ## 测试与验收要求
 
 1. **Host 单元测试（`cargo test --workspace` 全绿）**：
-   - `collection`：单平台导出（验证默认不含存档）、8 MiB 分片上传拼接、SHA-256 重复 ROM 跳过且补齐缺失资源、Zip Slip 拦截；
-   - `fxp`：合法 `core`/`platform`/`theme` 包安装与 `installed.json` 记录、篡改单字节触发 SHA-256 校验失败并整包回滚、路径白名单拒绝写入 `Games/`/`Saves/`/`user.toml`、已有 BIOS 绝不被覆盖、一键卸载不删用户原有 BIOS 与存档；
-   - `lua_sandbox`：`os.execute` / `io.open` / `require` 沙箱拦截、死循环超时熔断、未授权权限拒绝、授权后受限目录读写与 `manual` 动作返回值、`mod_permissions.toml` 持久化。
-2. **GitHub Actions CI 全绿**：推送至 `feat/m16-collection-fxp-lua` 后确认 `Host Check & Test` 与 `Build Pocket AIS (aarch64)`（含 vendored Lua 5.4 交叉编译）双绿。
+   - `netplay` UDP 广播发现与过期淘汰（localhost 闭环）；
+   - TCP 握手与校验：同 `rom_sha256` 正常入座 `2P/3P/4P`，不同 `rom_sha256` 返回 `rom_mismatch` 拒绝，满员返回 `room_full` 拒绝；
+   - 锁步 2P 输入交换 + `lz4_flex` `StateSync` 压缩/解压往返；
+   - 断线宽限窗口：宽限期内同 `client_id` 重连恢复原座位，宽限超时释放座位并通知其余成员；
+   - 主机换卡 `HostRomSwap` 广播通知；
+   - `Netpacket` 广播（`0xFFFF`）与单播中继；
+   - 联机期间 `cheats_disabled` 与 `cloud_sync_disabled` 护栏强制生效并在退出后恢复。
+2. **GitHub Actions CI 全绿**：推送至 `feat/m17-lan-netplay` 后确认 `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 双绿。
 3. **Pocket AIS 实机验收**（部署 CI Run 产物后通过 `adb` + HTTP API 验证，测完还原现场）：
-   - **M16-1**：导出一个有 ROM 的平台合集 ZIP，核对 `fluxui-collection.json` 且无存档；将该 ZIP 分片上传导入同一平台，验证 `skipped_duplicates` 正确去重不重复写 ROM；
-   - **M16-2**：构造临时 `.fxp` 测试包（含 `pack.json` + 校验和），验证上传安装、篡改校验和拒绝、BIOS 不覆盖与一键卸载清理；
-   - **M16-3**：在 `/mnt/sdcard/Mods/test_lua_mod/` 放置测试 `action.json` + `main.lua`，验证默认未启用拒绝运行、Web API 授权开启后 `POST /api/mods/scripts/run` 正常返回日志与结果、越权/沙箱危险调用被拦截，测完清理临时 Mod 与配置。
-4. 完成后在下方回填验收报告，将顶部 `Active Owner` 改回 `Gemini-Web` 并推送至 `feat/m16-collection-fxp-lua`。
+   - **M17-1（主机建房 + UDP 发现 + 安全护栏）**：通过 `POST /api/netplay/host` 在 Pocket AIS 启动一个 FC/SFC/GBA 联机主机，验证 `GET /api/netplay/status` 返回 `hosting` 且 `cheats_disabled=true, cloud_sync_disabled=true`，同时验证 UDP 发现广播可被 `GET /api/netplay/rooms` 捕获；
+   - **M17-2（同卡校验 + 2P 锁步 + 断线宽限 + 换卡通知）**：在设备本机或经 `adb forward` 连接测试客户端：
+     - 错卡 `rom_sha256` 连接被拒（`rom_mismatch`）；
+     - 同卡 `rom_sha256` 接入分配 `2P` 座位，完成 `StateSync` 与多帧锁步输入往返；
+     - 模拟客户端断开验证进入 `grace_wait` 并在宽限期内重连恢复（及超时释放座位）；
+     - 触发 `POST /api/netplay/stop` 验证房间关闭、端口释放且护栏恢复；
+   - **M17-3（GBA 核心 Netpacket 探测）**：实机检查 `/run/emmc-sys/usr/lib/libretro/`（及 TF 卡 `Cores/`）中 `gpsp_libretro.so` / `mgba_libretro.so` 存在情况，如存在则加载验证 `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE` 回调注册不崩溃；
+   - **M17-4（`aic8800_fdrv` AP 模式只读探测）**：在 Pocket AIS 上只读执行 `iw list` / `lsmod` 检查无线驱动是否支持 `AP` 接口模式并记录实测输出（**不做任何写配置或开热点操作**）；
+   - **Cleanup**：停止测试房间、移除 `adb forward`、确认 `fluxui` 运行与配置完好无残留。
+4. 完成后在下方回填验收报告，将顶部 `Active Owner` 改回 `Gemini-Web` 并推送至 `feat/m17-lan-netplay`。
 
 ---
 
 ## Implementation & Verification Report (Antigravity)
 
-- **CI Run / Commit**: Run `50599026453` / `7a18db9dec9b81bd853831c54cd469da0f7da863`（PR #52，`fluxui` SHA256: `38478db74251fb34f5eb5af10e61b59083b3f445734784bebc14001ab7ba8229`）
-- **测试设备**: `pocket-ais-baseos`
-- **验收汇总表**:
-
-| 编号 | 验收项 | 结果 (`PASS`/`FAIL`) | 关键输出 / 备注 |
-| --- | --- | --- | --- |
-| M16-1 | Web 合集 ZIP 导出 + 8 MiB 分片导入 + SHA-256 去重 | `PASS` | `GET /api/collections/export?platform=fc` 导出 `32800` B，`fluxui-collection.json` 校验 `schema_version=1`、`include_saves=false`、`saves/*` 条目数为 `0`；8 MiB 分片上传 `init→chunk→commit` 返回 `{"imported":0,"skipped_duplicates":1,"assets_added":0,"errors":[],"ok":true}`。 |
-| M16-2 | `.fxp` 扩展包 SHA-256 校验、白名单、BIOS 保护与一键卸载 | `PASS` | 篡改包返回 HTTP `400` 拒绝；合法 `m16-test-pack` 安装 `1` 文件并跳过已有 BIOS（`skipped_bios: ["BIOS/m16_dummy_bios.bin"]`，内容保持 `USER_ORIG_BIOS`）；`GET /api/fxp/installed` 正常列出；`DELETE /api/fxp/m16-test-pack` 返回 `removed_files: 1`，原有 BIOS 完好保留。 |
-| M16-3 | Lua 5.4 沙箱隔离、权限管理与 `manual` 动作实测 | `PASS` | 发现 `test_lua_mod` 默认 `enabled:false, granted:[]`，未启用调用返回 HTTP `403`；授权 `["log","read_status"]` 后执行 `probe` 耗时 `1ms`，返回 `has_os=false, has_io=false, has_require=false, platform_count=46, logs=["hello from lua 5.4: manual:probe"]`；未授权调用 `flux.read_text` 返回 HTTP `403`。 |
-| CI | `Host Check & Test` + `Build Pocket AIS (aarch64)`（含 `mlua`） | `PASS` | `.github/workflows/ci.yml` 已补充 `CC_aarch64_unknown_linux_gnu` / `AR_aarch64_unknown_linux_gnu`；`Host Check & Test`（1m0s）与 `Build Pocket AIS (aarch64)`（2m3s，含 `mlua` vendored Lua 5.4 交叉编译）双绿通过。 |
-| Cleanup | 临时测试数据与现场完整还原 | `PASS` | 已清理 `/mnt/sdcard/Mods/test_lua_mod`、`/mnt/sdcard/BIOS/m16_dummy_bios.bin`、`mod_permissions.toml`、`tmp_collections`、`m16_test.toml`，`fxp/installed.json` 为 `{"packages":[]}`，并移除 `adb forward tcp:18080`。 |
-
-- **异常 / 备注**: 本地 Windows 环境未安装 `gcc.exe`（`ring` 与 `lua-src` 均需要 C 编译器），故 Host 单测与 `aarch64` 交叉编译均通过 GitHub Actions CI Run `50599026453` 验证全绿。未修改任何 `main` 分支内容，未自行合并 PR #52。
+> 待 Antigravity 完成实现、CI 构建与 Pocket AIS 实机验收后回填：
+> - **CI Run / Commit**:
+> - **测试设备**: `pocket-ais-baseos`
+> - **验收汇总表（M17-1 ~ M17-4 + CI + Cleanup）**:
+> - **`aic8800_fdrv` AP 模式探测结论**:
+> - **异常 / 备注**:
