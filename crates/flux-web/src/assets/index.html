@@ -330,6 +330,51 @@ th{color:var(--muted);font-weight:600}
       </div>
     </div>
     <div class="card">
+      <h2>风扇控制与自定义（PWM 温控）
+        <span class="row" style="gap:6px">
+          <span class="badge overlay" id="fan-soc-badge">SoC --°C</span>
+          <span class="badge" id="fan-bat-badge">电池 --°C</span>
+          <span class="badge" id="fan-duty-badge">转速 --%</span>
+          <span class="badge" id="fan-hw-badge">检测中</span>
+          <button class="btn-sm" onclick="refreshFanStatus(true)">刷新状态</button>
+        </span>
+      </h2>
+      <div class="form-grid">
+        <div>
+          <label>风扇运行模式</label>
+          <select id="fan-mode" onchange="toggleFanModeUi()">
+            <option value="auto">自动温控（默认）</option>
+            <option value="quiet">静音模式（50°C 起转 · 低噪）</option>
+            <option value="balanced">均衡模式（45°C 起转 · 75°C 满速）</option>
+            <option value="performance">强冷模式（40°C 起转 · 70°C 满速）</option>
+            <option value="off">关闭风扇（0% 停转）</option>
+            <option value="custom_fixed">自定义固定转速</option>
+            <option value="custom_curve">自定义温控曲线</option>
+          </select>
+        </div>
+        <div id="fan-fixed-wrap" style="display:none">
+          <label>固定 PWM 占空比 (<strong id="fan-fixed-val">50%</strong>)</label>
+          <input type="range" id="fan-fixed" min="0" max="100" step="5" value="50" oninput="document.getElementById('fan-fixed-val').textContent=this.value+'%'">
+        </div>
+      </div>
+      <div id="fan-preset-hint" style="font-size:12px;color:var(--muted);margin-top:10px"></div>
+      <div id="fan-curve-wrap" style="display:none;margin-top:12px">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+          自定义 4 段温控点（按 SoC 温度线性插值；0% 时自动切断 <code>fan-vcc</code> 供电，温度范围 30–95°C）：
+        </div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>档位</th><th>SoC 温度 (°C)</th><th>目标占空比 (%)</th></tr></thead>
+            <tbody id="fan-curve-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px;gap:10px">
+        <button class="btn-primary" onclick="saveFanConfig()">应用风扇设置</button>
+        <button class="btn-danger" onclick="resetFanConfig()">恢复默认</button>
+      </div>
+    </div>
+    <div class="card">
       <h2>文件共享与 SSH <span class="badge" id="svc-cred-badge">默认账密: root / root</span></h2>
       <div class="form-grid" id="svc-grid">
         <div class="card" style="margin:0;padding:12px">
@@ -853,6 +898,7 @@ document.querySelectorAll('.tab').forEach(btn=>{
     document.querySelectorAll('.tab,.panel').forEach(e=>e.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById('tab-'+btn.dataset.tab).classList.add('active');
+    if(btn.dataset.tab==='themes'){refreshFanStatus(false);}
     if(btn.dataset.tab==='cloud'){loadCloudConfig();loadCloudConflicts();}
     if(btn.dataset.tab==='ops'){loadClockStatus();loadStorageHealth();loadPortMasterStatus();loadOtaStatus();loadOpsLogs();loadFsDir();}
   };
@@ -875,11 +921,11 @@ async function api(url,opt){
 }
 
 async function refreshAll(){
-  const [st,prefs,wps,themes,cores,plats,hw,dc,fonts,svcs]=await Promise.all([
+  const [st,prefs,wps,themes,cores,plats,hw,dc,fonts,svcs,fan]=await Promise.all([
     api('/api/status'),api('/api/prefs'),api('/api/wallpapers'),
     api('/api/themes'),api('/api/cores'),api('/api/platforms'),
     api('/api/system/hardware'),api('/api/system/display'),api('/api/fonts'),
-    api('/api/system/services')
+    api('/api/system/services'),api('/api/system/fan')
   ]);
   gPrefs=prefs;gCores=cores;gPlatforms=plats.platforms||[];
   document.getElementById('st-url').textContent=st.lan_url;
@@ -898,6 +944,7 @@ async function refreshAll(){
   renderFonts(fonts);
   renderPlatforms(gPlatforms,cores.emmc_cores||[]);
   renderHardware(hw);
+  renderFan(fan,true);
   renderDisplayColor(dc);
   renderServices(svcs);
 }
@@ -1073,6 +1120,119 @@ async function saveHardware(){
   renderHardware(hw);
   toast('硬件控制设置已热更新');
 }
+
+const FAN_PRESET_HINTS={
+  auto:'自动温控（默认均衡曲线）：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',
+  quiet:'静音曲线：50°C→0% · 60°C→25% · 70°C→55% · 80°C→100%',
+  balanced:'均衡曲线：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',
+  performance:'强冷曲线：40°C→25% · 50°C→55% · 60°C→80% · 70°C→100%',
+  off:'关闭风扇：强制输出 PWM 0%，由内核自动切断 fan-vcc 供电（高负载请留意 SoC 温度）',
+  custom_fixed:'固定转速：风扇恒定维持下方设定的 PWM 占空比，不随温度波动',
+  custom_curve:''
+};
+const DEFAULT_FAN_CURVE=[
+  {temp_c:45,duty_pct:0},
+  {temp_c:55,duty_pct:35},
+  {temp_c:65,duty_pct:65},
+  {temp_c:75,duty_pct:100}
+];
+
+function toggleFanModeUi(){
+  const mode=document.getElementById('fan-mode').value;
+  document.getElementById('fan-fixed-wrap').style.display=mode==='custom_fixed'?'block':'none';
+  document.getElementById('fan-curve-wrap').style.display=mode==='custom_curve'?'block':'none';
+  const hint=document.getElementById('fan-preset-hint');
+  hint.textContent=FAN_PRESET_HINTS[mode]||'';
+  hint.style.display=hint.textContent?'block':'none';
+}
+
+function renderFanCurveRows(curve){
+  const pts=(curve&&curve.length>=2)?curve.slice(0,8):DEFAULT_FAN_CURVE;
+  const rows=pts.length>=4?pts.slice(0,4):pts.concat(DEFAULT_FAN_CURVE.slice(pts.length));
+  document.getElementById('fan-curve-tbody').innerHTML=rows.map((pt,i)=>`<tr>
+    <td><strong>点 ${i+1}</strong></td>
+    <td><input type="number" id="fan-c-t-${i}" min="30" max="95" value="${pt.temp_c}"></td>
+    <td><input type="number" id="fan-c-d-${i}" min="0" max="100" value="${pt.duty_pct}"></td>
+  </tr>`).join('');
+}
+
+function renderFan(f,syncInputs){
+  if(!f)return;
+  const socTxt=f.soc_temp_c!=null?`SoC ${Number(f.soc_temp_c).toFixed(1)}°C`:'SoC --°C';
+  const batTxt=f.battery_temp_c!=null?`电池 ${Number(f.battery_temp_c).toFixed(1)}°C`:'电池 --°C';
+  const shownDuty=f.duty_pct!=null?f.duty_pct:f.target_duty_pct;
+  const rpmPart=f.rpm!=null?` · ${f.rpm} RPM`:'';
+  document.getElementById('fan-soc-badge').textContent=socTxt;
+  document.getElementById('fan-bat-badge').textContent=batTxt;
+  document.getElementById('fan-duty-badge').textContent=`PWM ${shownDuty??'--'}%${rpmPart}`;
+  const hwBadge=document.getElementById('fan-hw-badge');
+  if(f.available){
+    hwBadge.textContent=f.error?`写入异常`:`pwm-fan 就绪 (${f.hwmon_name||'hwmon'})`;
+    hwBadge.className='badge '+(f.error?'err':'ok');
+    hwBadge.title=f.error||f.hwmon_path||'';
+  }else{
+    hwBadge.textContent='未检测到 pwm-fan';
+    hwBadge.className='badge warn';
+    hwBadge.title='当前主机未挂载 /sys/class/hwmon/*/pwm1，设置仍会保存到 user.toml';
+  }
+  if(syncInputs&&f.prefs){
+    document.getElementById('fan-mode').value=f.prefs.mode||'auto';
+    const fp=f.prefs.fixed_pct??50;
+    document.getElementById('fan-fixed').value=fp;
+    document.getElementById('fan-fixed-val').textContent=fp+'%';
+    renderFanCurveRows(f.prefs.curve||DEFAULT_FAN_CURVE);
+    toggleFanModeUi();
+  }
+}
+
+async function refreshFanStatus(syncInputs){
+  try{
+    const f=await api('/api/system/fan');
+    renderFan(f,!!syncInputs);
+  }catch(_){}
+}
+
+async function saveFanConfig(){
+  const mode=document.getElementById('fan-mode').value;
+  const fixed_pct=Number(document.getElementById('fan-fixed').value);
+  const curve=[];
+  for(let i=0;i<4;i++){
+    const tEl=document.getElementById(`fan-c-t-${i}`);
+    const dEl=document.getElementById(`fan-c-d-${i}`);
+    if(tEl&&dEl){
+      curve.push({
+        temp_c:Math.max(30,Math.min(95,Math.round(Number(tEl.value)||45))),
+        duty_pct:Math.max(0,Math.min(100,Math.round(Number(dEl.value)||0)))
+      });
+    }
+  }
+  try{
+    const f=await api('/api/system/fan',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mode,fixed_pct,curve})
+    });
+    renderFan(f,true);
+    toast(f.error?`设置已保存，但硬件写入失败: ${f.error}`:`风扇设置已生效（目标 ${f.target_duty_pct}%）`);
+  }catch(e){
+    toast('风扇设置失败: '+e.message);
+  }
+}
+
+async function resetFanConfig(){
+  try{
+    const f=await api('/api/system/fan/reset',{method:'POST'});
+    renderFan(f,true);
+    toast('已恢复默认自动温控风扇设置');
+  }catch(e){
+    toast('重置失败: '+e.message);
+  }
+}
+
+setInterval(()=>{
+  const p=document.getElementById('tab-themes');
+  if(p&&p.classList.contains('active'))refreshFanStatus(false);
+},5000);
 
 let gServices=null;
 function renderServices(s){
@@ -1860,7 +2020,7 @@ async function uploadCheat(){
   }catch(e){toast('上传失败: '+e.message);}
 }
 
-// ---- Tab 7: Ops Suite (Clock / Storage / PortMaster / OTA / Logs / File Manager) ----
+// ---- Tab 7: Ops Suite (Clock, Storage, PortMaster, OTA, Logs, File Manager) ----
 
 async function loadClockStatus(){
   try{
