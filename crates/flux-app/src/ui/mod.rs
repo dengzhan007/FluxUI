@@ -59,12 +59,21 @@ struct ActivePlatformGuard {
 }
 
 impl ActivePlatformGuard {
-    fn enter(slot: &Arc<Mutex<Option<String>>>, platform_id: &str, state: &AppState) -> Self {
+    fn enter(
+        slot: &Arc<Mutex<Option<String>>>,
+        platform_id: &str,
+        platform_perf_hint: Option<flux_mod::PerfProfile>,
+        state: &AppState,
+    ) -> Self {
         let normalized = platform_id.trim().to_ascii_lowercase();
         if let Ok(mut g) = slot.lock() {
             *g = Some(normalized.clone());
         }
-        let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, Some(&normalized));
+        let _ = flux_web::fan::apply_fan_for_user_with_hint(
+            &state.user_prefs,
+            Some(&normalized),
+            platform_perf_hint,
+        );
         Self {
             slot: Arc::clone(slot),
             prefs_path: state.user_prefs_path.clone(),
@@ -1670,9 +1679,15 @@ pub fn run_ui(
                     if let Some(mut sess) = suspended_session.take() {
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                         led.mode(&sess.platform.led_color);
+                        let platform_perf_hint = sess
+                            .platform
+                            .perf_profile
+                            .as_deref()
+                            .and_then(flux_mod::PerfProfile::from_str_opt);
                         let _fan_guard = ActivePlatformGuard::enter(
                             &web_active_platform,
                             &sess.platform.id,
+                            platform_perf_hint,
                             &state,
                         );
                         let play_start = Instant::now();
@@ -1775,9 +1790,15 @@ fn launch_or_resume_row(
         if let Some(mut sess) = suspended_session.take() {
             trigger_sfx(state, audio, SfxKind::Confirm);
             led.mode(&sess.platform.led_color);
+            let platform_perf_hint = sess
+                .platform
+                .perf_profile
+                .as_deref()
+                .and_then(flux_mod::PerfProfile::from_str_opt);
             let _fan_guard = ActivePlatformGuard::enter(
                 web_active_platform,
                 &sess.platform.id,
+                platform_perf_hint,
                 state,
             );
             let play_start = Instant::now();
@@ -1928,13 +1949,23 @@ fn launch_game_now_opts(
     let core_mod = state
         .resolved_game_core_mod(&platform.id, &game.rom_path)
         .cloned();
-    hwctrl::apply_perf_profile_for_platform(
+    let platform_perf_hint = platform
+        .perf_profile
+        .as_deref()
+        .and_then(flux_mod::PerfProfile::from_str_opt);
+    hwctrl::apply_perf_profile_for_platform_with_hint(
         state.user_prefs.perf_profile,
         state.user_prefs.platform_perf.get(&platform.id).copied(),
+        platform_perf_hint,
         &platform.id,
         hwctrl::PerfContext::InGame,
     );
-    let _fan_guard = ActivePlatformGuard::enter(web_active_platform, &platform.id, state);
+    let _fan_guard = ActivePlatformGuard::enter(
+        web_active_platform,
+        &platform.id,
+        platform_perf_hint,
+        state,
+    );
     let mut launch_platform = platform.clone();
     if let Some(ref m) = core_mod {
         match m.entry.runner {
