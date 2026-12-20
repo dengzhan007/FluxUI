@@ -328,9 +328,7 @@ impl Canvas {
             return false;
         };
 
-        let px_scale = chosen
-            .pt_to_px_scale(size as f32)
-            .unwrap_or_else(|| PxScale::from(size as f32));
+        let px_scale = PxScale::from(size as f32);
         let scaled = chosen.as_scaled(px_scale);
         let gid = chosen.glyph_id(ch);
         let advance_width = scaled.h_advance(gid);
