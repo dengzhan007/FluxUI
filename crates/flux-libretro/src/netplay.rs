@@ -19,6 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,7 @@ pub const DEFAULT_GRACE_WINDOW: Duration = Duration::from_secs(5);
 pub const BEACON_INTERVAL: Duration = Duration::from_secs(1);
 pub const BEACON_TIMEOUT: Duration = Duration::from_secs(4);
 pub const DEFAULT_DESYNC_CHECK_INTERVAL: u64 = 120;
+pub const BG_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1524,6 +1526,7 @@ pub struct NetplayManager {
     inner: Arc<Mutex<SessionInner>>,
     discovery: Arc<Mutex<Option<RoomDiscovery>>>,
     discovery_port: Arc<Mutex<u16>>,
+    bg_poll_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl Default for NetplayManager {
@@ -1538,7 +1541,48 @@ impl NetplayManager {
             inner: Arc::new(Mutex::new(SessionInner::Idle)),
             discovery: Arc::new(Mutex::new(None)),
             discovery_port: Arc::new(Mutex::new(DEFAULT_DISCOVERY_PORT)),
+            bg_poll_stop: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn stop_bg_poller(&self) {
+        if let Some(flag) = self.bg_poll_stop.lock().unwrap().take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn spawn_bg_poller(&self) {
+        self.stop_bg_poller();
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.bg_poll_stop.lock().unwrap() = Some(Arc::clone(&stop));
+        let weak_inner = Arc::downgrade(&self.inner);
+        let _ = std::thread::Builder::new()
+            .name("flux-netplay-poll".to_string())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        break;
+                    };
+                    let active = {
+                        let mut guard = inner.lock().unwrap();
+                        match &mut *guard {
+                            SessionInner::Idle => false,
+                            SessionInner::Host(h) => {
+                                h.poll();
+                                true
+                            }
+                            SessionInner::Client(c) => {
+                                c.poll();
+                                true
+                            }
+                        }
+                    };
+                    if !active {
+                        break;
+                    }
+                    std::thread::sleep(BG_POLL_INTERVAL);
+                }
+            });
     }
 
     pub fn status(&self) -> NetplayStatus {
@@ -1591,6 +1635,7 @@ impl NetplayManager {
         let host = NetplayHost::start(config)?;
         let st = host.status();
         *self.inner.lock().unwrap() = SessionInner::Host(host);
+        self.spawn_bg_poller();
         Ok(st)
     }
 
@@ -1598,10 +1643,12 @@ impl NetplayManager {
         let client = NetplayClient::connect(config)?;
         let st = client.status();
         *self.inner.lock().unwrap() = SessionInner::Client(client);
+        self.spawn_bg_poller();
         Ok(st)
     }
 
     pub fn stop(&self) {
+        self.stop_bg_poller();
         let mut guard = self.inner.lock().unwrap();
         if let SessionInner::Client(c) = &mut *guard {
             c.leave();
@@ -2072,5 +2119,47 @@ mod tests {
         assert_eq!(after.state, NetplayState::Idle);
         assert!(!after.cheats_disabled);
         assert!(!after.cloud_sync_disabled);
+    }
+
+    #[test]
+    fn manager_background_poller_handles_handshake_and_grace_without_manual_poll() {
+        let sha = "2468".repeat(16);
+        let mgr = NetplayManager::new();
+        let st = mgr
+            .start_host(HostConfig {
+                rom_sha256: sha.clone(),
+                core_name: "fceumm_libretro.so".to_string(),
+                max_players: 2,
+                tcp_port: 0,
+                discovery_port: 0,
+                beacon_target: Some("127.0.0.1:0".parse().unwrap()),
+                grace_window: Duration::from_millis(120),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Connect directly without any manual mgr.status() / host.poll() call;
+        // the 20ms background poller must accept the handshake on its own.
+        let client = NetplayClient::connect(JoinConfig {
+            host_ip: "127.0.0.1".to_string(),
+            tcp_port: st.tcp_port,
+            client_id: "bg-c1".to_string(),
+            nickname: "BG".to_string(),
+            rom_sha256: sha,
+            core_name: "fceumm_libretro.so".to_string(),
+            requested_seat: None,
+        })
+        .unwrap();
+        assert_eq!(client.assigned_seat(), 1);
+
+        // Drop client and let background poller detect disconnect + expire grace window.
+        drop(client);
+        thread::sleep(Duration::from_millis(260));
+        let after = mgr.status();
+        assert_eq!(after.state, NetplayState::Hosting);
+        assert_eq!(after.seats.len(), 1);
+        assert_eq!(after.last_event, "peer_grace_expired:seat=1");
+
+        mgr.stop();
     }
 }
