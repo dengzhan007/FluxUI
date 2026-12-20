@@ -6,6 +6,11 @@
 //!   to customize palette, surface translucency, typography, layout geometry, and media styling
 //!   without bloating the core runtime.
 
+pub mod fan;
+pub use fan::{
+    FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap, FanPrefs,
+    MAX_CUSTOM_FAN_PRESETS, ResolvedFanTarget, clamp_fan_curve, default_fan_curve,
+};
 pub use flux_libretro::VideoFilter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -398,247 +403,6 @@ impl DisplayColorPrefs {
             0
         }
     }
-}
-
-/// PWM fan control mode targeting Pocket AIS `pwm-fan` (`hwmon` `pwm1`, 0..=255).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FanMode {
-    /// Automatic thermal curve (balanced default).
-    #[default]
-    Auto,
-    /// Quiet thermal curve (delays spin-up and limits noise at moderate temps).
-    Quiet,
-    /// Balanced thermal curve.
-    Balanced,
-    /// Aggressive cooling curve for sustained 3D workloads.
-    Performance,
-    /// Fan forced off (`pwm1 = 0`, letting the kernel gate `fan-vcc`).
-    Off,
-    /// Constant user-specified duty percentage (`fixed_pct`, `0..=100`).
-    CustomFixed,
-    /// User-defined piecewise-linear temperature -> duty curve (`curve`).
-    CustomCurve,
-}
-
-impl FanMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动温控",
-            Self::Quiet => "静音模式",
-            Self::Balanced => "均衡模式",
-            Self::Performance => "强冷模式",
-            Self::Off => "关闭风扇",
-            Self::CustomFixed => "固定转速",
-            Self::CustomCurve => "自定义曲线",
-        }
-    }
-}
-
-/// Single control point on a PWM fan temperature curve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FanCurvePoint {
-    /// SoC temperature threshold in °C (`30..=95`).
-    pub temp_c: u8,
-    /// Target PWM duty cycle percentage (`0..=100`).
-    pub duty_pct: u8,
-}
-
-fn default_fan_fixed_pct() -> u8 {
-    50
-}
-
-pub fn default_fan_curve() -> Vec<FanCurvePoint> {
-    vec![
-        FanCurvePoint {
-            temp_c: 45,
-            duty_pct: 0,
-        },
-        FanCurvePoint {
-            temp_c: 55,
-            duty_pct: 35,
-        },
-        FanCurvePoint {
-            temp_c: 65,
-            duty_pct: 65,
-        },
-        FanCurvePoint {
-            temp_c: 75,
-            duty_pct: 100,
-        },
-    ]
-}
-
-const FAN_CURVE_QUIET: [FanCurvePoint; 4] = [
-    FanCurvePoint {
-        temp_c: 50,
-        duty_pct: 0,
-    },
-    FanCurvePoint {
-        temp_c: 60,
-        duty_pct: 25,
-    },
-    FanCurvePoint {
-        temp_c: 70,
-        duty_pct: 55,
-    },
-    FanCurvePoint {
-        temp_c: 80,
-        duty_pct: 100,
-    },
-];
-
-const FAN_CURVE_BALANCED: [FanCurvePoint; 4] = [
-    FanCurvePoint {
-        temp_c: 45,
-        duty_pct: 0,
-    },
-    FanCurvePoint {
-        temp_c: 55,
-        duty_pct: 35,
-    },
-    FanCurvePoint {
-        temp_c: 65,
-        duty_pct: 65,
-    },
-    FanCurvePoint {
-        temp_c: 75,
-        duty_pct: 100,
-    },
-];
-
-const FAN_CURVE_PERFORMANCE: [FanCurvePoint; 4] = [
-    FanCurvePoint {
-        temp_c: 40,
-        duty_pct: 25,
-    },
-    FanCurvePoint {
-        temp_c: 50,
-        duty_pct: 55,
-    },
-    FanCurvePoint {
-        temp_c: 60,
-        duty_pct: 80,
-    },
-    FanCurvePoint {
-        temp_c: 70,
-        duty_pct: 100,
-    },
-];
-
-/// Persistent PWM fan preferences configurable from the Web management UI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FanPrefs {
-    pub mode: FanMode,
-    #[serde(default = "default_fan_fixed_pct")]
-    pub fixed_pct: u8,
-    #[serde(default = "default_fan_curve")]
-    pub curve: Vec<FanCurvePoint>,
-}
-
-impl Default for FanPrefs {
-    fn default() -> Self {
-        Self {
-            mode: FanMode::Auto,
-            fixed_pct: default_fan_fixed_pct(),
-            curve: default_fan_curve(),
-        }
-    }
-}
-
-impl FanPrefs {
-    pub fn preset_curve(mode: FanMode) -> &'static [FanCurvePoint] {
-        match mode {
-            FanMode::Quiet => &FAN_CURVE_QUIET,
-            FanMode::Performance => &FAN_CURVE_PERFORMANCE,
-            FanMode::Auto
-            | FanMode::Balanced
-            | FanMode::Off
-            | FanMode::CustomFixed
-            | FanMode::CustomCurve => &FAN_CURVE_BALANCED,
-        }
-    }
-
-    /// Sanitize fixed percentage and custom curve points (clamped, sorted, deduplicated).
-    pub fn clamped(&self) -> Self {
-        let mut pts: Vec<FanCurvePoint> = if self.curve.is_empty() {
-            default_fan_curve()
-        } else {
-            self.curve
-                .iter()
-                .take(8)
-                .map(|p| FanCurvePoint {
-                    temp_c: p.temp_c.clamp(30, 95),
-                    duty_pct: p.duty_pct.min(100),
-                })
-                .collect()
-        };
-        pts.sort_by_key(|p| (p.temp_c, p.duty_pct));
-        let mut deduped: Vec<FanCurvePoint> = Vec::with_capacity(pts.len());
-        for pt in pts {
-            if let Some(last) = deduped.last_mut() {
-                if last.temp_c == pt.temp_c {
-                    last.duty_pct = pt.duty_pct;
-                    continue;
-                }
-            }
-            deduped.push(pt);
-        }
-        Self {
-            mode: self.mode,
-            fixed_pct: self.fixed_pct.min(100),
-            curve: deduped,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Evaluate target PWM duty cycle (`0..=100`) for a given SoC temperature in °C.
-    pub fn evaluate_duty_pct(&self, soc_temp_c: Option<f32>) -> u8 {
-        let c = self.clamped();
-        match c.mode {
-            FanMode::Off => 0,
-            FanMode::CustomFixed => c.fixed_pct,
-            FanMode::CustomCurve => {
-                let temp = soc_temp_c.unwrap_or(50.0);
-                interpolate_fan_curve(&c.curve, temp)
-            }
-            FanMode::Auto | FanMode::Quiet | FanMode::Balanced | FanMode::Performance => {
-                let temp = soc_temp_c.unwrap_or(50.0);
-                interpolate_fan_curve(Self::preset_curve(c.mode), temp)
-            }
-        }
-    }
-}
-
-fn interpolate_fan_curve(points: &[FanCurvePoint], temp_c: f32) -> u8 {
-    let Some(first) = points.first() else {
-        return 0;
-    };
-    if temp_c <= first.temp_c as f32 {
-        return first.duty_pct.min(100);
-    }
-    let last = points.last().unwrap();
-    if temp_c >= last.temp_c as f32 {
-        return last.duty_pct.min(100);
-    }
-    for win in points.windows(2) {
-        let a = win[0];
-        let b = win[1];
-        if temp_c >= a.temp_c as f32 && temp_c <= b.temp_c as f32 {
-            let span = (b.temp_c as f32) - (a.temp_c as f32);
-            if span <= f32::EPSILON {
-                return b.duty_pct.min(100);
-            }
-            let ratio = (temp_c - a.temp_c as f32) / span;
-            let duty = a.duty_pct as f32 + (b.duty_pct as f32 - a.duty_pct as f32) * ratio;
-            return (duty.round() as i32).clamp(0, 100) as u8;
-        }
-    }
-    last.duty_pct.min(100)
 }
 
 /// All 16 libretro digital joypad buttons, every one individually remappable and turbo-capable.
@@ -1990,7 +1754,7 @@ pub struct UserPrefs {
     pub browse_mode: BrowseMode,
     #[serde(default)]
     pub display_color: DisplayColorPrefs,
-    /// PWM fan mode, fixed speed, and custom thermal curve preferences.
+    /// PWM fan mode, multi-preset custom profiles, perf matching, and per-platform overrides.
     #[serde(default)]
     pub fan: FanPrefs,
     /// Boot directly into the last running game when power was cut in-game (no prompt/delay).
@@ -2145,6 +1909,21 @@ impl UserPrefs {
         } else {
             self.perf_profile
         }
+    }
+
+    /// Resolve and evaluate target PWM fan duty (`0..=100`) for the current context
+    /// (`active_platform = Some(id)` while in-game, `None` while in the FluxUI menu).
+    pub fn evaluate_fan_for(
+        &self,
+        active_platform: Option<&str>,
+        soc_temp_c: Option<f32>,
+    ) -> (u8, ResolvedFanTarget) {
+        let eff_perf = match active_platform {
+            Some(pid) if !pid.trim().is_empty() => self.effective_perf_profile(pid),
+            _ => self.perf_profile,
+        };
+        self.fan
+            .evaluate_duty_pct_for(active_platform, eff_perf, soc_temp_c)
     }
 
     pub fn clamp_fast_forward_speed(speed: u8) -> u8 {
@@ -2312,6 +2091,36 @@ PS1 = "#22D3EE"
         let mut game_controls = BTreeMap::new();
         game_controls.insert("/mnt/sdcard/Games/GBA/Aria.gba".into(), ctrl.clone());
 
+        let mut fan = FanPrefs {
+            mode: FanMode::CustomCurve,
+            fixed_pct: 60,
+            curve: vec![
+                FanCurvePoint {
+                    temp_c: 42,
+                    duty_pct: 10,
+                },
+                FanCurvePoint {
+                    temp_c: 62,
+                    duty_pct: 70,
+                },
+                FanCurvePoint {
+                    temp_c: 74,
+                    duty_pct: 100,
+                },
+            ],
+            ..FanPrefs::default()
+        };
+        fan.upsert_custom_preset(
+            Some("psp-cool".into()),
+            "PSP 强冷".into(),
+            FanCustomKind::Fixed,
+            85,
+            default_fan_curve(),
+            false,
+        )
+        .unwrap();
+        fan.platform_modes.insert("psp".into(), "preset:psp-cool".into());
+
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
@@ -2329,24 +2138,7 @@ PS1 = "#22D3EE"
                 handheld_color: HandheldColorMode::Gba,
                 gb_palette: GbPalette::DmgGreen,
             },
-            fan: FanPrefs {
-                mode: FanMode::CustomCurve,
-                fixed_pct: 60,
-                curve: vec![
-                    FanCurvePoint {
-                        temp_c: 42,
-                        duty_pct: 10,
-                    },
-                    FanCurvePoint {
-                        temp_c: 62,
-                        duty_pct: 70,
-                    },
-                    FanCurvePoint {
-                        temp_c: 74,
-                        duty_pct: 100,
-                    },
-                ],
-            },
+            fan,
             game_cores,
             game_controls,
             ..UserPrefs::default()
@@ -2361,6 +2153,14 @@ PS1 = "#22D3EE"
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
         assert_eq!(loaded.fan.mode, FanMode::CustomCurve);
         assert_eq!(loaded.fan.curve.len(), 3);
+        assert_eq!(loaded.fan.custom_presets.len(), 1);
+        assert_eq!(
+            loaded.fan.platform_modes.get("psp").map(String::as_str),
+            Some("preset:psp-cool")
+        );
+        let (psp_duty, psp_target) = loaded.evaluate_fan_for(Some("psp"), Some(40.0));
+        assert_eq!(psp_duty, 85);
+        assert_eq!(psp_target.source, "platform_override");
         assert_eq!(
             loaded.effective_control_profile("/mnt/sdcard/Games/GBA/Aria.gba"),
             &ctrl
@@ -2387,72 +2187,6 @@ PS1 = "#22D3EE"
             &ctrl
         );
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fan_prefs_clamping_and_curve_interpolation() {
-        let def = FanPrefs::default();
-        assert_eq!(def.mode, FanMode::Auto);
-        assert_eq!(def.evaluate_duty_pct(Some(40.0)), 0);
-        assert_eq!(def.evaluate_duty_pct(Some(45.0)), 0);
-        assert_eq!(def.evaluate_duty_pct(Some(50.0)), 18); // midpoint of (45,0)-(55,35) -> 17.5 -> 18
-        assert_eq!(def.evaluate_duty_pct(Some(55.0)), 35);
-        assert_eq!(def.evaluate_duty_pct(Some(65.0)), 65);
-        assert_eq!(def.evaluate_duty_pct(Some(75.0)), 100);
-        assert_eq!(def.evaluate_duty_pct(Some(90.0)), 100);
-
-        let quiet = FanPrefs {
-            mode: FanMode::Quiet,
-            ..FanPrefs::default()
-        };
-        assert_eq!(quiet.evaluate_duty_pct(Some(50.0)), 0);
-        assert_eq!(quiet.evaluate_duty_pct(Some(60.0)), 25);
-        assert_eq!(quiet.evaluate_duty_pct(Some(80.0)), 100);
-
-        let perf = FanPrefs {
-            mode: FanMode::Performance,
-            ..FanPrefs::default()
-        };
-        assert_eq!(perf.evaluate_duty_pct(Some(35.0)), 25);
-        assert_eq!(perf.evaluate_duty_pct(Some(60.0)), 80);
-
-        let off = FanPrefs {
-            mode: FanMode::Off,
-            ..FanPrefs::default()
-        };
-        assert_eq!(off.evaluate_duty_pct(Some(85.0)), 0);
-
-        let fixed = FanPrefs {
-            mode: FanMode::CustomFixed,
-            fixed_pct: 140,
-            curve: vec![],
-        };
-        assert_eq!(fixed.clamped().fixed_pct, 100);
-        assert_eq!(fixed.evaluate_duty_pct(Some(30.0)), 100);
-
-        let custom = FanPrefs {
-            mode: FanMode::CustomCurve,
-            fixed_pct: 50,
-            curve: vec![
-                FanCurvePoint {
-                    temp_c: 120,
-                    duty_pct: 150,
-                },
-                FanCurvePoint {
-                    temp_c: 10,
-                    duty_pct: 10,
-                },
-                FanCurvePoint {
-                    temp_c: 50,
-                    duty_pct: 40,
-                },
-            ],
-        };
-        let clamped = custom.clamped();
-        assert_eq!(clamped.curve[0], FanCurvePoint { temp_c: 30, duty_pct: 10 });
-        assert_eq!(clamped.curve[1], FanCurvePoint { temp_c: 50, duty_pct: 40 });
-        assert_eq!(clamped.curve[2], FanCurvePoint { temp_c: 95, duty_pct: 100 });
-        assert_eq!(clamped.evaluate_duty_pct(Some(40.0)), 25);
     }
 
     #[test]
@@ -2513,7 +2247,6 @@ PS1 = "#22D3EE"
         assert_eq!(clamped.effective_handheld_mode("gba"), 0);
         assert_eq!(clamped.effective_gb_palette("gb"), 1);
         assert_eq!(clamped.effective_gb_palette("gba"), 0);
-        // Strong warm tint attenuates blue significantly below green/red
         let tint = clamped.tint_uniform();
         assert!(tint[0] > tint[1] && tint[1] > tint[2]);
 
@@ -2546,7 +2279,6 @@ PS1 = "#22D3EE"
         assert_eq!(prof.effective_target(GameButton::R3), RemapTarget::Disabled);
         assert_eq!(prof.effective_target(GameButton::R3).as_button(), None);
 
-        // Setting back to identity removes entry from map
         prof.set_remap(GameButton::Up, RemapTarget::Up);
         assert!(!prof.remap.contains_key(&GameButton::Up));
 
@@ -2680,7 +2412,6 @@ SDL_AUDIODRIVER = "alsa"
             }
         );
 
-        // Dual modifier slot editing
         cfg.set_modifier_slot(1, Some(HotkeyButton::L3));
         assert_eq!(cfg.modifiers, vec![HotkeyButton::Home, HotkeyButton::L3]);
         cfg.set_modifier_slot(1, Some(HotkeyButton::Select));
@@ -2832,13 +2563,11 @@ priority = 200
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Performance);
         assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Balanced);
 
-        // User manual override takes precedence over built-in table
         prefs.platform_perf.insert("dc".into(), PerfProfile::Balanced);
         prefs.platform_perf.insert("gba".into(), PerfProfile::Performance);
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Balanced);
         assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Performance);
 
-        // Explicit global PowerSave applies when no per-platform override exists
         prefs.platform_perf.clear();
         prefs.perf_profile = PerfProfile::PowerSave;
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::PowerSave);
