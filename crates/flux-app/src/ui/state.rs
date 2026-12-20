@@ -3,6 +3,7 @@
 
 use super::details::GameDetailState;
 use super::guide::GuideReaderState;
+use super::menu::{PowerMenuState, SysMenuState};
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
 use flux_core::{
@@ -12,8 +13,8 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs,
-    default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
+    AccentColorMode, BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme,
+    UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
     discover_fonts, discover_themes, discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -41,6 +42,14 @@ impl CategoryTab {
         CategoryTab::DiscConsole,
         CategoryTab::ArcadePorts,
     ];
+
+    pub fn visible_tabs(show_recent: bool) -> Vec<CategoryTab> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|t| show_recent || *t != CategoryTab::Recent)
+            .collect()
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -95,6 +104,9 @@ pub struct SearchModalState {
     pub osk_col: usize,
     pub focus: SearchFocus,
     pub result_idx: usize,
+    pub upper: bool,
+    pub symbols: bool,
+    pub prev_case_upper: bool,
 }
 
 impl SearchModalState {
@@ -105,17 +117,70 @@ impl SearchModalState {
             osk_col: 0,
             focus: SearchFocus::Keyboard,
             result_idx: 0,
+            upper: false,
+            symbols: false,
+            prev_case_upper: false,
+        }
+    }
+
+    /// `Y` shortcut: toggle lowercase <-> uppercase (exits symbol page if active).
+    pub fn toggle_case(&mut self) {
+        if self.symbols {
+            self.symbols = false;
+            self.upper = !self.prev_case_upper;
+        } else {
+            self.upper = !self.upper;
+        }
+        self.prev_case_upper = self.upper;
+    }
+
+    /// `X` shortcut: toggle letters <-> symbols while remembering prior case.
+    pub fn toggle_symbols(&mut self) {
+        if self.symbols {
+            self.symbols = false;
+            self.upper = self.prev_case_upper;
+        } else {
+            self.prev_case_upper = self.upper;
+            self.symbols = true;
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.symbols {
+            "!@#"
+        } else if self.upper {
+            "ABC"
+        } else {
+            "abc"
         }
     }
 
     pub fn rows(&self) -> [&'static [&'static str]; 5] {
-        [
-            &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-            &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-            &["A", "S", "D", "F", "G", "H", "J", "K", "L"],
-            &["Z", "X", "C", "V", "B", "N", "M"],
-            &["空格", "退格", "清空", "结果"],
-        ]
+        if self.symbols {
+            [
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
+                &["-", "_", "=", "+", "[", "]", "{", "}", "/", "?"],
+                &[".", ",", ":", ";", "'", "\"", "~"],
+                &["空格", "退格", "清空", "结果"],
+            ]
+        } else if self.upper {
+            [
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+                &["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+                &["Z", "X", "C", "V", "B", "N", "M"],
+                &["空格", "退格", "清空", "结果"],
+            ]
+        } else {
+            [
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+                &["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+                &["z", "x", "c", "v", "b", "n", "m"],
+                &["空格", "退格", "清空", "结果"],
+            ]
+        }
     }
 }
 
@@ -209,8 +274,9 @@ pub struct AppState {
     pub guide_reader: Option<GuideReaderState>,
     pub show_grid: bool,
     pub grid_idx: usize,
-    pub show_sys_menu: bool,
-    pub sys_menu_idx: usize,
+    pub sys_menu: SysMenuState,
+    pub power_menu: PowerMenuState,
+    pub info_modal: Option<(String, Vec<String>)>,
     pub system_volume: u8,
     pub volume_osd: Option<(u8, Instant)>,
     pub user_prefs: UserPrefs,
@@ -263,7 +329,9 @@ pub struct WifiOskState {
     pub input: String,
     pub row: usize,
     pub col: usize,
+    /// 0 = lowercase, 1 = uppercase, 2 = symbols
     pub page: u8,
+    pub prev_case_upper: bool,
 }
 
 impl WifiOskState {
@@ -274,6 +342,35 @@ impl WifiOskState {
             row: 0,
             col: 0,
             page: 0,
+            prev_case_upper: false,
+        }
+    }
+
+    /// `Y` shortcut: toggle lowercase <-> uppercase (exits symbol page if active).
+    pub fn toggle_case(&mut self) {
+        if self.page == 2 {
+            self.page = if self.prev_case_upper { 0 } else { 1 };
+        } else {
+            self.page = if self.page == 0 { 1 } else { 0 };
+        }
+        self.prev_case_upper = self.page == 1;
+    }
+
+    /// `X` shortcut: toggle symbols page while remembering prior letter case.
+    pub fn toggle_symbols(&mut self) {
+        if self.page == 2 {
+            self.page = if self.prev_case_upper { 1 } else { 0 };
+        } else {
+            self.prev_case_upper = self.page == 1;
+            self.page = 2;
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        match self.page {
+            1 => "ABC",
+            2 => "!@#",
+            _ => "abc",
         }
     }
 
@@ -346,8 +443,9 @@ impl AppState {
             guide_reader: None,
             show_grid: false,
             grid_idx: 0,
-            show_sys_menu: false,
-            sys_menu_idx: 0,
+            sys_menu: SysMenuState::default(),
+            power_menu: PowerMenuState::default(),
+            info_modal: None,
             system_volume,
             volume_osd: None,
             user_prefs,
@@ -486,8 +584,9 @@ impl AppState {
             guide_reader: None,
             show_grid: false,
             grid_idx: 0,
-            show_sys_menu: false,
-            sys_menu_idx: 0,
+            sys_menu: SysMenuState::default(),
+            power_menu: PowerMenuState::default(),
+            info_modal: None,
             system_volume: 85,
             volume_osd: None,
             user_prefs: UserPrefs::default(),
@@ -599,18 +698,73 @@ impl AppState {
             .user_prefs
             .font_scale
             .unwrap_or_else(|| self.theme().clamped_font_scale());
-        let tag = if (s - 0.85).abs() < 0.03 {
+        let tag = if (s - 0.90).abs() < 0.04 {
             "紧凑"
-        } else if (s - 1.00).abs() < 0.03 {
+        } else if (s - 1.00).abs() < 0.04 {
             "标准"
-        } else if (s - 1.15).abs() < 0.03 {
-            "较大"
-        } else if (s - 1.30).abs() < 0.03 {
-            "超大"
+        } else if (s - 1.12).abs() < 0.05 {
+            "宽松"
         } else {
             "自定义"
         };
         format!("{s:.2}× ({tag})")
+    }
+
+    /// Resolve active UI accent color hex (`#RRGGBB`) honoring Web-managed `accent_mode`.
+    pub fn resolved_accent_hex(&self) -> String {
+        match self.user_prefs.accent_mode {
+            AccentColorMode::Custom => self
+                .user_prefs
+                .normalized_accent_hex()
+                .unwrap_or_else(|| self.active_platform_color().0.to_string()),
+            AccentColorMode::FollowWallpaper => {
+                if let Some((r, g, b)) = self.wallpaper_dominant_rgb {
+                    format!("#{r:02X}{g:02X}{b:02X}")
+                } else {
+                    self.active_platform_color().0.to_string()
+                }
+            }
+            AccentColorMode::FollowPlatform => self.active_platform_color().0.to_string(),
+        }
+    }
+
+    pub fn cycle_accent_mode(&mut self, dir: i8) {
+        self.user_prefs.accent_mode = self.user_prefs.accent_mode.cycle(dir);
+        self.bg_cache = None;
+        self.save_user_prefs();
+    }
+
+    pub fn accent_mode_label(&self) -> String {
+        match self.user_prefs.accent_mode {
+            AccentColorMode::Custom => {
+                if let Some(hex) = self.user_prefs.normalized_accent_hex() {
+                    format!("自定义 ({hex})")
+                } else {
+                    "自定义 (Web 选色)".to_string()
+                }
+            }
+            AccentColorMode::FollowPlatform => "跟随平台".to_string(),
+            AccentColorMode::FollowWallpaper => "跟随壁纸主色".to_string(),
+        }
+    }
+
+    pub fn adjust_wallpaper_dim(&mut self, delta: f32) {
+        let cur = self.user_prefs.effective_wallpaper_dim();
+        let next = ((cur + delta) * 100.0).round() / 100.0;
+        self.user_prefs.wallpaper_dim = Some(next.clamp(0.0, 0.85));
+        self.bg_cache = None;
+        self.save_user_prefs();
+    }
+
+    pub fn toggle_show_recent_tab(&mut self) {
+        self.user_prefs.show_recent_tab = !self.user_prefs.show_recent_tab;
+        let tabs = self.visible_tabs();
+        if self.cat_idx >= tabs.len() {
+            self.cat_idx = 0;
+            self.platform_idx = 0;
+            self.game_idx = 0;
+        }
+        self.save_user_prefs();
     }
 
     /// Resolve active user custom font path:
@@ -952,8 +1106,13 @@ impl AppState {
         self.status_msg = Some((msg.into(), Instant::now() + Duration::from_millis(1800)));
     }
 
+    pub fn visible_tabs(&self) -> Vec<CategoryTab> {
+        CategoryTab::visible_tabs(self.user_prefs.show_recent_tab)
+    }
+
     pub fn current_category(&self) -> CategoryTab {
-        CategoryTab::ALL[self.cat_idx]
+        let tabs = self.visible_tabs();
+        tabs.get(self.cat_idx).copied().unwrap_or(CategoryTab::All)
     }
 
     pub fn is_virtual_tab(&self) -> bool {
@@ -1176,6 +1335,12 @@ impl AppState {
         }
     }
 
+    pub fn is_suspended_rom(&self, rom_path: &Path) -> bool {
+        self.suspended_game
+            .as_ref()
+            .is_some_and(|s| s.rom_path == rom_path)
+    }
+
     pub fn save_play_stats(&self) {
         if let Some(path) = &self.play_stats_path {
             let _ = self.play_stats.save(path);
@@ -1377,6 +1542,10 @@ impl AppState {
         if let Some(path) = &self.play_stats_path {
             self.play_stats = PlayStatsStore::load(path);
         }
+        let tabs = self.visible_tabs();
+        if self.cat_idx >= tabs.len() {
+            self.cat_idx = 0;
+        }
         self.cover_cache.clear();
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
@@ -1513,7 +1682,7 @@ pub fn visible_window(total: usize, selected: usize, visible: usize) -> (usize, 
 }
 
 pub fn visible_selected_row(state: &AppState) -> usize {
-    let visible = state.theme().visible_rows.clamp(4, 8);
+    let visible = state.theme().visible_rows.clamp(4, 6);
     let total = state.active_browse_items().len();
     if total > 0 {
         let (start, _) = visible_window(total, state.game_idx, visible);
@@ -1531,6 +1700,40 @@ mod tests {
     fn test_catalog() -> PlatformCatalog {
         PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
             .expect("valid platforms.toml")
+    }
+
+    #[test]
+    fn osk_shortcuts_toggle_case_and_symbols_preserving_prior_case() {
+        let mut w = WifiOskState::new("TestWiFi".into());
+        assert_eq!(w.mode_label(), "abc");
+        w.toggle_case();
+        assert_eq!(w.mode_label(), "ABC");
+        w.toggle_symbols();
+        assert_eq!(w.mode_label(), "!@#");
+        // Returning from symbols restores uppercase
+        w.toggle_symbols();
+        assert_eq!(w.mode_label(), "ABC");
+
+        let mut s = SearchModalState::new();
+        assert_eq!(s.mode_label(), "abc");
+        s.toggle_case();
+        assert_eq!(s.mode_label(), "ABC");
+        s.toggle_symbols();
+        assert_eq!(s.mode_label(), "!@#");
+        s.toggle_symbols();
+        assert_eq!(s.mode_label(), "ABC");
+    }
+
+    #[test]
+    fn resolved_accent_honors_custom_and_wallpaper_modes() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.user_prefs.accent_mode = AccentColorMode::Custom;
+        state.user_prefs.accent_color = Some("#FF6B9D".into());
+        assert_eq!(state.resolved_accent_hex(), "#FF6B9D");
+
+        state.user_prefs.accent_mode = AccentColorMode::FollowWallpaper;
+        state.wallpaper_dominant_rgb = Some((0x22, 0xC5, 0x5E));
+        assert_eq!(state.resolved_accent_hex(), "#22C55E");
     }
 
     #[test]
