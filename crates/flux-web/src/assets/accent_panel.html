@@ -716,30 +716,74 @@
 })();
 
 (function initPortMasterOnlineInstaller() {
+  const MAX_PM_ZIP_BYTES = 128 * 1024 * 1024;
+
   function mount() {
     const pmMsg = document.getElementById('pm-msg');
     if (!pmMsg || document.getElementById('flux-pm-installer-bar')) return;
 
     const bar = document.createElement('div');
     bar.id = 'flux-pm-installer-bar';
-    bar.style.cssText = 'margin:12px 0 8px;padding:12px 14px;border-radius:10px;border:1px solid rgba(56,189,248,.28);background:rgba(56,189,248,.07);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;';
+    bar.style.cssText = 'margin:12px 0 8px;padding:12px 14px;border-radius:10px;border:1px solid rgba(56,189,248,.28);background:rgba(56,189,248,.07);display:flex;flex-direction:column;gap:10px;';
     bar.innerHTML = `
-      <div style="flex:1;min-width:220px;">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <strong style="font-size:13px;">PortMaster 在线安装 / 更新</strong>
-          <span id="pm-install-state-badge" style="padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.10);">检测中...</span>
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div style="flex:1;min-width:220px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">PortMaster 安装与更新</strong>
+            <span id="pm-install-state-badge" style="padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.10);">检测中...</span>
+          </div>
+          <div id="pm-install-runtimes" style="font-size:12px;opacity:.76;margin-top:4px;">默认从 GitHub 官方源按需下载最新 PortMaster.zip 并自动适配 Pocket AIS，支持自定义镜像、eMMC 离线兜底与本地 ZIP 上传。</div>
         </div>
-        <div id="pm-install-runtimes" style="font-size:12px;opacity:.76;margin-top:4px;">从 GitHub 官方仓库按需下载最新 PortMaster.zip（约 24 MB）并自动适配 Pocket AIS，不占用 FluxUI 安装包体积。</div>
       </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <input id="pm-source-url" type="text" placeholder="下载源（留空默认官方 GitHub；可填自定义 .zip 地址或镜像前缀如 https://你的镜像/）" style="flex:1;min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(0,0,0,.24);color:inherit;font-size:12px;font-family:monospace;">
+        <label id="pm-fallback-wrap" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:.88;cursor:pointer;white-space:nowrap;">
+          <input id="pm-fallback-chk" type="checkbox" checked>
+          <span>在线失败时自动回退内置离线包</span>
+        </label>
+      </div>
+
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <button id="pm-online-install-btn" type="button" style="padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">一键在线安装 PortMaster</button>
+        <button id="pm-offline-install-btn" type="button" style="display:none;padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:inherit;font-weight:600;cursor:pointer;font-size:13px;">使用内置离线包安装</button>
+        <button id="pm-upload-install-btn" type="button" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(56,189,248,.42);background:rgba(56,189,248,.12);color:inherit;font-weight:600;cursor:pointer;font-size:13px;">上传本地 PortMaster.zip</button>
+        <input id="pm-upload-file-input" type="file" accept=".zip,application/zip" style="display:none;">
       </div>
     `;
     pmMsg.parentNode.insertBefore(bar, pmMsg);
 
     const badge = bar.querySelector('#pm-install-state-badge');
     const rtInfo = bar.querySelector('#pm-install-runtimes');
+    const sourceInput = bar.querySelector('#pm-source-url');
+    const fallbackWrap = bar.querySelector('#pm-fallback-wrap');
+    const fallbackChk = bar.querySelector('#pm-fallback-chk');
     const installBtn = bar.querySelector('#pm-online-install-btn');
+    const offlineBtn = bar.querySelector('#pm-offline-install-btn');
+    const uploadBtn = bar.querySelector('#pm-upload-install-btn');
+    const uploadInput = bar.querySelector('#pm-upload-file-input');
+
+    let busy = false;
+    function setBusy(state, activeBtn, activeText) {
+      busy = state;
+      [installBtn, offlineBtn, uploadBtn, sourceInput, fallbackChk].forEach(el => {
+        el.disabled = state;
+      });
+      [installBtn, offlineBtn, uploadBtn].forEach(b => {
+        b.style.opacity = state ? '.62' : '1';
+      });
+      if (state && activeBtn && activeText) {
+        activeBtn.dataset.origText = activeBtn.textContent;
+        activeBtn.textContent = activeText;
+      } else if (!state) {
+        [installBtn, offlineBtn, uploadBtn].forEach(b => {
+          if (b.dataset.origText) {
+            b.textContent = b.dataset.origText;
+            delete b.dataset.origText;
+          }
+        });
+      }
+    }
 
     async function refreshInstallState() {
       try {
@@ -748,11 +792,22 @@
         const st = await res.json();
         const installed = !!st.installed;
         const runtimes = Array.isArray(st.runtimes) ? st.runtimes : [];
+        const offlineAvailable = !!st.offline_available;
+
+        if (st.config && typeof st.config.download_source === 'string' && !sourceInput.matches(':focus')) {
+          sourceInput.value = st.config.download_source;
+        }
+        offlineBtn.style.display = offlineAvailable ? 'inline-block' : 'none';
+        fallbackWrap.style.display = offlineAvailable ? 'inline-flex' : 'none';
+        if (!offlineAvailable) {
+          fallbackChk.checked = false;
+        }
+
         if (installed) {
           badge.textContent = '已安装';
           badge.style.background = 'rgba(16,185,129,.22)';
           badge.style.color = '#6EE7B7';
-          installBtn.textContent = '在线更新 / 修复 PortMaster';
+          if (!busy) installBtn.textContent = '在线更新 / 修复 PortMaster';
           const rtText = runtimes.length
             ? `已安装运行库 (${runtimes.length})：${runtimes.join('、')}`
             : '当前尚未下载游戏运行库（可在掌机 PortMaster 内按需自动下载）。';
@@ -761,40 +816,106 @@
           badge.textContent = '未安装';
           badge.style.background = 'rgba(245,158,11,.22)';
           badge.style.color = '#FCD34D';
-          installBtn.textContent = '一键在线安装 PortMaster';
-          rtInfo.textContent = '当前 TF 卡未检测到 PortMaster。点击右侧按钮即可在线下载官方最新版并自动适配 Pocket AIS（1024×768 与按键）。';
+          if (!busy) installBtn.textContent = '一键在线安装 PortMaster';
+          rtInfo.textContent = offlineAvailable
+            ? '当前 TF 卡未检测到 PortMaster。可在线下载官方最新版（支持自定义镜像），或使用 eMMC 内置离线包 / 本地 ZIP 安装。'
+            : '当前 TF 卡未检测到 PortMaster。可在线下载官方最新版（支持自定义镜像），或上传本地 PortMaster.zip 安装。';
         }
       } catch (_) {}
     }
 
-    installBtn.addEventListener('click', async () => {
-      const origLabel = installBtn.textContent;
-      installBtn.disabled = true;
-      installBtn.style.opacity = '.65';
-      installBtn.textContent = '正在下载并安装...';
-      pmMsg.textContent = '正在从 GitHub 下载官方 PortMaster.zip（约 24 MB）并自动适配 Pocket AIS，请保持网络畅通...';
+    async function runInstall(payload, btn, loadingLabel, startHint) {
+      if (busy) return;
+      setBusy(true, btn, loadingLabel);
+      pmMsg.textContent = startHint;
       try {
         const res = await fetch('/api/ops/portmaster/install', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: '{}'
+          body: JSON.stringify(payload)
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) {
           throw new Error(data.error || ('HTTP ' + res.status));
         }
         const info = data.install || {};
-        pmMsg.textContent = `安装完成！已解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并自动完成 Pocket AIS 适配，掌机游戏列表已热刷新。`;
+        if (info.source_mode === 'offline_fallback') {
+          pmMsg.textContent = `在线下载失败（${info.online_error || '网络不可达'}），已自动回退 eMMC 内置离线包并解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'}，联网稳定后可再次点击更新。`;
+        } else if (info.source_mode === 'offline') {
+          pmMsg.textContent = `已使用 eMMC 内置离线包解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并完成 Pocket AIS 适配（联网后可随时在线更新）。`;
+        } else {
+          pmMsg.textContent = `在线安装完成！已解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并自动完成 Pocket AIS 适配，掌机游戏列表已热刷新。`;
+        }
         if (typeof window.loadPortMasterStatus === 'function') {
           await window.loadPortMasterStatus();
         }
+        setBusy(false);
         await refreshInstallState();
       } catch (e) {
-        pmMsg.textContent = '在线安装失败：' + (e && e.message ? e.message : e);
-        installBtn.textContent = origLabel;
-      } finally {
-        installBtn.disabled = false;
-        installBtn.style.opacity = '1';
+        pmMsg.textContent = '安装失败：' + (e && e.message ? e.message : e);
+        setBusy(false);
+      }
+    }
+
+    installBtn.addEventListener('click', () => {
+      const src = sourceInput.value.trim();
+      const useFallback = fallbackWrap.style.display !== 'none' && fallbackChk.checked;
+      runInstall(
+        { mode: 'online', source: src, fallback_offline: useFallback },
+        installBtn,
+        '正在下载并安装...',
+        src
+          ? `正在通过自定义源下载 PortMaster.zip 并自动适配 Pocket AIS...`
+          : '正在从 GitHub 下载官方 PortMaster.zip（约 24 MB）并自动适配 Pocket AIS，请保持网络畅通...'
+      );
+    });
+
+    offlineBtn.addEventListener('click', () => {
+      runInstall(
+        { mode: 'offline' },
+        offlineBtn,
+        '正在解压离线包...',
+        '正在从 eMMC 内置离线快照安装 PortMaster 到 TF 卡并适配 Pocket AIS...'
+      );
+    });
+
+    uploadBtn.addEventListener('click', () => {
+      if (!busy) uploadInput.click();
+    });
+
+    uploadInput.addEventListener('change', async () => {
+      const file = uploadInput.files && uploadInput.files[0];
+      uploadInput.value = '';
+      if (!file || busy) return;
+      if (file.size > MAX_PM_ZIP_BYTES) {
+        pmMsg.textContent = `上传失败：${file.name} 超过 128 MB 限制。`;
+        return;
+      }
+      setBusy(true, uploadBtn, '正在上传并解压...');
+      pmMsg.textContent = `正在上传 ${file.name}（${(file.size / (1024 * 1024)).toFixed(1)} MB）并安装至 TF 卡...`;
+      try {
+        const res = await fetch('/api/ops/portmaster/upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/zip',
+            'X-Filename': encodeURIComponent(file.name)
+          },
+          body: file
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || ('HTTP ' + res.status));
+        }
+        const info = data.install || {};
+        pmMsg.textContent = `本地包安装完成！已解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并完成 Pocket AIS 适配，掌机游戏列表已热刷新。`;
+        if (typeof window.loadPortMasterStatus === 'function') {
+          await window.loadPortMasterStatus();
+        }
+        setBusy(false);
+        await refreshInstallState();
+      } catch (e) {
+        pmMsg.textContent = '上传安装失败：' + (e && e.message ? e.message : e);
+        setBusy(false);
       }
     });
 
