@@ -1273,12 +1273,14 @@ pub fn run_ui(
                             22 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.wifi_idx = 0;
+                                net_mgr.snapshot.last_result = None;
                                 state.network_page = NetworkPage::Wifi;
                                 net_mgr.send(NetworkCommand::RefreshWifi);
                             }
                             23 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.bt_idx = 0;
+                                net_mgr.snapshot.last_result = None;
                                 state.network_page = NetworkPage::Bluetooth;
                                 net_mgr.send(NetworkCommand::RefreshBt);
                             }
