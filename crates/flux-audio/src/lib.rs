@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wav::BgmTrack;
 
-pub use sfx::SfxKind;
+pub use sfx::{SfxKind, SfxPreset, encode_mono_wav};
 pub use spectrum::{LedAudioThrottler, SpectrumAnalyzer, SpectrumFrame};
 
 const MAX_VOICES: usize = 8;
@@ -351,6 +351,15 @@ impl AudioEngine {
         self.enabled && self.backend.is_some()
     }
 
+    /// Hot-reload the UI SFX bank from a procedural preset plus optional custom WAV overrides in `sounds_dir`.
+    pub fn reload_sfx(&mut self, preset: SfxPreset, sounds_dir: &Path) {
+        let bank = SfxBank::load(preset, Some(sounds_dir));
+        if let Ok(mut guard) = self.mixer.lock() {
+            guard.sfx = bank;
+            guard.voices = [None; MAX_VOICES];
+        }
+    }
+
     pub fn play_sfx(&mut self, kind: SfxKind) {
         if !self.enabled || self.is_muted() {
             return;
@@ -573,6 +582,13 @@ pub fn default_bgm_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Bgm"))
 }
 
+pub fn default_sounds_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_SOUNDS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Sounds"))
+}
+
 fn find_audio_stem_case_insensitive(dir: &Path, stem: &str) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
@@ -690,7 +706,6 @@ mod tests {
         mixer.set_bgm(PathBuf::from("bgm.wav"), BgmTrack { frames: bgm_frames });
         mixer.pcm_active = true;
 
-        // Push stereo PCM samples exceeding latency cap to ensure oldest frames drop cleanly.
         let mut big = Vec::with_capacity(MAX_GAME_PCM_LATENCY_SAMPLES + 2048);
         for i in 0..((MAX_GAME_PCM_LATENCY_SAMPLES + 2048) / 2) {
             let v = if i < 1024 { 500i16 } else { 10_000i16 };
@@ -702,10 +717,8 @@ mod tests {
 
         let mut out = vec![0i16; 512];
         mixer.render_interleaved_s16(&mut out);
-        // Should render the boosted +10000 / -10000 stereo signal (not the dropped 500 or BGM).
         assert!(out[0] > 12_000 && out[1] < -12_000, "out=({}, {})", out[0], out[1]);
 
-        // Clearing game stream decays to silence instead of leaking BGM while pcm_active is true.
         mixer.clear_pcm();
         let mut silence = vec![0i16; 512];
         mixer.render_interleaved_s16(&mut silence);
@@ -726,25 +739,20 @@ mod tests {
         mixer.set_bgm(PathBuf::from("a.ogg"), track_a);
         assert_eq!(mixer.bgm_fade_dir, 1);
 
-        // Render 400ms (> 350ms) so fade-in reaches 1.0 smoothly
         let mut buf = vec![0i16; (SAMPLE_RATE as usize * 400 / 1000) * 2];
         mixer.render_interleaved_s16(&mut buf);
         assert!((mixer.bgm_fade - 1.0).abs() < 1e-4);
-        // First sample is near 0, later sample is near peak
         assert!(buf[0].abs() < 20);
         assert!(buf[buf.len() - 2] > 10_000);
 
-        // Switch to track B -> triggers 350ms fade-out then swaps to B and fades in
         mixer.set_bgm(PathBuf::from("b.mp3"), track_b);
         assert_eq!(mixer.bgm_fade_dir, -1);
         assert!(mixer.pending_bgm.is_some());
 
-        // Render 400ms -> finishes fade-out, swaps to b.mp3, starts fade-in
         mixer.render_interleaved_s16(&mut buf);
         assert_eq!(mixer.bgm_path.as_deref(), Some(Path::new("b.mp3")));
         assert_eq!(mixer.bgm_fade_dir, 1);
 
-        // Render another 400ms -> finishes fade-in to 1.0, then request stop -> fades out & clears
         mixer.render_interleaved_s16(&mut buf);
         assert!((mixer.bgm_fade - 1.0).abs() < 1e-4);
         mixer.request_stop_bgm();
@@ -771,17 +779,14 @@ mod tests {
         std::fs::write(&mod_gba, b"m").unwrap();
         std::fs::write(&sd_gba, b"s").unwrap();
 
-        // 1. /mnt/sdcard/Bgm/<platform> wins (case-insensitive)
         assert_eq!(
             resolve_platform_bgm_path(&bgm_dir, Some(&mod_dir), "gba", None),
             Some(sd_gba)
         );
-        // 2. Mod bgm/<platform> wins when sdcard platform file missing
         assert_eq!(
             resolve_platform_bgm_path(&root.join("empty"), Some(&mod_dir), "gba", None),
             Some(mod_gba)
         );
-        // 3. default.{ogg,mp3,wav} wins when neither platform file exists
         assert_eq!(
             resolve_platform_bgm_path(&bgm_dir, Some(&mod_dir), "nes", None),
             Some(def_file)
