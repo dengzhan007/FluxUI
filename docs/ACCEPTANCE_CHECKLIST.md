@@ -9,9 +9,9 @@
 3. **截屏规则（重要）**：
    - FluxUI 在 Pocket AIS 上走 **RK3562 KMSDRM + Mali-G52 GLES2** 直出，且启动时主动清零 `/dev/fb0`，**直接读 `/dev/fb0` 会是黑屏**。
    - 对标有 **[需截屏]** 的项目：
-     - **UI 静态/布局项**：优先用 `fluxui --dump-frame /tmp/flux_verify` 生成 1024×768 PNG 快照并 `adb pull` 保存至本地 `verify_frames/`；
-     - **游戏内缩略图**：实机退出直启游戏后 `adb pull` 存档目录下的 `.state0.png` 核验；
-     - **实时画面 / 着色器 / 外置模拟器 / PortMaster**：先探测设备是否具备 DRM 抓屏能力（`which ffmpeg kmsgrab grim 2>&1`）；若设备不支持 DRM 实时抓屏，请在报告中明确标出 `NEED_LIVE_SCREENSHOT_HOOK`，由上游（Gemini-Web）补加 `FLUXUI_TEST_HOOK=1`（`/api/debug/screenshot` + `/api/debug/input`）后复测。
+     - **实时 UI 画面**：优先临时启用 `FLUXUI_TEST_HOOK=1` 启动，调用 `GET /api/debug/screenshot` 拉取当前渲染帧 1024×768 PNG 并保存至本地 `verify_frames/`（测完恢复默认不带该变量启动），配合 `POST /api/debug/input` 注入按键；
+     - **静态布局快照**：也可用 `fluxui --dump-frame /tmp/flux_verify` 生成 1024×768 PNG 快照并 `adb pull` 保存至本地 `verify_frames/`；
+     - **游戏内缩略图**：实机退出直启游戏后 `adb pull` 存档目录下的 `.state0.png` 核验。
 4. **单行命令风格**：所有 ADB 命令均为单行 `;` 分隔的 `adb shell '...'`。
 
 ---
@@ -142,7 +142,53 @@
   ```
 - **通过标准**：
   - 确认 `/sys/power/mem_sleep` 包含 `[deep]`；
-  - 确认 `/dev/uinput` 及抓屏工具可用情况，决定是否需要上游补充 `FLUXUI_TEST_HOOK=1` 实时截屏/按键注入接口。
+  - 确认 `/dev/uinput` 及抓屏工具可用情况。
+
+---
+
+## 模块 9：第 2 轮专项验收（PR #39 / #40 / #41：Wi-Fi 矢量锁、Noto 回退链、自定义字体双通道 & S3 待机功耗）**[API + 需截屏]**
+
+面向 `main@8d04ba5`（CI Run #201 及以上），验证 PR #39、#40、#41 新增能力及 S3 深度休眠待机基线。
+
+### 9.1 基线与内置字体包校验（B1 前置）
+- **ADB 命令**：
+  ```sh
+  adb shell 'ps | grep fluxui; ls -lh /mnt/sdcard/Frontends/fluxui/fonts /mnt/sdcard/Fonts 2>/dev/null; curl -sS http://127.0.0.1:8080/api/status; echo ""; curl -sS http://127.0.0.1:8080/api/fonts; echo ""'
+  ```
+- **通过标准**：
+  - `/mnt/sdcard/Frontends/fluxui/fonts/` 存在 `NotoSansCJKsc-Regular.otf`、`NotoSansSymbols2-Regular.ttf`、`NotoEmoji-Regular.ttf`；
+  - `/api/status` 返回 HTTP 200 且含 `"font_file"` 字段；
+  - `/api/fonts` 返回 HTTP 200 JSON（含 `fonts_dir`、`selected`、`fonts` 列表）。
+
+### 9.2 加密 Wi-Fi 矢量锁 & 弹窗状态清理（A1 / A2，PR #39）**[需截屏]**
+- **操作**：启用 `FLUXUI_TEST_HOOK=1` 后，经 `POST /api/debug/input` 进入 `START → 系统菜单 → Wi-Fi 网络` 开启扫描并截屏；触发一次提示后切换至 `蓝牙设备` 页并截屏。
+- **通过标准**：
+  - **A1**：加密热点右侧显示清晰矢量锁图标，不再出现缺字方框（□）；
+  - **A2**：从 Wi-Fi 页切换至蓝牙页或关闭重开弹窗时，底部旧状态提示已自动清空，无跨页残留。
+
+### 9.3 内置 Noto 多字体回退链（B1，PR #40）**[需截屏]**
+- **操作**：拉取主界面、游戏列表及系统菜单实时截图，并核查 `/tmp/fluxui.log` 字体加载日志与进程 RSS 内存。
+- **通过标准**：
+  - 中/英/日文、收藏星标、电量/Wi-Fi/箭头/符号均正常渲染无豆腐块（□）；
+  - 系统菜单仍为 27 项（无多余字体设置行），界面流畅无明显内存/帧率回归。
+
+### 9.4 自定义字体双通道与热重载（C1 / C2 / C3，PR #41）**[API + 需截屏]**
+- **C1（TF 卡 `/mnt/sdcard/Fonts/` 即放即用）**：
+  - 保持 `user.toml` 无 `font_file`；拷贝系统自带字体（如 `/usr/share/baseos/boot-cjk.ttc`）为 `/mnt/sdcard/Fonts/_verify_auto.ttc`；触发重载后抓屏确认已自动切换为该字体；随后删除 `_verify_auto.ttc` 并重载，确认平滑回退至内置 Noto，无崩溃。
+- **C2（Web 上传与魔数校验）**：
+  - 通过 `POST /api/fonts/upload`（`X-Filename` 请求头）上传 1 个非法文本伪造 `.ttf`（预期 HTTP 400 拒绝），再上传 2 个合法字体（如 `_verify_f1.ttf` 与含空格/中文名 `_verify 测试.otf`），确认均返回 HTTP 200 且 `GET /api/fonts` 列出对应文件。
+- **C3（Web 切换、优先级、热重载与删除清理）**：
+  - 依次调用 `POST /api/fonts/select`：切换至字体 1 → 切换至字体 2 → 切回 `""`（目录自动加载）→ 切换为 `"default"`（强制内置默认），每次抓屏或核对 `/api/status` 与 `/tmp/fluxui.log` 确认热重载即时生效；
+  - 选中临时字体后调用 `DELETE /api/fonts/<name>` 删除所有临时测试字体，确认优雅回退、不崩溃且 `/mnt/sdcard/Fonts/` 无测试残留。
+
+### 9.5 S3 深度休眠待机功耗采样（D1，长测/可单独安排）**[日志]**
+- **前后采样命令（拔掉 USB，休眠前与唤醒后各执行一次）**：
+  ```sh
+  adb shell 'date; cat /sys/power/mem_sleep; grep -H . /sys/power/suspend_stats/* 2>/dev/null; grep -H . /sys/class/power_supply/*/capacity /sys/class/power_supply/*/charge_now /sys/class/power_supply/*/voltage_now /sys/class/power_supply/*/status 2>/dev/null'
+  ```
+- **通过标准**：
+  - 静置 2h+（或过夜 8–10h）后按电源键唤醒，屏幕/背光、摇杆按键、RK817 音频均正常恢复；
+  - `suspend_stats/success` 递增，记录前后电量/电压并换算真实待机电流（mA）。
 
 ---
 
@@ -159,3 +205,7 @@
 | 6 | 直启核心、`.zip`、Wayland、PortMaster | 日志 + 截屏 | | |
 | 7 | 云存档（LinkSave/WebDAV）、Web 运维 | 日志/API | | |
 | 8 | 休眠节点与抓屏/注入能力探测 | 日志 | | |
+| 9 (A1–A2) | 加密 Wi-Fi 矢量锁 & 弹窗状态清理 (PR #39) | UI + 截屏 | | |
+| 9 (B1) | 内置 Noto 三字体回退链与 27 项菜单回归 (PR #40) | API + 截屏 | | |
+| 9 (C1–C3) | 自定义字体 TF 卡自动加载 + Web 上传/切换/删除热重载 (PR #41) | API + 截屏 | | |
+| 9 (D1) | S3 深度休眠待机功耗长测（可选/拔 USB 2h+） | 日志 | | |
