@@ -2426,6 +2426,30 @@ fn launch_game_now_opts(
     skip_auto_load: bool,
     fast_resume_mode: bool,
 ) -> Result<(), String> {
+    if platform.id.eq_ignore_ascii_case("ports")
+        && !flux_core::is_portmaster_installed(Some(&state.games_dir))
+    {
+        trigger_sfx(state, audio, SfxKind::Back);
+        let web_url = state
+            .web_listen_addr
+            .as_deref()
+            .map(|a| format!("http://{a}"))
+            .unwrap_or_else(|| "http://<设备IP>:8080（请先连接 Wi-Fi）".to_string());
+        state.info_modal = Some((
+            "未检测到 PortMaster 运行环境".to_string(),
+            vec![
+                "当前 TF 卡尚未安装 PortMaster，无法启动 Ports 移植游戏。".to_string(),
+                "请用手机或电脑浏览器打开 Web 管理页一键在线安装：".to_string(),
+                format!("1. 访问：{web_url}"),
+                "2. 进入「运维与文件」->「PortMaster」卡片".to_string(),
+                "3. 点击「一键在线安装 PortMaster」（自动适配 1024×768 与按键）".to_string(),
+                "安装完成后掌机会自动刷新，即可正常启动 Ports 游戏。".to_string(),
+            ],
+        ));
+        *dirty_frames = 2;
+        return Ok(());
+    }
+
     if let Some(old) = suspended_session.take() {
         persist_sram_for_suspended(&old);
         drop(old);
