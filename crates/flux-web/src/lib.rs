@@ -26,6 +26,7 @@ use std::io::Read;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -92,6 +93,10 @@ pub struct WebServerContext {
     pub bezels_dir: PathBuf,
     pub cheats_dir: PathBuf,
     pub suspended_game: Arc<Mutex<Option<String>>>,
+    /// Optional latest rendered PNG frame when `FLUXUI_TEST_HOOK=1`.
+    pub debug_screenshot: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+    /// Optional UI input action injection channel when `FLUXUI_TEST_HOOK=1`.
+    pub debug_input_tx: Option<Sender<String>>,
 }
 
 pub struct WebServerHandle {
@@ -682,6 +687,67 @@ fn handle_request(
 
     let resp = match (method, path) {
         (Method::Get, "/") => html_response(INDEX_HTML),
+        (Method::Get, "/api/debug/screenshot") => match &ctx.debug_screenshot {
+            None => err_response(404, "debug hooks disabled (set FLUXUI_TEST_HOOK=1)"),
+            Some(slot) => {
+                let bytes_opt = slot.lock().ok().and_then(|g| g.clone());
+                match bytes_opt {
+                    Some(bytes) => {
+                        let mut r = Response::from_data(bytes).with_status_code(StatusCode(200));
+                        if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
+                            r.add_header(h);
+                        }
+                        if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+                            r.add_header(h);
+                        }
+                        r
+                    }
+                    None => err_response(503, "no frame rendered yet"),
+                }
+            }
+        },
+        (Method::Post, "/api/debug/input") => match &ctx.debug_input_tx {
+            None => err_response(404, "debug hooks disabled (set FLUXUI_TEST_HOOK=1)"),
+            Some(tx) => {
+                #[derive(Deserialize)]
+                struct DebugInputReq {
+                    #[serde(default)]
+                    action: Option<String>,
+                    #[serde(default)]
+                    actions: Vec<String>,
+                }
+                match read_body_limited(&mut req, 16 * 1024) {
+                    Ok(body) => match serde_json::from_slice::<DebugInputReq>(&body) {
+                        Ok(parsed) => {
+                            let mut list = Vec::new();
+                            if let Some(a) = parsed.action {
+                                if !a.trim().is_empty() {
+                                    list.push(a);
+                                }
+                            }
+                            for a in parsed.actions {
+                                if !a.trim().is_empty() {
+                                    list.push(a);
+                                }
+                            }
+                            if list.is_empty() {
+                                err_response(400, "action or actions array is required")
+                            } else {
+                                let mut queued = 0usize;
+                                for act in list {
+                                    if tx.send(act).is_ok() {
+                                        queued += 1;
+                                    }
+                                }
+                                json_response(200, json!({ "ok": true, "queued": queued }))
+                            }
+                        }
+                        Err(e) => err_response(400, &format!("invalid debug input json: {e}")),
+                    },
+                    Err(e) => err_response(400, e),
+                }
+            }
+        },
         (Method::Get, "/api/status") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
             let catalog = load_effective_catalog(ctx).unwrap_or_default();
@@ -2021,6 +2087,17 @@ mod tests {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> (u16, String) {
+        let (code, raw) = http_call_bytes(port, method, path, headers, body);
+        (code, String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    fn http_call_bytes(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect test server");
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -2052,7 +2129,7 @@ mod tests {
         }
         let mut raw_body = Vec::new();
         reader.read_to_end(&mut raw_body).unwrap();
-        (code, String::from_utf8_lossy(&raw_body).into_owned())
+        (code, raw_body)
     }
 
     fn make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
@@ -2069,6 +2146,92 @@ mod tests {
             writer.write_image_data(&data).unwrap();
         }
         out
+    }
+
+    #[test]
+    fn debug_test_hooks_endpoint_roundtrip_and_disabled_gate() {
+        let root = std::env::temp_dir().join(format!("fluxui_web_dbg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        // 1. Disabled by default -> 404
+        let ctx_off = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::new(AtomicU64::new(0)),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat.clone(),
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+        };
+        let h_off = spawn_server_bind(ctx_off, "127.0.0.1:0").expect("spawn off server");
+        let (code, _) = http_call(h_off.port, "GET", "/api/debug/screenshot", &[], &[]);
+        assert_eq!(code, 404);
+        let (code, _) = http_call(
+            h_off.port,
+            "POST",
+            "/api/debug/input",
+            &[("Content-Type", "application/json")],
+            br#"{"action":"down"}"#,
+        );
+        assert_eq!(code, 404);
+        drop(h_off);
+
+        // 2. Enabled -> screenshot PNG + input queue
+        let png_bytes = make_solid_png(12, 34, 56);
+        let shot_slot = Arc::new(Mutex::new(Some(png_bytes.clone())));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_on = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::new(AtomicU64::new(0)),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: Some(shot_slot),
+            debug_input_tx: Some(tx),
+        };
+        let h_on = spawn_server_bind(ctx_on, "127.0.0.1:0").expect("spawn on server");
+        let (code, raw) = http_call_bytes(h_on.port, "GET", "/api/debug/screenshot", &[], &[]);
+        assert_eq!(code, 200);
+        assert_eq!(raw, png_bytes);
+
+        let (code, body) = http_call(
+            h_on.port,
+            "POST",
+            "/api/debug/input",
+            &[("Content-Type", "application/json")],
+            br#"{"actions":["start","down","confirm"]}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("\"queued\":3"));
+        assert_eq!(rx.try_recv().unwrap(), "start");
+        assert_eq!(rx.try_recv().unwrap(), "down");
+        assert_eq!(rx.try_recv().unwrap(), "confirm");
+
+        drop(h_on);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2098,6 +2261,8 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -2207,6 +2372,8 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -2345,6 +2512,8 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");

@@ -10,13 +10,38 @@ use crate::{
     SyncSummary, make_conflict_backup_path, now_unix_secs,
 };
 use flux_core::{PlatformDef, scan_platform};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const LINKSAVE_DATA_DIR_NAME: &str = ".flux_linksave";
+
+fn de_opt_u64_tolerant<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => Ok(n.as_u64()),
+        Some(serde_json::Value::String(s)) => Ok(s.trim().parse::<u64>().ok()),
+        Some(_) => Ok(None),
+    }
+}
+
+fn de_u32_tolerant<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        Some(serde_json::Value::Number(n)) => Ok(n.as_u64().unwrap_or(0) as u32),
+        Some(serde_json::Value::String(s)) => Ok(s.trim().parse::<u32>().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkSaveProbe {
@@ -29,7 +54,7 @@ pub struct LinkSaveProbe {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkSaveSideMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u64_tolerant")]
     pub version: Option<u64>,
     #[serde(default)]
     pub device: Option<String>,
@@ -47,7 +72,7 @@ pub struct LinkSaveUnitResult {
     pub error: String,
     #[serde(default)]
     pub direction: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u64_tolerant")]
     pub version: Option<u64>,
     #[serde(default)]
     pub cloud: Option<LinkSaveSideMeta>,
@@ -59,7 +84,7 @@ pub struct LinkSaveUnitResult {
 pub struct LinkSaveResult {
     #[serde(default)]
     pub schema: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_tolerant")]
     pub protocol: u32,
     #[serde(default)]
     pub event: String,
@@ -73,7 +98,7 @@ pub struct LinkSaveResult {
     pub error: String,
     #[serde(default)]
     pub direction: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_u64_tolerant")]
     pub version: Option<u64>,
     #[serde(default)]
     pub detail: String,
@@ -116,6 +141,7 @@ pub fn find_linksave_bin() -> Option<PathBuf> {
         }
     }
     for fixed in [
+        "/mnt/sdcard/Frontends/fluxui/bin/linksave",
         "/mnt/sdcard/bin/linksave",
         "/usr/local/bin/linksave",
         "/usr/bin/linksave",
@@ -136,9 +162,10 @@ pub fn find_linksave_bin() -> Option<PathBuf> {
     None
 }
 
-/// Parse the terminal `{"event":"result", ...}` line from `linksave --json` NDJSON stdout.
-pub fn parse_ndjson_result(stdout: &str) -> Result<LinkSaveResult, String> {
-    let mut last_result: Option<LinkSaveResult> = None;
+fn parse_ndjson_result_with_raw(
+    stdout: &str,
+) -> Result<(LinkSaveResult, serde_json::Value), String> {
+    let mut last_result: Option<(LinkSaveResult, serde_json::Value)> = None;
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -150,8 +177,8 @@ pub fn parse_ndjson_result(stdout: &str) -> Result<LinkSaveResult, String> {
                 .and_then(|v| v.as_str())
                 .is_none_or(|e| e == "result");
             if is_result {
-                if let Ok(parsed) = serde_json::from_value::<LinkSaveResult>(val) {
-                    last_result = Some(parsed);
+                if let Ok(parsed) = serde_json::from_value::<LinkSaveResult>(val.clone()) {
+                    last_result = Some((parsed, val));
                 }
             }
         }
@@ -160,6 +187,67 @@ pub fn parse_ndjson_result(stdout: &str) -> Result<LinkSaveResult, String> {
         let snippet: String = stdout.trim().chars().take(200).collect();
         format!("linksave 未返回有效 JSON 结果: {snippet}")
     })
+}
+
+/// Parse the terminal `{"event":"result", ...}` line from `linksave --json` NDJSON stdout.
+pub fn parse_ndjson_result(stdout: &str) -> Result<LinkSaveResult, String> {
+    parse_ndjson_result_with_raw(stdout).map(|(res, _)| res)
+}
+
+fn extract_probe_from_output(
+    bin_str: String,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> LinkSaveProbe {
+    match parse_ndjson_result_with_raw(stdout) {
+        Ok((res, raw)) => {
+            let version = res
+                .data
+                .get("version")
+                .and_then(|v| v.as_str())
+                .or_else(|| raw.get("version").and_then(|v| v.as_str()))
+                .or_else(|| raw.get("app_version").and_then(|v| v.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!res.detail.trim().is_empty()).then(|| res.detail.trim().to_string())
+                });
+            let features = res
+                .data
+                .get("features")
+                .or_else(|| raw.get("features"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            LinkSaveProbe {
+                installed: success,
+                bin_path: Some(bin_str),
+                version,
+                features,
+                error: if success {
+                    None
+                } else {
+                    Some(stderr.trim().to_string())
+                },
+            }
+        }
+        Err(err) => LinkSaveProbe {
+            installed: false,
+            bin_path: Some(bin_str),
+            version: None,
+            features: Vec::new(),
+            error: Some(if !stderr.trim().is_empty() {
+                format!("{err} ({})", stderr.trim())
+            } else {
+                err
+            }),
+        },
+    }
 }
 
 /// Probe whether `linksave` CLI is installed and query its version + supported features.
@@ -192,50 +280,7 @@ pub fn probe_linksave_at(bin: &Path) -> LinkSaveProbe {
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    match parse_ndjson_result(&stdout) {
-        Ok(res) => {
-            let version = res
-                .data
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .or_else(|| {
-                    (!res.detail.trim().is_empty()).then(|| res.detail.trim().to_string())
-                });
-            let features = res
-                .data
-                .get("features")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            LinkSaveProbe {
-                installed: out.status.success(),
-                bin_path: Some(bin_str),
-                version,
-                features,
-                error: if out.status.success() {
-                    None
-                } else {
-                    Some(stderr.trim().to_string())
-                },
-            }
-        }
-        Err(err) => LinkSaveProbe {
-            installed: false,
-            bin_path: Some(bin_str),
-            version: None,
-            features: Vec::new(),
-            error: Some(if !stderr.trim().is_empty() {
-                format!("{err} ({})", stderr.trim())
-            } else {
-                err
-            }),
-        },
-    }
+    extract_probe_from_output(bin_str, out.status.success(), &stdout, &stderr)
 }
 
 fn sanitize_storage_id(raw: &str) -> String {
@@ -880,9 +925,25 @@ mod tests {
         let res = parse_ndjson_result(sample).unwrap();
         assert!(res.ok);
         assert_eq!(res.result, "ok");
+        assert_eq!(res.version, Some(4));
         assert_eq!(res.direction.as_deref(), Some("upload"));
         assert_eq!(res.units.len(), 1);
         assert_eq!(res.units[0].unit, "sav");
+    }
+
+    #[test]
+    fn parses_v009_version_json_with_top_level_string_version() {
+        let sample = r#"{"action":"version","error":"none","event":"result","ok":true,"protocol":1,"result":"ok","schema":"linksave/v1","version":"0.0.9","features":["http","webdav","s3"]}"#;
+        let probe = extract_probe_from_output(
+            "/mnt/sdcard/Frontends/fluxui/bin/linksave".into(),
+            true,
+            sample,
+            "",
+        );
+        assert!(probe.installed);
+        assert_eq!(probe.version.as_deref(), Some("0.0.9"));
+        assert_eq!(probe.features, vec!["http", "webdav", "s3"]);
+        assert!(probe.error.is_none());
     }
 
     #[test]

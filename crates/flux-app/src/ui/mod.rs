@@ -45,6 +45,30 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
 
+pub(crate) fn parse_debug_input_action(raw: &str) -> Option<InputAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "up" => Some(InputAction::Up),
+        "down" => Some(InputAction::Down),
+        "left" => Some(InputAction::Left),
+        "right" => Some(InputAction::Right),
+        "confirm" | "a" => Some(InputAction::Confirm),
+        "back" | "b" => Some(InputAction::Back),
+        "toggle_theme" | "x" => Some(InputAction::ToggleTheme),
+        "platform_menu" | "y" => Some(InputAction::PlatformMenu),
+        "prev_cat" | "l1" => Some(InputAction::PrevCat),
+        "next_cat" | "r1" => Some(InputAction::NextCat),
+        "jump_prev" | "l2" => Some(InputAction::JumpPrev),
+        "jump_next" | "r2" => Some(InputAction::JumpNext),
+        "toggle_favorite" | "select" | "sel" => Some(InputAction::ToggleFavorite),
+        "exit" | "start" | "st" | "menu" => Some(InputAction::Exit),
+        "home" => Some(InputAction::Home),
+        "volume_up" | "vol_up" => Some(InputAction::VolumeUp),
+        "volume_down" | "vol_down" => Some(InputAction::VolumeDown),
+        "power" | "power_button" => Some(InputAction::PowerButton),
+        _ => None,
+    }
+}
+
 fn trigger_sfx(state: &AppState, audio: &mut AudioEngine, kind: SfxKind) {
     if state.effective_ui_sfx() {
         audio.play_sfx(kind);
@@ -211,6 +235,18 @@ pub fn run_ui(
     let reload_seq = Arc::new(AtomicU64::new(0));
     let mut last_reload_seq = 0u64;
     let web_suspended = Arc::new(Mutex::new(None::<String>));
+    let test_hook_enabled = std::env::var("FLUXUI_TEST_HOOK").is_ok_and(|v| v == "1");
+    let debug_screenshot = if test_hook_enabled {
+        Some(Arc::new(Mutex::new(None::<Vec<u8>>)))
+    } else {
+        None
+    };
+    let (debug_input_tx, debug_input_rx) = if test_hook_enabled {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let web_cfg = WebConfig::default();
     let _web_handle = if web_cfg.enabled {
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
@@ -242,6 +278,8 @@ pub fn run_ui(
             bezels_dir: ingame::default_bezels_dir(),
             cheats_dir: flux_libretro::default_cheats_dir(),
             suspended_game: Arc::clone(&web_suspended),
+            debug_screenshot: debug_screenshot.clone(),
+            debug_input_tx: debug_input_tx.clone(),
         };
         let handle = spawn_server(ctx, web_cfg.port);
         if let Some(ref h) = handle {
@@ -279,7 +317,14 @@ pub fn run_ui(
 
     loop {
         if state.sleeping {
-            let wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
+            let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
+            if let Some(ref rx) = debug_input_rx {
+                while let Ok(raw) = rx.try_recv() {
+                    if let Some(act) = parse_debug_input_action(&raw) {
+                        wake_actions.push(act);
+                    }
+                }
+            }
             let unplugged_wake = if last_sleep_power_poll.elapsed()
                 >= std::time::Duration::from_millis(250)
             {
@@ -325,6 +370,12 @@ pub fn run_ui(
         if cur_seq != last_reload_seq {
             last_reload_seq = cur_seq;
             state.apply_hot_reload(&base_platforms_path, &mut canvas);
+            hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+            hwctrl::apply_perf_profile_for_context(
+                state.user_prefs.perf_profile,
+                None,
+                hwctrl::PerfContext::Menu,
+            );
             sync_theme_bgm(&state, &mut audio);
             led.set_user_brightness(state.user_prefs.effective_led_brightness());
             led.set_enabled(state.user_prefs.led_enabled);
@@ -429,6 +480,13 @@ pub fn run_ui(
             render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
             let t1 = if bench_fps { Some(Instant::now()) } else { None };
             sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
+            if let Some(ref slot) = debug_screenshot {
+                if let Ok(png) = canvas.encode_png() {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(png);
+                    }
+                }
+            }
             if let (Some(s0), Some(s1)) = (t0, t1) {
                 bench_render_us += s1.duration_since(s0).as_micros() as u64;
                 bench_present_us += s1.elapsed().as_micros() as u64;
@@ -453,7 +511,14 @@ pub fn run_ui(
             }
         }
 
-        let actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
+        let mut actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
+        if let Some(ref rx) = debug_input_rx {
+            while let Ok(raw) = rx.try_recv() {
+                if let Some(act) = parse_debug_input_action(&raw) {
+                    actions.push(act);
+                }
+            }
+        }
         if !actions.is_empty() {
             state.last_activity = Instant::now();
         } else if state.user_prefs.sleep_timeout_secs > 0
@@ -1973,7 +2038,8 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
 
 #[cfg(test)]
 mod tests {
-    use super::should_wake_on_power_unplug;
+    use super::{parse_debug_input_action, should_wake_on_power_unplug};
+    use crate::sdl2::InputAction;
 
     #[test]
     fn wakes_from_soft_sleep_on_external_power_unplug_edge() {
@@ -1992,5 +2058,14 @@ mod tests {
         assert!(!should_wake_on_power_unplug(&mut was_ext_later, true));
         assert!(was_ext_later);
         assert!(should_wake_on_power_unplug(&mut was_ext_later, false));
+    }
+
+    #[test]
+    fn parses_debug_input_actions_case_insensitively() {
+        assert_eq!(parse_debug_input_action("START"), Some(InputAction::Exit));
+        assert_eq!(parse_debug_input_action("a"), Some(InputAction::Confirm));
+        assert_eq!(parse_debug_input_action("  L2 "), Some(InputAction::JumpPrev));
+        assert_eq!(parse_debug_input_action("toggle_favorite"), Some(InputAction::ToggleFavorite));
+        assert_eq!(parse_debug_input_action("unknown_btn"), None);
     }
 }

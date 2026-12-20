@@ -154,6 +154,7 @@ pub fn discover_emmc_cores(extra_dirs: &[PathBuf]) -> Vec<String> {
     let mut found = BTreeSet::new();
     let default_dirs = [
         PathBuf::from("/usr/lib/libretro"),
+        PathBuf::from("/run/emmc-sys/usr/lib/libretro"),
         PathBuf::from("/mnt/emmc/usr/lib/libretro"),
         PathBuf::from("/mnt/sdcard/Cores"),
     ];
@@ -233,6 +234,22 @@ mod tests {
         assert_eq!(ports.args, vec!["{chroot_rom}"]);
         let gba = catalog.by_id("gba").expect("gba present");
         assert_eq!(gba.media_type, MediaType::Cart);
+    }
+
+    #[test]
+    fn discover_emmc_cores_finds_so_files_in_extra_dirs() {
+        let root = std::env::temp_dir().join(format!("fluxui_cores_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("emmc-sys/usr/lib/libretro");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mgba_libretro.so"), b"ELF").unwrap();
+        fs::write(dir.join("readme.txt"), b"ignore").unwrap();
+
+        let cores = discover_emmc_cores(&[dir.clone()]);
+        assert!(cores.iter().any(|c| c.ends_with("mgba_libretro.so")));
+        assert!(!cores.iter().any(|c| c.ends_with("readme.txt")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
