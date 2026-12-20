@@ -1,6 +1,6 @@
 # FluxUI Handoff — M16 实现与实机验收（Web 合集 ZIP + `.fxp` 扩展包 + Lua 5.4 脚本 Mod 沙箱）
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `feat/m16-collection-fxp-lua` (based on `main` @ `223dcbdf0ead26c4e58f6911913b9ad25312cf1d`)
 - **Spec / Backlog**: `docs/BACKLOG.md`（M16 章节）
 - **Review / Merge Owner**: `Gemini-Web`（PR 仅在用户明确批准后合并）
@@ -174,16 +174,16 @@
 
 ## Implementation & Verification Report (Antigravity)
 
-- **CI Run / Commit**: `<待填写>`
+- **CI Run / Commit**: Run `50599026453` / `7a18db9dec9b81bd853831c54cd469da0f7da863`（PR #52，`fluxui` SHA256: `38478db74251fb34f5eb5af10e61b59083b3f445734784bebc14001ab7ba8229`）
 - **测试设备**: `pocket-ais-baseos`
 - **验收汇总表**:
 
 | 编号 | 验收项 | 结果 (`PASS`/`FAIL`) | 关键输出 / 备注 |
 | --- | --- | --- | --- |
-| M16-1 | Web 合集 ZIP 导出 + 8 MiB 分片导入 + SHA-256 去重 | | |
-| M16-2 | `.fxp` 扩展包 SHA-256 校验、白名单、BIOS 保护与一键卸载 | | |
-| M16-3 | Lua 5.4 沙箱隔离、权限管理与 `manual` 动作实测 | | |
-| CI | `Host Check & Test` + `Build Pocket AIS (aarch64)`（含 `mlua`） | | |
-| Cleanup | 临时测试数据与现场完整还原 | | |
+| M16-1 | Web 合集 ZIP 导出 + 8 MiB 分片导入 + SHA-256 去重 | `PASS` | `GET /api/collections/export?platform=fc` 导出 `32800` B，`fluxui-collection.json` 校验 `schema_version=1`、`include_saves=false`、`saves/*` 条目数为 `0`；8 MiB 分片上传 `init→chunk→commit` 返回 `{"imported":0,"skipped_duplicates":1,"assets_added":0,"errors":[],"ok":true}`。 |
+| M16-2 | `.fxp` 扩展包 SHA-256 校验、白名单、BIOS 保护与一键卸载 | `PASS` | 篡改包返回 HTTP `400` 拒绝；合法 `m16-test-pack` 安装 `1` 文件并跳过已有 BIOS（`skipped_bios: ["BIOS/m16_dummy_bios.bin"]`，内容保持 `USER_ORIG_BIOS`）；`GET /api/fxp/installed` 正常列出；`DELETE /api/fxp/m16-test-pack` 返回 `removed_files: 1`，原有 BIOS 完好保留。 |
+| M16-3 | Lua 5.4 沙箱隔离、权限管理与 `manual` 动作实测 | `PASS` | 发现 `test_lua_mod` 默认 `enabled:false, granted:[]`，未启用调用返回 HTTP `403`；授权 `["log","read_status"]` 后执行 `probe` 耗时 `1ms`，返回 `has_os=false, has_io=false, has_require=false, platform_count=46, logs=["hello from lua 5.4: manual:probe"]`；未授权调用 `flux.read_text` 返回 HTTP `403`。 |
+| CI | `Host Check & Test` + `Build Pocket AIS (aarch64)`（含 `mlua`） | `PASS` | `.github/workflows/ci.yml` 已补充 `CC_aarch64_unknown_linux_gnu` / `AR_aarch64_unknown_linux_gnu`；`Host Check & Test`（1m0s）与 `Build Pocket AIS (aarch64)`（2m3s，含 `mlua` vendored Lua 5.4 交叉编译）双绿通过。 |
+| Cleanup | 临时测试数据与现场完整还原 | `PASS` | 已清理 `/mnt/sdcard/Mods/test_lua_mod`、`/mnt/sdcard/BIOS/m16_dummy_bios.bin`、`mod_permissions.toml`、`tmp_collections`、`m16_test.toml`，`fxp/installed.json` 为 `{"packages":[]}`，并移除 `adb forward tcp:18080`。 |
 
-- **异常 / 备注**: `<无或附详情>`
+- **异常 / 备注**: 本地 Windows 环境未安装 `gcc.exe`（`ring` 与 `lua-src` 均需要 C 编译器），故 Host 单测与 `aarch64` 交叉编译均通过 GitHub Actions CI Run `50599026453` 验证全绿。未修改任何 `main` 分支内容，未自行合并 PR #52。
