@@ -32,17 +32,18 @@
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
         <div>
           <h3 style="margin:0;font-size:16px;">全局强调色 & 壁纸暗化</h3>
-          <div style="font-size:12px;opacity:.72;margin-top:2px;">控制主界面选中条、顶部激活胶囊与设置页高亮色；支持自由取色并热更新至掌机。</div>
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">控制主界面选中条、顶部激活胶囊与设置页高亮色；支持自由取色或跟随摇杆灯并热更新至掌机。</div>
         </div>
         <span id="accent-preview-pill" style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:600;background:#38BDF8;color:#0B0E14;">
           <span id="accent-preview-label">跟随平台色</span>
         </span>
       </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;align-items:end;">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;align-items:end;">
         <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
           <span>强调色模式</span>
           <select id="accent-mode-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
             <option value="follow_platform">跟随平台色 (默认)</option>
+            <option value="follow_led">跟随摇杆灯</option>
             <option value="custom">自定义强调色</option>
             <option value="follow_wallpaper">跟随壁纸主色</option>
           </select>
@@ -58,6 +59,13 @@
           <span>壁纸暗化遮罩 <strong id="accent-dim-val">62%</strong></span>
           <input id="accent-dim-range" type="range" min="0" max="85" step="1" value="62">
         </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>封面展示样式</span>
+          <select id="cover-pres-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+            <option value="framed">卡带与光盘 (默认)</option>
+            <option value="raw">原始封面</option>
+          </select>
+        </label>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
         <span style="font-size:12px;opacity:.72;">快捷预设：</span>
@@ -65,6 +73,25 @@
         <button id="accent-save-btn" type="button" style="margin-left:auto;padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;">保存并应用</button>
       </div>
       <div id="accent-status-msg" style="font-size:12px;margin-top:8px;min-height:16px;opacity:.85;"></div>
+
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,.10);">
+        <div style="font-size:14px;font-weight:600;margin-bottom:4px;">按平台设定壁纸</div>
+        <div style="font-size:12px;opacity:.72;margin-bottom:10px;">为不同游戏平台指定独立壁纸；未指定的平台自动使用全局壁纸或系统内置默认壁纸。</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+            <span>选择平台</span>
+            <select id="plat-wp-platform" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;"></select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+            <span>选择壁纸</span>
+            <select id="plat-wp-file" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+              <option value="">跟随全局 / 系统默认壁纸</option>
+            </select>
+          </label>
+          <button id="plat-wp-bind-btn" type="button" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:inherit;font-weight:600;cursor:pointer;">绑定平台壁纸</button>
+        </div>
+        <div id="plat-wp-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"></div>
+      </div>
     `;
     container.insertBefore(card, container.firstChild);
 
@@ -73,11 +100,19 @@
     const hexInput = card.querySelector('#accent-color-hex');
     const dimRange = card.querySelector('#accent-dim-range');
     const dimVal = card.querySelector('#accent-dim-val');
+    const coverSel = card.querySelector('#cover-pres-sel');
     const pill = card.querySelector('#accent-preview-pill');
     const pillLabel = card.querySelector('#accent-preview-label');
     const saveBtn = card.querySelector('#accent-save-btn');
     const statusMsg = card.querySelector('#accent-status-msg');
     const presetsBox = card.querySelector('#accent-presets');
+    const platSel = card.querySelector('#plat-wp-platform');
+    const wpSel = card.querySelector('#plat-wp-file');
+    const bindBtn = card.querySelector('#plat-wp-bind-btn');
+    const platWpList = card.querySelector('#plat-wp-list');
+
+    let currentPlatformWallpapers = {};
+    let platformNameMap = {};
 
     function updatePreview() {
       const hex = normalizeHex(hexInput.value) || '#38BDF8';
@@ -87,17 +122,49 @@
       saveBtn.style.background = hex;
       pillLabel.textContent = mode === 'custom'
         ? `自定义 ${hex}`
-        : mode === 'follow_wallpaper'
-          ? '跟随壁纸主色'
-          : '跟随平台色';
+        : mode === 'follow_led'
+          ? '跟随摇杆灯'
+          : mode === 'follow_wallpaper'
+            ? '跟随壁纸主色'
+            : '跟随平台色';
       dimVal.textContent = `${dimRange.value}%`;
+    }
+
+    function renderPlatformBindings() {
+      platWpList.innerHTML = '';
+      const entries = Object.entries(currentPlatformWallpapers || {});
+      if (!entries.length) {
+        const empty = document.createElement('span');
+        empty.style.cssText = 'font-size:12px;opacity:.6;';
+        empty.textContent = '当前尚未为任何平台单独指定壁纸。';
+        platWpList.appendChild(empty);
+        return;
+      }
+      entries.forEach(([pid, fname]) => {
+        const tag = document.createElement('span');
+        tag.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);font-size:12px;';
+        const label = platformNameMap[pid] ? `${platformNameMap[pid]} (${pid.toUpperCase()})` : pid.toUpperCase();
+        tag.innerHTML = `<span><strong>${label}</strong> → ${fname}</span>`;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.title = '移除绑定';
+        rm.style.cssText = 'border:none;background:transparent;color:inherit;cursor:pointer;font-size:14px;line-height:1;opacity:.8;';
+        rm.addEventListener('click', async () => {
+          delete currentPlatformWallpapers[pid];
+          renderPlatformBindings();
+          await savePrefs('已移除平台壁纸绑定并热更新。');
+        });
+        tag.appendChild(rm);
+        platWpList.appendChild(tag);
+      });
     }
 
     PRESETS.forEach(p => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.title = `${p.name} (${p.hex})`;
-      btn.style.cssText = `display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:inherit;font-size:12px;cursor:pointer;`;
+      btn.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:inherit;font-size:12px;cursor:pointer;';
       btn.innerHTML = `<span style="width:12px;height:12px;border-radius:50%;background:${p.hex};display:inline-block;"></span>${p.name}`;
       btn.addEventListener('click', () => {
         modeSel.value = 'custom';
@@ -123,22 +190,7 @@
     modeSel.addEventListener('change', updatePreview);
     dimRange.addEventListener('input', updatePreview);
 
-    async function loadCurrent() {
-      try {
-        const res = await fetch('/api/prefs');
-        if (!res.ok) return;
-        const prefs = await res.json();
-        modeSel.value = prefs.accent_mode || 'follow_platform';
-        const hex = normalizeHex(prefs.accent_color) || '#38BDF8';
-        hexInput.value = hex;
-        picker.value = hex;
-        const dimPct = Math.round((prefs.wallpaper_dim != null ? prefs.wallpaper_dim : 0.62) * 100);
-        dimRange.value = String(Math.max(0, Math.min(85, dimPct)));
-        updatePreview();
-      } catch (_) {}
-    }
-
-    saveBtn.addEventListener('click', async () => {
+    async function savePrefs(okText) {
       const mode = modeSel.value;
       const hex = normalizeHex(hexInput.value);
       if (mode === 'custom' && !hex) {
@@ -152,6 +204,8 @@
         prefs.accent_mode = mode;
         prefs.accent_color = hex || prefs.accent_color || '#38BDF8';
         prefs.wallpaper_dim = Number(dimRange.value) / 100;
+        prefs.cover_presentation = coverSel.value || 'framed';
+        prefs.platform_wallpapers = currentPlatformWallpapers;
         const putRes = await fetch('/api/prefs', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -161,11 +215,75 @@
           statusMsg.textContent = '保存失败: HTTP ' + putRes.status;
           return;
         }
-        statusMsg.textContent = '已保存并热更新至掌机界面。';
+        statusMsg.textContent = okText || '已保存并热更新至掌机界面。';
       } catch (e) {
         statusMsg.textContent = '保存失败: ' + e;
       }
+    }
+
+    bindBtn.addEventListener('click', async () => {
+      const pid = platSel.value;
+      if (!pid) return;
+      const fname = wpSel.value;
+      if (!fname) {
+        delete currentPlatformWallpapers[pid];
+      } else {
+        currentPlatformWallpapers[pid] = fname;
+      }
+      renderPlatformBindings();
+      await savePrefs('已更新平台壁纸并热更新至掌机界面。');
     });
+
+    saveBtn.addEventListener('click', () => savePrefs('已保存并热更新至掌机界面。'));
+
+    async function loadCurrent() {
+      try {
+        const [prefsRes, platRes, wpRes] = await Promise.all([
+          fetch('/api/prefs'),
+          fetch('/api/platforms').catch(() => null),
+          fetch('/api/wallpapers').catch(() => null)
+        ]);
+        if (platRes && platRes.ok) {
+          const pd = await platRes.json();
+          const list = Array.isArray(pd) ? pd : (pd.platforms || []);
+          platSel.innerHTML = '';
+          list.forEach(p => {
+            if (!p || !p.id) return;
+            platformNameMap[p.id] = p.name || p.id.toUpperCase();
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = `${p.name || p.id} (${p.id.toUpperCase()})`;
+            platSel.appendChild(opt);
+          });
+        }
+        if (wpRes && wpRes.ok) {
+          const wd = await wpRes.json();
+          const wlist = Array.isArray(wd) ? wd : (wd.wallpapers || wd.files || []);
+          wpSel.innerHTML = '<option value="">跟随全局 / 系统默认壁纸</option>';
+          wlist.forEach(item => {
+            const name = typeof item === 'string' ? item : (item && (item.name || item.file_name));
+            if (!name) return;
+            const opt = document.createElement('option');
+            opt.value = name;
+            opt.textContent = name;
+            wpSel.appendChild(opt);
+          });
+        }
+        if (prefsRes && prefsRes.ok) {
+          const prefs = await prefsRes.json();
+          modeSel.value = prefs.accent_mode || 'follow_platform';
+          const hex = normalizeHex(prefs.accent_color) || '#38BDF8';
+          hexInput.value = hex;
+          picker.value = hex;
+          const dimPct = Math.round((prefs.wallpaper_dim != null ? prefs.wallpaper_dim : 0.62) * 100);
+          dimRange.value = String(Math.max(0, Math.min(85, dimPct)));
+          coverSel.value = prefs.cover_presentation || 'framed';
+          currentPlatformWallpapers = Object.assign({}, prefs.platform_wallpapers || {});
+          updatePreview();
+          renderPlatformBindings();
+        }
+      } catch (_) {}
+    }
 
     loadCurrent();
   }
