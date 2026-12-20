@@ -1,0 +1,179 @@
+<script>
+(function initAccentColorPanel() {
+  const PRESETS = [
+    { name: '冰蓝', hex: '#38BDF8' },
+    { name: '翡翠绿', hex: '#10B981' },
+    { name: '暗夜紫', hex: '#A855F7' },
+    { name: '琥珀金', hex: '#F59E0B' },
+    { name: '珊瑚红', hex: '#F43F5E' },
+    { name: '极简白', hex: '#F4F6FA' }
+  ];
+
+  function normalizeHex(raw) {
+    const t = String(raw || '').trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{3}$/.test(t)) {
+      return '#' + t.split('').map(c => (c + c).toUpperCase()).join('');
+    }
+    if (/^[0-9a-fA-F]{6}$/.test(t)) {
+      return '#' + t.toUpperCase();
+    }
+    return null;
+  }
+
+  function mount() {
+    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    if (!container || document.getElementById('flux-accent-card')) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-accent-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:16px;">全局强调色 & 壁纸暗化</h3>
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">控制主界面选中条、顶部激活胶囊与设置页高亮色；支持自由取色并热更新至掌机。</div>
+        </div>
+        <span id="accent-preview-pill" style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:600;background:#38BDF8;color:#0B0E14;">
+          <span id="accent-preview-label">跟随平台色</span>
+        </span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;align-items:end;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>强调色模式</span>
+          <select id="accent-mode-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+            <option value="follow_platform">跟随平台色 (默认)</option>
+            <option value="custom">自定义强调色</option>
+            <option value="follow_wallpaper">跟随壁纸主色</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>自定义颜色 (#RRGGBB)</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input id="accent-color-picker" type="color" value="#38BDF8" style="width:44px;height:36px;border:none;border-radius:8px;background:transparent;cursor:pointer;">
+            <input id="accent-color-hex" type="text" value="#38BDF8" maxlength="7" placeholder="#38BDF8" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-family:monospace;">
+          </div>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>壁纸暗化遮罩 <strong id="accent-dim-val">62%</strong></span>
+          <input id="accent-dim-range" type="range" min="0" max="85" step="1" value="62">
+        </label>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
+        <span style="font-size:12px;opacity:.72;">快捷预设：</span>
+        <div id="accent-presets" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
+        <button id="accent-save-btn" type="button" style="margin-left:auto;padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;">保存并应用</button>
+      </div>
+      <div id="accent-status-msg" style="font-size:12px;margin-top:8px;min-height:16px;opacity:.85;"></div>
+    `;
+    container.insertBefore(card, container.firstChild);
+
+    const modeSel = card.querySelector('#accent-mode-sel');
+    const picker = card.querySelector('#accent-color-picker');
+    const hexInput = card.querySelector('#accent-color-hex');
+    const dimRange = card.querySelector('#accent-dim-range');
+    const dimVal = card.querySelector('#accent-dim-val');
+    const pill = card.querySelector('#accent-preview-pill');
+    const pillLabel = card.querySelector('#accent-preview-label');
+    const saveBtn = card.querySelector('#accent-save-btn');
+    const statusMsg = card.querySelector('#accent-status-msg');
+    const presetsBox = card.querySelector('#accent-presets');
+
+    function updatePreview() {
+      const hex = normalizeHex(hexInput.value) || '#38BDF8';
+      picker.value = hex;
+      const mode = modeSel.value;
+      pill.style.background = hex;
+      saveBtn.style.background = hex;
+      pillLabel.textContent = mode === 'custom'
+        ? `自定义 ${hex}`
+        : mode === 'follow_wallpaper'
+          ? '跟随壁纸主色'
+          : '跟随平台色';
+      dimVal.textContent = `${dimRange.value}%`;
+    }
+
+    PRESETS.forEach(p => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.title = `${p.name} (${p.hex})`;
+      btn.style.cssText = `display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:inherit;font-size:12px;cursor:pointer;`;
+      btn.innerHTML = `<span style="width:12px;height:12px;border-radius:50%;background:${p.hex};display:inline-block;"></span>${p.name}`;
+      btn.addEventListener('click', () => {
+        modeSel.value = 'custom';
+        hexInput.value = p.hex;
+        updatePreview();
+      });
+      presetsBox.appendChild(btn);
+    });
+
+    picker.addEventListener('input', () => {
+      modeSel.value = 'custom';
+      hexInput.value = picker.value.toUpperCase();
+      updatePreview();
+    });
+    hexInput.addEventListener('input', () => {
+      const n = normalizeHex(hexInput.value);
+      if (n) {
+        modeSel.value = 'custom';
+        picker.value = n;
+        updatePreview();
+      }
+    });
+    modeSel.addEventListener('change', updatePreview);
+    dimRange.addEventListener('input', updatePreview);
+
+    async function loadCurrent() {
+      try {
+        const res = await fetch('/api/prefs');
+        if (!res.ok) return;
+        const prefs = await res.json();
+        modeSel.value = prefs.accent_mode || 'follow_platform';
+        const hex = normalizeHex(prefs.accent_color) || '#38BDF8';
+        hexInput.value = hex;
+        picker.value = hex;
+        const dimPct = Math.round((prefs.wallpaper_dim != null ? prefs.wallpaper_dim : 0.62) * 100);
+        dimRange.value = String(Math.max(0, Math.min(85, dimPct)));
+        updatePreview();
+      } catch (_) {}
+    }
+
+    saveBtn.addEventListener('click', async () => {
+      const mode = modeSel.value;
+      const hex = normalizeHex(hexInput.value);
+      if (mode === 'custom' && !hex) {
+        statusMsg.textContent = '请输入有效的 #RRGGBB 十六进制颜色值。';
+        return;
+      }
+      statusMsg.textContent = '正在保存...';
+      try {
+        const curRes = await fetch('/api/prefs');
+        const prefs = curRes.ok ? await curRes.json() : {};
+        prefs.accent_mode = mode;
+        prefs.accent_color = hex || prefs.accent_color || '#38BDF8';
+        prefs.wallpaper_dim = Number(dimRange.value) / 100;
+        const putRes = await fetch('/api/prefs', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(prefs)
+        });
+        if (!putRes.ok) {
+          statusMsg.textContent = '保存失败: HTTP ' + putRes.status;
+          return;
+        }
+        statusMsg.textContent = '已保存并热更新至掌机界面。';
+      } catch (e) {
+        statusMsg.textContent = '保存失败: ' + e;
+      }
+    });
+
+    loadCurrent();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
+</script>
