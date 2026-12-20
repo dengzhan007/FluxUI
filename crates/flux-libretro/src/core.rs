@@ -764,6 +764,12 @@ pub struct LibretroCore {
     ctx: Box<CallbackContext>,
 }
 
+// SAFETY: `LibretroCore` has exclusive ownership of its software-rendered core (HW_RENDER cores
+// are rejected during `load`) and re-binds the thread-local `ACTIVE_CTX` on every method entry
+// and in `Drop`. The only `!Send` field is `RetroNetpacketCallback::protocol_version: *const i8`,
+// which points to immutable library-owned metadata and is never dereferenced after `environment_cb`.
+unsafe impl Send for LibretroCore {}
+
 impl LibretroCore {
     /// Load a libretro core shared library and mount `rom_path` in-process.
     pub fn load(
@@ -995,6 +1001,7 @@ impl LibretroCore {
                 set_dev(0, RETRO_DEVICE_JOYPAD);
             }
 
+            ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
             Ok(core)
         }
     }
