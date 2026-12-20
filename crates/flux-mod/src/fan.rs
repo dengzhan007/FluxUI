@@ -1,11 +1,36 @@
 //! PWM fan control modes, multi-preset custom profiles, performance-profile matching,
-//! and per-platform overrides targeting Pocket AIS `pwm-fan` (`hwmon` `pwm1`, 0..=255).
+//! per-platform overrides, deadband clamping, and stop-spin hysteresis targeting
+//! Pocket AIS `pwm-fan` (`hwmon` `pwm1`, 0..=255).
 
 use crate::PerfProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 pub const MAX_CUSTOM_FAN_PRESETS: usize = 16;
+
+/// Empirical Pocket AIS `pwm-fan` minimum stable duty cycle (%).
+/// Measured on RK3562 hardware: `pwm1 <= 20` is 0 RPM (deadband), `pwm1 = 30` triggers kickstart
+/// transient, and `pwm1 = 40` (~15.7%) is the lowest stable controllable speed (~1539 RPM).
+/// Any non-zero target duty `1..=15%` is clamped up to `16%` (`pwm1 = 41`).
+pub const MIN_FAN_SPIN_DUTY_PCT: u8 = 16;
+
+/// Default stop-spin thermal hysteresis band (°C).
+/// Measured `soc-thermal` quantization step is ~0.56–0.63°C and every `0 -> non-zero` transition
+/// triggers a hardware kickstart pulse; a 4°C hysteresis band prevents acoustic hunting.
+pub const DEFAULT_FAN_HYSTERESIS_C: u8 = 4;
+
+/// Maximum configurable hysteresis band (°C).
+pub const MAX_FAN_HYSTERESIS_C: u8 = 10;
+
+/// Clamp a target duty percentage to respect the Pocket AIS PWM fan deadband:
+/// `0` stays off (`0%`), while any non-zero duty is raised to at least `MIN_FAN_SPIN_DUTY_PCT`.
+pub fn clamp_spin_duty(duty_pct: u8) -> u8 {
+    if duty_pct == 0 {
+        0
+    } else {
+        duty_pct.clamp(MIN_FAN_SPIN_DUTY_PCT, 100)
+    }
+}
 
 /// PWM fan control mode targeting Pocket AIS `pwm-fan` (`hwmon` `pwm1`, 0..=255).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -22,6 +47,8 @@ pub enum FanMode {
     Balanced,
     /// Aggressive cooling curve for sustained 3D workloads.
     Performance,
+    /// Maximum cooling curve paired with RK3562 `Max` (2.0 GHz / 900 MHz locked) workloads.
+    Turbo,
     /// Fan forced off (`pwm1 = 0`, letting the kernel gate `fan-vcc`).
     Off,
     /// Constant user-specified duty percentage (`fixed_pct`, `0..=100`).
@@ -38,6 +65,7 @@ impl FanMode {
             Self::Quiet => "quiet",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
+            Self::Turbo => "turbo",
             Self::Off => "off",
             Self::CustomFixed => "custom_fixed",
             Self::CustomCurve => "custom_curve",
@@ -51,6 +79,7 @@ impl FanMode {
             "quiet" => Some(Self::Quiet),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
+            "turbo" => Some(Self::Turbo),
             "off" => Some(Self::Off),
             "custom_fixed" => Some(Self::CustomFixed),
             "custom_curve" => Some(Self::CustomCurve),
@@ -65,6 +94,7 @@ impl FanMode {
             Self::Quiet => "静音模式",
             Self::Balanced => "均衡模式",
             Self::Performance => "强冷模式",
+            Self::Turbo => "疾风模式",
             Self::Off => "关闭风扇",
             Self::CustomFixed => "固定转速",
             Self::CustomCurve => "自定义曲线",
@@ -92,6 +122,10 @@ pub enum FanCustomKind {
 
 fn default_fan_fixed_pct() -> u8 {
     50
+}
+
+fn default_fan_hysteresis_c() -> u8 {
+    DEFAULT_FAN_HYSTERESIS_C
 }
 
 pub fn default_fan_curve() -> Vec<FanCurvePoint> {
@@ -172,6 +206,25 @@ const FAN_CURVE_PERFORMANCE: [FanCurvePoint; 4] = [
     },
 ];
 
+const FAN_CURVE_TURBO: [FanCurvePoint; 4] = [
+    FanCurvePoint {
+        temp_c: 35,
+        duty_pct: 45,
+    },
+    FanCurvePoint {
+        temp_c: 45,
+        duty_pct: 70,
+    },
+    FanCurvePoint {
+        temp_c: 55,
+        duty_pct: 90,
+    },
+    FanCurvePoint {
+        temp_c: 65,
+        duty_pct: 100,
+    },
+];
+
 /// A user-saved named custom fan preset (fixed duty or 4-point thermal curve).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -219,11 +272,25 @@ impl FanCustomPreset {
     }
 
     pub fn evaluate_duty_pct(&self, soc_temp_c: Option<f32>) -> u8 {
+        self.evaluate_duty_pct_with_hysteresis(soc_temp_c, false, 0)
+    }
+
+    pub fn evaluate_duty_pct_with_hysteresis(
+        &self,
+        soc_temp_c: Option<f32>,
+        was_running: bool,
+        hysteresis_c: u8,
+    ) -> u8 {
         match self.kind {
-            FanCustomKind::Fixed => self.fixed_pct.min(100),
+            FanCustomKind::Fixed => clamp_spin_duty(self.fixed_pct.min(100)),
             FanCustomKind::Curve => {
                 let temp = soc_temp_c.unwrap_or(50.0);
-                interpolate_fan_curve(&clamp_fan_curve(&self.curve), temp)
+                evaluate_curve_with_hysteresis(
+                    &clamp_fan_curve(&self.curve),
+                    temp,
+                    was_running,
+                    hysteresis_c,
+                )
             }
         }
     }
@@ -241,8 +308,12 @@ fn default_perf_fan_performance() -> String {
     "performance".to_string()
 }
 
+fn default_perf_fan_max() -> String {
+    "turbo".to_string()
+}
+
 /// Mapping from RK3562 `PerfProfile` to fan selector (`"quiet"`, `"balanced"`, `"performance"`,
-/// `"off"`, `"auto"`, `"custom_fixed"`, `"custom_curve"`, or `"preset:<id>"`).
+/// `"turbo"`, `"off"`, `"auto"`, `"custom_fixed"`, `"custom_curve"`, or `"preset:<id>"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FanPerfMap {
@@ -252,6 +323,8 @@ pub struct FanPerfMap {
     pub balanced: String,
     #[serde(default = "default_perf_fan_performance")]
     pub performance: String,
+    #[serde(default = "default_perf_fan_max")]
+    pub max: String,
 }
 
 impl Default for FanPerfMap {
@@ -260,6 +333,7 @@ impl Default for FanPerfMap {
             power_save: default_perf_fan_power_save(),
             balanced: default_perf_fan_balanced(),
             performance: default_perf_fan_performance(),
+            max: default_perf_fan_max(),
         }
     }
 }
@@ -270,6 +344,7 @@ impl FanPerfMap {
             PerfProfile::PowerSave => &self.power_save,
             PerfProfile::Balanced => &self.balanced,
             PerfProfile::Performance => &self.performance,
+            PerfProfile::Max => &self.max,
         }
     }
 
@@ -281,6 +356,8 @@ impl FanPerfMap {
                 .unwrap_or_else(default_perf_fan_balanced),
             performance: sanitize_selector(&self.performance, valid_preset_ids, false)
                 .unwrap_or_else(default_perf_fan_performance),
+            max: sanitize_selector(&self.max, valid_preset_ids, false)
+                .unwrap_or_else(default_perf_fan_max),
         }
     }
 }
@@ -309,6 +386,9 @@ pub struct FanPrefs {
     pub fixed_pct: u8,
     #[serde(default = "default_fan_curve")]
     pub curve: Vec<FanCurvePoint>,
+    /// Stop-spin hysteresis band in °C (`0..=10`, default `4`) to prevent acoustic kickstart hunting.
+    #[serde(default = "default_fan_hysteresis_c")]
+    pub hysteresis_c: u8,
     /// User-saved named custom presets (up to `MAX_CUSTOM_FAN_PRESETS`).
     #[serde(default)]
     pub custom_presets: Vec<FanCustomPreset>,
@@ -328,6 +408,7 @@ impl Default for FanPrefs {
             active_preset_id: None,
             fixed_pct: default_fan_fixed_pct(),
             curve: default_fan_curve(),
+            hysteresis_c: DEFAULT_FAN_HYSTERESIS_C,
             custom_presets: Vec::new(),
             perf_map: FanPerfMap::default(),
             platform_modes: BTreeMap::new(),
@@ -340,6 +421,7 @@ impl FanPrefs {
         match mode {
             FanMode::Quiet => &FAN_CURVE_QUIET,
             FanMode::Performance => &FAN_CURVE_PERFORMANCE,
+            FanMode::Turbo => &FAN_CURVE_TURBO,
             FanMode::Auto
             | FanMode::FollowPerf
             | FanMode::Balanced
@@ -349,7 +431,7 @@ impl FanPrefs {
         }
     }
 
-    /// Sanitize all fan fields (clamped curve points, unique preset IDs, valid selectors).
+    /// Sanitize all fan fields (clamped curve points, hysteresis, unique preset IDs, valid selectors).
     pub fn clamped(&self) -> Self {
         let mut presets = Vec::with_capacity(self.custom_presets.len().min(MAX_CUSTOM_FAN_PRESETS));
         let mut seen_ids = HashSet::new();
@@ -386,6 +468,7 @@ impl FanPrefs {
             active_preset_id,
             fixed_pct: self.fixed_pct.min(100),
             curve: clamp_fan_curve(&self.curve),
+            hysteresis_c: self.hysteresis_c.min(MAX_FAN_HYSTERESIS_C),
             custom_presets: presets,
             perf_map,
             platform_modes,
@@ -563,35 +646,72 @@ impl FanPrefs {
             .to_string()
     }
 
-    pub fn evaluate_selector_duty_pct(&self, selector: &str, soc_temp_c: Option<f32>) -> u8 {
+    pub fn evaluate_selector_duty_pct_with_hysteresis(
+        &self,
+        selector: &str,
+        soc_temp_c: Option<f32>,
+        was_running: bool,
+    ) -> u8 {
         let clean = self.clamped();
         if let Some(pid) = selector.strip_prefix("preset:") {
             if let Some(p) = clean.custom_presets.iter().find(|p| p.id == pid) {
-                return p.evaluate_duty_pct(soc_temp_c);
+                return p.evaluate_duty_pct_with_hysteresis(
+                    soc_temp_c,
+                    was_running,
+                    clean.hysteresis_c,
+                );
             }
         }
         match FanMode::from_str_id(selector).unwrap_or(FanMode::Auto) {
             FanMode::Off => 0,
-            FanMode::CustomFixed => clean.fixed_pct,
+            FanMode::CustomFixed => clamp_spin_duty(clean.fixed_pct),
             FanMode::CustomCurve => {
                 let temp = soc_temp_c.unwrap_or(50.0);
-                interpolate_fan_curve(&clean.curve, temp)
+                evaluate_curve_with_hysteresis(&clean.curve, temp, was_running, clean.hysteresis_c)
             }
             mode @ (FanMode::Auto
             | FanMode::FollowPerf
             | FanMode::Quiet
             | FanMode::Balanced
-            | FanMode::Performance) => {
+            | FanMode::Performance
+            | FanMode::Turbo) => {
                 let temp = soc_temp_c.unwrap_or(50.0);
-                interpolate_fan_curve(Self::preset_curve(mode), temp)
+                evaluate_curve_with_hysteresis(
+                    Self::preset_curve(mode),
+                    temp,
+                    was_running,
+                    clean.hysteresis_c,
+                )
             }
         }
+    }
+
+    pub fn evaluate_selector_duty_pct(&self, selector: &str, soc_temp_c: Option<f32>) -> u8 {
+        self.evaluate_selector_duty_pct_with_hysteresis(selector, soc_temp_c, false)
     }
 
     /// Evaluate target PWM duty cycle (`0..=100`) for global defaults (`Balanced` perf, no active platform).
     pub fn evaluate_duty_pct(&self, soc_temp_c: Option<f32>) -> u8 {
         self.evaluate_duty_pct_for(None, PerfProfile::Balanced, soc_temp_c)
             .0
+    }
+
+    /// Evaluate target PWM duty cycle (`0..=100`) with stop-spin hysteresis and deadband clamping.
+    pub fn evaluate_duty_pct_for_with_hysteresis(
+        &self,
+        active_platform: Option<&str>,
+        effective_perf: PerfProfile,
+        soc_temp_c: Option<f32>,
+        was_running: bool,
+    ) -> (u8, ResolvedFanTarget) {
+        let clean = self.clamped();
+        let target = clean.resolve_target(active_platform, effective_perf);
+        let duty = clean.evaluate_selector_duty_pct_with_hysteresis(
+            &target.selector,
+            soc_temp_c,
+            was_running,
+        );
+        (duty, target)
     }
 
     /// Evaluate target PWM duty cycle (`0..=100`) and return the resolved target metadata.
@@ -601,10 +721,7 @@ impl FanPrefs {
         effective_perf: PerfProfile,
         soc_temp_c: Option<f32>,
     ) -> (u8, ResolvedFanTarget) {
-        let clean = self.clamped();
-        let target = clean.resolve_target(active_platform, effective_perf);
-        let duty = clean.evaluate_selector_duty_pct(&target.selector, soc_temp_c);
-        (duty, target)
+        self.evaluate_duty_pct_for_with_hysteresis(active_platform, effective_perf, soc_temp_c, false)
     }
 }
 
@@ -740,6 +857,25 @@ fn interpolate_fan_curve(points: &[FanCurvePoint], temp_c: f32) -> u8 {
     last.duty_pct.min(100)
 }
 
+fn evaluate_curve_with_hysteresis(
+    points: &[FanCurvePoint],
+    temp_c: f32,
+    was_running: bool,
+    hysteresis_c: u8,
+) -> u8 {
+    let raw = interpolate_fan_curve(points, temp_c);
+    if raw > 0 {
+        return clamp_spin_duty(raw);
+    }
+    if was_running && hysteresis_c > 0 {
+        let shifted = interpolate_fan_curve(points, temp_c + hysteresis_c as f32);
+        if shifted > 0 {
+            return MIN_FAN_SPIN_DUTY_PCT;
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +884,7 @@ mod tests {
     fn fan_prefs_clamping_and_curve_interpolation() {
         let def = FanPrefs::default();
         assert_eq!(def.mode, FanMode::Auto);
+        assert_eq!(def.hysteresis_c, DEFAULT_FAN_HYSTERESIS_C);
         assert_eq!(def.evaluate_duty_pct(Some(40.0)), 0);
         assert_eq!(def.evaluate_duty_pct(Some(45.0)), 0);
         assert_eq!(def.evaluate_duty_pct(Some(50.0)), 18);
@@ -770,6 +907,14 @@ mod tests {
         };
         assert_eq!(perf.evaluate_duty_pct(Some(35.0)), 25);
         assert_eq!(perf.evaluate_duty_pct(Some(60.0)), 80);
+
+        let turbo = FanPrefs {
+            mode: FanMode::Turbo,
+            ..FanPrefs::default()
+        };
+        assert_eq!(turbo.evaluate_duty_pct(Some(35.0)), 45);
+        assert_eq!(turbo.evaluate_duty_pct(Some(55.0)), 90);
+        assert_eq!(turbo.evaluate_duty_pct(Some(65.0)), 100);
 
         let off = FanPrefs {
             mode: FanMode::Off,
@@ -827,6 +972,59 @@ mod tests {
             }
         );
         assert_eq!(clamped.evaluate_duty_pct(Some(40.0)), 25);
+    }
+
+    #[test]
+    fn fan_deadband_clamp_hysteresis_and_max_perf_turbo_mapping() {
+        assert_eq!(clamp_spin_duty(0), 0);
+        assert_eq!(clamp_spin_duty(1), MIN_FAN_SPIN_DUTY_PCT);
+        assert_eq!(clamp_spin_duty(15), MIN_FAN_SPIN_DUTY_PCT);
+        assert_eq!(clamp_spin_duty(16), 16);
+        assert_eq!(clamp_spin_duty(42), 42);
+        assert_eq!(clamp_spin_duty(120), 100);
+
+        // Deadband clamp on low fixed duty (e.g. 10% -> 16%)
+        let low_fixed = FanPrefs {
+            mode: FanMode::CustomFixed,
+            fixed_pct: 10,
+            ..FanPrefs::default()
+        };
+        assert_eq!(low_fixed.evaluate_duty_pct(Some(40.0)), MIN_FAN_SPIN_DUTY_PCT);
+
+        // Stop-spin hysteresis on Balanced curve (45°C->0%, 55°C->35%, default hyst=4°C)
+        let bal = FanPrefs {
+            mode: FanMode::Balanced,
+            hysteresis_c: 4,
+            ..FanPrefs::default()
+        };
+        // Stopped at 43°C -> stays off
+        assert_eq!(
+            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(43.0), false)
+                .0,
+            0
+        );
+        // Running at 43°C (43 + 4 = 47°C > 45°C) -> holds at MIN_FAN_SPIN_DUTY_PCT (16%)
+        assert_eq!(
+            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(43.0), true)
+                .0,
+            MIN_FAN_SPIN_DUTY_PCT
+        );
+        // Running at 41°C (41 + 4 = 45°C -> 0%) -> stops cleanly
+        assert_eq!(
+            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(41.0), true)
+                .0,
+            0
+        );
+
+        // FollowPerf maps PerfProfile::Max -> turbo by default
+        let follow = FanPrefs {
+            mode: FanMode::FollowPerf,
+            ..FanPrefs::default()
+        };
+        let (duty, target) = follow.evaluate_duty_pct_for(None, PerfProfile::Max, Some(55.0));
+        assert_eq!(target.selector, "turbo");
+        assert_eq!(target.label, "疾风模式");
+        assert_eq!(duty, 90);
     }
 
     #[test]
