@@ -1607,6 +1607,7 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
