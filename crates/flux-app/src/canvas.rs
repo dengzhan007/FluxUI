@@ -1,7 +1,7 @@
-//! Fast 1024x768 ARGB8888 software canvas with fontdue CJK text, PNG decoding,
+//! Fast 1024x768 ARGB8888 software canvas with lazy ab_glyph CJK text, PNG decoding,
 //! soft radial ambient glow, multi-ring drop shadows, 1px hairline strokes, and vector badges.
 
-use fontdue::{Font, FontSettings};
+use ab_glyph::{Font as AbFont, FontArc, GlyphId, PxScale, ScaleFont};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -180,49 +180,124 @@ pub fn extract_dominant_color(img: &DecodedImage) -> (u8, u8, u8) {
     flux_led::extract_dominant_color_argb(&img.pixels, img.width, img.height)
 }
 
+struct RasterizedGlyph {
+    advance_width: f32,
+    xmin: i32,
+    ymin_from_baseline: i32,
+    width: usize,
+    height: usize,
+    bitmap: Vec<u8>,
+}
+
+fn canonical_or_owned(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 pub struct Canvas {
     pub pixels: Vec<u32>,
-    font: Option<Font>,
-    fallback_fonts: Vec<Font>,
-    glyph_cache: HashMap<(char, u16), (fontdue::Metrics, Vec<u8>)>,
+    font: Option<FontArc>,
+    primary_font_path: Option<PathBuf>,
+    default_cjk_font: Option<(PathBuf, FontArc)>,
+    symbol_fallback_fonts: Vec<(PathBuf, FontArc)>,
+    fallback_fonts: Vec<FontArc>,
+    glyph_cache: HashMap<(char, u16), RasterizedGlyph>,
 }
 
 impl Canvas {
     pub fn new() -> Self {
         let (font, primary_path) = load_system_font(None);
-        let fallback_fonts = load_fallback_fonts(primary_path.as_deref());
+        let canonical_primary = primary_path.as_deref().map(canonical_or_owned);
+        let default_cjk_font = canonical_primary
+            .clone()
+            .and_then(|p| font.clone().map(|f| (p, f)));
+        let symbol_fallback_fonts = load_symbol_fallback_fonts(canonical_primary.as_deref());
+        let mut canvas = Self {
+            pixels: vec![0xFF0D_1016; SCREEN_W * SCREEN_H],
+            font,
+            primary_font_path: canonical_primary,
+            default_cjk_font,
+            symbol_fallback_fonts,
+            fallback_fonts: Vec::new(),
+            glyph_cache: HashMap::with_capacity(512),
+        };
+        canvas.rebuild_fallback_fonts();
         eprintln!(
             "FluxUI fonts: primary={} fallbacks={}",
             primary_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".to_string()),
-            fallback_fonts.len()
+            canvas.fallback_fonts.len()
         );
-        Self {
-            pixels: vec![0xFF0D_1016; SCREEN_W * SCREEN_H],
-            font,
-            fallback_fonts,
-            glyph_cache: HashMap::with_capacity(512),
+        canvas
+    }
+
+    fn rebuild_fallback_fonts(&mut self) {
+        self.fallback_fonts.clear();
+        let mut seen = HashSet::new();
+        if let Some(ref primary) = self.primary_font_path {
+            seen.insert(primary.clone());
+        }
+        // When a custom/theme primary font (e.g. Latin-only) is active, keep the
+        // bundled/system CJK font at the head of the fallback chain so Chinese/CJK
+        // text still renders cleanly instead of showing `.notdef` boxes.
+        if let Some((ref cjk_path, ref cjk_font)) = self.default_cjk_font {
+            if seen.insert(cjk_path.clone()) {
+                self.fallback_fonts.push(cjk_font.clone());
+            }
+        }
+        for (sym_path, sym_font) in &self.symbol_fallback_fonts {
+            if seen.insert(sym_path.clone()) {
+                self.fallback_fonts.push(sym_font.clone());
+            }
         }
     }
 
     pub fn set_custom_font(&mut self, path: Option<&Path>) {
-        let (font, _primary_path) = load_system_font(path);
-        if let Some(f) = font {
-            self.font = Some(f);
-            self.glyph_cache.clear();
+        let Some(target_path) = resolve_existing_font_path(path) else {
+            return;
+        };
+        let canonical_target = canonical_or_owned(&target_path);
+        if self.primary_font_path.as_ref() == Some(&canonical_target) {
+            return;
+        }
+        if let Some((ref cjk_path, ref cjk_font)) = self.default_cjk_font {
+            if cjk_path == &canonical_target {
+                self.font = Some(cjk_font.clone());
+                self.primary_font_path = Some(canonical_target);
+                self.rebuild_fallback_fonts();
+                self.glyph_cache.clear();
+                eprintln!(
+                    "FluxUI fonts: switched primary={} fallbacks={}",
+                    target_path.display(),
+                    self.fallback_fonts.len()
+                );
+                return;
+            }
+        }
+        if let Ok(bytes) = fs::read(&target_path) {
+            if let Ok(f) = FontArc::try_from_vec(bytes) {
+                self.font = Some(f);
+                self.primary_font_path = Some(canonical_target);
+                self.rebuild_fallback_fonts();
+                self.glyph_cache.clear();
+                eprintln!(
+                    "FluxUI fonts: switched primary={} fallbacks={}",
+                    target_path.display(),
+                    self.fallback_fonts.len()
+                );
+            }
         }
     }
 
     pub fn has_glyph(&self, ch: char) -> bool {
         self.font
             .as_ref()
-            .is_some_and(|f| f.lookup_glyph_index(ch) != 0)
+            .is_some_and(|f| f.glyph_id(ch) != GlyphId(0))
             || self
                 .fallback_fonts
                 .iter()
-                .any(|f| f.lookup_glyph_index(ch) != 0)
+                .any(|f| f.glyph_id(ch) != GlyphId(0))
     }
 
     fn ensure_glyph(&mut self, ch: char, size: u16) -> bool {
@@ -231,12 +306,12 @@ impl Canvas {
             return true;
         }
         let chosen = if let Some(primary) = self.font.as_ref() {
-            if primary.lookup_glyph_index(ch) != 0 {
+            if primary.glyph_id(ch) != GlyphId(0) {
                 primary
             } else if let Some(fb) = self
                 .fallback_fonts
                 .iter()
-                .find(|f| f.lookup_glyph_index(ch) != 0)
+                .find(|f| f.glyph_id(ch) != GlyphId(0))
             {
                 fb
             } else {
@@ -245,15 +320,58 @@ impl Canvas {
         } else if let Some(fb) = self
             .fallback_fonts
             .iter()
-            .find(|f| f.lookup_glyph_index(ch) != 0)
+            .find(|f| f.glyph_id(ch) != GlyphId(0))
             .or_else(|| self.fallback_fonts.first())
         {
             fb
         } else {
             return false;
         };
-        let (metrics, bitmap) = chosen.rasterize(ch, size as f32);
-        self.glyph_cache.insert(key, (metrics, bitmap));
+
+        let px_scale = chosen
+            .pt_to_px_scale(size as f32)
+            .unwrap_or_else(|| PxScale::from(size as f32));
+        let scaled = chosen.as_scaled(px_scale);
+        let gid = chosen.glyph_id(ch);
+        let advance_width = scaled.h_advance(gid);
+        let glyph = gid.with_scale(px_scale);
+        let (xmin, ymin_from_baseline, width, height, bitmap) =
+            if let Some(outlined) = chosen.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let w = bounds.width().ceil().max(0.0) as usize;
+                let h = bounds.height().ceil().max(0.0) as usize;
+                let mut bmp = vec![0u8; w * h];
+                if w > 0 && h > 0 {
+                    outlined.draw(|x, y, c| {
+                        let xi = x as usize;
+                        let yi = y as usize;
+                        if xi < w && yi < h {
+                            bmp[yi * w + xi] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        }
+                    });
+                }
+                (
+                    bounds.min.x.floor() as i32,
+                    bounds.min.y.floor() as i32,
+                    w,
+                    h,
+                    bmp,
+                )
+            } else {
+                (0, 0, 0, 0, Vec::new())
+            };
+
+        self.glyph_cache.insert(
+            key,
+            RasterizedGlyph {
+                advance_width,
+                xmin,
+                ymin_from_baseline,
+                width,
+                height,
+                bitmap,
+            },
+        );
         true
     }
 
@@ -624,7 +742,7 @@ impl Canvas {
             if !self.ensure_glyph(ch, size) {
                 continue;
             }
-            w += self.glyph_cache[&(ch, size)].0.advance_width;
+            w += self.glyph_cache[&(ch, size)].advance_width;
         }
         w.ceil() as i32
     }
@@ -728,7 +846,7 @@ impl Canvas {
         if !self.ensure_glyph('…', size) {
             return;
         }
-        let ell_w = self.glyph_cache[&('…', size)].0.advance_width;
+        let ell_w = self.glyph_cache[&('…', size)].advance_width;
         let budget = (max_w as f32 - ell_w).max(0.0);
 
         let mut acc = 0.0f32;
@@ -740,7 +858,7 @@ impl Canvas {
             if !self.ensure_glyph(ch, size) {
                 continue;
             }
-            let adv = self.glyph_cache[&(ch, size)].0.advance_width;
+            let adv = self.glyph_cache[&(ch, size)].advance_width;
             if acc + adv > budget {
                 break;
             }
@@ -821,22 +939,22 @@ impl Canvas {
             if !self.ensure_glyph(ch, size) {
                 continue;
             }
-            let (metrics, bitmap) = &self.glyph_cache[&(ch, size)];
-            let gx = cursor_x.round() as i32 + metrics.xmin;
+            let g = &self.glyph_cache[&(ch, size)];
+            let gx = cursor_x.round() as i32 + g.xmin;
             if gx >= vis_max_x {
                 break;
             }
-            if gx + metrics.width as i32 > vis_min_x {
-                let gy = baseline.round() as i32 - metrics.height as i32 - metrics.ymin;
+            if gx + g.width as i32 > vis_min_x {
+                let gy = baseline.round() as i32 + g.ymin_from_baseline;
                 let row_start = (-gy).max(0) as usize;
-                let row_end = metrics.height.min((SCREEN_H as i32 - gy).max(0) as usize);
+                let row_end = g.height.min((SCREEN_H as i32 - gy).max(0) as usize);
                 let col_start = (vis_min_x - gx).max(0) as usize;
-                let col_end = metrics.width.min((vis_max_x - gx).max(0) as usize);
+                let col_end = g.width.min((vis_max_x - gx).max(0) as usize);
                 for row_i in row_start..row_end {
                     let row_off = (gy + row_i as i32) as usize * SCREEN_W;
-                    let bmp_off = row_i * metrics.width;
+                    let bmp_off = row_i * g.width;
                     for col_i in col_start..col_end {
-                        let cov = bitmap[bmp_off + col_i] as u32;
+                        let cov = g.bitmap[bmp_off + col_i] as u32;
                         if cov == 0 {
                             continue;
                         }
@@ -848,14 +966,14 @@ impl Canvas {
                             let d = self.pixels[dst_idx];
                             let inv = 255 - a;
                             let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
-                            let g = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                            let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
                             let b = div255(cb * a + (d & 0xFF) * inv);
-                            self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                            self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
                         }
                     }
                 }
             }
-            cursor_x += metrics.advance_width;
+            cursor_x += g.advance_width;
         }
     }
 
@@ -910,12 +1028,12 @@ impl Canvas {
             if !self.ensure_glyph(ch, size) {
                 continue;
             }
-            let (metrics, bitmap) = &self.glyph_cache[&(ch, size)];
-            if cursor_x + metrics.advance_width > limit_x {
+            let g = &self.glyph_cache[&(ch, size)];
+            if cursor_x + g.advance_width > limit_x {
                 break;
             }
-            let gx = cursor_x.round() as i32 + metrics.xmin;
-            let gy = baseline.round() as i32 - metrics.height as i32 - metrics.ymin;
+            let gx = cursor_x.round() as i32 + g.xmin;
+            let gy = baseline.round() as i32 + g.ymin_from_baseline;
             let cr = (color >> 16) & 0xFF;
             let cg = (color >> 8) & 0xFF;
             let cb = color & 0xFF;
@@ -923,14 +1041,14 @@ impl Canvas {
 
             let opaque_color = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
             let row_start = (-gy).max(0) as usize;
-            let row_end = metrics.height.min((SCREEN_H as i32 - gy).max(0) as usize);
+            let row_end = g.height.min((SCREEN_H as i32 - gy).max(0) as usize);
             let col_start = (-gx).max(0) as usize;
-            let col_end = metrics.width.min((SCREEN_W as i32 - gx).max(0) as usize);
+            let col_end = g.width.min((SCREEN_W as i32 - gx).max(0) as usize);
             for row_i in row_start..row_end {
                 let row_off = (gy + row_i as i32) as usize * SCREEN_W;
-                let bmp_off = row_i * metrics.width;
+                let bmp_off = row_i * g.width;
                 for col_i in col_start..col_end {
-                    let cov = bitmap[bmp_off + col_i] as u32;
+                    let cov = g.bitmap[bmp_off + col_i] as u32;
                     if cov == 0 {
                         continue;
                     }
@@ -942,13 +1060,13 @@ impl Canvas {
                         let d = self.pixels[dst_idx];
                         let inv = 255 - a;
                         let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
-                        let g = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                        let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
                         let b = div255(cb * a + (d & 0xFF) * inv);
-                        self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                        self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
                     }
                 }
             }
-            cursor_x += metrics.advance_width;
+            cursor_x += g.advance_width;
         }
     }
 }
@@ -1045,12 +1163,20 @@ pub fn resolve_fallback_font_candidates(pkg_dir: Option<&Path>) -> Vec<PathBuf> 
     out
 }
 
-fn load_system_font(custom: Option<&Path>) -> (Option<Font>, Option<PathBuf>) {
+fn resolve_existing_font_path(custom: Option<&Path>) -> Option<PathBuf> {
+    let env_font = std::env::var_os("FLUXUI_FONT_PATH").map(PathBuf::from);
+    let pkg_dir = detect_pkg_dir().or_else(|| Some(PathBuf::from(".")));
+    resolve_font_candidates_with_pkg(custom, env_font.as_deref(), pkg_dir.as_deref())
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+fn load_system_font(custom: Option<&Path>) -> (Option<FontArc>, Option<PathBuf>) {
     let env_font = std::env::var_os("FLUXUI_FONT_PATH").map(PathBuf::from);
     let pkg_dir = detect_pkg_dir().or_else(|| Some(PathBuf::from(".")));
     for path in resolve_font_candidates_with_pkg(custom, env_font.as_deref(), pkg_dir.as_deref()) {
         if let Ok(bytes) = fs::read(&path) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+            if let Ok(font) = FontArc::try_from_vec(bytes) {
                 return (Some(font), Some(path));
             }
         }
@@ -1058,21 +1184,21 @@ fn load_system_font(custom: Option<&Path>) -> (Option<Font>, Option<PathBuf>) {
     (None, None)
 }
 
-fn load_fallback_fonts(primary_path: Option<&Path>) -> Vec<Font> {
+fn load_symbol_fallback_fonts(primary_path: Option<&Path>) -> Vec<(PathBuf, FontArc)> {
     let pkg_dir = detect_pkg_dir();
     let mut seen = HashSet::new();
     if let Some(p) = primary_path {
-        seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        seen.insert(canonical_or_owned(p));
     }
     let mut out = Vec::new();
     for path in resolve_fallback_font_candidates(pkg_dir.as_deref()) {
-        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !seen.insert(canonical) {
+        let canonical = canonical_or_owned(&path);
+        if !seen.insert(canonical.clone()) {
             continue;
         }
         if let Ok(bytes) = fs::read(&path) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                out.push(font);
+            if let Ok(font) = FontArc::try_from_vec(bytes) {
+                out.push((canonical, font));
             }
         }
     }
@@ -1122,6 +1248,23 @@ mod tests {
             pkg.join("assets/fonts/NotoSansSymbols2-Regular.ttf")
         );
         assert_eq!(list[1], pkg.join("assets/fonts/NotoEmoji-Regular.ttf"));
+    }
+
+    #[test]
+    fn custom_primary_font_retains_default_cjk_in_fallback_chain() {
+        let mut canvas = Canvas::new();
+        if canvas.default_cjk_font.is_some() {
+            let base_fb_count = canvas.fallback_fonts.len();
+            // Simulate switching to a different primary font path
+            canvas.primary_font_path = Some(PathBuf::from("/tmp/simulated_latin_custom.ttf"));
+            canvas.rebuild_fallback_fonts();
+            assert_eq!(canvas.fallback_fonts.len(), base_fb_count + 1);
+
+            // Switching back to the default CJK path removes duplicate from fallbacks
+            canvas.primary_font_path = canvas.default_cjk_font.as_ref().map(|(p, _)| p.clone());
+            canvas.rebuild_fallback_fonts();
+            assert_eq!(canvas.fallback_fonts.len(), base_fb_count);
+        }
     }
 
     #[test]
