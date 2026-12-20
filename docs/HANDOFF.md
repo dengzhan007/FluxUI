@@ -1,135 +1,189 @@
-# FluxUI Handoff — PR #50 实机自动化验收（4 档 RK3562 OPP + PWM 死区/迟滞/Turbo 风扇 + Mod `PlatformDef.perf_profile`）
+# FluxUI Handoff — M16 实现与实机验收（Web 合集 ZIP + `.fxp` 扩展包 + Lua 5.4 脚本 Mod 沙箱）
 
-- **Active Owner**: `Gemini-Web`
-- **Branch**: `docs/handoff-perf-fan-verify` (based on `main` @ `aceb3c99b07b9e05725e3eedb890e2105c43bb44`)
-- **Verified Target Build**: 用户已将 `main` 最新构建（含 [PR #50](https://github.com/dengzhan007/FluxUI/pull/50) `aceb3c99`）写入 Pocket AIS 掌机，**本次无需重新部署，直接基于掌机当前版本运行自动化实机验收**。
-- **Review / Merge Owner**: `Gemini-Web`（Antigravity 完成实机验收并在文末回填报告后，将 `Active Owner` 改回 `Gemini-Web` 并推送至本分支）
+- **Active Owner**: `Antigravity`
+- **Branch**: `feat/m16-collection-fxp-lua` (based on `main` @ `223dcbdf0ead26c4e58f6911913b9ad25312cf1d`)
+- **Spec / Backlog**: `docs/BACKLOG.md`（M16 章节）
+- **Review / Merge Owner**: `Gemini-Web`（PR 仅在用户明确批准后合并）
 
 ## 硬性约束
-- **严禁写入内部 eMMC `/dev/mmcblk0`**；**禁止本地交叉编译 `aarch64`**。
-- **零侵入现场恢复**：测试脚本启动前必须备份 TF 卡上现有的 `user.toml` 与 `platforms.d/custom.toml`（若存在），并在 `trap EXIT` 中无条件恢复原配置文件、删除临时测试平台与临时自定义风扇预设、恢复 `fluxui` 默认运行状态。
-- **无需截屏 / `--dump-frame`**：纯通过 `adb shell` + `flux-web` HTTP API（默认 `http://127.0.0.1:8080`）+ Linux `sysfs` 读数做自动化断言。
-- 若实机验收发现代码级 Bug，**不要直接改 `main`**；可在报告中附复现步骤、API 响应与 `sysfs`/日志片段交回 `Gemini-Web`（或在本分支提最小修复 commit 并等待 CI 绿灯后交回）。
+- **禁止本地交叉编译 `aarch64`**：本地运行 `cargo test --workspace` 验证 Host 单测；`aarch64` 产物统一推送至 `feat/m16-collection-fxp-lua`，等待 GitHub Actions CI（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿后，再用 `tools/adb-update.ps1 -RunId <run_id> -NoReboot` 部署实机验收。
+  - **特别注意 `mlua` 交叉编译**：引入 `mlua`（`features = ["lua54", "vendored", "serialize"]`）后会在 `build.rs` 调用 C 编译器编译 Lua 5.4；请核查 `.github/workflows/ci.yml` 中 `Build Pocket AIS (aarch64)` 步骤是否已设置 `CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc`（必要时补充，确保 `aarch64` 编译一次通过）。
+- **严禁写入内部 eMMC `/dev/mmcblk0`**：所有合集暂存、分片上传目录、`.fxp` 安装记录 `installed.json`、Lua Mod 权限表 `mod_permissions.toml` 均落在 TF 卡配置目录或 `/tmp`（分片临时目录优先放 TF 卡或按空间安全落盘并及时清理，注意 `/run` 仅 32 MB `tmpfs`）。
+- **保持掌机界面简洁**：M16 所有导入/导出、`.fxp` 扩展包管理、Lua 权限开关与手动动作卡片均放在 **Web 管理端**（`:8080`）；掌机端不新增 START 菜单项。
+- **不得直接 push `main` 或自行合并 PR**；无需 `--dump-frame` 或截屏检查。
 
 ---
 
-## 精确接口与硬件基准（已对照 `main @ aceb3c99` 源码核实）
+## 模块 A：Web 合集导入 / 导出（Collection ZIP）
 
-- **Web 服务**：`http://127.0.0.1:8080`（板端直连或 `adb forward tcp:8080 tcp:8080`）
-- **核心 API**：
-  - `GET /api/status`：检查版本与服务存活
-  - `GET /api/system/hardware` / `POST /api/system/hardware`（body：`{"perf_profile": "power_save" | "balanced" | "performance" | "max"}`）
-  - `GET /api/system/fan`：返回 `FanSnapshot`（关键字段：`available`, `hwmon_name`, `hwmon_path`, `soc_temp_c`, `battery_temp_c`, `target_duty_pct`, `min_spin_duty_pct`, `pwm_raw`, `duty_pct`, `rpm`, `active_platform`, `effective_perf_profile`, `effective_selector`, `effective_label`, `effective_source`, `builtin_curves`, `prefs`）
-  - `POST /api/system/fan`：`FanPatch`（支持 `mode`, `active_preset_id`, `clear_active_preset`, `fixed_pct`, `hysteresis_c`, `curve`, `perf_map`, `platform_modes`）
-  - `POST /api/system/fan/presets` / `DELETE /api/system/fan/presets/<id>` / `POST /api/system/fan/reset`
-  - `GET /api/platforms` / `POST /api/platforms` / `DELETE /api/platforms/<id>`（`PlatformDef` 新增可选字段 `perf_profile?: "power_save" | "balanced" | "performance" | "max"`）
-  - `GET /api/prefs` / `PUT /api/prefs`（含 `platform_perf` 映射）
-- **硬件 `sysfs` 路径**：
-  - CPU：`policy0` — `/sys/devices/system/cpu/cpufreq/policy0/{scaling_governor,scaling_min_freq,scaling_max_freq,scaling_cur_freq}`
-  - GPU：`/sys/class/devfreq/*gpu*/{governor,min_freq,max_freq,cur_freq}`
-  - 风扇：`/sys/class/hwmon/hwmon5/{name,pwm1,fan1_input}`
-  - 温度：`/sys/class/thermal/thermal_zone0/temp`（`soc-thermal`）、`/sys/class/thermal/thermal_zone1/temp`（`battery`）
+建议新增模块：`crates/flux-web/src/collection.rs`
+
+### A1. 导出格式（`fluxui-collection.json` + ZIP 容器）
+- **路由**：`GET /api/collections/export?platform=<platform_id>[&include_saves=0]`
+  - 默认 `include_saves=0`（**默认绝不包含存档**，防止跨机导入误覆盖用户存档）；仅显式传 `include_saves=1` 时才可选附带。
+- **打包内容**（按单个平台流式写入临时 ZIP 后流式响应 `Content-Disposition: attachment; filename="fluxui-collection-<platform_id>.zip"`，响应完清理临时文件）：
+  - 根目录 `fluxui-collection.json`：
+    ```json
+    {
+      "schema_version": 1,
+      "exported_at_unix": 1766200000,
+      "platform_id": "gba",
+      "platform_name": "Game Boy Advance",
+      "rom_dir": "GBA",
+      "include_saves": false,
+      "items": [
+        {
+          "title": "Metroid Fusion",
+          "rom_rel": "roms/Metroid Fusion.gba",
+          "rom_sha256": "<64-hex>",
+          "rom_size": 8388608,
+          "cover_rel": "covers/Metroid Fusion.png",
+          "info_txt_rel": "info/Metroid Fusion.txt",
+          "video_rel": "videos/Metroid Fusion.mp4",
+          "guide_rels": ["guides/Metroid Fusion.epub"],
+          "cheat_rel": "cheats/Metroid Fusion.cht"
+        }
+      ]
+    }
+    ```
+  - 对应文件目录：`roms/`、`covers/`、`info/`（TXT 简介）、`videos/`（MP4 预览）、`guides/`（TXT/EPUB 攻略）、`cheats/`（`.cht` 金手指）。
+- **SHA-256 计算**：复用或新增纯 Rust 轻量 SHA-256 工具函数（不引入重型 OpenSSL 依赖，可复用 `flux-cloud` 已有 SHA-256 或引入 `sha2` crate）。
+
+### A2. 8 MiB 分片上传导入与 SHA-256 自动去重
+- **分片上传 API**（适配大合集 ZIP，支持断点/顺序分片，单片上限 `8 MiB`）：
+  1. `POST /api/collections/import/init` → body `{"filename":"...","total_size":123456,"chunk_size":8388608}` → 返回 `{"upload_id":"...","chunk_size":8388608}`；
+  2. `POST /api/collections/import/chunk?upload_id=<id>&index=<n>`（body 为原始二进制分片，单块校验 `<= 8 MiB`，落盘到 `<saves/config同级tmp>/fluxui_col_upload_<id>.part` 指定偏移或按序拼接）；
+  3. `POST /api/collections/import/commit` → body `{"upload_id":"...","target_platform":"<可选覆盖>"}` → 校验 ZIP（Zip Slip / 符号链接 / 路径白名单拦截）、解析 `fluxui-collection.json`、执行按 ROM SHA-256 去重导入：
+     - 扫描目标平台现有 ROM 计算 SHA-256（大文件流式分块哈希）；
+     - 若待导入 ROM 的 `sha256` 已存在：**跳过 ROM 写入**（计数 `skipped_duplicates`），仅补齐缺失的封面 / 简介 / 视频 / 攻略 / 金手指（不覆盖已有文件）；
+     - 若不存在：原子写入 ROM 与全部关联资源（重名但不同 SHA-256 时自动加短哈希后缀防覆盖）；
+     - 导入完成后递增 `ctx.reload_seq`、清理临时分片文件，返回 JSON 摘要：`{"ok":true,"platform_id":"...","imported":N,"skipped_duplicates":M,"assets_added":K,"errors":[]}`。
+  4. `DELETE /api/collections/import/<upload_id>`：取消并清理未完成分片。
+- **Web 管理端**：在「游戏库 / ROM 管理」或独立卡片提供「导出当前平台合集 ZIP」按钮，以及支持进度条显示的 8 MiB 自动分片上传导入器。
 
 ---
 
-## 自动化实机验收用例（T1–T6）
+## 模块 B：`.fxp` 扩展包（FluxUI Pack）
 
-### T1. 进程与 Web API 健康检查
-1. `adb shell` 确认 `fluxui` 存活且 `8080` 端口监听正常。
-2. `GET /api/status` 返回 `200`；`GET /api/system/fan` 返回 `200` 且：
-   - `available == true`
-   - `hwmon_name == "pwmfan"`
-   - `min_spin_duty_pct == 16`
-   - `builtin_curves` 包含 `auto`、`quiet`、`balanced`、`performance`、`turbo` 5 条曲线
-   - `soc_temp_c` 与 `battery_temp_c` 为有效数值，`rpm` 非 null。
+建议新增模块：`crates/flux-web/src/fxp.rs`
 
-### T2. 4 档 RK3562 CPU/GPU OPP 实机切换核对
-> **注意预期行为（`hwctrl::resolve_effective_perf_profile_with_hint`）**：
-> 在主界面菜单（`PerfContext::Menu`）下，全局 `balanced` 会**刻意回落至 `PowerSave`** 以省电；而全局 `power_save` / `performance` / `max` 在主界面直接生效。
+### B1. 包规范与安全校验
+- **命名约定**：`fluxui-pack-<id>-v<version>.fxp`（ZIP 容器，根目录必须含 `pack.json`）。
+- **`pack.json` Schema**：
+  ```json
+  {
+    "schema_version": 1,
+    "id": "psx-extras",
+    "name": "PS1 扩展资源包",
+    "version": "1.0.0",
+    "kind": "platform",
+    "description": "包含 PS1 平台覆盖与 DAT",
+    "files": [
+      {
+        "src": "payload/platforms/psx.toml",
+        "dest": "platforms.d/psx.toml",
+        "size": 512,
+        "sha256": "<64-hex>",
+        "no_overwrite": false
+      }
+    ]
+  }
+  ```
+- **`kind` 枚举**：`"core"` | `"platform"` | `"theme"`。
+- **强制安全守卫**：
+  1. 复用 `modzip` 的 Zip Slip / 符号链接 / Zip Bomb 校验；
+  2. **逐文件 `size` 与 `sha256` 严格校验**：在 staging 目录解压时实时校验，任一文件不匹配则整包回滚（零残留）；
+  3. **目标路径白名单**（`dest` 必须为相对路径且无 `..`）：
+     - `kind = "core"`：仅允许写入 `Cores/`（`*_libretro.so` 或核心运行文件）与 `Mods/<id>/`；
+     - `kind = "platform"`：仅允许写入 `platforms.d/`、`BIOS/`（**强制不覆盖用户已有 BIOS 文件**，无论 `no_overwrite` 字段如何）、`DAT/`、`Mods/<id>/`；
+     - `kind = "theme"`：仅允许写入 `Mods/<id>/` 或 `Themes/<id>/`；
+     - **严禁写入** `Games/`、`Saves/`、`user.toml`、`cloud_sync.toml`、`play_stats.toml`、`mod_permissions.toml` 或任何绝对路径。
+- **安装记录 `installed.json`**（存放于配置目录 `<config_dir>/fxp/installed.json`）：
+  - 记录每个已安装包的 `id`、`name`、`version`、`kind`、`installed_at_unix`、`files_installed`（实际新写入的文件相对路径列表，跳过未覆盖的 BIOS 不记入待删列表，保证卸载时绝不误删用户原有 BIOS）。
+- **一键卸载安全边界**：
+  - 仅删除 `installed.json` 中记录的该包实际安装文件，清理空目录，并从 `installed.json` 移除条目；**绝不触碰 ROM、存档、用户原有 BIOS 与 `user.toml`**。
 
-依次 `POST /api/system/hardware` 切换全局 `perf_profile`（每次等待 1–2s 让 `fluxui` 主循环捕获 `reload_seq` 并写入 `sysfs`），核对 `policy0` 与 GPU `devfreq`：
-1. `perf_profile = "power_save"`：
-   - CPU：`schedutil`，`scaling_min_freq = 408000`，`scaling_max_freq = 1008000`
-   - GPU：`simple_ondemand`，`min_freq = 300000000`，`max_freq = 400000000`
-2. `perf_profile = "balanced"`（主界面 Menu 场景）：
-   - CPU：`schedutil`，`408000..1008000`；GPU：`simple_ondemand`，`300000000..400000000`（确认菜单省电回落生效）
-   - 若同时检查 `GET /api/system/hardware`，确认返回 `perf_profile == "balanced"` 与当前 CPU/GPU 频点。
-3. `perf_profile = "performance"`：
-   - CPU：`schedutil`，`scaling_min_freq = 1008000`，`scaling_max_freq = 1800000`
-   - GPU：`simple_ondemand`，`min_freq = 500000000`，`max_freq = 800000000`
-4. `perf_profile = "max"`：
-   - CPU：`performance`，`scaling_min_freq = 2016000`，`scaling_max_freq = 2016000`
-   - GPU：`performance`，`min_freq = 900000000`，`max_freq = 900000000`
+### B2. Web API 与前端
+- `GET /api/fxp/installed`：列出已安装 `.fxp` 扩展包（`id`, `name`, `version`, `kind`, `files_count`, `installed_at_unix`）。
+- `POST /api/fxp/install`：支持上传单个 `.fxp` 文件（`X-Filename` 或 multipart，支持前端循环批量上传多个 `.fxp`）；校验安装完成后递增 `ctx.reload_seq`，返回安装结果（含跳过的已有 BIOS 列表）。
+- `DELETE /api/fxp/<id>`：一键卸载指定扩展包并递增 `ctx.reload_seq`。
+- **Web 管理端**：在 Mod/扩展管理标签页新增「`.fxp` 扩展包」区域，支持多选 `.fxp` 批量上传安装、查看已安装列表（带 `core` / `platform` / `theme` 徽章）与一键卸载。
 
-### T3. PWM 死区钳位（16% / `pwm1 >= 40`）与 `Off` / `Turbo` / 固定占空比实测
-1. **关闭模式**：`POST /api/system/fan` `{"mode": "off"}`，等待 3s 确认 `hwmon5/pwm1 == 0` 且 `fan1_input == 0`。
-2. **硬死区保护**：`POST /api/system/fan` `{"mode": "custom_fixed", "fixed_pct": 8}`（8% 落入硬件 `pwm 21..30` 死区），等待 3s（避开 kickstart 瞬态余波）确认：
-   - API `target_duty_pct >= 16`
-   - 实机 `hwmon5/pwm1 >= 40` 且 `fan1_input > 0`（稳态约 `1400..1800 RPM`）。
-3. **中高速固定档位**：`POST /api/system/fan` `{"mode": "custom_fixed", "fixed_pct": 50}`，等待 3s 确认 `hwmon5/pwm1` 约 `128`（±2）且 `fan1_input` 约 `4500..5400 RPM`。
-4. **`Turbo` 模式**：`POST /api/system/fan` `{"mode": "turbo"}`，等待 3s 确认 `effective_selector == "turbo"` 且 `target_duty_pct`、`hwmon5/pwm1` 与当前 `soc_temp_c` 对应的 `turbo` 曲线一致。
+---
 
-### T4. 迟滞参数（`hysteresis_c`）范围钳位与持久化
-1. 默认值核验：`POST /api/system/fan/reset` 后确认 `prefs.hysteresis_c == 4`。
-2. 写入 `POST /api/system/fan` `{"hysteresis_c": 6}`，再次 `GET /api/system/fan` 确认 `prefs.hysteresis_c == 6`。
-3. 越界钳位：写入 `{"hysteresis_c": 25}`，确认被安全钳位至 `10`。
+## 模块 C：Lua 5.4 脚本 Mod 沙箱
 
-### T5. `FollowPerf` 联动 + 命名自定义预设（增删改与联动）
-1. `POST /api/system/fan/presets` 创建一个固定占空比预设 `id = "test_verify_quiet"`, `name = "验收静音"`, `kind = "fixed"`, `fixed_pct = 25`, `activate = false`。
-2. `POST /api/system/fan` 设置 `mode = "follow_perf"`，并将 `perf_map` 的 `power_save` 映射为 `"preset:test_verify_quiet"`、`max` 映射为 `"turbo"`。
-3. 依次切换全局性能档位（`POST /api/system/hardware`）：
-   - `perf_profile = "power_save"` → `GET /api/system/fan` 断言 `effective_source == "follow_perf"`、`effective_perf_profile == "power_save"`、`effective_selector == "preset:test_verify_quiet"`、`target_duty_pct == 25`、`hwmon5/pwm1` 约 `64`。
-   - `perf_profile = "max"` → `GET /api/system/fan` 断言 `effective_perf_profile == "max"`、`effective_selector == "turbo"`。
-4. `DELETE /api/system/fan/presets/test_verify_quiet` 确认预设已删除且 `perf_map` 自动清理回退，不残留悬空引用。
+建议新增模块：`crates/flux-mod/src/lua_sandbox.rs`（`flux-mod` 引入 `mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }`）
 
-### T6. Mod / 自定义平台 `PlatformDef.perf_profile` 端到端持久化与 Web 页面校验
-1. `POST /api/platforms` 写入临时测试平台：
-   ```json
-   {
-     "id": "test_mod_perf",
-     "name": "Test Mod Perf",
-     "category": "console",
-     "media_type": "disc",
-     "theme_color": "#38BDF8",
-     "led_color": "cyan",
-     "rom_dir": "TEST_MOD_PERF",
-     "extensions": ["bin"],
-     "runner": "retroarch",
-     "core": "pcsx_rearmed_libretro.so",
-     "perf_profile": "performance"
-   }
-   ```
-2. `GET /api/platforms` 断言存在 `id == "test_mod_perf"` 且 `perf_profile == "performance"`、`source == "overlay"`。
-3. `GET /` 检查返回的 Web HTML 中包含 `#pl-perf` 控件（确认新版前端静态资源已编入二进制）。
-4. 更新该平台将 `perf_profile` 置为 `null`，再次 `GET /api/platforms` 断言 `perf_profile` 已清空。
-5. `DELETE /api/platforms/test_mod_perf` 清理临时测试平台，并确认 `GET /api/platforms` 不再包含它。
+### C1. Mod 目录结构（`action.json` + `main.lua`）
+脚本 Mod 位于现有 Mod 搜索目录（如 `/mnt/sdcard/Mods/<mod_id>/`），包含：
+- `action.json`：
+  ```json
+  {
+    "id": "rom-cleaner",
+    "name": "合集整理助手",
+    "version": "1.0.0",
+    "description": "整理重复封面与空目录",
+    "entry": "main.lua",
+    "hooks": ["after_boot", "after_upload", "manual"],
+    "permissions": ["fs_read_roms", "log"],
+    "manual_actions": [
+      { "id": "scan_orphans", "label": "扫描孤立封面", "confirm": false }
+    ]
+  }
+  ```
+- **支持的生命周期钩子**：`after_boot`、`before_upload`、`after_upload`、`before_download`、`after_download`、`after_sync`、`manual`（由 Web 端手动动作卡片触发，传入 `action_id`）。
 
-### 现场还原检查
-- 恢复备份的 `user.toml` 与 `platforms.d/custom.toml`（若原本不存在则删除）；
-- 触发配置生效（或重启 `fluxui`），确认 `GET /api/system/fan` 与 `GET /api/system/hardware` 回到测试前状态；
-- 移除临时 `adb forward`（如有）。
+### C2. 权限表 `mod_permissions.toml` 与沙箱隔离
+- 配置文件：`<config_dir>/mod_permissions.toml`，按 `mod_id` 持久化记录：
+  - `enabled: bool`（**新发现的脚本 Mod 默认 `enabled = false`，且所有敏感权限默认拒绝**，需用户在 Web 端显式开启/授权）
+  - `granted: Vec<String>`（细粒度权限集合：`log`、`notify`、`fs_read_roms`、`fs_write_roms`、`fs_read_config`、`read_status`）。
+- **Lua 5.4 沙箱硬隔离**：
+  - 使用 `Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8, LuaOptions::default())`（**彻底禁用 `io`、`os`、`package`、`debug`、`dofile`、`loadfile`**）；
+  - 设置内存上限（如 `set_memory_limit(16 * 1024 * 1024)`，16 MiB）与指令数/超时钩子（如每 10,000 条指令检查执行耗时 `> 3s` 立即中止，防止死循环卡死主线程/Web 线程）；
+  - 仅暴露受控的全局 `flux` 表：
+    - `flux.log(msg)`（记录到受限缓冲，返回给 Web 调用结果）
+    - `flux.list_dir(rel_path)` / `flux.read_text(rel_path)` / `flux.write_text(rel_path, content)`：仅在对应权限已授予时放行，且路径严格限制在授权根目录内（`canonicalize` + 防 `..` 与符号链接逃逸）；
+    - `flux.status()`：返回只读平台数/版本等基本信息（需 `read_status` 权限）。
+- **钩子接入点**：
+  - 启动完成后异步/非阻塞触发 `after_boot`；
+  - `flux-web` 在 ROM 上传前后触发 `before_upload` / `after_upload`，云同步后触发 `after_sync`（任一脚本异常只记录日志，**绝不阻塞或导致核心业务崩溃**）。
+
+### C3. Web API 与前端权限/动作卡片
+- `GET /api/mods/scripts`：发现并返回所有带 `action.json` 的 Lua 脚本 Mod（含元数据、声明的 `hooks`/`permissions`/`manual_actions`、当前 `enabled` 与已授权 `granted` 列表）。
+- `POST /api/mods/scripts/permissions`：body `{"mod_id":"...","enabled":true,"granted":["log","fs_read_roms"]}`，持久化写入 `mod_permissions.toml`。
+- `POST /api/mods/scripts/run`：body `{"mod_id":"...","action_id":"..."}`，在沙箱中执行 `manual` 动作，返回 `{"ok":true,"logs":[...],"result":...,"duration_ms":...}`（未启用或越权返回 `403`）。
+- **Web 管理端**：新增「脚本 Mod 与权限」区块，展示每个脚本 Mod 的启用开关、权限勾选框，以及已启用 Mod 的手动动作触发按钮与执行日志输出。
+
+---
+
+## 测试与验收要求
+
+1. **Host 单元测试（`cargo test --workspace` 全绿）**：
+   - `collection`：单平台导出（验证默认不含存档）、8 MiB 分片上传拼接、SHA-256 重复 ROM 跳过且补齐缺失资源、Zip Slip 拦截；
+   - `fxp`：合法 `core`/`platform`/`theme` 包安装与 `installed.json` 记录、篡改单字节触发 SHA-256 校验失败并整包回滚、路径白名单拒绝写入 `Games/`/`Saves/`/`user.toml`、已有 BIOS 绝不被覆盖、一键卸载不删用户原有 BIOS 与存档；
+   - `lua_sandbox`：`os.execute` / `io.open` / `require` 沙箱拦截、死循环超时熔断、未授权权限拒绝、授权后受限目录读写与 `manual` 动作返回值、`mod_permissions.toml` 持久化。
+2. **GitHub Actions CI 全绿**：推送至 `feat/m16-collection-fxp-lua` 后确认 `Host Check & Test` 与 `Build Pocket AIS (aarch64)`（含 vendored Lua 5.4 交叉编译）双绿。
+3. **Pocket AIS 实机验收**（部署 CI Run 产物后通过 `adb` + HTTP API 验证，测完还原现场）：
+   - **M16-1**：导出一个有 ROM 的平台合集 ZIP，核对 `fluxui-collection.json` 且无存档；将该 ZIP 分片上传导入同一平台，验证 `skipped_duplicates` 正确去重不重复写 ROM；
+   - **M16-2**：构造临时 `.fxp` 测试包（含 `pack.json` + 校验和），验证上传安装、篡改校验和拒绝、BIOS 不覆盖与一键卸载清理；
+   - **M16-3**：在 `/mnt/sdcard/Mods/test_lua_mod/` 放置测试 `action.json` + `main.lua`，验证默认未启用拒绝运行、Web API 授权开启后 `POST /api/mods/scripts/run` 正常返回日志与结果、越权/沙箱危险调用被拦截，测完清理临时 Mod 与配置。
+4. 完成后在下方回填验收报告，将顶部 `Active Owner` 改回 `Gemini-Web` 并推送至 `feat/m16-collection-fxp-lua`。
 
 ---
 
 ## Implementation & Verification Report (Antigravity)
 
-> 请 Antigravity 完成上述自动化测试后，在下方回填结果，将顶部 `Active Owner` 改回 `Gemini-Web`，提交并推送到 `docs/handoff-perf-fan-verify` 分支，即可交接回 `Gemini-Web`。
-
-- **测试设备 / 固件版本**: `pocket-ais-baseos` / Linux `5.10.226` (`aarch64`) #81 SMP Tue Dec 15 15:00:59 CST 2026 / `fluxui` v0.1.0 (MD5: `b5a869ebc5d7ba7d0811aac452ba2cfc`, size: 8,166,824 bytes, `main @ aceb3c99`)
-- **测试脚本位置（仅本地，不提交临时日志）**: `<ArtifactDir>/scratch/verify_perf_fan.ps1`（未入库）
+- **CI Run / Commit**: `<待填写>`
+- **测试设备**: `pocket-ais-baseos`
 - **验收汇总表**:
 
-| 编号 | 验收项 | 结果 (`PASS`/`FAIL`) | 关键实测数据（频率 / PWM / RPM / API 摘要） |
+| 编号 | 验收项 | 结果 (`PASS`/`FAIL`) | 关键输出 / 备注 |
 | --- | --- | --- | --- |
-| T1 | 进程与 Web API 健康检查 | `PASS` | `pid=300`, `ver=0.1.0`, `platforms=46`, `games=26`; `/api/system/fan` `200`, `available=true`, `hwmon_name=pwmfan`, `min_spin_duty_pct=16`, `builtin_curves=auto/balanced/performance/quiet/turbo`, `soc_temp_c=41.2°C`, `battery_temp_c=18.8°C`, `rpm=0`, `pwm=0`（初值读数曾见 `1628 RPM / pwm=41`） |
-| T2 | 4 档 RK3562 CPU/GPU OPP 实机切换 | `PASS` | 唤醒退出 soft sleep 后 4 档全部命中：`power_save`=`schedutil 408000..1008000` / `simple_ondemand 300..400MHz`；`balanced`(菜单回落)=`schedutil 408000..1008000` / `simple_ondemand 300..400MHz`（API `perf_profile=balanced`）；`performance`=`schedutil 1008000..1800000` / `simple_ondemand 500..800MHz`；`max`=`performance 2016000..2016000` / `performance 900..900MHz` |
-| T3 | PWM 死区钳位（>=16%）与 Off / Fixed / Turbo | `PASS` | `off`: `pwm1=0, rpm=0, target=0%`; `fixed_pct=8` 钳位: `target=16%, pwm1=41, rpm=4294`（3s 时仍处于 kickstart 降速瞬态余波，PWM 已稳态钳至 41）; `fixed_pct=50`: `target=50%, pwm1=128, rpm=5314`; `turbo`: `sel=turbo, soc=40.6°C, target=59% (exp 59%), pwm1=150 (exp ~150), rpm=5952` |
-| T4 | 迟滞 `hysteresis_c` 默认值、持久化与越界钳位 | `PASS` | `reset` -> `hysteresis_c=4`; 写入 `6` -> `6`; 写入 `25` -> 安全钳位至 `10` |
-| T5 | `FollowPerf` 联动 + 自定义预设增删 | `PASS` | `power_save` -> `src=follow_perf, prof=power_save, sel=preset:test_verify_quiet, target=25%, pwm1=64, rpm=2398`; `max` -> `prof=max, sel=turbo, target=59%, pwm1=150, rpm=5804`; 删除预设后无残留且 `perf_map.power_save` 回退为 `quiet` |
-| T6 | Mod `PlatformDef.perf_profile` 持久化与前端控件 | `PASS` | 使用合法枚举 `category="disc_console"`：`POST /api/platforms` 创建成功，`GET /api/platforms`（外层为 `{platforms:[...]}`）返回 `perf_profile="performance", source="overlay"`；`GET /` HTML 含 `pl-perf`；置 `null` 更新后 `perf_profile` 已清空；`DELETE` 后平台移除且 `custom.toml` 自动删除 |
-| Cleanup | 现场配置与硬件状态完整还原 | `PASS` | `/mnt/sdcard/Config/platforms.d` 为空；`user.toml` 已恢复 `perf_profile="balanced"`、`fan.mode="auto"`、`hysteresis_c=4`、`custom_presets=0`；CPU `schedutil 408000..1008000`、风扇 `pwm1=0 / rpm=0`；已移除临时 `adb forward tcp:8080` |
+| M16-1 | Web 合集 ZIP 导出 + 8 MiB 分片导入 + SHA-256 去重 | | |
+| M16-2 | `.fxp` 扩展包 SHA-256 校验、白名单、BIOS 保护与一键卸载 | | |
+| M16-3 | Lua 5.4 沙箱隔离、权限管理与 `manual` 动作实测 | | |
+| CI | `Host Check & Test` + `Build Pocket AIS (aarch64)`（含 `mlua`） | | |
+| Cleanup | 临时测试数据与现场完整还原 | | |
 
-- **异常 / 备注**:
-  1. **T2 首轮命中软休眠（非 Bug）**：实机在 USB 供电下已超时进入 `soft sleep`（`backlight/brightness=0`，`/tmp/fluxui.log` 记录 `FluxUI sleep: charging/USB power detected, using soft sleep to keep ADB connected`），此时 `PerfContext::Sleep` 按预期锁定 `powersave 408000..408000` / `300MHz`。通过 `KEY_POWER` 唤醒至 `bl=128` 后重跑 T2，4 档全部一次通过。
-  2. **T6 Handoff 文档示例字段偏差（非代码 Bug）**：本交接单示例 payload 写了 `"category": "console"`，而 `crates/flux-core/src/platform.rs` 中 `PlatformCategory` 实际枚举为 `handheld` / `cart_console` / `disc_console` / `arcade_ports`，且 `GET /api/platforms` 返回体为 `{"platforms": [...]}`。改用 `"disc_console"` 后 T6 全项通过。
-  3. **T3 `fixed_pct=8` 转速瞬态**：等待 3s 后 `hwmon5/pwm1` 已钳位在 `41`（16%），`fan1_input=4294 RPM` 偏高系 kickstart 高速启动后的降速余波，未影响死区钳位判定。
+- **异常 / 备注**: `<无或附详情>`
