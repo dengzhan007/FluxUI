@@ -1077,7 +1077,11 @@ fn draw_keycap_hint(
     txt_subtle: u32,
 ) -> i32 {
     let is_accent = cap_bg != neutral_bg;
-    let kw = if key.len() <= 1 { 36 } else { 54 };
+    let kw = if key.len() <= 1 {
+        34
+    } else {
+        (canvas.measure_text(key_sz, key) + 16).max(46)
+    };
     let kh = 36;
     let cap_txt = if is_accent {
         0xFF0A_0D12
@@ -1088,11 +1092,11 @@ fn draw_keycap_hint(
     };
     canvas.fill_round_rect(x, cy - kh / 2, kw, kh, kh / 2, cap_bg);
     canvas.stroke_round_rect(x, cy - kh / 2, kw, kh, kh / 2, hairline);
-    canvas.draw_text_centered(x + kw / 2, cy - key_sz as i32 / 2 - 1, key_sz, cap_txt, kw, key);
+    canvas.draw_text_centered(x + kw / 2, cy - key_sz as i32 / 2 - 1, key_sz, cap_txt, kw - 4, key);
 
     let lw = canvas.measure_text(lbl_sz, label);
-    canvas.draw_text(x + kw + 8, cy - lbl_sz as i32 / 2 - 1, lbl_sz, txt_subtle, lw + 6, label);
-    x + kw + 8 + lw + 18
+    canvas.draw_text(x + kw + 6, cy - lbl_sz as i32 / 2 - 1, lbl_sz, txt_subtle, lw + 6, label);
+    x + kw + 6 + lw + 14
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1540,7 +1544,7 @@ fn render_network_modal(
         let status_txt = if let Some(busy) = &snap.busy_msg {
             busy.clone()
         } else if !snap.bt_available {
-            "蓝牙控制器不可用".to_string()
+            "当前固件未启用蓝牙".to_string()
         } else if snap.bt_powered {
             "蓝牙已开启".to_string()
         } else {
@@ -1564,7 +1568,14 @@ fn render_network_modal(
             let (left, right) = match idx {
                 0 => (
                     "蓝牙电源".to_string(),
-                    if snap.bt_powered { "开启 (A 切换)" } else { "关闭 (A 切换)" }.to_string(),
+                    if !snap.bt_available {
+                        "当前固件不支持"
+                    } else if snap.bt_powered {
+                        "开启 (A 切换)"
+                    } else {
+                        "关闭 (A 切换)"
+                    }
+                    .to_string(),
                 ),
                 1 => ("扫描附近蓝牙设备".to_string(), "A 扫描".to_string()),
                 _ => {
