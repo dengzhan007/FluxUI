@@ -164,43 +164,6 @@ pub fn render_frame_with_net(
     let content_y = 66;
     let content_h = 632;
 
-    // Semi-transparent glass protective container cards over wallpaper
-    if state.wallpaper_image.is_some() {
-        let panel_bg = with_alpha(card_bg, 196);
-        canvas.fill_round_rect(
-            left_x - 10,
-            content_y - 4,
-            left_w + 20,
-            content_h + 4,
-            theme.card_radius,
-            panel_bg,
-        );
-        canvas.stroke_round_rect(
-            left_x - 10,
-            content_y - 4,
-            left_w + 20,
-            content_h + 4,
-            theme.card_radius,
-            hairline,
-        );
-        canvas.fill_round_rect(
-            right_x - 10,
-            content_y - 4,
-            right_w + 20,
-            content_h + 4,
-            theme.card_radius,
-            panel_bg,
-        );
-        canvas.stroke_round_rect(
-            right_x - 10,
-            content_y - 4,
-            right_w + 20,
-            content_h + 4,
-            theme.card_radius,
-            hairline,
-        );
-    }
-
     let is_virtual = state.is_virtual_tab();
     let browse_items = state.active_browse_items();
     let active_lib = state.active_library().cloned();
