@@ -4,7 +4,6 @@
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 pub const SCREEN_W: usize = 1024;
@@ -814,6 +813,31 @@ impl Canvas {
         }
     }
 
+    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(SCREEN_W * SCREEN_H);
+        {
+            let mut encoder = png::Encoder::new(&mut out, SCREEN_W as u32, SCREEN_H as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| format!("png header failed: {e}"))?;
+
+            let mut rgba = Vec::with_capacity(SCREEN_W * SCREEN_H * 4);
+            for &px in &self.pixels {
+                let a = ((px >> 24) & 0xFF) as u8;
+                let r = ((px >> 16) & 0xFF) as u8;
+                let g = ((px >> 8) & 0xFF) as u8;
+                let b = (px & 0xFF) as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+            writer
+                .write_image_data(&rgba)
+                .map_err(|e| format!("png write failed: {e}"))?;
+        }
+        Ok(out)
+    }
+
     pub fn save_png(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -821,27 +845,8 @@ impl Canvas {
                     .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
             }
         }
-        let file = fs::File::create(path)
-            .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
-        let w = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(w, SCREEN_W as u32, SCREEN_H as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("png header failed: {e}"))?;
-
-        let mut rgba = Vec::with_capacity(SCREEN_W * SCREEN_H * 4);
-        for &px in &self.pixels {
-            let a = ((px >> 24) & 0xFF) as u8;
-            let r = ((px >> 16) & 0xFF) as u8;
-            let g = ((px >> 8) & 0xFF) as u8;
-            let b = (px & 0xFF) as u8;
-            rgba.extend_from_slice(&[r, g, b, a]);
-        }
-        writer
-            .write_image_data(&rgba)
-            .map_err(|e| format!("png write failed: {e}"))
+        let png_bytes = self.encode_png()?;
+        fs::write(path, png_bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, size: u16, color: u32, max_w: i32, text: &str) {
@@ -964,6 +969,15 @@ mod tests {
         assert_eq!(list[1], env_p);
         assert_eq!(list[2], Path::new("/usr/share/baseos/boot-cjk.ttc"));
         assert!(list.iter().any(|p| p == Path::new(r"C:\Windows\Fonts\msyh.ttc")));
+    }
+
+    #[test]
+    fn encode_png_returns_valid_png_bytes() {
+        let mut canvas = Canvas::new();
+        canvas.fill_rect(0, 0, 32, 32, 0xFF22_C55E);
+        let bytes = canvas.encode_png().expect("encode_png should succeed");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(bytes.len() > 100);
     }
 
     #[test]
