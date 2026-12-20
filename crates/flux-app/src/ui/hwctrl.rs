@@ -39,11 +39,16 @@ const GPU_PERFORMANCE_MIN_HZ: u64 = 500_000_000;
 const GPU_PERFORMANCE_MAX_HZ: u64 = 800_000_000;
 
 /// Resolve the effective CPU/GPU performance profile for the current context,
-/// optionally consulting `flux_mod::default_platform_perf` when in-game without an override.
-pub fn resolve_effective_perf_profile_for_platform(
+/// consulting in priority order:
+/// 1. User per-platform override (`platform_override`)
+/// 2. Mod / custom platform declared default (`platform_default`, when global is `Balanced`)
+/// 3. Built-in platform heuristic (`flux_mod::default_platform_perf`, when global is `Balanced`)
+/// 4. Global profile fallback
+pub fn resolve_effective_perf_profile_with_hint(
     global: PerfProfile,
     platform_override: Option<PerfProfile>,
     platform_id: Option<&str>,
+    platform_default: Option<PerfProfile>,
     context: PerfContext,
 ) -> PerfProfile {
     match context {
@@ -59,8 +64,8 @@ pub fn resolve_effective_perf_profile_for_platform(
             if let Some(ov) = platform_override {
                 ov
             } else if global == PerfProfile::Balanced {
-                platform_id
-                    .map(flux_mod::default_platform_perf)
+                platform_default
+                    .or_else(|| platform_id.map(flux_mod::default_platform_perf))
                     .unwrap_or(PerfProfile::Balanced)
             } else {
                 global
@@ -68,6 +73,17 @@ pub fn resolve_effective_perf_profile_for_platform(
         }
         PerfContext::FastForward => PerfProfile::Max,
     }
+}
+
+/// Resolve the effective CPU/GPU performance profile for the current context,
+/// optionally consulting `flux_mod::default_platform_perf` when in-game without an override.
+pub fn resolve_effective_perf_profile_for_platform(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    platform_id: Option<&str>,
+    context: PerfContext,
+) -> PerfProfile {
+    resolve_effective_perf_profile_with_hint(global, platform_override, platform_id, None, context)
 }
 
 /// Resolve the effective CPU performance profile for the current context.
@@ -576,19 +592,31 @@ pub fn apply_perf_profile_for_context(
     apply_perf_state(target, context == PerfContext::Sleep)
 }
 
+pub fn apply_perf_profile_for_platform_with_hint(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    platform_id: &str,
+    platform_default: Option<PerfProfile>,
+    context: PerfContext,
+) -> usize {
+    let target = resolve_effective_perf_profile_with_hint(
+        global,
+        platform_override,
+        Some(platform_id),
+        platform_default,
+        context,
+    );
+    apply_perf_state(target, context == PerfContext::Sleep)
+}
+
+#[allow(dead_code)]
 pub fn apply_perf_profile_for_platform(
     global: PerfProfile,
     platform_override: Option<PerfProfile>,
     platform_id: &str,
     context: PerfContext,
 ) -> usize {
-    let target = resolve_effective_perf_profile_for_platform(
-        global,
-        platform_override,
-        Some(platform_id),
-        context,
-    );
-    apply_perf_state(target, context == PerfContext::Sleep)
+    apply_perf_profile_for_platform_with_hint(global, platform_override, platform_id, None, context)
 }
 
 #[allow(dead_code)]
@@ -915,6 +943,29 @@ mod tests {
                 None,
                 Some("dc"),
                 PerfContext::Menu
+            ),
+            PerfProfile::PowerSave
+        );
+
+        // Mod-declared default perf_profile hint beats built-in Balanced fallback,
+        // while user per-platform override still takes top priority.
+        assert_eq!(
+            resolve_effective_perf_profile_with_hint(
+                PerfProfile::Balanced,
+                None,
+                Some("saturn_mod"),
+                Some(PerfProfile::Performance),
+                PerfContext::InGame
+            ),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile_with_hint(
+                PerfProfile::Balanced,
+                Some(PerfProfile::PowerSave),
+                Some("saturn_mod"),
+                Some(PerfProfile::Max),
+                PerfContext::InGame
             ),
             PerfProfile::PowerSave
         );
