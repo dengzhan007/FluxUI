@@ -13,8 +13,8 @@ use flux_core::{
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
     BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs,
-    default_mods_roots, default_wallpapers_dir, discover_core_mods, discover_themes,
-    discover_wallpapers,
+    default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
+    discover_fonts, discover_themes, discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -224,6 +224,8 @@ pub struct AppState {
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
+    pub fonts_dir: PathBuf,
+    pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
     pub wallpapers: Vec<PathBuf>,
     pub wallpaper_image: Option<DecodedImage>,
@@ -323,6 +325,8 @@ impl AppState {
             .and_then(|id| themes.iter().position(|t| t.scheme.id == id))
             .unwrap_or(0);
         let system_volume = read_rk817_volume().unwrap_or(85);
+        let fonts_dir = default_fonts_dir();
+        let fonts = discover_fonts(&fonts_dir);
         let wallpapers_dir = default_wallpapers_dir();
         let wallpapers = discover_wallpapers(&wallpapers_dir);
         let mut s = Self {
@@ -355,6 +359,8 @@ impl AppState {
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
+            fonts_dir,
+            fonts,
             wallpapers_dir,
             wallpapers,
             wallpaper_image: None,
@@ -491,6 +497,8 @@ impl AppState {
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
+            fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
+            fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
             wallpapers: Vec::new(),
             wallpaper_image: None,
@@ -597,6 +605,71 @@ impl AppState {
             "自定义"
         };
         format!("{s:.2}× ({tag})")
+    }
+
+    pub fn resolve_user_font_path(&self) -> Option<PathBuf> {
+        let spec = self.user_prefs.font_file.as_deref()?.trim();
+        if spec.is_empty() {
+            return None;
+        }
+        let p = Path::new(spec);
+        if p.is_absolute() && p.is_file() {
+            Some(p.to_path_buf())
+        } else {
+            let joined = self.fonts_dir.join(spec);
+            joined.is_file().then_some(joined)
+        }
+    }
+
+    pub fn cycle_font_selection(&mut self, dir: i8) -> String {
+        self.fonts = discover_fonts(&self.fonts_dir);
+        let total = self.fonts.len() + 1;
+        let cur_idx = self
+            .user_prefs
+            .font_file
+            .as_deref()
+            .and_then(|cur| {
+                self.fonts.iter().position(|p| {
+                    p.file_name().and_then(|n| n.to_str()) == Some(cur)
+                        || p.to_string_lossy() == cur
+                })
+            })
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                total - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % total
+        };
+        self.user_prefs.font_file = if next_idx == 0 {
+            None
+        } else {
+            self.fonts[next_idx - 1]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        };
+        self.save_user_prefs();
+        self.font_label()
+    }
+
+    pub fn cycle_font(&mut self, dir: i8, canvas: &mut Canvas) -> String {
+        let lbl = self.cycle_font_selection(dir);
+        self.apply_theme_assets(canvas);
+        lbl
+    }
+
+    pub fn font_label(&self) -> String {
+        self.user_prefs
+            .font_file
+            .as_deref()
+            .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("默认")
+            .to_string()
     }
 
     pub fn toggle_ui_sfx(&mut self) {
@@ -900,7 +973,9 @@ impl AppState {
 
     pub fn apply_theme_assets(&mut self, canvas: &mut Canvas) {
         let loaded = &self.themes[self.theme_idx];
-        let font_path = loaded.resolved_font_path();
+        let font_path = self
+            .resolve_user_font_path()
+            .or_else(|| loaded.resolved_font_path());
         canvas.set_custom_font(font_path.as_deref());
         self.bg_image = loaded
             .resolved_background_path()
@@ -1351,6 +1426,7 @@ impl AppState {
             }
         }
         self.theme_idx = self.theme_idx.min(self.themes.len().saturating_sub(1));
+        self.fonts = discover_fonts(&self.fonts_dir);
         self.apply_theme_assets(canvas);
         self.refresh_wallpaper();
         super::hwctrl::apply_backlight_pct(self.user_prefs.effective_brightness_pct());
@@ -1717,5 +1793,34 @@ mod tests {
         // Cycle once more wraps back to 跟随平台 (removes override key)
         assert_eq!(state.cycle_game_core("gba", &rom_a, 1).as_deref(), Some("跟随平台"));
         assert!(!state.user_prefs.game_cores.contains_key(rom_a.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn custom_font_resolution_and_cycling() {
+        let dir = std::env::temp_dir().join(format!("fluxui_state_fonts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("HarmonyOS.ttf"), b"\x00\x01\x00\x00").unwrap();
+        std::fs::write(dir.join("MiSans.otf"), b"OTTO").unwrap();
+
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.fonts_dir = dir.clone();
+
+        assert_eq!(state.font_label(), "默认");
+        assert!(state.resolve_user_font_path().is_none());
+
+        assert_eq!(state.cycle_font_selection(1), "HarmonyOS.ttf");
+        assert_eq!(state.resolve_user_font_path(), Some(dir.join("HarmonyOS.ttf")));
+
+        assert_eq!(state.cycle_font_selection(1), "MiSans.otf");
+        assert_eq!(state.resolve_user_font_path(), Some(dir.join("MiSans.otf")));
+
+        assert_eq!(state.cycle_font_selection(1), "默认");
+        assert!(state.resolve_user_font_path().is_none());
+
+        // Reverse wrap
+        assert_eq!(state.cycle_font_selection(-1), "MiSans.otf");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
