@@ -13,7 +13,7 @@ use sdl_audio::SdlAudioBackend;
 use sfx::{SAMPLE_RATE, SfxBank};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use wav::BgmTrack;
 
 pub use sfx::{SfxKind, SfxPreset, encode_mono_wav};
@@ -37,6 +37,8 @@ const MAX_GAME_PCM_LATENCY_SAMPLES: usize = 8_192;
 /// Gentle gain boost (~+3.2 dB) with soft knee so libretro core PCM matches UI SFX loudness.
 #[cfg_attr(not(unix), allow(dead_code))]
 const GAME_PCM_GAIN: f32 = 1.45;
+/// Minimum interval between lightweight stat checks on `/mnt/sdcard/Sounds` for live SFX hot-reload.
+const SFX_WATCH_INTERVAL: Duration = Duration::from_millis(900);
 
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -72,9 +74,9 @@ pub(crate) struct MixerState {
 }
 
 impl MixerState {
-    fn new() -> Self {
+    fn new_with_sfx(sfx: SfxBank) -> Self {
         Self {
-            sfx: SfxBank::new(),
+            sfx,
             voices: [None; MAX_VOICES],
             bgm: None,
             bgm_path: None,
@@ -95,6 +97,11 @@ impl MixerState {
             pcm_last_l: 0.0,
             pcm_last_r: 0.0,
         }
+    }
+
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::new_with_sfx(SfxBank::new())
     }
 
     fn clear_pcm(&mut self) {
@@ -317,25 +324,82 @@ impl MixerState {
     }
 }
 
+/// Read selected UI SFX preset from `<sounds_dir>/preset.txt` (defaults to `SfxPreset::CrispWood`).
+pub fn read_sounds_preset(sounds_dir: &Path) -> SfxPreset {
+    let p = sounds_dir.join("preset.txt");
+    match std::fs::read_to_string(&p) {
+        Ok(raw) => SfxPreset::from_str_lossy(&raw),
+        Err(_) => SfxPreset::CrispWood,
+    }
+}
+
+/// Fast FNV-1a fingerprint over `<sounds_dir>/preset.txt` and `<sounds_dir>/<kind>.wav` metadata.
+fn compute_sounds_fingerprint(sounds_dir: &Path) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+
+    let mut stat_file = |path: PathBuf, tag: u64| {
+        mix(&mut hash, tag);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() {
+                mix(&mut hash, 1);
+                mix(&mut hash, meta.len());
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                mix(&mut hash, mtime_ns);
+                return;
+            }
+        }
+        mix(&mut hash, 0);
+    };
+
+    stat_file(sounds_dir.join("preset.txt"), 0x100);
+    for (idx, kind) in SfxKind::ALL.iter().enumerate() {
+        stat_file(sounds_dir.join(format!("{}.wav", kind.key())), idx as u64 + 1);
+    }
+    hash
+}
+
 /// Non-blocking audio engine with lazy open, idle auto-suspend (prevents RK817 amp hiss),
-/// graceful silent fallback, and emulator handoff release/resume.
+/// live custom SFX hot-reload from `/mnt/sdcard/Sounds/`, graceful silent fallback,
+/// and emulator handoff release/resume.
 pub struct AudioEngine {
     enabled: bool,
     mixer: Arc<Mutex<MixerState>>,
     backend: Option<SdlAudioBackend>,
     last_activity: Option<Instant>,
+    sounds_dir: PathBuf,
+    sfx_fingerprint: u64,
+    sfx_last_check: Instant,
 }
 
 impl AudioEngine {
     /// Prepare audio engine on a best-effort basis; the ALSA/SDL device opens lazily on first
     /// sound or BGM and auto-suspends after idle silence to avoid speaker amp noise floor.
     pub fn open_best_effort(enabled: bool) -> Self {
-        let mixer = Arc::new(Mutex::new(MixerState::new()));
+        Self::open_with_sounds_dir(enabled, default_sounds_dir())
+    }
+
+    pub fn open_with_sounds_dir(enabled: bool, sounds_dir: PathBuf) -> Self {
+        let preset = read_sounds_preset(&sounds_dir);
+        let bank = SfxBank::load(preset, Some(&sounds_dir));
+        let fp = compute_sounds_fingerprint(&sounds_dir);
+        let mixer = Arc::new(Mutex::new(MixerState::new_with_sfx(bank)));
         Self {
             enabled,
             mixer,
             backend: None,
             last_activity: None,
+            sounds_dir,
+            sfx_fingerprint: fp,
+            sfx_last_check: Instant::now(),
         }
     }
 
@@ -360,7 +424,25 @@ impl AudioEngine {
         }
     }
 
+    /// Lightweight throttled check on `sounds_dir` so Web UI SFX preset/WAV edits take effect live.
+    pub fn check_sfx_hot_reload(&mut self, force: bool) -> bool {
+        if !force && self.sfx_last_check.elapsed() < SFX_WATCH_INTERVAL {
+            return false;
+        }
+        self.sfx_last_check = Instant::now();
+        let fp = compute_sounds_fingerprint(&self.sounds_dir);
+        if fp == self.sfx_fingerprint {
+            return false;
+        }
+        self.sfx_fingerprint = fp;
+        let preset = read_sounds_preset(&self.sounds_dir);
+        let dir = self.sounds_dir.clone();
+        self.reload_sfx(preset, &dir);
+        true
+    }
+
     pub fn play_sfx(&mut self, kind: SfxKind) {
+        self.check_sfx_hot_reload(false);
         if !self.enabled || self.is_muted() {
             return;
         }
@@ -458,6 +540,7 @@ impl AudioEngine {
     /// for `IDLE_SUSPEND_DELAY`) so hardware codecs like RK817 power down the speaker amp instead
     /// of outputting hiss.
     pub fn tick_idle(&mut self) {
+        self.check_sfx_hot_reload(false);
         if self.backend.is_none() {
             return;
         }
@@ -594,7 +677,6 @@ fn find_audio_stem_case_insensitive(dir: &Path, stem: &str) -> Option<PathBuf> {
         return None;
     }
     const EXTS: [&str; 3] = ["ogg", "mp3", "wav"];
-    // Fast exact lowercase check first
     for ext in EXTS {
         let p = dir.join(format!("{stem}.{ext}"));
         if p.is_file() {
@@ -673,6 +755,31 @@ mod tests {
         engine.pause_and_release();
         engine.resume();
         assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn sounds_dir_hot_reload_detects_preset_and_custom_wav() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fluxui_sounds_watch_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut engine = AudioEngine::open_with_sounds_dir(false, dir.clone());
+        assert!(!engine.check_sfx_hot_reload(true));
+
+        std::fs::write(dir.join("preset.txt"), "retro_chip\n").unwrap();
+        assert!(engine.check_sfx_hot_reload(true));
+        assert!(!engine.check_sfx_hot_reload(true));
+
+        let wav = encode_mono_wav(&[0.2, -0.2, 0.4, -0.4]);
+        std::fs::write(dir.join("tick.wav"), &wav).unwrap();
+        assert!(engine.check_sfx_hot_reload(true));
+        let tick_len = engine.mixer.lock().unwrap().sfx.samples(SfxKind::Tick).len();
+        assert_eq!(tick_len, 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
