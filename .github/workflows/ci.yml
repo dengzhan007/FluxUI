@@ -25,10 +25,10 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - name: Install aarch64 cross linker
+      - name: Install aarch64 cross linker and Pillow
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu zip
+          sudo apt-get install -y gcc-aarch64-linux-gnu zip python3-pil
       - name: Cross-compile fluxui for aarch64
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -75,10 +75,16 @@ jobs:
             esac
           done
           ls -lh target/fonts
+      - name: Fetch Vanamo Online Game Museum icons and dArkOS 4:3 handheld bezels
+        run: |
+          set -euo pipefail
+          python3 tools/fetch_bundled_assets.py --out target/bundled_assets
+          ls -lh target/bundled_assets/platform_icons target/bundled_assets/bezels
       - name: Stage BaseOS frontend package
         run: |
           STAGE=dist/fluxui
-          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/config" "$STAGE/profiles" "$STAGE/assets/fonts"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/config" "$STAGE/profiles" \
+            "$STAGE/assets/fonts" "$STAGE/assets/platform_icons" "$STAGE/assets/bezels"
           cp target/aarch64-unknown-linux-gnu/device/fluxui "$STAGE/bin/fluxui"
           chmod 0755 "$STAGE/bin/fluxui"
           cp target/linksave-aarch64 "$STAGE/bin/linksave"
@@ -89,6 +95,8 @@ jobs:
           cp target/fonts/NotoSansSymbols2-Regular.ttf "$STAGE/assets/fonts/"
           cp target/fonts/NotoEmoji-Regular.ttf "$STAGE/assets/fonts/"
           cp target/fonts/OFL-Noto.txt "$STAGE/assets/fonts/"
+          cp target/bundled_assets/platform_icons/* "$STAGE/assets/platform_icons/"
+          cp target/bundled_assets/bezels/* "$STAGE/assets/bezels/"
           cp config/platforms.toml "$STAGE/config/platforms.toml"
           cp packaging/baseos/baseos-frontend.conf "$STAGE/baseos-frontend.conf"
           cp packaging/baseos/profiles/pocket-ais.conf "$STAGE/profiles/pocket-ais.conf"
