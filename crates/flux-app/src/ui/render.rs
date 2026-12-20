@@ -13,7 +13,7 @@ use super::state::{
 };
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
-use flux_core::{MediaType, PlatformDef, format_play_duration};
+use flux_core::{MediaType, PlatformDef};
 use flux_libretro::AspectMode;
 use flux_mod::{AnimationSpeed, BrowseMode, CoverPresentation, ThemeScheme, ThemeVariant};
 
@@ -50,7 +50,7 @@ pub fn render_frame_with_net(
         txt_muted
     };
     let badge_bg = parse_hex_color(&theme.badge_bg, 0xFF23_2A39);
-    let badge_txt = parse_hex_color(&theme.badge_text, 0xFFDC_E4F2);
+    let _badge_txt = parse_hex_color(&theme.badge_text, 0xFFDC_E4F2);
     let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
     let accent_hex = state.resolved_accent_hex();
     let accent = parse_hex_color(&accent_hex, 0xFF38_BDF8);
@@ -441,7 +441,7 @@ pub fn render_frame_with_net(
                     let stage_x = right_x;
                     let stage_y = content_y + 8 + fade_dy;
                     let stage_w = right_w;
-                    let stage_h = 376;
+                    let stage_h = 424;
 
                     let cover_ptr = game
                         .cover_path
@@ -531,76 +531,98 @@ pub fn render_frame_with_net(
                         );
                     }
 
-                    // Editorial metadata block below showcase
-                    let meta_y = content_y + 402;
-                    let gtitle_sz = theme.scaled_font(32);
-                    let pill_sz = theme.scaled_font(21);
-                    let file_sz = theme.scaled_font(20);
+                    // Editorial Spec Plate below showcase (compact Play Record + Hardware Watermark).
+                    // Adapts cleanly to both Dark and Light themes as well as active wallpapers.
+                    let has_wp = state.wallpaper_image.is_some();
+                    let meta_y = content_y + 458;
+                    let col_w = right_w / 3;
+                    let lbl_sz = theme.scaled_font(15);
+                    let val_sz = theme.scaled_font(20);
+                    let spec_sz = theme.scaled_font(15);
+
                     let rom_str = game.rom_path.to_string_lossy();
-                    let play_meta = state.play_stats.get(&rom_str).cloned();
-                    let is_fav = play_meta.as_ref().is_some_and(|m| m.favorite);
-                    let title_reserve = if is_fav { 30 } else { 0 };
-                    if is_fav {
-                        canvas.draw_text(right_x, meta_y + 3, theme.scaled_font(26), gold_star, 28, "★");
-                    }
-                    if canvas.draw_text_marquee(
-                        right_x + title_reserve,
-                        meta_y,
-                        gtitle_sz,
-                        txt_main,
-                        right_w - title_reserve,
-                        &game.title,
-                        marquee_secs,
-                    ) {
-                        state.marquee_active = true;
-                    }
-                    canvas.fill_rect(right_x, meta_y + 46, right_w, 1, with_alpha(divider, 150));
+                    let play_meta = state.play_stats.get(&rom_str);
+                    let play_secs = play_meta.map(|m| m.play_seconds).unwrap_or(0);
+                    let play_count = play_meta.map(|m| m.play_count).unwrap_or(0);
 
-                    let media_tag = match plat.media_type {
-                        MediaType::Cart => "卡带",
-                        MediaType::Disc => "光盘",
-                        MediaType::Arcade => "街机",
-                    };
-                    let mut tags = vec![
-                        plat.id.to_uppercase(),
-                        media_tag.to_string(),
-                        state.active_game_core_label(plat, &game.rom_path),
-                    ];
-                    if let Some(m) = play_meta {
-                        let dur = format_play_duration(m.play_seconds);
-                        if !dur.is_empty() {
-                            tags.push(dur);
-                        }
-                    }
-                    let mut px = right_x;
-                    let pill_y = meta_y + 60;
-                    for tag in tags {
-                        let tw = canvas.measure_text(pill_sz, &tag);
-                        let pw = tw + 22;
-                        if px + pw <= right_x + right_w {
-                            canvas.fill_round_rect(px, pill_y, pw, 36, 10, badge_bg);
-                            canvas.stroke_round_rect(px, pill_y, pw, 36, 10, hairline);
-                            canvas.draw_text(px + 11, pill_y + 6, pill_sz, badge_txt, tw + 4, &tag);
-                            px += pw + 8;
-                        }
-                    }
+                    let dur_val = format_compact_play_time(play_secs);
+                    let cnt_val = format!("{play_count} 次");
+                    let core_val = state.active_game_core_label(plat, &game.rom_path);
 
-                    let rom_name = game
-                        .rom_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-                    if canvas.draw_text_marquee(
-                        right_x,
-                        meta_y + 112,
-                        file_sz,
+                    let lbl_col = with_alpha(
                         txt_subtle,
-                        right_w,
-                        rom_name,
-                        marquee_secs,
-                    ) {
-                        state.marquee_active = true;
+                        if has_wp {
+                            220
+                        } else if is_light {
+                            205
+                        } else {
+                            185
+                        },
+                    );
+                    let sep_col = with_alpha(
+                        divider,
+                        if has_wp {
+                            155
+                        } else if is_light {
+                            135
+                        } else {
+                            115
+                        },
+                    );
+                    let spec_col = with_alpha(
+                        txt_subtle,
+                        if has_wp {
+                            155
+                        } else if is_light {
+                            135
+                        } else {
+                            110
+                        },
+                    );
+                    let muted_val_col =
+                        with_alpha(txt_subtle, if is_light { 215 } else { 195 });
+
+                    let metrics: [(&str, &str, u32); 3] = [
+                        (
+                            "游玩时长",
+                            dur_val.as_str(),
+                            if play_secs > 0 { txt_main } else { muted_val_col },
+                        ),
+                        (
+                            "游玩次数",
+                            cnt_val.as_str(),
+                            if play_count > 0 { txt_main } else { muted_val_col },
+                        ),
+                        ("运行核心", core_val.as_str(), txt_main),
+                    ];
+
+                    for (i, (lbl, val, vcol)) in metrics.iter().enumerate() {
+                        let cx = right_x + col_w * i as i32 + col_w / 2;
+                        let cell_max_w = (col_w - 12).max(48);
+                        if i > 0 {
+                            let sx = right_x + col_w * i as i32;
+                            canvas.fill_rect(sx, meta_y + 6, 1, 38, sep_col);
+                        }
+                        canvas.draw_text_centered(cx, meta_y, lbl_sz, lbl_col, cell_max_w, lbl);
+                        canvas.draw_text_centered(cx, meta_y + 24, val_sz, *vcol, cell_max_w, val);
                     }
+
+                    canvas.fill_rect(
+                        right_x + 12,
+                        meta_y + 66,
+                        (right_w - 24).max(40),
+                        1,
+                        sep_col,
+                    );
+                    let hw_spec = platform_hardware_spec(plat);
+                    canvas.draw_text_centered(
+                        right_x + right_w / 2,
+                        meta_y + 80,
+                        spec_sz,
+                        spec_col,
+                        (right_w - 12).max(80),
+                        &hw_spec,
+                    );
                 }
                 None => {}
             }
@@ -1709,6 +1731,80 @@ fn grid_short_name(name: &str) -> &str {
     name.split(" / ").next().unwrap_or(name)
 }
 
+fn format_compact_play_time(secs: u64) -> String {
+    if secs == 0 {
+        "未游玩".to_string()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{:.1}h", secs as f64 / 3600.0)
+    }
+}
+
+fn platform_hardware_spec(plat: &PlatformDef) -> String {
+    let known = match plat.id.as_str() {
+        "gb" => Some("GB · 160×144 · 10:9 · LR35902 · 60Hz"),
+        "gbc" => Some("GBC · 160×144 · 10:9 · 8MHz LR35902 · 60Hz"),
+        "gba" => Some("GBA · 240×160 · 3:2 · ARM7TDMI · 60Hz"),
+        "nds" => Some("NDS · 256×192×2 · 4:3 · ARM9+ARM7 · 60Hz"),
+        "psp" => Some("PSP · 480×272 · 16:9 · MIPS R4000 · 60Hz"),
+        "gg" => Some("GG · 160×144 · 10:9 · Z80 3.58MHz · 60Hz"),
+        "ngp" => Some("NGP · 160×152 · 20:19 · TLCS-900H · 60Hz"),
+        "ws" => Some("WS · 224×144 · 14:9 · NEC V30MZ · 75Hz"),
+        "wsc" => Some("WSC · 224×144 · 14:9 · NEC V30MZ · 75Hz"),
+        "lynx" => Some("LYNX · 160×102 · 80:51 · Mikey 16MHz · 60Hz"),
+        "vb" => Some("VB · 384×224 · 12:7 · NEC V810 · 50Hz"),
+        "pokemini" => Some("MINI · 96×64 · 3:2 · S1C88 4MHz · 72Hz"),
+        "pico8" => Some("PICO-8 · 128×128 · 1:1 · Fantasy Console · 60Hz"),
+        "fc" => Some("FC / NES · 256×240 · 4:3 · Ricoh 2A03 · 60Hz"),
+        "fds" => Some("FDS · 256×240 · 4:3 · 2A03 + Disk · 60Hz"),
+        "sfc" => Some("SFC / SNES · 256×224 · 4:3 · Ricoh 5A22 · 60Hz"),
+        "md" => Some("MD / GEN · 320×224 · 4:3 · M68000 + Z80 · 60Hz"),
+        "pce" => Some("PCE · 256×240 · 4:3 · HuC6280 · 60Hz"),
+        "supergrafx" => Some("SGX · 256×240 · 4:3 · Dual HuC6270 · 60Hz"),
+        "n64" => Some("N64 · 320×240 · 4:3 · MIPS R4300i · 60Hz"),
+        "ps1" => Some("PS1 · 320×240 · 4:3 · MIPS R3000A · CD-ROM"),
+        "ss" => Some("SATURN · 320×224 · 4:3 · Dual SH-2 · CD-ROM"),
+        "dc" => Some("DC · 640×480 · 4:3 · Hitachi SH-4 · GD-ROM"),
+        "pcecd" => Some("PCE-CD · 256×240 · 4:3 · HuC6280 · CD-ROM"),
+        "segacd" => Some("SEGA CD · 320×224 · 4:3 · Dual M68000 · CD-ROM"),
+        "3do" => Some("3DO · 320×240 · 4:3 · ARM60 12.5MHz · CD-ROM"),
+        "neogeocd" => Some("NEO·CD · 320×224 · 4:3 · M68000 · CD-ROM"),
+        "pcfx" => Some("PC-FX · 256×240 · 4:3 · NEC V810 · CD-ROM"),
+        "sms" => Some("SMS · 256×192 · 4:3 · Z80 3.58MHz · 60Hz"),
+        "sg1000" => Some("SG-1000 · 256×192 · 4:3 · Z80 + TMS9918 · 60Hz"),
+        "sega32x" => Some("32X · 320×224 · 4:3 · Dual SH-2 · 60Hz"),
+        "atari2600" => Some("2600 · 160×192 · 4:3 · MOS 6507 · 60Hz"),
+        "atari5200" => Some("5200 · 320×192 · 4:3 · MOS 6502C · 60Hz"),
+        "atari7800" => Some("7800 · 320×240 · 4:3 · Sally 6502 · 60Hz"),
+        "msx" => Some("MSX · 256×212 · 4:3 · Z80A 3.58MHz · 60Hz"),
+        "dos" => Some("DOS · 320×200 · 4:3 · x86 Protected · 70Hz"),
+        "scummvm" => Some("SCUMM · 320×200 · 4:3 · Point & Click Engine"),
+        "fbneo" => Some("ARCADE · 4:3 · FinalBurn Neo · 60Hz"),
+        "mame" => Some("ARCADE · 4:3 · MAME 2003-Plus · 60Hz"),
+        "neogeo" => Some("MVS / AES · 320×224 · 4:3 · M68000 + Z80 · 60Hz"),
+        "cps1" => Some("CPS-1 · 384×224 · 4:3 · M68000 10MHz · 60Hz"),
+        "cps2" => Some("CPS-2 · 384×224 · 4:3 · M68000 + QSound · 60Hz"),
+        "cps3" => Some("CPS-3 · 384×224 · 4:3 · Hitachi SH-2 · 60Hz"),
+        "naomi" => Some("NAOMI · 640×480 · 4:3 · Hitachi SH-4 · 60Hz"),
+        "ports" => Some("PORTS · 1024×768 · 4:3 · Native ARM64 Linux"),
+        "flash" => Some("FLASH · Vector · Ruffle AVM · 60Hz"),
+        _ => None,
+    };
+    if let Some(s) = known {
+        s.to_string()
+    } else {
+        let media = match plat.media_type {
+            MediaType::Cart => "Cartridge",
+            MediaType::Disc => "Optical Disc",
+            MediaType::Arcade => "Arcade System",
+        };
+        format!("{} · {media}", plat.id.to_uppercase())
+    }
+}
+
 fn color_luminance(argb: u32) -> u32 {
     let r = (argb >> 16) & 0xFF;
     let g = (argb >> 8) & 0xFF;
@@ -2546,4 +2642,48 @@ fn render_jump_osd(
         bw - 16,
         letter,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flux_core::{PlatformCategory, RunnerKind};
+
+    fn dummy_plat(id: &str, media: MediaType) -> PlatformDef {
+        PlatformDef {
+            id: id.to_string(),
+            name: id.to_uppercase(),
+            category: PlatformCategory::Handheld,
+            media_type: media,
+            theme_color: "#38BDF8".to_string(),
+            led_color: "cyan".to_string(),
+            rom_dir: id.to_uppercase(),
+            extensions: vec![],
+            runner: RunnerKind::Retroarch,
+            core: "mgba_libretro.so".to_string(),
+            args: vec![],
+            env: Default::default(),
+            wayland: false,
+            save_rule: None,
+            perf_profile: None,
+        }
+    }
+
+    #[test]
+    fn compact_play_time_formats_cleanly() {
+        assert_eq!(format_compact_play_time(0), "未游玩");
+        assert_eq!(format_compact_play_time(42), "42s");
+        assert_eq!(format_compact_play_time(780), "13m");
+        assert_eq!(format_compact_play_time(5400), "1.5h");
+    }
+
+    #[test]
+    fn hardware_spec_covers_known_and_custom_platforms() {
+        assert!(platform_hardware_spec(&dummy_plat("gba", MediaType::Cart)).contains("240×160"));
+        assert!(platform_hardware_spec(&dummy_plat("ps1", MediaType::Disc)).contains("R3000A"));
+        assert_eq!(
+            platform_hardware_spec(&dummy_plat("custom99", MediaType::Cart)),
+            "CUSTOM99 · Cartridge"
+        );
+    }
 }
