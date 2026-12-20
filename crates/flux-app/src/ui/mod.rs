@@ -2,6 +2,7 @@
 //! and headless `--dump-frame` PNG snapshot exporter.
 
 pub mod controls;
+pub mod default_wallpaper;
 pub mod details;
 pub mod guide;
 pub mod hotkeys;
@@ -18,11 +19,10 @@ pub mod sysinfo;
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
-use flux_cloud::{CloudLaunchHook, default_cloud_config_path};
 use flux_core::{
-    FastResumeEntry, FastResumeStartup, LaunchHook, PlatformCatalog, RetroarchAutoStateOpts,
-    RunnerKind, build_launch_plan, check_startup_fast_resume, clear_attempting, clear_fast_resume,
-    default_fast_resume_dir, default_platforms_overlay_dir,
+    FastResumeEntry, FastResumeStartup, LaunchHook, MediaType, PlatformCatalog,
+    RetroarchAutoStateOpts, RunnerKind, build_launch_plan, check_startup_fast_resume,
+    clear_attempting, clear_fast_resume, default_fast_resume_dir, default_platforms_overlay_dir,
     execute_launch_plan_cancellable_with_opts, mark_attempting,
 };
 use flux_led::LedClient;
@@ -37,7 +37,9 @@ use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
     try_load_direct_core,
 };
-use launch_fx::{launch_duration_ms, render_launch_fx};
+use launch_fx::{
+    launch_duration_ms, render_disc_spin_frame, render_launch_fx, render_launch_fx_fast,
+};
 use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager};
 use render::{render_frame, render_frame_with_net};
@@ -50,6 +52,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
+
+/// Cloud save sync is strictly manual (triggered from Web UI), never auto-run on launch/exit.
+struct NoopCloudHook;
+impl LaunchHook for NoopCloudHook {}
+
+/// Wrap-around upward movement across a `cols`-column platform grid.
+pub(crate) fn grid_move_up(idx: usize, count: usize, cols: usize) -> usize {
+    if count == 0 || cols == 0 {
+        return 0;
+    }
+    if idx >= cols {
+        idx - cols
+    } else {
+        let col = idx % cols;
+        let mut last = ((count - 1) / cols) * cols + col;
+        if last >= count {
+            last = last.saturating_sub(cols);
+        }
+        last
+    }
+}
+
+/// Wrap-around downward movement across a `cols`-column platform grid.
+pub(crate) fn grid_move_down(idx: usize, count: usize, cols: usize) -> usize {
+    if count == 0 || cols == 0 {
+        return 0;
+    }
+    if idx + cols < count {
+        idx + cols
+    } else {
+        idx % cols
+    }
+}
 
 /// RAII guard that publishes the active in-game platform ID to the Web/Fan controller
 /// and triggers immediate PWM fan re-evaluation on both game entry and return to menu.
@@ -1438,6 +1473,10 @@ pub fn run_ui(
                                     state.adjust_wallpaper_dim(dir as f32 * 0.05);
                                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                 }
+                                SysMenuItem::CoverPresentation => {
+                                    state.toggle_cover_presentation();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
                                 SysMenuItem::FontScale => {
                                     state.cycle_font_scale(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
@@ -1477,7 +1516,7 @@ pub fn run_ui(
                                             "A：启动 / 继续挂起游戏 / 进入文件夹".to_string(),
                                             "B：返回上级目录或关闭当前弹窗".to_string(),
                                             "X：打开全库即时搜索（支持拼音首字母）".to_string(),
-                                            "Y：打开 46 平台网格选择器".to_string(),
+                                            "Y：打开 46 平台网格选择器（支持循环切换）".to_string(),
                                             "SELECT：一键收藏 / 取消收藏当前游戏".to_string(),
                                             "START：快速切换当前游戏 / 平台核心".to_string(),
                                             "L1 / R1：切换顶部平台分类标签".to_string(),
@@ -1591,7 +1630,7 @@ pub fn run_ui(
                                             format!("FTP 服务 ({ftp_port})：{}  ·  ftp://{ip_str}:{ftp_port}", st(ftp_on)),
                                             format!("SSH 终端 (22)：{}  ·  ssh root@{ip_str}", st(ssh_on)),
                                             "默认账密：root / root（可在 Web 管理页开关各服务）".to_string(),
-                                            "强调色、自定义壁纸与字体均可在 Web 端一键配置".to_string(),
+                                            "强调色、分平台壁纸、云存档手动同步均可在 Web 端操作".to_string(),
                                         ],
                                     ));
                                 }
@@ -1674,7 +1713,7 @@ pub fn run_ui(
                                             "平台：AISLPC Pocket AIS (RK3562 · 1024×768 4:3 · Mali-G52)".to_string(),
                                             format!("已识别平台：{} 个（支持 46 平台目录）", state.libraries.len()),
                                             format!("Web 管理后台：{web_s}"),
-                                            "菜单设计：对齐 linkSlot 六大分类与 7 项游戏内菜单".to_string(),
+                                            "云存档：纯手动同步（Web 端触发，启动/退出不阻塞）".to_string(),
                                         ],
                                     ));
                                 }
@@ -1723,13 +1762,13 @@ pub fn run_ui(
                     }
                     InputAction::Up if count > 0 => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.grid_idx = state.grid_idx.saturating_sub(3);
+                        state.grid_idx = grid_move_up(state.grid_idx, count, 3);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Down if count > 0 => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.grid_idx = (state.grid_idx + 3).min(count - 1);
+                        state.grid_idx = grid_move_down(state.grid_idx, count, 3);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
@@ -1752,8 +1791,10 @@ pub fn run_ui(
                             state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
                         }
                         state.show_grid = false;
+                        state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
+                        sync_theme_bgm(&state, &mut audio);
                     }
                     _ => {}
                 }
@@ -1840,6 +1881,7 @@ pub fn run_ui(
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                     sync_theme_bgm(&state, &mut audio);
@@ -1854,6 +1896,7 @@ pub fn run_ui(
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                     sync_theme_bgm(&state, &mut audio);
@@ -1872,6 +1915,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         sync_theme_bgm(&state, &mut audio);
@@ -1887,6 +1931,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         sync_theme_bgm(&state, &mut audio);
@@ -2193,7 +2238,6 @@ fn launch_game_now_opts(
         state.suspended_game = None;
     }
 
-    trigger_sfx(state, audio, SfxKind::Confirm);
     audio.stop_bgm();
     let core_mod = state
         .resolved_game_core_mod(&platform.id, &game.rom_path)
@@ -2241,59 +2285,170 @@ fn launch_game_now_opts(
         }
     }
     let plan = build_launch_plan(&launch_platform, game);
+    let try_direct = launch_platform.runner == RunnerKind::Retroarch
+        && core_mod
+            .as_ref()
+            .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
+
+    // Pre-capture the main UI once and clone cover once so launch animations run at solid 60fps.
+    let anim_speed = state.theme().anim_speed;
     let total_ms = if fast_resume_mode {
         0
     } else {
-        launch_duration_ms(state.theme().anim_speed)
+        launch_duration_ms(anim_speed)
     };
-    if total_ms > 0 {
-        let theme_snapshot = state.effective_theme();
-        let start = Instant::now();
-        let mut beat_sent = false;
+    let theme_snapshot = state.effective_theme();
+    let cover_owned = game
+        .cover_path
+        .as_deref()
+        .and_then(|cp| state.get_cover(cp))
+        .cloned();
+    let base_pixels = if total_ms > 0 {
+        render_frame(canvas, state, sys);
+        canvas.pixels.clone()
+    } else {
+        Vec::new()
+    };
+
+    // Play media-tailored launch SFX (linkslot-inspired cart insertion / arcade coin / disc spin)
+    let launch_sfx = match platform.media_type {
+        MediaType::Cart => SfxKind::CartInsert,
+        MediaType::Arcade => SfxKind::ArcadeCoin,
+        MediaType::Disc => SfxKind::DiscSpin,
+    };
+    trigger_sfx(state, audio, launch_sfx);
+
+    // Optical disc direct launch: continuous 60fps spin while loading core in background thread,
+    // transitioning to gameplay as soon as loading completes — with peak-aligned LED breathing-to-solid.
+    let mut preloaded_direct: Option<Result<flux_libretro::LibretroCore, String>> = None;
+    if platform.media_type == MediaType::Disc && try_direct && total_ms > 0 {
+        let lp_bg = launch_platform.clone();
+        let game_bg = game.clone();
+        let cm_bg = core_mod.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = try_load_direct_core(&lp_bg, &game_bg, cm_bg.as_ref());
+            let _ = tx.send(res);
+        });
+
+        let led_on = led.is_enabled();
+        let target_bri = led.user_brightness().clamp(1, 4);
+        if led_on {
+            led.mode(&plan.led_color);
+        }
+        // Start breathing at peak (PI) so initial transition from menu solid LED is seamless
+        let mut breath_phase = std::f32::consts::PI;
+        let mut last_bri: u8 = target_bri;
+        let mut angle_rad: f32 = 0.0;
+        let spin_start = Instant::now();
+        let mut last_frame = spin_start;
+        let mut load_done_at: Option<Instant> = None;
+
         loop {
-            let elapsed = start.elapsed().as_millis() as u64;
-            let p = (elapsed as f32 / total_ms as f32).min(1.0);
-            if !beat_sent && p >= 0.33 {
-                led.beat(4, &plan.led_color);
-                beat_sent = true;
+            let frame_t0 = Instant::now();
+            let dt = frame_t0
+                .duration_since(last_frame)
+                .as_secs_f32()
+                .clamp(0.004, 0.05);
+            last_frame = frame_t0;
+
+            let elapsed_secs = spin_start.elapsed().as_secs_f32();
+            let intro_p = (elapsed_secs / 0.22).clamp(0.0, 1.0);
+            let omega = 2.4 + 5.6 * intro_p;
+            angle_rad = (angle_rad + omega * dt) % std::f32::consts::TAU;
+
+            if preloaded_direct.is_none() {
+                if let Ok(res) = rx.try_recv() {
+                    preloaded_direct = Some(res);
+                    load_done_at = Some(Instant::now());
+                }
             }
-            render_frame(canvas, state, sys);
-            let cover = game.cover_path.as_deref().and_then(|cp| state.get_cover(cp));
-            render_launch_fx(
+
+            // Smooth LED breathing during spin; once loading finishes, if breathing is dim,
+            // continue smoothly along the breathing curve until reaching peak brightness,
+            // then lock solid before entering gameplay (zero abrupt brightness jump).
+            if led_on && target_bri > 1 {
+                let speed = if load_done_at.is_some() { 4.2 } else { 2.85 };
+                breath_phase = (breath_phase + speed * dt).rem_euclid(std::f32::consts::TAU);
+                let wave = 0.5 - 0.5 * breath_phase.cos(); // 0.0 at 0/2π, 1.0 peak at π
+                let bri = (1.0 + wave * (target_bri - 1) as f32).round() as u8;
+                if bri != last_bri {
+                    led.brightness(bri);
+                    last_bri = bri;
+                }
+            }
+
+            render_disc_spin_frame(
                 canvas,
+                &base_pixels,
                 &theme_snapshot,
                 platform,
                 &game.title,
-                cover,
+                cover_owned.as_ref(),
+                intro_p,
+                angle_rad,
+            );
+            let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
+
+            if let Some(done_t) = load_done_at {
+                let near_peak = !led_on
+                    || target_bri <= 1
+                    || last_bri >= target_bri
+                    || (breath_phase - std::f32::consts::PI).abs() < 0.20
+                    || done_t.elapsed().as_millis() >= 1400;
+                if intro_p >= 1.0 && near_peak {
+                    if led_on {
+                        led.mode(&plan.led_color);
+                        led.brightness(target_bri);
+                    }
+                    break;
+                }
+            }
+
+            let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+            if elapsed_us < 16_600 {
+                std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+            }
+        }
+    } else if total_ms > 0 {
+        let start = Instant::now();
+        let mut beat_sent = false;
+        let cover_pres = state.user_prefs.cover_presentation;
+        loop {
+            let frame_t0 = Instant::now();
+            let elapsed = start.elapsed().as_millis() as u64;
+            let p = (elapsed as f32 / total_ms as f32).min(1.0);
+            if !beat_sent && p >= 0.42 {
+                led.beat(4, &plan.led_color);
+                beat_sent = true;
+            }
+            render_launch_fx_fast(
+                canvas,
+                &base_pixels,
+                &theme_snapshot,
+                platform,
+                &game.title,
+                cover_owned.as_ref(),
+                cover_pres,
                 p,
             );
             let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
             if elapsed >= total_ms {
                 break;
             }
-            sdl_slot.as_mut().unwrap().delay(16);
+            let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+            if elapsed_us < 16_600 {
+                std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+            }
         }
     } else {
         led.beat(4, &plan.led_color);
     }
 
-    let cloud_hook = CloudLaunchHook::new(
-        default_cloud_config_path(),
-        ingame::saves_root_dir(),
-        state.catalog.clone(),
-    )
-    .with_games_dir(state.games_dir.clone());
-
-    let try_direct = launch_platform.runner == RunnerKind::Retroarch
-        && core_mod
-            .as_ref()
-            .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
     if try_direct {
-        let _ = cloud_hook.pre_launch(&plan);
-        if let Some(msg) = cloud_hook.take_last_notice() {
-            state.set_toast(msg);
-        }
-        match try_load_direct_core(&launch_platform, game, core_mod.as_ref()) {
+        let load_res = preloaded_direct
+            .unwrap_or_else(|| try_load_direct_core(&launch_platform, game, core_mod.as_ref()));
+        match load_res {
             Ok(core) => {
                 let mut sess = SuspendedSession {
                     platform: launch_platform.clone(),
@@ -2342,12 +2497,6 @@ fn launch_game_now_opts(
                     dirty_frames,
                 );
                 sync_theme_bgm(state, audio);
-                if is_exited {
-                    let _ = cloud_hook.post_exit(&plan, 0);
-                    if let Some(msg) = cloud_hook.take_last_notice() {
-                        state.set_toast(msg);
-                    }
-                }
                 return Ok(());
             }
             Err(err) => {
@@ -2388,7 +2537,7 @@ fn launch_game_now_opts(
     );
     let res = execute_launch_plan_cancellable_with_opts(
         &plan,
-        &cloud_hook,
+        &NoopCloudHook,
         Some(&force_exit),
         auto_state_opts,
     );
@@ -2417,9 +2566,6 @@ fn launch_game_now_opts(
     let lcol = state.active_led_color().to_string();
     led_state.set_color(led, &lcol);
     state.record_play_session(&platform.id, game, play_secs);
-    if let Some(msg) = cloud_hook.take_last_notice() {
-        state.set_toast(msg);
-    }
     match res {
         Ok(0) => {}
         Ok(code) => {
@@ -2548,8 +2694,21 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_debug_input_action, should_wake_on_power_unplug};
+    use super::{grid_move_down, grid_move_up, parse_debug_input_action, should_wake_on_power_unplug};
     use crate::sdl2::InputAction;
+
+    #[test]
+    fn platform_grid_wraps_cleanly_vertically_on_ragged_last_row() {
+        // 10 items in 3 columns: rows [0,1,2], [3,4,5], [6,7,8], [9]
+        assert_eq!(grid_move_up(0, 10, 3), 9);
+        assert_eq!(grid_move_up(1, 10, 3), 7);
+        assert_eq!(grid_move_up(2, 10, 3), 8);
+        assert_eq!(grid_move_down(9, 10, 3), 0);
+        assert_eq!(grid_move_down(7, 10, 3), 1);
+        assert_eq!(grid_move_down(8, 10, 3), 2);
+        assert_eq!(grid_move_down(3, 10, 3), 6);
+        assert_eq!(grid_move_up(6, 10, 3), 3);
+    }
 
     #[test]
     fn wakes_from_soft_sleep_on_external_power_unplug_edge() {
