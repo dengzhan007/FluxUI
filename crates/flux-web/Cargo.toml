@@ -8,6 +8,7 @@ license.workspace = true
 flux-cloud = { path = "../flux-cloud" }
 flux-core = { path = "../flux-core" }
 flux-led = { path = "../flux-led" }
+flux-libretro = { path = "../flux-libretro" }
 flux-mod = { path = "../flux-mod" }
 libc.workspace = true
 png.workspace = true

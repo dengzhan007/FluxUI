@@ -345,6 +345,7 @@ pub fn run_ui(
             debug_screenshot: debug_screenshot.clone(),
             debug_input_tx: debug_input_tx.clone(),
             net_services: Some(net_services),
+            netplay: state.netplay.clone(),
         };
         let handle = spawn_server(ctx, web_cfg.port);
         if let Some(ref h) = handle {

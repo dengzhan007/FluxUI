@@ -85,11 +85,19 @@ pub const RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: c_uint = 56;
 pub const RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: c_uint = 58;
 pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2: c_uint = 67;
 pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL: c_uint = 68;
+pub const RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE: c_uint = 78;
 pub const RETRO_ENVIRONMENT_SET_MEMORY_MAPS: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 36;
 pub const RETRO_ENVIRONMENT_GET_USERNAME: c_uint = 38;
 pub const RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 42;
 pub const RETRO_ENVIRONMENT_GET_VFS_INTERFACE: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 45;
 pub const RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 47;
+
+// Netpacket flags & broadcast sentinel (libretro.h)
+pub const RETRO_NETPACKET_UNRELIABLE: c_uint = 0;
+pub const RETRO_NETPACKET_RELIABLE: c_uint = 1 << 0;
+pub const RETRO_NETPACKET_UNSEQUENCED: c_uint = 1 << 1;
+pub const RETRO_NETPACKET_FLUSH_HINT: c_uint = 1 << 2;
+pub const RETRO_NETPACKET_BROADCAST: u16 = 0xFFFF;
 
 pub const RETRO_LANGUAGE_ENGLISH: c_uint = 0;
 
@@ -189,3 +197,46 @@ pub type RetroGetMemoryDataFn = unsafe extern "C" fn(id: c_uint) -> *mut c_void;
 pub type RetroGetMemorySizeFn = unsafe extern "C" fn(id: c_uint) -> usize;
 pub type RetroCheatResetFn = unsafe extern "C" fn();
 pub type RetroCheatSetFn = unsafe extern "C" fn(index: c_uint, enabled: bool, code: *const c_char);
+
+// Netpacket interface (GBA link cable / gpSP / mGBA)
+pub type RetroNetpacketSendFn =
+    unsafe extern "C" fn(flags: c_uint, buf: *const c_void, len: usize, client_id: u16);
+pub type RetroNetpacketPollReceiveFn = unsafe extern "C" fn();
+
+pub type RetroNetpacketStartFn = unsafe extern "C" fn(
+    client_id: u16,
+    send_fn: RetroNetpacketSendFn,
+    poll_receive_fn: RetroNetpacketPollReceiveFn,
+);
+pub type RetroNetpacketReceiveFn =
+    unsafe extern "C" fn(buf: *const c_void, len: usize, client_id: u16);
+pub type RetroNetpacketStopFn = unsafe extern "C" fn();
+pub type RetroNetpacketPollFn = unsafe extern "C" fn();
+pub type RetroNetpacketConnectedFn = unsafe extern "C" fn(client_id: u16) -> bool;
+pub type RetroNetpacketDisconnectedFn = unsafe extern "C" fn(client_id: u16);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroNetpacketCallback {
+    pub start: Option<RetroNetpacketStartFn>,
+    pub receive: Option<RetroNetpacketReceiveFn>,
+    pub stop: Option<RetroNetpacketStopFn>,
+    pub poll: Option<RetroNetpacketPollFn>,
+    pub connected: Option<RetroNetpacketConnectedFn>,
+    pub disconnected: Option<RetroNetpacketDisconnectedFn>,
+    pub protocol_version: *const c_char,
+}
+
+impl Default for RetroNetpacketCallback {
+    fn default() -> Self {
+        Self {
+            start: None,
+            receive: None,
+            stop: None,
+            poll: None,
+            connected: None,
+            disconnected: None,
+            protocol_version: std::ptr::null(),
+        }
+    }
+}

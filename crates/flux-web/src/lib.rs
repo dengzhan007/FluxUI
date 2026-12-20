@@ -22,6 +22,10 @@ use flux_core::{
     matches_query, scan_library, scan_platform,
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
+use flux_libretro::{
+    DEFAULT_DISCOVERY_PORT, DEFAULT_INPUT_DELAY, DEFAULT_TCP_PORT, HostConfig, JoinConfig,
+    NetplayManager, NetplayMode, normalize_sha256,
+};
 use flux_mod::{
     ALL_PERMISSIONS, BlueLightFilter, DEFAULT_LUA_TIMEOUT_MS, DpadDebounceTier, GbPalette,
     HandheldColorMode, HotkeyConfig, LedColorSource, ModPermissionsStore, PerfProfile, RewindMode,
@@ -114,6 +118,8 @@ pub struct WebServerContext {
     pub debug_input_tx: Option<Sender<String>>,
     /// Optional LAN services manager (SMB / FTP / SSH).
     pub net_services: Option<Arc<NetServicesManager>>,
+    /// Shared LAN Netplay session manager (UDP discovery, TCP rooms, lockstep/netpacket).
+    pub netplay: NetplayManager,
 }
 
 pub struct WebServerHandle {
@@ -2716,6 +2722,16 @@ fn handle_request(
             }
         }
         (Method::Post, "/api/cloud/sync") => {
+            if ctx.netplay.guardrails().cloud_sync_disabled {
+                return json_response(
+                    409,
+                    json!({
+                        "ok": false,
+                        "error": "cloud sync is disabled while LAN netplay is active",
+                        "cloud_sync_disabled": true
+                    }),
+                );
+            }
             let cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
             let catalog = load_effective_catalog(ctx).unwrap_or_default();
             let plat_filter = query_param(&raw_url, "platform").unwrap_or_default();
@@ -2747,6 +2763,159 @@ fn handle_request(
                 }
                 Err(e) => err_response(400, &e),
             }
+        }
+        (Method::Get, "/api/netplay/status") => {
+            let status = ctx.netplay.status();
+            json_response(200, serde_json::to_value(status).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Get, "/api/netplay/rooms") => {
+            let port = query_param(&raw_url, "discovery_port")
+                .and_then(|v| v.parse::<u16>().ok());
+            let rooms = ctx.netplay.list_rooms(port);
+            let enriched: Vec<serde_json::Value> = rooms
+                .into_iter()
+                .map(|r| {
+                    let mut v = serde_json::to_value(&r).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("local_match".to_string(), json!(false));
+                    }
+                    v
+                })
+                .collect();
+            json_response(200, json!({ "rooms": enriched }))
+        }
+        (Method::Post, "/api/netplay/host") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(body) => {
+                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                let platform_id = parsed["platform_id"].as_str().unwrap_or("").to_string();
+                let rom_path = parsed["rom_path"].as_str().unwrap_or("");
+                let mut rom_sha256 = parsed["rom_sha256"]
+                    .as_str()
+                    .map(normalize_sha256)
+                    .unwrap_or_default();
+                let mut game_title = parsed["game_title"].as_str().unwrap_or("").to_string();
+                if rom_sha256.is_empty() && !rom_path.is_empty() {
+                    let p = Path::new(rom_path);
+                    if p.is_file() {
+                        if let Ok(bytes) = fs::read(p) {
+                            rom_sha256 = flux_cloud::crypto::Sha256::digest_hex(&bytes);
+                        }
+                    }
+                    if game_title.is_empty() {
+                        game_title = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                }
+                let core_name = parsed["core_name"].as_str().unwrap_or("").to_string();
+                let nickname = parsed["nickname"].as_str().unwrap_or("Host").to_string();
+                let host_name = parsed["host_name"].as_str().unwrap_or("Pocket-AIS").to_string();
+                let max_players = parsed["max_players"].as_u64().unwrap_or(2).clamp(2, 4) as u8;
+                let input_delay = parsed["input_delay"]
+                    .as_u64()
+                    .unwrap_or(DEFAULT_INPUT_DELAY as u64)
+                    .min(6) as u8;
+                let tcp_port = parsed["tcp_port"].as_u64().unwrap_or(DEFAULT_TCP_PORT as u64) as u16;
+                let discovery_port = parsed["discovery_port"]
+                    .as_u64()
+                    .unwrap_or(DEFAULT_DISCOVERY_PORT as u64) as u16;
+                let mode = match parsed["mode"].as_str() {
+                    Some("netpacket") => NetplayMode::Netpacket,
+                    _ => NetplayMode::Lockstep,
+                };
+                let beacon_target = parsed["beacon_target"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok());
+                let grace_window = parsed["grace_window_ms"]
+                    .as_u64()
+                    .map(Duration::from_millis)
+                    .unwrap_or(flux_libretro::DEFAULT_GRACE_WINDOW);
+
+                let cfg = HostConfig {
+                    host_name,
+                    nickname,
+                    platform_id,
+                    game_title,
+                    rom_sha256,
+                    core_name,
+                    mode,
+                    max_players,
+                    input_delay,
+                    tcp_port,
+                    discovery_port,
+                    beacon_target,
+                    grace_window,
+                    ..Default::default()
+                };
+                match ctx.netplay.start_host(cfg) {
+                    Ok(status) => {
+                        json_response(200, serde_json::to_value(status).unwrap_or_else(|_| json!({})))
+                    }
+                    Err(e) => err_response(500, &format!("failed to start netplay host: {e}")),
+                }
+            }
+            Err(e) => err_response(400, &e),
+        },
+        (Method::Post, "/api/netplay/join") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(body) => {
+                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                let host_ip = parsed["host_ip"].as_str().unwrap_or("").trim().to_string();
+                if host_ip.is_empty() {
+                    return err_response(400, "missing host_ip");
+                }
+                let tcp_port = parsed["tcp_port"].as_u64().unwrap_or(DEFAULT_TCP_PORT as u64) as u16;
+                let nickname = parsed["nickname"].as_str().unwrap_or("Player").to_string();
+                let client_id = parsed["client_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("cli-{}", flux_libretro::netplay::now_unix_ms()));
+                let rom_sha256 = parsed["rom_sha256"].as_str().unwrap_or("").to_string();
+                let core_name = parsed["core_name"].as_str().unwrap_or("").to_string();
+                let requested_seat = parsed["requested_seat"].as_u64().map(|v| v as u8);
+
+                let cfg = JoinConfig {
+                    host_ip,
+                    tcp_port,
+                    client_id,
+                    nickname,
+                    rom_sha256,
+                    core_name,
+                    requested_seat,
+                };
+                match ctx.netplay.join_room(cfg) {
+                    Ok(status) => {
+                        json_response(200, serde_json::to_value(status).unwrap_or_else(|_| json!({})))
+                    }
+                    Err((reason, detail)) => json_response(
+                        409,
+                        json!({ "ok": false, "reason": reason, "detail": detail }),
+                    ),
+                }
+            }
+            Err(e) => err_response(400, &e),
+        },
+        (Method::Post, "/api/netplay/swap") => match read_body_limited(&mut req, 32 * 1024) {
+            Ok(body) => {
+                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                let platform_id = parsed["platform_id"].as_str().unwrap_or("").to_string();
+                let game_title = parsed["game_title"].as_str().unwrap_or("").to_string();
+                let rom_sha256 = parsed["rom_sha256"].as_str().unwrap_or("").to_string();
+                let core_name = parsed["core_name"].as_str().unwrap_or("").to_string();
+                if ctx.netplay.swap_rom(platform_id, game_title, rom_sha256, core_name) {
+                    json_response(200, json!({ "ok": true }))
+                } else {
+                    err_response(409, "not currently hosting a netplay room")
+                }
+            }
+            Err(e) => err_response(400, &e),
+        },
+        (Method::Post, "/api/netplay/stop") => {
+            ctx.netplay.stop();
+            let status = ctx.netplay.status();
+            json_response(200, serde_json::to_value(status).unwrap_or_else(|_| json!({})))
         }
         (Method::Post, "/api/bezels/upload") => {
             let plat_id = query_param(&raw_url, "platform").unwrap_or_else(|| "default".into());
@@ -3127,6 +3296,7 @@ mod tests {
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
+            netplay: NetplayManager::new(),
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -3288,6 +3458,7 @@ mod tests {
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
+            netplay: NetplayManager::new(),
         };
         let h_off = spawn_server_bind(ctx_off, "127.0.0.1:0").expect("spawn off server");
         let (code, _) = http_call(h_off.port, "GET", "/api/debug/screenshot", &[], &[]);
@@ -3327,6 +3498,7 @@ mod tests {
             debug_screenshot: Some(shot_slot),
             debug_input_tx: Some(tx),
             net_services: None,
+            netplay: NetplayManager::new(),
         };
         let h_on = spawn_server_bind(ctx_on, "127.0.0.1:0").expect("spawn on server");
         let (code, raw) = http_call_bytes(h_on.port, "GET", "/api/debug/screenshot", &[], &[]);
@@ -3382,6 +3554,7 @@ mod tests {
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
+            netplay: NetplayManager::new(),
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -3496,6 +3669,7 @@ mod tests {
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
+            netplay: NetplayManager::new(),
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -3639,6 +3813,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
+            netplay: NetplayManager::new(),
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -4027,6 +4202,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
+            netplay: NetplayManager::new(),
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");

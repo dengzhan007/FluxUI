@@ -348,6 +348,13 @@ mod unix_core {
         pub(super) static ACTIVE_CTX: Cell<*mut CallbackContext> = const { Cell::new(ptr::null_mut()) };
     }
 
+    pub(super) struct RawNetpacket {
+        pub from_id: u16,
+        pub to_id: u16,
+        pub flags: u32,
+        pub payload: Vec<u8>,
+    }
+
     pub(super) struct CallbackContext {
     system_dir: CString,
     save_dir: CString,
@@ -357,7 +364,13 @@ mod unix_core {
     shutdown_requested: bool,
     av_info: RetroSystemAvInfo,
     av_info_dirty: bool,
-    input: JoypadState,
+    inputs: [JoypadState; 4],
+    netpacket: Option<RetroNetpacketCallback>,
+    netpacket_protocol_version: Option<String>,
+    netpacket_started: bool,
+    netpacket_local_id: u16,
+    netpacket_tx: Vec<RawNetpacket>,
+    netpacket_rx: Vec<RawNetpacket>,
     frame_pixels: Vec<u32>,
     frame_width: usize,
     frame_height: usize,
@@ -376,7 +389,13 @@ impl CallbackContext {
             shutdown_requested: false,
             av_info: RetroSystemAvInfo::default(),
             av_info_dirty: false,
-            input: JoypadState::default(),
+            inputs: [JoypadState::default(); 4],
+            netpacket: None,
+            netpacket_protocol_version: None,
+            netpacket_started: false,
+            netpacket_local_id: 0,
+            netpacket_tx: Vec::new(),
+            netpacket_rx: Vec::new(),
             frame_pixels: Vec::new(),
             frame_width: 0,
             frame_height: 0,
@@ -546,6 +565,23 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 ctx.shutdown_requested = true;
                 true
             }
+            RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE => {
+                if data.is_null() {
+                    return false;
+                }
+                let cb = *(data as *const RetroNetpacketCallback);
+                ctx.netpacket_protocol_version = if !cb.protocol_version.is_null() {
+                    Some(
+                        CStr::from_ptr(cb.protocol_version)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                } else {
+                    None
+                };
+                ctx.netpacket = Some(cb);
+                true
+            }
             RETRO_ENVIRONMENT_GET_LOG_INTERFACE => false,
             other => {
                 if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
@@ -620,19 +656,69 @@ unsafe extern "C" fn audio_sample_batch_cb(data: *const i16, frames: usize) -> u
 
 unsafe extern "C" fn input_poll_cb() {}
 
-unsafe extern "C" fn input_state_cb(
+unsafe extern "C" fn netpacket_send_cb(
+    flags: c_uint,
+    buf: *const c_void,
+    len: usize,
+    client_id: u16,
+) {
+    if buf.is_null() && len > 0 {
+        return;
+    }
+    let payload = if len == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(buf as *const u8, len).to_vec()
+    };
+    with_active_ctx(
+        |ctx| {
+            ctx.netpacket_tx.push(RawNetpacket {
+                from_id: ctx.netpacket_local_id,
+                to_id: client_id,
+                flags,
+                payload,
+            });
+        },
+        (),
+    );
+}
+
+unsafe extern "C" fn netpacket_poll_receive_cb() {
+    let packets = with_active_ctx(
+        |ctx| std::mem::take(&mut ctx.netpacket_rx),
+        Vec::new(),
+    );
+    if packets.is_empty() {
+        return;
+    }
+    let recv_fn = with_active_ctx(|ctx| ctx.netpacket.and_then(|n| n.receive), None);
+    let Some(recv_fn) = recv_fn else {
+        return;
+    };
+    for pkt in packets {
+        let ptr = if pkt.payload.is_empty() {
+            ptr::null()
+        } else {
+            pkt.payload.as_ptr() as *const c_void
+        };
+        recv_fn(ptr, pkt.payload.len(), pkt.from_id);
+    }
+}
+
+pub(super) unsafe extern "C" fn input_state_cb(
     port: c_uint,
     device: c_uint,
     index: c_uint,
     id: c_uint,
 ) -> i16 {
-    if port != 0 {
+    let idx = port as usize;
+    if idx >= 4 {
         return 0;
     }
     with_active_ctx(
         |ctx| match device & RETRO_DEVICE_MASK {
-            RETRO_DEVICE_JOYPAD => ctx.input.button_state(id),
-            RETRO_DEVICE_ANALOG => ctx.input.analog_state(index, id),
+            RETRO_DEVICE_JOYPAD => ctx.inputs[idx].button_state(id),
+            RETRO_DEVICE_ANALOG => ctx.inputs[idx].analog_state(index, id),
             _ => 0,
         },
         0,
@@ -665,6 +751,7 @@ pub struct LibretroCore {
     fn_unserialize: RetroUnserializeFn,
     fn_get_memory_data: RetroGetMemoryDataFn,
     fn_get_memory_size: RetroGetMemorySizeFn,
+    fn_set_port_device: Option<RetroSetControllerPortDeviceFn>,
     fn_cheat_reset: Option<RetroCheatResetFn>,
     fn_cheat_set: Option<RetroCheatSetFn>,
     game_loaded: bool,
@@ -826,6 +913,7 @@ impl LibretroCore {
                 fn_unserialize,
                 fn_get_memory_data,
                 fn_get_memory_size,
+                fn_set_port_device,
                 fn_cheat_reset,
                 fn_cheat_set,
                 game_loaded: false,
@@ -965,9 +1053,15 @@ impl LibretroCore {
         self.ctx.shutdown_requested
     }
 
-    /// Advance the core by one frame using `input`.
+    /// Advance the core by one frame using single-player `input` on port 0.
     pub fn run_frame(&mut self, input: &JoypadState) {
-        self.ctx.input = *input;
+        let seats = [*input, JoypadState::default(), JoypadState::default(), JoypadState::default()];
+        self.run_frame_netplay(&seats);
+    }
+
+    /// Advance the core by one frame using synchronized multi-device seat inputs (1P-4P).
+    pub fn run_frame_netplay(&mut self, seat_inputs: &[JoypadState; 4]) {
+        self.ctx.inputs = *seat_inputs;
         self.ctx.raw_audio_buf.clear();
         self.ctx.resampled_audio_buf.clear();
 
@@ -986,6 +1080,123 @@ impl LibretroCore {
             self.resampler
                 .process_interleaved(&self.ctx.raw_audio_buf, &mut self.ctx.resampled_audio_buf);
         }
+    }
+
+    /// Inform the core of the controller device type attached to `port` (e.g. `RETRO_DEVICE_JOYPAD`).
+    pub fn set_controller_port_device(&mut self, port: u32, device: u32) {
+        if let Some(set_dev) = self.fn_set_port_device {
+            let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+            ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+            unsafe {
+                set_dev(port as c_uint, device as c_uint);
+            }
+        }
+    }
+
+    pub fn supports_netpacket(&self) -> bool {
+        self.ctx.netpacket.is_some()
+    }
+
+    pub fn netpacket_protocol_version(&self) -> Option<&str> {
+        self.ctx.netpacket_protocol_version.as_deref()
+    }
+
+    pub fn start_netpacket(&mut self, local_client_id: u16) -> bool {
+        let Some(cb) = self.ctx.netpacket else {
+            return false;
+        };
+        self.ctx.netpacket_local_id = local_client_id;
+        self.ctx.netpacket_tx.clear();
+        self.ctx.netpacket_rx.clear();
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        if let Some(start_fn) = cb.start {
+            unsafe {
+                start_fn(local_client_id, netpacket_send_cb, netpacket_poll_receive_cb);
+            }
+        }
+        self.ctx.netpacket_started = true;
+        true
+    }
+
+    pub fn poll_netpacket(&mut self) {
+        let Some(cb) = self.ctx.netpacket else {
+            return;
+        };
+        if !self.ctx.netpacket_started {
+            return;
+        }
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        unsafe {
+            netpacket_poll_receive_cb();
+            if let Some(poll_fn) = cb.poll {
+                poll_fn();
+            }
+        }
+    }
+
+    pub fn stop_netpacket(&mut self) {
+        if let Some(cb) = self.ctx.netpacket {
+            if self.ctx.netpacket_started {
+                let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+                ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+                if let Some(stop_fn) = cb.stop {
+                    unsafe { stop_fn() };
+                }
+            }
+        }
+        self.ctx.netpacket_started = false;
+        self.ctx.netpacket_tx.clear();
+        self.ctx.netpacket_rx.clear();
+    }
+
+    pub fn notify_netpacket_peer_connected(&mut self, client_id: u16) -> bool {
+        let Some(cb) = self.ctx.netpacket else {
+            return false;
+        };
+        if !self.ctx.netpacket_started {
+            return false;
+        }
+        let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+        if let Some(f) = cb.connected {
+            unsafe { f(client_id) }
+        } else {
+            true
+        }
+    }
+
+    pub fn notify_netpacket_peer_disconnected(&mut self, client_id: u16) {
+        if let Some(cb) = self.ctx.netpacket {
+            if self.ctx.netpacket_started {
+                let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
+                ACTIVE_CTX.with(|c| c.set(ctx_ptr));
+                if let Some(f) = cb.disconnected {
+                    unsafe { f(client_id) };
+                }
+            }
+        }
+    }
+
+    /// Push a received remote netpacket frame to be delivered on the next `poll_netpacket()`.
+    pub fn push_netpacket_inbound(&mut self, from_id: u16, to_id: u16, flags: u32, payload: Vec<u8>) {
+        self.ctx.netpacket_rx.push(RawNetpacket {
+            from_id,
+            to_id,
+            flags,
+            payload,
+        });
+    }
+
+    /// Drain outbound netpacket frames emitted by the core since the previous drain.
+    /// Returns `(from_id, to_id, flags, payload)`.
+    pub fn drain_netpacket_outbound(&mut self) -> Vec<(u16, u16, u32, Vec<u8>)> {
+        self.ctx
+            .netpacket_tx
+            .drain(..)
+            .map(|p| (p.from_id, p.to_id, p.flags, p.payload))
+            .collect()
     }
 
     /// Blit the latest rendered core frame onto an `ARGB8888` canvas.
@@ -1133,6 +1344,7 @@ impl LibretroCore {
 
 impl Drop for LibretroCore {
     fn drop(&mut self) {
+        self.stop_netpacket();
         let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
         ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         unsafe {
@@ -1207,6 +1419,38 @@ impl LibretroCore {
     }
 
     pub fn run_frame(&mut self, _input: &JoypadState) {}
+
+    pub fn run_frame_netplay(&mut self, _seat_inputs: &[JoypadState; 4]) {}
+
+    pub fn set_controller_port_device(&mut self, _port: u32, _device: u32) {}
+
+    pub fn supports_netpacket(&self) -> bool {
+        false
+    }
+
+    pub fn netpacket_protocol_version(&self) -> Option<&str> {
+        None
+    }
+
+    pub fn start_netpacket(&mut self, _local_client_id: u16) -> bool {
+        false
+    }
+
+    pub fn poll_netpacket(&mut self) {}
+
+    pub fn stop_netpacket(&mut self) {}
+
+    pub fn notify_netpacket_peer_connected(&mut self, _client_id: u16) -> bool {
+        false
+    }
+
+    pub fn notify_netpacket_peer_disconnected(&mut self, _client_id: u16) {}
+
+    pub fn push_netpacket_inbound(&mut self, _from_id: u16, _to_id: u16, _flags: u32, _payload: Vec<u8>) {}
+
+    pub fn drain_netpacket_outbound(&mut self) -> Vec<(u16, u16, u32, Vec<u8>)> {
+        Vec::new()
+    }
 
     pub fn blit_to_canvas(&self, _dst: &mut [u32], _dst_w: usize, _dst_h: usize, _mode: AspectMode) {}
 
@@ -1301,6 +1545,51 @@ mod tests {
         assert_eq!(resolve_core_path_in("nonexistent_libretro.so", &dirs), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_cb_registers_netpacket_and_input_state_routes_4_ports() {
+        use std::ffi::CString;
+        use std::ptr;
+
+        unsafe extern "C" fn dummy_start(
+            _client_id: u16,
+            _send_fn: RetroNetpacketSendFn,
+            _poll_receive_fn: RetroNetpacketPollReceiveFn,
+        ) {}
+        unsafe extern "C" fn dummy_receive(_buf: *const c_void, _len: usize, _client_id: u16) {}
+        unsafe extern "C" fn dummy_stop() {}
+        unsafe extern "C" fn dummy_poll() {}
+
+        let proto = CString::new("1.0").unwrap();
+        let cb = RetroNetpacketCallback {
+            start: Some(dummy_start),
+            receive: Some(dummy_receive),
+            stop: Some(dummy_stop),
+            poll: Some(dummy_poll),
+            connected: None,
+            disconnected: None,
+            protocol_version: proto.as_ptr(),
+        };
+
+        let mut ctx = unix_core::CallbackContext::new(
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp/core.so").unwrap(),
+        );
+        unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
+        unsafe {
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE,
+                &cb as *const RetroNetpacketCallback as *mut c_void
+            ));
+            assert_eq!(
+                unix_core::input_state_cb(4, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A),
+                0
+            );
+        }
+        unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }
 
     #[cfg(unix)]
