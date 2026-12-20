@@ -3203,6 +3203,106 @@ async function runLuaAction(modId,actionId,needConfirm){
 
 loadInstalledFxp();
 loadScriptMods();
+
+(function initLanNetplayCard(){
+  const card=document.createElement('section');
+  card.id='lan-netplay-card';
+  card.className='card';
+  card.style.cssText='margin:16px auto;max-width:1080px;padding:16px;border-radius:12px;border:1px solid var(--border,rgba(255,255,255,.12));background:var(--surface,rgba(255,255,255,.04));';
+  card.innerHTML=`
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div>
+        <strong style="font-size:15px;">局域网联机（LAN Netplay）</strong>
+        <span id="np-state-badge" style="margin-left:8px;padding:2px 8px;border-radius:999px;font-size:12px;background:rgba(128,128,128,.2);">idle</span>
+        <span id="np-guard-cheats" style="display:none;margin-left:6px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(245,158,11,.2);color:#f59e0b;">金手指已自动禁用</span>
+        <span id="np-guard-cloud" style="display:none;margin-left:6px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(59,130,246,.2);color:#60a5fa;">云同步已自动禁用</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" id="np-btn-refresh">扫描房间</button>
+        <button type="button" id="np-btn-host">创建主机</button>
+        <button type="button" id="np-btn-stop">关闭 / 退出房间</button>
+      </div>
+    </div>
+    <div id="np-host-form" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;">
+      <input id="np-in-platform" placeholder="平台 (如 fc/gba)" style="width:120px;" />
+      <input id="np-in-core" placeholder="核心 (如 fceumm_libretro.so)" style="width:190px;" />
+      <input id="np-in-sha" placeholder="ROM SHA-256 (可选)" style="width:220px;" />
+      <input id="np-in-nick" placeholder="昵称" value="Pocket-AIS" style="width:110px;" />
+      <select id="np-in-players">
+        <option value="2">2P</option>
+        <option value="3">3P</option>
+        <option value="4">4P</option>
+      </select>
+    </div>
+    <div id="np-status-detail" style="font-size:12px;opacity:.85;margin-bottom:8px;"></div>
+    <div id="np-rooms-list" style="font-size:12px;"></div>
+  `;
+  const container=document.querySelector('main')||document.body;
+  container.appendChild(card);
+
+  const $=id=>document.getElementById(id);
+  async function npRefresh(){
+    try{
+      const [stRes,rmRes]=await Promise.all([fetch('/api/netplay/status'),fetch('/api/netplay/rooms')]);
+      const st=await stRes.json();
+      const rm=await rmRes.json();
+      $('np-state-badge').textContent=st.state||'idle';
+      $('np-guard-cheats').style.display=st.cheats_disabled?'inline-block':'none';
+      $('np-guard-cloud').style.display=st.cloud_sync_disabled?'inline-block':'none';
+      $('np-status-detail').textContent=st.state==='idle'
+        ?'当前未联机。'
+        :`房间 ${st.room_id||'-'} | 模式 ${st.mode} | 座位 ${st.local_seat??'-'} | 帧 ${st.frame} | 核心 ${st.core_name||'-'} | 事件 ${st.last_event||'-'}`;
+      const rooms=Array.isArray(rm.rooms)?rm.rooms:[];
+      if(!rooms.length){
+        $('np-rooms-list').innerHTML='<span style="opacity:.65;">未扫描到局域网房间。</span>';
+      }else{
+        $('np-rooms-list').innerHTML=rooms.map(r=>{
+          const b=r.beacon||{};
+          return `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-top:1px solid rgba(128,128,128,.2);">
+            <span>${b.game_title||b.platform_id||'Room'} @ ${r.host_ip}:${b.tcp_port} (${b.players_count}/${b.max_players} · ${b.core_name||''})</span>
+            <button type="button" data-ip="${r.host_ip}" data-port="${b.tcp_port}" data-sha="${b.rom_sha256||''}" data-core="${b.core_name||''}" class="np-join-btn">加入</button>
+          </div>`;
+        }).join('');
+        card.querySelectorAll('.np-join-btn').forEach(btn=>{
+          btn.onclick=async()=>{
+            const payload={
+              host_ip:btn.dataset.ip,
+              tcp_port:Number(btn.dataset.port||55436),
+              nickname:$('np-in-nick').value||'Player',
+              rom_sha256:$('np-in-sha').value||btn.dataset.sha||'',
+              core_name:$('np-in-core').value||btn.dataset.core||''
+            };
+            const res=await fetch('/api/netplay/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+            const data=await res.json().catch(()=>({}));
+            if(typeof toast==='function')toast(res.ok?'已加入联机房间':('加入失败: '+(data.reason||data.error||res.status)));
+            npRefresh();
+          };
+        });
+      }
+    }catch(_){}
+  }
+
+  $('np-btn-refresh').onclick=npRefresh;
+  $('np-btn-host').onclick=async()=>{
+    const payload={
+      platform_id:$('np-in-platform').value||'fc',
+      core_name:$('np-in-core').value||'fceumm_libretro.so',
+      rom_sha256:$('np-in-sha').value||'',
+      nickname:$('np-in-nick').value||'Host',
+      max_players:Number($('np-in-players').value||2)
+    };
+    const res=await fetch('/api/netplay/host',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const data=await res.json().catch(()=>({}));
+    if(typeof toast==='function')toast(res.ok?'已创建联机主机':('建房失败: '+(data.error||res.status)));
+    npRefresh();
+  };
+  $('np-btn-stop').onclick=async()=>{
+    await fetch('/api/netplay/stop',{method:'POST'});
+    if(typeof toast==='function')toast('已关闭/退出联机房间');
+    npRefresh();
+  };
+  npRefresh();
+})();
 </script>
 </body>
 </html>

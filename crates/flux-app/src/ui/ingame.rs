@@ -532,7 +532,11 @@ pub fn run_ingame_loop(
         .and_then(|p| CheatSet::load_file(p).ok())
         .unwrap_or_default();
     if !cheat_set.entries.is_empty() && core.supports_cheats() {
-        core.apply_cheats(&cheat_set.entries);
+        if state.netplay.guardrails().cheats_disabled {
+            core.reset_cheats();
+        } else {
+            core.apply_cheats(&cheat_set.entries);
+        }
     }
     let mut cheat_menu_open = false;
     let mut cheat_idx: usize = 0;
@@ -647,7 +651,9 @@ pub fn run_ingame_loop(
             audio.clear_game_stream();
             audio.end_game_stream();
             audio.pause_and_release();
-            let _ = core.save_sram(&sram_path);
+            if !state.netplay.guardrails().guest_sram_write_blocked {
+                let _ = core.save_sram(&sram_path);
+            }
             super::hwctrl::apply_perf_profile_for_platform_with_hint(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
@@ -859,7 +865,11 @@ pub fn run_ingame_loop(
                                 let _ = cheat_set.save_atomic(cp);
                             }
                             if core.supports_cheats() {
-                                core.apply_cheats(&cheat_set.entries);
+                                if state.netplay.guardrails().cheats_disabled {
+                                    core.reset_cheats();
+                                } else {
+                                    core.apply_cheats(&cheat_set.entries);
+                                }
                             }
                             trigger_sfx(state, audio, SfxKind::Back);
                             cheat_menu_open = false;
@@ -1631,11 +1641,49 @@ pub fn run_ingame_loop(
                 ));
             }
         } else {
-            let steps = if ff_active { ff_speed.max(1) } else { 1 };
+            let np_active = state.netplay.is_active();
+            let steps = if ff_active && !np_active { ff_speed.max(1) } else { 1 };
             frames_advanced = 0;
             let mut last_pcm: &[i16] = &[];
             for step in 0..steps {
-                core.run_frame(&core_joy);
+                if np_active {
+                    let st = state.netplay.status();
+                    if st.mode == flux_libretro::NetplayMode::Netpacket {
+                        if core.supports_netpacket() {
+                            for (from_id, to_id, flags, payload) in state.netplay.drain_netpacket_rx() {
+                                core.push_netpacket_inbound(from_id, to_id, flags, payload);
+                            }
+                            core.poll_netpacket();
+                        }
+                        core.run_frame(&core_joy);
+                        if core.supports_netpacket() {
+                            for (_, to_id, flags, payload) in core.drain_netpacket_outbound() {
+                                state.netplay.send_netpacket(to_id, flags, payload);
+                            }
+                        }
+                    } else {
+                        let seats = if st.local_seat == Some(0) {
+                            let csum = if st.frame % 120 == 0 {
+                                core.serialize().map(|raw| {
+                                    state.netplay.set_host_state_raw(&raw);
+                                    flux_libretro::fnv1a_64(&raw)
+                                })
+                            } else {
+                                None
+                            };
+                            state.netplay.step_lockstep_host(&core_joy, csum)
+                        } else {
+                            state.netplay.step_lockstep_client(&core_joy)
+                        };
+                        if let Some(seat_inputs) = seats {
+                            core.run_frame_netplay(&seat_inputs);
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    core.run_frame(&core_joy);
+                }
                 frames_advanced += 1;
                 last_pcm = core.audio_samples_44100();
                 if core.shutdown_requested() {
@@ -1656,7 +1704,7 @@ pub fn run_ingame_loop(
 
             // Async XOR+LZ4 snapshot capture every 2 display frames (continues during fast-forward
             // so rewinding after FF steps smoothly through the fast-forwarded stretch).
-            if rewind_active && !rewind_thread.is_disabled() {
+            if rewind_active && !np_active && !rewind_thread.is_disabled() {
                 rewind_frame_counter = rewind_frame_counter.wrapping_add(1);
                 if rewind_frame_counter % REWIND_SAMPLE_INTERVAL_FRAMES == 0 {
                     if let Some(snap) = core.serialize() {

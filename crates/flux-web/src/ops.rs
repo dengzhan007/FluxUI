@@ -1611,6 +1611,7 @@ mod tests {
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
+            netplay: flux_libretro::NetplayManager::new(),
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn server");
