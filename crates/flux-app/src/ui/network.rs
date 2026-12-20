@@ -1,11 +1,18 @@
-//! Asynchronous Wi-Fi (`nmcli` / `wpa_cli` fallback) and Bluetooth (`bluetoothctl`)
-//! management backend for Pocket AIS. All subprocess calls run on a dedicated
-//! background worker thread so the 60 FPS UI loop is never blocked.
+//! Asynchronous Wi-Fi (`nmcli` with BusyBox BaseOS `rfkill`/`ip`/`iw`/`wpa_cli`/`udhcpc` fallback)
+//! and Bluetooth (`bluetoothctl`) management backend for Pocket AIS. All subprocess calls run on a
+//! dedicated background worker thread so the 60 FPS UI loop is never blocked.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
+
+const BASEOS_WIFI_LOAD_BIN: &str = "/usr/sbin/baseos-wifi-load";
+const FLUXUI_WPA_CONF_PATH: &str = "/tmp/fluxui_wpa.conf";
+const BT_UNSUPPORTED_MSG: &str = "当前固件未安装蓝牙驱动/BlueZ，暂不支持蓝牙";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
@@ -247,6 +254,126 @@ fn run_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), combined))
 }
 
+/// Parse `/sys/class/net/<iface>/flags` hex value and check `IFF_UP` (bit 0).
+pub fn parse_iface_flags_up(raw: &str) -> bool {
+    let s = raw.trim();
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u32::from_str_radix(hex, 16)
+        .map(|flags| (flags & 0x1) != 0)
+        .unwrap_or(false)
+}
+
+fn is_iface_up(iface: &str) -> bool {
+    let path = format!("/sys/class/net/{iface}/flags");
+    fs::read_to_string(path)
+        .map(|raw| parse_iface_flags_up(&raw))
+        .unwrap_or(false)
+}
+
+fn is_wlan_rfkill_blocked() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/rfkill") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
+        if kind.trim().eq_ignore_ascii_case("wlan") {
+            let soft = fs::read_to_string(dir.join("soft")).unwrap_or_default();
+            let hard = fs::read_to_string(dir.join("hard")).unwrap_or_default();
+            if soft.trim() == "1" || hard.trim() == "1" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn set_wlan_rfkill_blocked(blocked: bool) {
+    let Ok(entries) = fs::read_dir("/sys/class/rfkill") else {
+        return;
+    };
+    let val = if blocked { "1\n" } else { "0\n" };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
+        if kind.trim().eq_ignore_ascii_case("wlan") {
+            let _ = fs::write(dir.join("soft"), val);
+        }
+    }
+}
+
+fn ensure_wlan_interface_loaded() {
+    if !Path::new("/sys/class/net/wlan0").exists() && Path::new(BASEOS_WIFI_LOAD_BIN).exists() {
+        let _ = run_cmd(BASEOS_WIFI_LOAD_BIN, &[]);
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn ensure_wpa_supplicant_running() -> bool {
+    if let Some((true, out)) = run_cmd("wpa_cli", &["-i", "wlan0", "ping"]) {
+        if out.trim().eq_ignore_ascii_case("PONG") {
+            return true;
+        }
+    }
+    if !Path::new(FLUXUI_WPA_CONF_PATH).exists() {
+        let _ = fs::write(
+            FLUXUI_WPA_CONF_PATH,
+            "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n",
+        );
+    }
+    let _ = run_cmd(
+        "wpa_supplicant",
+        &["-B", "-i", "wlan0", "-c", FLUXUI_WPA_CONF_PATH],
+    );
+    for _ in 0..6 {
+        thread::sleep(Duration::from_millis(250));
+        if let Some((true, out)) = run_cmd("wpa_cli", &["-i", "wlan0", "ping"]) {
+            if out.trim().eq_ignore_ascii_case("PONG") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn wpa_quote(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn dbm_to_signal_pct(dbm: f32) -> u8 {
+    (((dbm + 100.0) * 2.0).round() as i32).clamp(0, 100) as u8
+}
+
+fn normalize_wpa_security(flags: &str) -> String {
+    let upper = flags.to_ascii_uppercase();
+    if upper.contains("SAE") || upper.contains("WPA3") {
+        "WPA3".to_string()
+    } else if upper.contains("WPA2") || upper.contains("RSN") {
+        "WPA2".to_string()
+    } else if upper.contains("WPA") {
+        "WPA".to_string()
+    } else if upper.contains("WEP") {
+        "WEP".to_string()
+    } else {
+        "--".to_string()
+    }
+}
+
+fn finalize_wifi_list(by_ssid: BTreeMap<String, WifiNetwork>) -> Vec<WifiNetwork> {
+    let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    list.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    list
+}
+
 fn split_nmcli_escaped(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
@@ -309,17 +436,148 @@ pub fn parse_nmcli_wifi_list(raw: &str, saved_ssids: &[String]) -> Vec<WifiNetwo
                 saved,
             });
     }
-    let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
-    list.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.signal.cmp(&a.signal))
-            .then_with(|| a.ssid.cmp(&b.ssid))
-    });
-    list
+    finalize_wifi_list(by_ssid)
 }
 
-/// Parse `ip -4 -o addr show` or `nmcli -t -f IP4.ADDRESS dev show` output for IPv4 address.
+/// Parse `wpa_cli -i wlan0 scan_results` tab-separated output.
+pub fn parse_wpa_cli_scan_results(
+    raw: &str,
+    connected_ssid: Option<&str>,
+    saved_ssids: &[String],
+) -> Vec<WifiNetwork> {
+    let mut by_ssid: BTreeMap<String, WifiNetwork> = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() || trimmed.starts_with("bssid") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let ssid = cols[4].trim().to_string();
+        if ssid.is_empty() || ssid.starts_with("\\x00") {
+            continue;
+        }
+        let dbm = cols[2].trim().parse::<f32>().unwrap_or(-90.0);
+        let signal = dbm_to_signal_pct(dbm);
+        let security = normalize_wpa_security(cols[3].trim());
+        let connected = connected_ssid == Some(ssid.as_str());
+        let saved = connected || saved_ssids.iter().any(|s| s == &ssid);
+
+        by_ssid
+            .entry(ssid.clone())
+            .and_modify(|e| {
+                if connected {
+                    e.connected = true;
+                }
+                if signal > e.signal {
+                    e.signal = signal;
+                    e.security = security.clone();
+                }
+                e.saved |= saved;
+            })
+            .or_insert(WifiNetwork {
+                ssid,
+                signal,
+                security,
+                connected,
+                saved,
+            });
+    }
+    finalize_wifi_list(by_ssid)
+}
+
+/// Parse `iw dev wlan0 scan` multi-line BSS output.
+pub fn parse_iw_scan(
+    raw: &str,
+    connected_ssid: Option<&str>,
+    saved_ssids: &[String],
+) -> Vec<WifiNetwork> {
+    let mut by_ssid: BTreeMap<String, WifiNetwork> = BTreeMap::new();
+    let mut cur_ssid: Option<String> = None;
+    let mut cur_signal: u8 = 0;
+    let mut cur_sec = "--".to_string();
+
+    let flush = |by_ssid: &mut BTreeMap<String, WifiNetwork>,
+                 cur_ssid: &mut Option<String>,
+                 cur_signal: &mut u8,
+                 cur_sec: &mut String| {
+        if let Some(ssid) = cur_ssid.take() {
+            if !ssid.is_empty() && !ssid.starts_with("\\x00") {
+                let connected = connected_ssid == Some(ssid.as_str());
+                let saved = connected || saved_ssids.iter().any(|s| s == &ssid);
+                let signal = *cur_signal;
+                let security = cur_sec.clone();
+                by_ssid
+                    .entry(ssid.clone())
+                    .and_modify(|e| {
+                        if connected {
+                            e.connected = true;
+                        }
+                        if signal > e.signal {
+                            e.signal = signal;
+                            e.security = security.clone();
+                        }
+                        e.saved |= saved;
+                    })
+                    .or_insert(WifiNetwork {
+                        ssid,
+                        signal,
+                        security,
+                        connected,
+                        saved,
+                    });
+            }
+        }
+        *cur_signal = 0;
+        *cur_sec = "--".to_string();
+    };
+
+    for line in raw.lines() {
+        if line.starts_with("BSS ") {
+            flush(&mut by_ssid, &mut cur_ssid, &mut cur_signal, &mut cur_sec);
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("SSID:") {
+            let s = rest.trim();
+            if !s.is_empty() {
+                cur_ssid = Some(s.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("signal:") {
+            let dbm_tok = rest.split_whitespace().next().unwrap_or("-90");
+            if let Ok(dbm) = dbm_tok.parse::<f32>() {
+                cur_signal = dbm_to_signal_pct(dbm);
+            }
+        } else if trimmed.starts_with("RSN:") {
+            cur_sec = "WPA2".to_string();
+        } else if trimmed.starts_with("WPA:") && cur_sec == "--" {
+            cur_sec = "WPA".to_string();
+        } else if trimmed.contains("SAE") {
+            cur_sec = "WPA3".to_string();
+        } else if trimmed.starts_with("capability:") && trimmed.contains("Privacy") && cur_sec == "--" {
+            cur_sec = "WEP".to_string();
+        }
+    }
+    flush(&mut by_ssid, &mut cur_ssid, &mut cur_signal, &mut cur_sec);
+    finalize_wifi_list(by_ssid)
+}
+
+fn parse_iw_link_ssid(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("SSID:") {
+            let ssid = rest.trim();
+            if !ssid.is_empty() {
+                return Some(ssid.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse `ip -4 addr show` or `nmcli -t -f IP4.ADDRESS dev show` output for IPv4 address.
 pub fn parse_ipv4_addr(raw: &str) -> Option<String> {
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -411,6 +669,26 @@ fn query_saved_wifi_ssids() -> Vec<String> {
         .collect()
 }
 
+fn query_wpa_networks() -> Vec<(String, String)> {
+    let Some((true, raw)) = run_cmd("wpa_cli", &["-i", "wlan0", "list_networks"]) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 2 {
+                let id = cols[0].trim();
+                let ssid = cols[1].trim();
+                if !id.is_empty() && !ssid.is_empty() {
+                    return Some((id.to_string(), ssid.to_string()));
+                }
+            }
+            None
+        })
+        .collect()
+}
+
 fn query_wifi_state() -> WifiStateUpdate {
     if let Some((ok, radio)) = run_cmd("nmcli", &["radio", "wifi"]) {
         if ok {
@@ -428,7 +706,7 @@ fn query_wifi_state() -> WifiStateUpdate {
             };
             let ssid = networks.iter().find(|n| n.connected).map(|n| n.ssid.clone());
             let ip = if ssid.is_some() {
-                run_cmd("ip", &["-4", "-o", "addr", "show", "wlan0"])
+                run_cmd("ip", &["-4", "addr", "show", "wlan0"])
                     .and_then(|(_, raw)| parse_ipv4_addr(&raw))
                     .or_else(|| {
                         run_cmd("nmcli", &["-t", "-f", "IP4.ADDRESS", "dev", "show"])
@@ -447,11 +725,26 @@ fn query_wifi_state() -> WifiStateUpdate {
         }
     }
 
-    // Fallback: wpa_cli + ip
-    if let Some((ok, status)) = run_cmd("wpa_cli", &["-i", "wlan0", "status"]) {
-        if ok {
-            let mut ssid = None;
-            let mut ip = None;
+    // BusyBox BaseOS fallback: sysfs rfkill + ip + wpa_cli / iw
+    let has_wlan =
+        Path::new("/sys/class/net/wlan0").exists() || Path::new(BASEOS_WIFI_LOAD_BIN).exists();
+    if has_wlan {
+        let enabled = Path::new("/sys/class/net/wlan0").exists()
+            && !is_wlan_rfkill_blocked()
+            && is_iface_up("wlan0");
+        if !enabled {
+            return WifiStateUpdate {
+                available: true,
+                enabled: false,
+                ssid: None,
+                ip: None,
+                networks: Vec::new(),
+            };
+        }
+
+        let mut ssid = None;
+        let mut ip = None;
+        if let Some((true, status)) = run_cmd("wpa_cli", &["-i", "wlan0", "status"]) {
             for line in status.lines() {
                 if let Some(v) = line.strip_prefix("ssid=") {
                     if !v.trim().is_empty() {
@@ -463,38 +756,43 @@ fn query_wifi_state() -> WifiStateUpdate {
                     }
                 }
             }
+        }
+        if ssid.is_none() {
+            ssid = run_cmd("iw", &["dev", "wlan0", "link"])
+                .and_then(|(ok, raw)| if ok { parse_iw_link_ssid(&raw) } else { None });
+        }
+        if ip.is_none() {
+            ip = run_cmd("ip", &["-4", "addr", "show", "wlan0"])
+                .and_then(|(_, raw)| parse_ipv4_addr(&raw));
+        }
+
+        let saved_ssids: Vec<String> = query_wpa_networks().into_iter().map(|(_, s)| s).collect();
+        let mut networks = if run_cmd("wpa_cli", &["-i", "wlan0", "ping"])
+            .is_some_and(|(ok, out)| ok && out.trim().eq_ignore_ascii_case("PONG"))
+        {
             let _ = run_cmd("wpa_cli", &["-i", "wlan0", "scan"]);
+            thread::sleep(Duration::from_millis(400));
             let scan_raw = run_cmd("wpa_cli", &["-i", "wlan0", "scan_results"])
                 .map(|(_, s)| s)
                 .unwrap_or_default();
-            let mut networks = Vec::new();
-            for line in scan_raw.lines().skip(1) {
-                let cols: Vec<&str> = line.split('\t').collect();
-                if cols.len() >= 5 {
-                    let s = cols[4].trim();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    let dbm = cols[2].trim().parse::<i32>().unwrap_or(-90);
-                    let signal = ((dbm + 100) * 2).clamp(0, 100) as u8;
-                    let connected = ssid.as_deref() == Some(s);
-                    networks.push(WifiNetwork {
-                        ssid: s.to_string(),
-                        signal,
-                        security: cols[3].trim().to_string(),
-                        connected,
-                        saved: connected,
-                    });
-                }
+            parse_wpa_cli_scan_results(&scan_raw, ssid.as_deref(), &saved_ssids)
+        } else {
+            Vec::new()
+        };
+
+        if networks.is_empty() {
+            if let Some((true, raw)) = run_cmd("iw", &["dev", "wlan0", "scan"]) {
+                networks = parse_iw_scan(&raw, ssid.as_deref(), &saved_ssids);
             }
-            return WifiStateUpdate {
-                available: true,
-                enabled: true,
-                ssid,
-                ip,
-                networks,
-            };
         }
+
+        return WifiStateUpdate {
+            available: true,
+            enabled: true,
+            ssid,
+            ip,
+            networks,
+        };
     }
 
     WifiStateUpdate {
@@ -508,9 +806,33 @@ fn query_wifi_state() -> WifiStateUpdate {
 
 fn toggle_wifi_radio(on: bool) -> String {
     let arg = if on { "on" } else { "off" };
-    match run_cmd("nmcli", &["radio", "wifi", arg]) {
-        Some((true, _)) => if on { "Wi-Fi 已开启" } else { "Wi-Fi 已关闭" }.to_string(),
-        _ => "Wi-Fi 开关操作失败".to_string(),
+    if let Some((ok, _)) = run_cmd("nmcli", &["radio", "wifi", arg]) {
+        return if ok {
+            if on { "Wi-Fi 已开启" } else { "Wi-Fi 已关闭" }.to_string()
+        } else {
+            "Wi-Fi 开关操作失败".to_string()
+        };
+    }
+
+    // BusyBox BaseOS fallback
+    if on {
+        ensure_wlan_interface_loaded();
+        set_wlan_rfkill_blocked(false);
+        let _ = run_cmd("ip", &["link", "set", "wlan0", "up"]);
+        if is_iface_up("wlan0") && !is_wlan_rfkill_blocked() {
+            "Wi-Fi 已开启".to_string()
+        } else {
+            "Wi-Fi 开启失败".to_string()
+        }
+    } else {
+        let _ = run_cmd("wpa_cli", &["-i", "wlan0", "disconnect"]);
+        let _ = run_cmd("ip", &["link", "set", "wlan0", "down"]);
+        set_wlan_rfkill_blocked(true);
+        if !is_iface_up("wlan0") || is_wlan_rfkill_blocked() {
+            "Wi-Fi 已关闭".to_string()
+        } else {
+            "Wi-Fi 关闭失败".to_string()
+        }
     }
 }
 
@@ -523,24 +845,115 @@ fn connect_wifi(ssid: &str, password: Option<&str>) -> String {
         ),
         _ => run_cmd("nmcli", &["dev", "wifi", "connect", ssid]),
     };
-    match res {
-        Some((true, _)) => format!("已连接 {ssid}"),
-        Some((false, _)) => format!("连接 {ssid} 失败"),
-        None => "未找到 nmcli".to_string(),
+    if let Some((ok, _)) = res {
+        return if ok {
+            format!("已连接 {ssid}")
+        } else {
+            format!("连接 {ssid} 失败")
+        };
+    }
+
+    // BusyBox BaseOS fallback: wpa_supplicant + wpa_cli + udhcpc
+    ensure_wlan_interface_loaded();
+    set_wlan_rfkill_blocked(false);
+    let _ = run_cmd("ip", &["link", "set", "wlan0", "up"]);
+    if !ensure_wpa_supplicant_running() {
+        return "无法启动 wpa_supplicant".to_string();
+    }
+
+    let net_id = if let Some((existing_id, _)) = query_wpa_networks()
+        .into_iter()
+        .find(|(_, s)| s == ssid)
+    {
+        existing_id
+    } else {
+        match run_cmd("wpa_cli", &["-i", "wlan0", "add_network"]) {
+            Some((true, out)) => out.trim().to_string(),
+            _ => return format!("创建 {ssid} 网络配置失败"),
+        }
+    };
+
+    let quoted_ssid = wpa_quote(ssid);
+    let _ = run_cmd(
+        "wpa_cli",
+        &["-i", "wlan0", "set_network", &net_id, "ssid", &quoted_ssid],
+    );
+    match password {
+        Some(pw) if !pw.is_empty() => {
+            let quoted_pw = wpa_quote(pw);
+            let _ = run_cmd(
+                "wpa_cli",
+                &["-i", "wlan0", "set_network", &net_id, "psk", &quoted_pw],
+            );
+        }
+        _ => {
+            let _ = run_cmd(
+                "wpa_cli",
+                &["-i", "wlan0", "set_network", &net_id, "key_mgmt", "NONE"],
+            );
+        }
+    }
+    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "select_network", &net_id]);
+    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "enable_network", &net_id]);
+    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "save_config"]);
+
+    let mut completed = false;
+    for _ in 0..12 {
+        thread::sleep(Duration::from_millis(500));
+        if let Some((true, status)) = run_cmd("wpa_cli", &["-i", "wlan0", "status"]) {
+            if status
+                .lines()
+                .any(|l| l.trim() == "wpa_state=COMPLETED")
+            {
+                completed = true;
+                break;
+            }
+        }
+    }
+    if completed {
+        let _ = run_cmd("udhcpc", &["-i", "wlan0", "-n", "-q", "-t", "5"]);
+        format!("已连接 {ssid}")
+    } else {
+        format!("连接 {ssid} 失败")
     }
 }
 
 fn disconnect_wifi() -> String {
-    match run_cmd("nmcli", &["dev", "disconnect", "wlan0"]) {
+    if let Some((ok, _)) = run_cmd("nmcli", &["dev", "disconnect", "wlan0"]) {
+        return if ok {
+            "已断开 Wi-Fi".to_string()
+        } else {
+            "断开 Wi-Fi 失败".to_string()
+        };
+    }
+    match run_cmd("wpa_cli", &["-i", "wlan0", "disconnect"]) {
         Some((true, _)) => "已断开 Wi-Fi".to_string(),
         _ => "断开 Wi-Fi 失败".to_string(),
     }
 }
 
 fn forget_wifi(ssid: &str) -> String {
-    match run_cmd("nmcli", &["connection", "delete", "id", ssid]) {
-        Some((true, _)) => format!("已忘记网络 {ssid}"),
-        _ => format!("无法删除网络 {ssid}"),
+    if let Some((ok, _)) = run_cmd("nmcli", &["connection", "delete", "id", ssid]) {
+        return if ok {
+            format!("已忘记网络 {ssid}")
+        } else {
+            format!("无法删除网络 {ssid}")
+        };
+    }
+    let mut removed = false;
+    for (id, saved_ssid) in query_wpa_networks() {
+        if saved_ssid == ssid
+            && run_cmd("wpa_cli", &["-i", "wlan0", "remove_network", &id])
+                .is_some_and(|(ok, _)| ok)
+        {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = run_cmd("wpa_cli", &["-i", "wlan0", "save_config"]);
+        format!("已忘记网络 {ssid}")
+    } else {
+        format!("无法删除网络 {ssid}")
     }
 }
 
@@ -598,7 +1011,8 @@ fn toggle_bt_power(on: bool) -> String {
     let arg = if on { "on" } else { "off" };
     match run_cmd("bluetoothctl", &["power", arg]) {
         Some((true, _)) => if on { "蓝牙已开启" } else { "蓝牙已关闭" }.to_string(),
-        _ => "蓝牙开关操作失败".to_string(),
+        Some((false, _)) => "蓝牙开关操作失败".to_string(),
+        None => BT_UNSUPPORTED_MSG.to_string(),
     }
 }
 
@@ -607,21 +1021,24 @@ fn connect_bt_device(mac: &str) -> String {
     let _ = run_cmd("bluetoothctl", &["trust", mac]);
     match run_cmd("bluetoothctl", &["connect", mac]) {
         Some((true, _)) => "蓝牙设备已连接".to_string(),
-        _ => "蓝牙连接失败".to_string(),
+        Some((false, _)) => "蓝牙连接失败".to_string(),
+        None => BT_UNSUPPORTED_MSG.to_string(),
     }
 }
 
 fn disconnect_bt_device(mac: &str) -> String {
     match run_cmd("bluetoothctl", &["disconnect", mac]) {
         Some((true, _)) => "蓝牙设备已断开".to_string(),
-        _ => "蓝牙断开失败".to_string(),
+        Some((false, _)) => "蓝牙断开失败".to_string(),
+        None => BT_UNSUPPORTED_MSG.to_string(),
     }
 }
 
 fn remove_bt_device(mac: &str) -> String {
     match run_cmd("bluetoothctl", &["remove", mac]) {
         Some((true, _)) => "已移除蓝牙设备".to_string(),
-        _ => "移除蓝牙设备失败".to_string(),
+        Some((false, _)) => "移除蓝牙设备失败".to_string(),
+        None => BT_UNSUPPORTED_MSG.to_string(),
     }
 }
 
@@ -650,6 +1067,66 @@ mod tests {
         assert!(list[1].saved);
         assert_eq!(list[2].ssid, "Pocket:5G");
         assert!(list[2].is_secured());
+    }
+
+    #[test]
+    fn parse_iface_flags_up_checks_iff_up_bit() {
+        assert!(parse_iface_flags_up("0x1003\n"));
+        assert!(!parse_iface_flags_up("0x1002\n"));
+        assert!(parse_iface_flags_up("0x1"));
+        assert!(!parse_iface_flags_up("0x0"));
+        assert!(!parse_iface_flags_up("invalid"));
+    }
+
+    #[test]
+    fn wpa_cli_scan_results_parser_dedups_and_normalizes() {
+        let raw = "\
+bssid / frequency / signal level / flags / ssid
+aa:bb:cc:dd:ee:01\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tPocketHome
+aa:bb:cc:dd:ee:02\t2412\t-70\t[WPA2-PSK-CCMP][ESS]\tPocketHome
+aa:bb:cc:dd:ee:03\t2437\t-60\t[ESS]\tCafeFree
+aa:bb:cc:dd:ee:04\t5200\t-48\t[WPA2-SAE-CCMP][ESS]\tOffice5G
+";
+        let saved = vec!["CafeFree".to_string()];
+        let list = parse_wpa_cli_scan_results(raw, Some("PocketHome"), &saved);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].ssid, "PocketHome");
+        assert!(list[0].connected);
+        assert_eq!(list[0].signal, 96);
+        assert_eq!(list[0].security, "WPA2");
+        assert_eq!(list[1].ssid, "Office5G");
+        assert_eq!(list[1].security, "WPA3");
+        assert_eq!(list[2].ssid, "CafeFree");
+        assert!(!list[2].is_secured());
+        assert!(list[2].saved);
+    }
+
+    #[test]
+    fn iw_scan_parser_handles_bss_blocks_and_security() {
+        let raw = "\
+BSS 11:22:33:44:55:66(on wlan0)
+\tsignal: -55.00 dBm
+\tcapability: ESS Privacy (0x0411)
+\tSSID: Studio5G
+\tRSN:\t * Version: 1
+BSS aa:bb:cc:dd:ee:ff(on wlan0)
+\tsignal: -42.00 dBm
+\tcapability: ESS (0x0401)
+\tSSID: GuestOpen
+BSS 77:88:99:aa:bb:cc(on wlan0)
+\tsignal: -72.00 dBm
+\tSSID: Studio5G
+\tRSN:\t * Version: 1
+";
+        let list = parse_iw_scan(raw, Some("Studio5G"), &[]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].ssid, "Studio5G");
+        assert!(list[0].connected);
+        assert_eq!(list[0].signal, 90);
+        assert_eq!(list[0].security, "WPA2");
+        assert_eq!(list[1].ssid, "GuestOpen");
+        assert!(!list[1].is_secured());
+        assert_eq!(list[1].signal, 100);
     }
 
     #[test]
