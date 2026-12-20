@@ -1,7 +1,9 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
+pub mod collection;
 pub mod fan;
 pub mod ftp;
+pub mod fxp;
 pub mod modzip;
 pub mod ops;
 pub mod services;
@@ -21,9 +23,11 @@ use flux_core::{
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_mod::{
-    BlueLightFilter, DpadDebounceTier, GbPalette, HandheldColorMode, HotkeyConfig, LedColorSource,
-    PerfProfile, RewindMode, UserPrefs, discover_core_mods, discover_fonts, discover_themes,
-    discover_wallpapers, is_supported_font_ext, is_supported_wallpaper_ext,
+    ALL_PERMISSIONS, BlueLightFilter, DEFAULT_LUA_TIMEOUT_MS, DpadDebounceTier, GbPalette,
+    HandheldColorMode, HotkeyConfig, LedColorSource, ModPermissionsStore, PerfProfile, RewindMode,
+    SandboxRuntimePaths, UserPrefs, discover_core_mods, discover_fonts, discover_script_mods,
+    discover_themes, discover_wallpapers, is_supported_font_ext, is_supported_wallpaper_ext,
+    run_script_hook, trigger_hook_for_enabled_mods,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -205,6 +209,23 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
     let stop_bg = Arc::clone(&stop);
     let lan_ip_bg = lan_ip.clone();
     let lan_url_bg = lan_url.clone();
+
+    // Non-blocking Lua script Mod `after_boot` lifecycle hook.
+    {
+        let ctx_boot = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("fluxui-lua-after-boot".into())
+            .spawn(move || {
+                let paths = build_lua_paths(&ctx_boot);
+                let _ = trigger_hook_for_enabled_mods(
+                    &ctx_boot.mods_roots,
+                    &mod_permissions_path(&ctx_boot),
+                    "after_boot",
+                    json!({ "version": ctx_boot.version }),
+                    &paths,
+                );
+            });
+    }
 
     let join = thread::Builder::new()
         .name("fluxui-web".into())
@@ -760,6 +781,421 @@ fn sync_associated_files_on_rename(
     sum
 }
 
+fn config_dir_of(ctx: &WebServerContext) -> PathBuf {
+    ctx.user_prefs_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn mod_permissions_path(ctx: &WebServerContext) -> PathBuf {
+    config_dir_of(ctx).join("mod_permissions.toml")
+}
+
+fn build_lua_paths(ctx: &WebServerContext) -> SandboxRuntimePaths {
+    let platform_count = load_effective_catalog(ctx)
+        .map(|c| c.platforms.len())
+        .unwrap_or(0);
+    SandboxRuntimePaths {
+        games_dir: ctx.games_dir.clone(),
+        config_dir: config_dir_of(ctx),
+        version: ctx.version.clone(),
+        platform_count,
+    }
+}
+
+fn build_fxp_roots(ctx: &WebServerContext) -> fxp::FxpTargetRoots {
+    let cfg_dir = config_dir_of(ctx);
+    let sd_root = ctx
+        .games_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cfg_dir.clone());
+    let bios_dir = std::env::var_os("FLUXUI_BIOS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sd_root.join("BIOS"));
+    let dat_dir = std::env::var_os("FLUXUI_DAT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sd_root.join("DAT"));
+    let mods_dir = ctx
+        .mods_roots
+        .last()
+        .cloned()
+        .unwrap_or_else(|| sd_root.join("Mods"));
+    fxp::FxpTargetRoots {
+        platforms_overlay_dir: ctx.platforms_overlay_dir.clone(),
+        cores_dir: modzip::default_user_cores_dir(),
+        bios_dir,
+        dat_dir,
+        mods_dir,
+        themes_dir: ctx.themes_root.clone(),
+        installed_json_path: cfg_dir.join("fxp").join("installed.json"),
+    }
+}
+
+fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, path: &str) {
+    let method = req.method().clone();
+    match (method, path) {
+        // ---- Module A: Web Collection ZIP ----
+        (Method::Get, "/api/collections/export") => {
+            let plat_id = query_param(raw_url, "platform").unwrap_or_default();
+            let include_saves = matches!(
+                query_param(raw_url, "include_saves")
+                    .as_deref()
+                    .map(|s| s.trim()),
+                Some("1") | Some("true") | Some("yes")
+            );
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let Some(plat) = find_platform(&catalog, &plat_id).cloned() else {
+                let _ = req.respond(err_response(404, "unknown platform"));
+                return;
+            };
+            let tmp_dir = collection::collection_tmp_dir(&config_dir_of(ctx));
+            match collection::export_platform_collection(
+                &plat,
+                &ctx.games_dir,
+                &ctx.saves_dir,
+                &ctx.cheats_dir,
+                &tmp_dir,
+                include_saves,
+            ) {
+                Ok((zip_path, _manifest)) => match collection::TempFileReader::open(zip_path) {
+                    Ok(reader) => {
+                        let len = reader.len() as usize;
+                        let mut resp = Response::new(
+                            StatusCode(200),
+                            vec![],
+                            reader,
+                            Some(len),
+                            None,
+                        );
+                        if let Ok(h) = Header::from_bytes("Content-Type", "application/zip") {
+                            resp.add_header(h);
+                        }
+                        let disp = format!(
+                            "attachment; filename=\"fluxui-collection-{}.zip\"",
+                            plat.id
+                        );
+                        if let Ok(h) = Header::from_bytes("Content-Disposition", disp.as_bytes()) {
+                            resp.add_header(h);
+                        }
+                        let _ = req.respond(resp);
+                    }
+                    Err(e) => {
+                        let _ = req.respond(err_response(500, &format!("open export zip failed: {e}")));
+                    }
+                },
+                Err(e) => {
+                    let _ = req.respond(err_response(500, &e));
+                }
+            }
+        }
+        (Method::Post, "/api/collections/import/init") => {
+            #[derive(Deserialize)]
+            struct InitReq {
+                filename: String,
+                total_size: u64,
+                #[serde(default)]
+                chunk_size: Option<usize>,
+            }
+            let resp = match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<InitReq>(&body) {
+                    Ok(info) => {
+                        let tmp_dir = collection::collection_tmp_dir(&config_dir_of(ctx));
+                        match collection::init_chunked_upload(
+                            &tmp_dir,
+                            &info.filename,
+                            info.total_size,
+                            info.chunk_size,
+                        ) {
+                            Ok((upload_id, chunk_size)) => json_response(
+                                200,
+                                json!({ "upload_id": upload_id, "chunk_size": chunk_size }),
+                            ),
+                            Err(e) => err_response(400, &e),
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/collections/import/chunk") => {
+            let upload_id = query_param(raw_url, "upload_id").unwrap_or_default();
+            let index: u64 = query_param(raw_url, "index")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let resp = match read_body_limited(&mut req, collection::MAX_CHUNK_BYTES) {
+                Ok(data) => {
+                    let tmp_dir = collection::collection_tmp_dir(&config_dir_of(ctx));
+                    match collection::write_upload_chunk(&tmp_dir, &upload_id, index, &data) {
+                        Ok(written_to) => json_response(
+                            200,
+                            json!({ "ok": true, "upload_id": upload_id, "index": index, "offset_end": written_to }),
+                        ),
+                        Err(e) => err_response(400, &e),
+                    }
+                }
+                Err(e) => err_response(400, e),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/collections/import/commit") => {
+            #[derive(Deserialize)]
+            struct CommitReq {
+                upload_id: String,
+                #[serde(default)]
+                target_platform: Option<String>,
+            }
+            let resp = match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<CommitReq>(&body) {
+                    Ok(info) => {
+                        let tmp_dir = collection::collection_tmp_dir(&config_dir_of(ctx));
+                        let catalog = load_effective_catalog(ctx).unwrap_or_default();
+                        let plat_opt = info
+                            .target_platform
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|id| find_platform(&catalog, id).cloned())
+                            .or_else(|| catalog.platforms.first().cloned());
+                        match plat_opt {
+                            Some(plat) => match collection::commit_chunked_upload(
+                                &tmp_dir,
+                                &info.upload_id,
+                                &plat,
+                                &ctx.games_dir,
+                                &ctx.saves_dir,
+                                &ctx.cheats_dir,
+                            ) {
+                                Ok(summary) => {
+                                    ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                    json_response(
+                                        200,
+                                        serde_json::to_value(summary)
+                                            .unwrap_or_else(|_| json!({ "ok": true })),
+                                    )
+                                }
+                                Err(e) => err_response(400, &e),
+                            },
+                            None => err_response(400, "no target platform available"),
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Delete, p) if p.starts_with("/api/collections/import/") => {
+            let upload_id = url_decode(&p["/api/collections/import/".len()..]);
+            let tmp_dir = collection::collection_tmp_dir(&config_dir_of(ctx));
+            let resp = match collection::cancel_chunked_upload(&tmp_dir, &upload_id) {
+                Ok(()) => json_response(200, json!({ "ok": true })),
+                Err(e) => err_response(400, &e),
+            };
+            let _ = req.respond(resp);
+        }
+
+        // ---- Module B: .fxp Extension Packs ----
+        (Method::Get, "/api/fxp/installed") => {
+            let roots = build_fxp_roots(ctx);
+            let store = fxp::InstalledFxpStore::load(&roots.installed_json_path);
+            let items: Vec<_> = store
+                .packages
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "version": p.version,
+                        "kind": p.kind.as_str(),
+                        "description": p.description,
+                        "files_count": p.files_installed.len(),
+                        "installed_at_unix": p.installed_at_unix,
+                    })
+                })
+                .collect();
+            let _ = req.respond(json_response(200, json!({ "items": items })));
+        }
+        (Method::Post, "/api/fxp/install") => {
+            let roots = build_fxp_roots(ctx);
+            let tmp_dir = config_dir_of(ctx).join("fxp");
+            let _ = fs::create_dir_all(&tmp_dir);
+            let tmp_fxp = tmp_dir.join(format!(
+                ".upload_{}.fxp.tmp",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let write_res = (|| -> Result<u64, String> {
+                let file = fs::File::create(&tmp_fxp)
+                    .map_err(|e| format!("create temp fxp failed: {e}"))?;
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                let mut limited = req.as_reader().take(fxp::MAX_FXP_UPLOAD_BYTES + 1);
+                let written = std::io::copy(&mut limited, &mut writer)
+                    .map_err(|e| format!("stream copy failed: {e}"))?;
+                use std::io::Write;
+                writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                if written > fxp::MAX_FXP_UPLOAD_BYTES {
+                    return Err("fxp upload exceeds 256 MiB limit".into());
+                }
+                Ok(written)
+            })();
+            let resp = match write_res {
+                Ok(_) => match fxp::install_fxp_package(&tmp_fxp, &roots) {
+                    Ok(report) => {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(
+                            200,
+                            serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": true })),
+                        )
+                    }
+                    Err(e) => err_response(400, &e),
+                },
+                Err(e) => err_response(400, &e),
+            };
+            let _ = fs::remove_file(&tmp_fxp);
+            let _ = req.respond(resp);
+        }
+        (Method::Delete, p) if p.starts_with("/api/fxp/") => {
+            let pack_id = url_decode(&p["/api/fxp/".len()..]);
+            let roots = build_fxp_roots(ctx);
+            let resp = match fxp::uninstall_fxp_package(&pack_id, &roots) {
+                Ok(removed) => {
+                    ctx.reload_seq.fetch_add(1, Ordering::Release);
+                    json_response(200, json!({ "ok": true, "id": pack_id, "removed_files": removed }))
+                }
+                Err(e) => err_response(404, &e),
+            };
+            let _ = req.respond(resp);
+        }
+
+        // ---- Module C: Lua 5.4 Script Mods & Permissions ----
+        (Method::Get, "/api/mods/scripts") => {
+            let store = ModPermissionsStore::load(&mod_permissions_path(ctx));
+            let mods = discover_script_mods(&ctx.mods_roots);
+            let items: Vec<_> = mods
+                .into_iter()
+                .map(|m| {
+                    let perm = store.get(&m.manifest.id);
+                    json!({
+                        "id": m.manifest.id,
+                        "name": m.manifest.name,
+                        "version": m.manifest.version,
+                        "description": m.manifest.description,
+                        "entry": m.manifest.entry,
+                        "hooks": m.manifest.hooks,
+                        "permissions": m.manifest.permissions,
+                        "manual_actions": m.manifest.manual_actions,
+                        "enabled": perm.enabled,
+                        "granted": perm.granted,
+                    })
+                })
+                .collect();
+            let _ = req.respond(json_response(
+                200,
+                json!({ "items": items, "all_permissions": ALL_PERMISSIONS }),
+            ));
+        }
+        (Method::Post, "/api/mods/scripts/permissions") => {
+            #[derive(Deserialize)]
+            struct PermReq {
+                mod_id: String,
+                enabled: bool,
+                #[serde(default)]
+                granted: Vec<String>,
+            }
+            let resp = match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<PermReq>(&body) {
+                    Ok(info) => {
+                        let ppath = mod_permissions_path(ctx);
+                        let mut store = ModPermissionsStore::load(&ppath);
+                        store.set_entry(&info.mod_id, info.enabled, info.granted);
+                        match store.save(&ppath) {
+                            Ok(()) => {
+                                let saved = store.get(&info.mod_id);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "mod_id": info.mod_id,
+                                        "enabled": saved.enabled,
+                                        "granted": saved.granted,
+                                    }),
+                                )
+                            }
+                            Err(e) => err_response(500, &e),
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/mods/scripts/run") => {
+            #[derive(Deserialize)]
+            struct RunReq {
+                mod_id: String,
+                action_id: String,
+            }
+            let resp = match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<RunReq>(&body) {
+                    Ok(info) => {
+                        let mods = discover_script_mods(&ctx.mods_roots);
+                        let Some(target) = mods.into_iter().find(|m| m.manifest.id == info.mod_id)
+                        else {
+                            let _ = req.respond(err_response(404, "script mod not found"));
+                            return;
+                        };
+                        let store = ModPermissionsStore::load(&mod_permissions_path(ctx));
+                        let perm = store.get(&target.manifest.id);
+                        if !perm.enabled {
+                            let _ = req.respond(err_response(403, "script mod is disabled"));
+                            return;
+                        }
+                        let paths = build_lua_paths(ctx);
+                        let res = run_script_hook(
+                            &target,
+                            &perm,
+                            "manual",
+                            json!({ "action_id": info.action_id }),
+                            &paths,
+                            Duration::from_millis(DEFAULT_LUA_TIMEOUT_MS),
+                        );
+                        let status = if res.ok {
+                            200
+                        } else if res
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("permission denied"))
+                        {
+                            403
+                        } else {
+                            400
+                        };
+                        json_response(
+                            status,
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false })),
+                        )
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            };
+            let _ = req.respond(resp);
+        }
+        _ => {
+            let _ = req.respond(err_response(404, "not found"));
+        }
+    }
+}
+
 fn handle_request(
     mut req: Request,
     ctx: &WebServerContext,
@@ -773,6 +1209,13 @@ fn handle_request(
 
     if path.starts_with("/api/ops/") {
         ops::handle_ops_request(req, ctx, &raw_url, path);
+        return;
+    }
+    if path.starts_with("/api/collections/")
+        || path.starts_with("/api/fxp/")
+        || path.starts_with("/api/mods/scripts")
+    {
+        handle_m16_request(req, ctx, &raw_url, path);
         return;
     }
 
@@ -1986,6 +2429,13 @@ fn handle_request(
             }
             let target_path = target_dir.join(&filename);
             let tmp_path = target_dir.join(format!(".{filename}.uploading"));
+            let _ = trigger_hook_for_enabled_mods(
+                &ctx.mods_roots,
+                &mod_permissions_path(ctx),
+                "before_upload",
+                json!({ "platform_id": plat.id, "filename": filename }),
+                &build_lua_paths(ctx),
+            );
             let written_res = (|| -> Result<u64, String> {
                 let file = fs::File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
                 let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
@@ -2006,6 +2456,13 @@ fn handle_request(
                         err_response(500, &format!("rename failed: {e}"))
                     } else {
                         ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        let _ = trigger_hook_for_enabled_mods(
+                            &ctx.mods_roots,
+                            &mod_permissions_path(ctx),
+                            "after_upload",
+                            json!({ "platform_id": plat.id, "filename": filename, "size": written }),
+                            &build_lua_paths(ctx),
+                        );
                         json_response(
                             200,
                             json!({
@@ -2278,7 +2735,16 @@ fn handle_request(
                 sync_all_platforms_with_games(&cfg, &ctx.saves_dir, Some(&ctx.games_dir), &catalog)
             };
             match res {
-                Ok(summary) => json_response(200, serde_json::to_value(summary).unwrap_or_else(|_| json!({}))),
+                Ok(summary) => {
+                    let _ = trigger_hook_for_enabled_mods(
+                        &ctx.mods_roots,
+                        &mod_permissions_path(ctx),
+                        "after_sync",
+                        json!({ "platform_id": plat_filter }),
+                        &build_lua_paths(ctx),
+                    );
+                    json_response(200, serde_json::to_value(summary).unwrap_or_else(|_| json!({})))
+                }
                 Err(e) => err_response(400, &e),
             }
         }
