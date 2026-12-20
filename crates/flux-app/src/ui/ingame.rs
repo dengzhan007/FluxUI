@@ -1,4 +1,6 @@
-//! In-process libretro game loop, data-driven hotkey state machine, native pause menu,
+//! In-process libretro game loop, data-driven hotkey state machine, linkSlot-aligned 7-item
+//! native pause menu (`即时存档相册` / `金手指` / `查看攻略` / `联机` / `快捷键一览` /
+//! `重新开始游戏` / `退出游戏`), long-press Power menu (`重启` / `关机` / `休眠`),
 //! full 16-button remap/Turbo & game hotkeys with Press-A 5s countdown capture,
 //! in-game TXT/EPUB guide reader, smooth 60 FPS async XOR+LZ4 Rewind / FF coordination,
 //! and `HOME` background suspend / 0ms resume.
@@ -9,8 +11,10 @@
 use super::controls::{CapturePollResult, RemapMenuState, apply_controls, render_remap_submenu};
 use super::guide::{GuideReaderState, find_guide_files, render_guide_reader};
 use super::hotkeys::{HotkeyCommand, HotkeyStateMachine};
-use super::render::render_volume_osd;
-use super::state::{AppState, visible_window};
+use super::menu::{PowerAction, PowerMenuState};
+use super::render::{render_power_menu_modal, render_volume_osd};
+use super::state::AppState;
+use super::sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
 use crate::canvas::{
     Canvas, DecodedImage, SCREEN_H, SCREEN_W, load_image, parse_hex_color, with_alpha,
 };
@@ -18,18 +22,19 @@ use crate::sdl2::{AsyncGamePresenter, GameFrameMeta, InputAction, SdlVideo};
 use flux_audio::{AudioEngine, SfxKind};
 use flux_core::{GameEntry, PlatformDef};
 use flux_libretro::{
-    AspectMode, CheatSet, LibretroCore, LoadError, REWIND_SAMPLE_INTERVAL_FRAMES, RewindThread,
-    VideoFilter, default_cheats_dir, find_cheat_file, resolve_core_path,
+    AspectMode, CheatSet, DiscoveredRoom, HostConfig, JoinConfig, LibretroCore, LoadError,
+    NetplayMode, NetplayState, NetplayStatus, REWIND_SAMPLE_INTERVAL_FRAMES, RewindThread,
+    default_cheats_dir, find_cheat_file, resolve_core_path,
 };
 use flux_mod::{
-    BlueLightFilter, CoreRunnerPreference, DiscoveredCoreMod, GbPalette, HandheldColorMode,
+    CoreRunnerPreference, DiscoveredCoreMod, HotkeyButton, HotkeyConfig, HotkeyTrigger,
     ThemeScheme, ThemeVariant,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 18;
+const PAUSE_MENU_COUNT: usize = 7;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
@@ -37,6 +42,15 @@ const FAST_FORWARD_GUARD_US: u64 = 15_500;
 pub enum InGameExit {
     Exited,
     Suspended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseSubpage {
+    None,
+    SaveGallery,
+    Cheats,
+    Netplay,
+    HotkeyOverview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,7 +359,10 @@ fn load_slot_preview(
     let idx = (slot as usize).min(9);
     let meta = fs::metadata(state_path).ok();
     let has_state = meta.as_ref().is_some_and(|m| m.is_file());
-    let size_label = meta.as_ref().filter(|m| m.is_file()).map(|m| format_file_size(m.len()));
+    let size_label = meta
+        .as_ref()
+        .filter(|m| m.is_file())
+        .map(|m| format_file_size(m.len()));
     let mtime_label = meta
         .as_ref()
         .filter(|m| m.is_file())
@@ -471,6 +488,100 @@ fn load_state_file(core: &mut LibretroCore, path: &Path, slot: u8) -> Result<usi
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_ingame_sleep(
+    sdl: &mut SdlVideo,
+    audio: &mut AudioEngine,
+    state: &AppState,
+    platform: &PlatformDef,
+    platform_perf_hint: Option<flux_mod::PerfProfile>,
+    core: &LibretroCore,
+    sram_path: &Path,
+    axis_state: &mut (i8, i8),
+    paused: bool,
+    fast_forward: bool,
+) {
+    audio.clear_game_stream();
+    audio.end_game_stream();
+    audio.pause_and_release();
+    if !state.netplay.guardrails().guest_sram_write_blocked {
+        let _ = core.save_sram(sram_path);
+    }
+    super::hwctrl::apply_perf_profile_for_platform_with_hint(
+        state.user_prefs.perf_profile,
+        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        platform_perf_hint,
+        &platform.id,
+        super::hwctrl::PerfContext::Sleep,
+    );
+    super::hwctrl::set_backlight_off();
+    let led = flux_led::LedClient::from_env();
+    led.brightness(0);
+
+    // Wait briefly so power button release completes before entering S3 mem sleep.
+    std::thread::sleep(Duration::from_millis(250));
+    let _ = sdl.poll_ingame(axis_state);
+
+    match super::hwctrl::enter_s3_mem_sleep() {
+        Ok(()) => {
+            // Drain residual wake-key events so wakeup press doesn't re-trigger sleep.
+            std::thread::sleep(Duration::from_millis(180));
+            let _ = sdl.poll_ingame(axis_state);
+        }
+        Err(err) => {
+            eprintln!(
+                "FluxUI ingame sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep"
+            );
+            let mut was_ext_power = super::hwctrl::is_external_power_or_charging();
+            let mut last_power_poll = Instant::now();
+            loop {
+                sdl.delay(50);
+                let wake_actions = sdl.poll_actions(axis_state);
+                let unplugged_wake = if last_power_poll.elapsed() >= Duration::from_millis(250) {
+                    last_power_poll = Instant::now();
+                    super::should_wake_on_power_unplug(
+                        &mut was_ext_power,
+                        super::hwctrl::is_external_power_or_charging(),
+                    )
+                } else {
+                    false
+                };
+                if !wake_actions.is_empty() || unplugged_wake {
+                    if unplugged_wake {
+                        eprintln!(
+                            "FluxUI ingame sleep: external power unplugged during soft sleep, waking screen"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    super::hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
+    let wake_ctx = if paused {
+        super::hwctrl::PerfContext::Paused
+    } else if fast_forward {
+        super::hwctrl::PerfContext::FastForward
+    } else {
+        super::hwctrl::PerfContext::InGame
+    };
+    super::hwctrl::apply_perf_profile_for_platform_with_hint(
+        state.user_prefs.perf_profile,
+        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        platform_perf_hint,
+        &platform.id,
+        wake_ctx,
+    );
+    if state.user_prefs.led_enabled {
+        led.brightness(state.user_prefs.effective_led_brightness());
+        let lcol = state.active_led_color().to_string();
+        led.mode(&lcol);
+    }
+    audio.resume();
+    audio.begin_game_stream();
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_ingame_loop(
     sdl: &mut SdlVideo,
     canvas: &mut Canvas,
@@ -508,8 +619,18 @@ pub fn run_ingame_loop(
 
     let mut paused = false;
     let mut pause_idx: usize = 0;
+    let mut pause_subpage = PauseSubpage::None;
     let mut pause_dirty: u8 = 0;
     let mut thumb_cache: [Option<Option<DecodedImage>>; 10] = Default::default();
+
+    // Long-press Power menu (strictly 3 items: 重启 / 关机[default] / 休眠)
+    let mut power_menu = PowerMenuState::default();
+    let mut power_battery_pct: Option<u8> = None;
+    let mut power_dirty: u8 = 0;
+
+    // Netplay subpage state
+    let mut netplay_rooms: Vec<DiscoveredRoom> = Vec::new();
+    let mut netplay_idx: usize = 0;
 
     // Bezel overlay (loaded once at game start)
     let mod_root = state.themes[state.theme_idx].root_dir.as_deref();
@@ -538,7 +659,6 @@ pub fn run_ingame_loop(
             core.apply_cheats(&cheat_set.entries);
         }
     }
-    let mut cheat_menu_open = false;
     let mut cheat_idx: usize = 0;
 
     // In-game Remap & Hotkeys submenu (Press-A 5s countdown capture) + TXT/EPUB Guide reader
@@ -553,8 +673,7 @@ pub fn run_ingame_loop(
     let mut fps_window_frames: u32 = 0;
     let mut fps_display_val: f32 = fps as f32;
 
-    // Non-blocking background XOR+LZ4 Rewind worker (default: 2D ON / 3D OFF, configurable on Web UI)
-    // + FF (Hold + Locked Toggle) mutual-exclusion state
+    // Non-blocking background XOR+LZ4 Rewind worker + FF mutual-exclusion state
     let mut rewind_active = state.user_prefs.effective_rewind_enabled(&platform.id);
     let rewind_thread = RewindThread::spawn(state.user_prefs.effective_rewind_buffer_mb());
     let mut rewind_frame_counter: u32 = 0;
@@ -625,755 +744,1376 @@ pub fn run_ingame_loop(
 
     let mut presenter = AsyncGamePresenter::start(sdl)?;
     let res = (|| -> Result<InGameExit, String> {
-    loop {
-        let now = Instant::now();
-        if let Some((_, until)) = &state.volume_osd {
-            if now >= *until {
-                state.volume_osd = None;
-                if paused {
-                    pause_dirty = pause_dirty.max(2);
-                }
-            }
-        }
-        if let Some((_, until)) = &ingame_toast {
-            if now >= *until {
-                ingame_toast = None;
-                if paused {
-                    pause_dirty = pause_dirty.max(2);
-                }
-            }
-        }
-
-        let (joy, actions, sys_btns) = sdl.poll_ingame(&mut axis_state);
-
-        // Hardware Vol+ / Vol- & PowerButton work seamlessly in both gameplay and pause menu
-        if actions.contains(&InputAction::PowerButton) {
-            audio.clear_game_stream();
-            audio.end_game_stream();
-            audio.pause_and_release();
-            if !state.netplay.guardrails().guest_sram_write_blocked {
-                let _ = core.save_sram(&sram_path);
-            }
-            super::hwctrl::apply_perf_profile_for_platform_with_hint(
-                state.user_prefs.perf_profile,
-                state.user_prefs.platform_perf.get(&platform.id).copied(),
-                platform_perf_hint,
-                &platform.id,
-                super::hwctrl::PerfContext::Sleep,
-            );
-            super::hwctrl::set_backlight_off();
-            let led = flux_led::LedClient::from_env();
-            led.brightness(0);
-
-            // Wait briefly so power button release completes before entering S3 mem sleep.
-            std::thread::sleep(Duration::from_millis(250));
-            let _ = sdl.poll_ingame(&mut axis_state);
-
-            match super::hwctrl::enter_s3_mem_sleep() {
-                Ok(()) => {
-                    // Drain residual wake-key events so wakeup press doesn't re-trigger sleep.
-                    std::thread::sleep(Duration::from_millis(180));
-                    let _ = sdl.poll_ingame(&mut axis_state);
-                }
-                Err(err) => {
-                    eprintln!(
-                        "FluxUI ingame sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep"
-                    );
-                    let mut was_ext_power = super::hwctrl::is_external_power_or_charging();
-                    let mut last_power_poll = Instant::now();
-                    loop {
-                        sdl.delay(50);
-                        let wake_actions = sdl.poll_actions(&mut axis_state);
-                        let unplugged_wake = if last_power_poll.elapsed() >= Duration::from_millis(250) {
-                            last_power_poll = Instant::now();
-                            super::should_wake_on_power_unplug(
-                                &mut was_ext_power,
-                                super::hwctrl::is_external_power_or_charging(),
-                            )
-                        } else {
-                            false
-                        };
-                        if !wake_actions.is_empty() || unplugged_wake {
-                            if unplugged_wake {
-                                eprintln!(
-                                    "FluxUI ingame sleep: external power unplugged during soft sleep, waking screen"
-                                );
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-
-            super::hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
-            let wake_ctx = if paused {
-                super::hwctrl::PerfContext::Paused
-            } else if session.fast_forward {
-                super::hwctrl::PerfContext::FastForward
-            } else {
-                super::hwctrl::PerfContext::InGame
-            };
-            super::hwctrl::apply_perf_profile_for_platform_with_hint(
-                state.user_prefs.perf_profile,
-                state.user_prefs.platform_perf.get(&platform.id).copied(),
-                platform_perf_hint,
-                &platform.id,
-                wake_ctx,
-            );
-            if state.user_prefs.led_enabled {
-                led.brightness(state.user_prefs.effective_led_brightness());
-                let lcol = state.active_led_color().to_string();
-                led.mode(&lcol);
-            }
-            audio.resume();
-            audio.begin_game_stream();
-            let (w_joy, _, w_sys) = sdl.poll_ingame(&mut axis_state);
-            hotkeys.reset_with_held(w_joy, w_sys);
-            next_frame = Instant::now();
-            last_flip_start = next_frame - frame_dur;
-            if paused {
-                pause_dirty = pause_dirty.max(2);
-            } else {
-                overlay_dirty = true;
-            }
-            continue;
-        }
-        for &action in &actions {
-            match action {
-                InputAction::VolumeUp => {
-                    state.adjust_volume(5);
-                    if paused {
+        loop {
+            let now = Instant::now();
+            if let Some((_, until)) = &state.volume_osd {
+                if now >= *until {
+                    state.volume_osd = None;
+                    if power_menu.open {
+                        power_dirty = power_dirty.max(2);
+                    } else if paused {
                         pause_dirty = pause_dirty.max(2);
                     }
                 }
-                InputAction::VolumeDown => {
-                    state.adjust_volume(-5);
-                    if paused {
+            }
+            if let Some((_, until)) = &ingame_toast {
+                if now >= *until {
+                    ingame_toast = None;
+                    if power_menu.open {
+                        power_dirty = power_dirty.max(2);
+                    } else if paused {
                         pause_dirty = pause_dirty.max(2);
                     }
                 }
-                _ => {}
             }
-        }
 
-        if paused {
-            let state_path =
-                rom_save_state_path(&saves_root, &platform.id, &game.rom_path, session.save_slot);
-            if let Some(ref mut reader) = guide_reader {
-                let mut should_close = false;
-                for action in actions {
-                    if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
-                        continue;
-                    }
-                    if reader.handle_action(action) {
-                        should_close = true;
-                        trigger_sfx(state, audio, SfxKind::Back);
-                        break;
-                    } else {
-                        trigger_sfx(state, audio, SfxKind::Tick);
-                        pause_dirty = 2;
-                    }
-                }
-                if should_close {
-                    guide_reader = None;
-                    pause_dirty = 2;
-                }
-            } else if let Some(ref mut rm) = remap_menu {
-                if rm.is_capturing() {
-                    match rm.poll_capture(joy, sys_btns, now, &mut state.user_prefs) {
-                        CapturePollResult::Pending { remaining_secs } => {
-                            if remaining_secs != prev_capture_rem {
-                                prev_capture_rem = remaining_secs;
-                                pause_dirty = 2;
-                            }
-                        }
-                        CapturePollResult::Bound {
-                            hotkeys_changed,
-                            toast,
-                        } => {
-                            state.save_user_prefs();
-                            if hotkeys_changed {
-                                hotkeys.set_config(state.user_prefs.hotkeys.clone());
-                            }
-                            trigger_sfx(state, audio, SfxKind::Confirm);
-                            ingame_toast =
-                                Some((toast, Instant::now() + Duration::from_millis(1400)));
-                            prev_capture_rem = 0;
-                            pause_dirty = 2;
-                        }
-                        CapturePollResult::TimedOut => {
-                            trigger_sfx(state, audio, SfxKind::Back);
-                            ingame_toast = Some((
-                                "按键捕获超时，已自动退出".to_string(),
-                                Instant::now() + Duration::from_millis(1400),
-                            ));
-                            prev_capture_rem = 0;
-                            pause_dirty = 2;
-                        }
-                        CapturePollResult::Cancelled => {
-                            trigger_sfx(state, audio, SfxKind::Back);
-                            prev_capture_rem = 0;
-                            pause_dirty = 2;
-                        }
-                        CapturePollResult::Idle => {}
-                    }
+            let (joy, actions, sys_btns) = sdl.poll_ingame(&mut axis_state);
+
+            // Long-press Power (>= 900ms) opens the 3-item Power Menu in both gameplay and pause menu.
+            if actions.contains(&InputAction::PowerLongPress) && !power_menu.open {
+                audio.clear_game_stream();
+                power_menu.open_default();
+                power_battery_pct = SystemStatus::new().battery_pct;
+                power_dirty = 2;
+                trigger_sfx(state, audio, SfxKind::Toggle);
+            }
+
+            // Short-press Power enters S3 deep sleep directly (unless Power menu is open).
+            if actions.contains(&InputAction::PowerButton) && !power_menu.open {
+                run_ingame_sleep(
+                    sdl,
+                    audio,
+                    state,
+                    platform,
+                    platform_perf_hint,
+                    core,
+                    &sram_path,
+                    &mut axis_state,
+                    paused,
+                    session.fast_forward,
+                );
+                let (w_joy, _, w_sys) = sdl.poll_ingame(&mut axis_state);
+                hotkeys.reset_with_held(w_joy, w_sys);
+                next_frame = Instant::now();
+                last_flip_start = next_frame - frame_dur;
+                if paused {
+                    pause_dirty = pause_dirty.max(2);
                 } else {
-                    let mut should_close = false;
-                    for action in actions {
-                        if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
-                            continue;
-                        }
-                        let out =
-                            rm.handle_action(action, joy, sys_btns, now, &mut state.user_prefs);
-                        if out.modified {
-                            state.save_user_prefs();
-                            if out.hotkeys_changed {
-                                hotkeys.set_config(state.user_prefs.hotkeys.clone());
-                            }
-                            trigger_sfx(state, audio, SfxKind::Toggle);
-                        } else if out.closed {
-                            trigger_sfx(state, audio, SfxKind::Back);
-                        } else if rm.is_capturing() {
-                            trigger_sfx(state, audio, SfxKind::Confirm);
-                            prev_capture_rem = 5;
-                        } else {
-                            trigger_sfx(state, audio, SfxKind::Tick);
-                        }
-                        if let Some(msg) = out.toast {
-                            ingame_toast =
-                                Some((msg, Instant::now() + Duration::from_millis(1400)));
-                        }
-                        pause_dirty = 2;
-                        if out.closed {
-                            should_close = true;
-                            break;
-                        }
-                        if rm.is_capturing() {
-                            break;
-                        }
-                    }
-                    if should_close {
-                        remap_menu = None;
-                        pause_dirty = 2;
-                    }
+                    overlay_dirty = true;
                 }
-            } else if cheat_menu_open {
-                for action in actions {
-                    match action {
-                        InputAction::Back => {
-                            if let Some(cp) = &cheat_path {
-                                let _ = cheat_set.save_atomic(cp);
-                            }
-                            if core.supports_cheats() {
-                                if state.netplay.guardrails().cheats_disabled {
-                                    core.reset_cheats();
-                                } else {
-                                    core.apply_cheats(&cheat_set.entries);
-                                }
-                            }
-                            trigger_sfx(state, audio, SfxKind::Back);
-                            cheat_menu_open = false;
-                            pause_dirty = 2;
+                continue;
+            }
+
+            for &action in &actions {
+                match action {
+                    InputAction::VolumeUp => {
+                        state.adjust_volume(5);
+                        if power_menu.open {
+                            power_dirty = power_dirty.max(2);
+                        } else if paused {
+                            pause_dirty = pause_dirty.max(2);
                         }
+                    }
+                    InputAction::VolumeDown => {
+                        state.adjust_volume(-5);
+                        if power_menu.open {
+                            power_dirty = power_dirty.max(2);
+                        } else if paused {
+                            pause_dirty = pause_dirty.max(2);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Long-Press Power Menu modal handling (takes precedence over pause menu & gameplay)
+            if power_menu.open {
+                for &action in &actions {
+                    match action {
                         InputAction::Up => {
-                            if !cheat_set.entries.is_empty() {
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                cheat_idx = if cheat_idx == 0 {
-                                    cheat_set.entries.len() - 1
-                                } else {
-                                    cheat_idx - 1
-                                };
-                                pause_dirty = 2;
-                            }
+                            power_menu.move_up();
+                            trigger_sfx(state, audio, SfxKind::Tick);
+                            power_dirty = 2;
                         }
                         InputAction::Down => {
-                            if !cheat_set.entries.is_empty() {
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                cheat_idx = (cheat_idx + 1) % cheat_set.entries.len();
-                                pause_dirty = 2;
-                            }
+                            power_menu.move_down();
+                            trigger_sfx(state, audio, SfxKind::Tick);
+                            power_dirty = 2;
                         }
-                        InputAction::Confirm | InputAction::Left | InputAction::Right => {
-                            if let Some(entry) = cheat_set.entries.get_mut(cheat_idx) {
-                                entry.enabled = !entry.enabled;
-                                trigger_sfx(state, audio, SfxKind::Confirm);
-                                pause_dirty = 2;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                for action in actions {
-                    match action {
-                        InputAction::Back => {
+                        InputAction::Back | InputAction::Menu => {
+                            power_menu.close();
                             trigger_sfx(state, audio, SfxKind::Back);
-                            paused = false;
-                            resume_mask = true;
-                            hotkeys.reset_with_held(joy, sys_btns);
-                            let resume_ctx = if session.fast_forward {
-                                super::hwctrl::PerfContext::FastForward
+                            if paused {
+                                pause_dirty = 2;
                             } else {
-                                super::hwctrl::PerfContext::InGame
-                            };
-                            super::hwctrl::apply_perf_profile_for_platform_with_hint(
-                                state.user_prefs.perf_profile,
-                                state.user_prefs.platform_perf.get(&platform.id).copied(),
-                                platform_perf_hint,
-                                &platform.id,
-                                resume_ctx,
-                            );
-                            next_frame = Instant::now();
-                            break;
-                        }
-                        InputAction::Home => {
-                            suspend_session(core, audio, &sram_path);
-                            return Ok(InGameExit::Suspended);
-                        }
-                        InputAction::Up => {
-                            trigger_sfx(state, audio, SfxKind::Tick);
-                            pause_idx = if pause_idx == 0 {
-                                PAUSE_MENU_COUNT - 1
-                            } else {
-                                pause_idx - 1
-                            };
-                            pause_dirty = 2;
-                        }
-                        InputAction::Down => {
-                            trigger_sfx(state, audio, SfxKind::Tick);
-                            pause_idx = (pause_idx + 1) % PAUSE_MENU_COUNT;
-                            pause_dirty = 2;
-                        }
-                        InputAction::Left => match pause_idx {
-                            1 | 2 => {
-                                session.save_slot = if session.save_slot == 0 {
-                                    9
-                                } else {
-                                    session.save_slot - 1
-                                };
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            5 => {
-                                session.aspect_mode = session.aspect_mode.cycle(-1);
-                                state.user_prefs.platform_aspect.insert(
-                                    platform.id.clone(),
-                                    session.aspect_mode.as_str().to_string(),
-                                );
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            6 => {
-                                state.user_prefs.video_filter =
-                                    state.user_prefs.effective_video_filter(&platform.id).cycle(-1);
-                                state.user_prefs.platform_filters.remove(&platform.id);
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            7 => {
-                                state.user_prefs.bezel_enabled = !state.user_prefs.bezel_enabled;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            8 => {
-                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            9 => {
-                                state.cycle_blue_light(-1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            10 => {
-                                state.cycle_handheld_color(-1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            11 => {
-                                state.cycle_gb_palette(-1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            13 => {
-                                state.user_prefs.show_fps = !state.user_prefs.show_fps;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            14 => {
-                                state.user_prefs.cycle_fast_forward_speed(-1);
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            15 => {
-                                state.adjust_volume(-5);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            _ => {}
-                        },
-                        InputAction::Right => match pause_idx {
-                            1 | 2 => {
-                                session.save_slot = (session.save_slot + 1) % 10;
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            5 => {
-                                session.aspect_mode = session.aspect_mode.cycle(1);
-                                state.user_prefs.platform_aspect.insert(
-                                    platform.id.clone(),
-                                    session.aspect_mode.as_str().to_string(),
-                                );
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            6 => {
-                                state.user_prefs.video_filter =
-                                    state.user_prefs.effective_video_filter(&platform.id).cycle(1);
-                                state.user_prefs.platform_filters.remove(&platform.id);
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            7 => {
-                                state.user_prefs.bezel_enabled = !state.user_prefs.bezel_enabled;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            8 => {
-                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            9 => {
-                                state.cycle_blue_light(1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            10 => {
-                                state.cycle_handheld_color(1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            11 => {
-                                state.cycle_gb_palette(1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            13 => {
-                                state.user_prefs.show_fps = !state.user_prefs.show_fps;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            14 => {
-                                state.user_prefs.cycle_fast_forward_speed(1);
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            15 => {
-                                state.adjust_volume(5);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            _ => {}
-                        },
-                        InputAction::Confirm => match pause_idx {
-                            0 => {
-                                trigger_sfx(state, audio, SfxKind::Confirm);
-                                paused = false;
                                 resume_mask = true;
                                 hotkeys.reset_with_held(joy, sys_btns);
-                                let resume_ctx = if session.fast_forward {
-                                    super::hwctrl::PerfContext::FastForward
-                                } else {
-                                    super::hwctrl::PerfContext::InGame
-                                };
-                                super::hwctrl::apply_perf_profile_for_platform_with_hint(
-                                    state.user_prefs.perf_profile,
-                                    state.user_prefs.platform_perf.get(&platform.id).copied(),
-                                    platform_perf_hint,
-                                    &platform.id,
-                                    resume_ctx,
-                                );
                                 next_frame = Instant::now();
-                                break;
                             }
-                            1 => {
-                                match save_state_file(core, &state_path) {
-                                    Ok(bytes) => {
-                                        thumb_cache[(session.save_slot as usize).min(9)] = None;
-                                        eprintln!(
-                                            "FluxUI libretro: saved state{} ({bytes} bytes) -> {}",
-                                            session.save_slot,
-                                            state_path.display()
+                            break;
+                        }
+                        InputAction::Confirm => {
+                            let selected = power_menu.selected_action();
+                            trigger_sfx(state, audio, SfxKind::Confirm);
+                            match selected {
+                                PowerAction::Reboot | PowerAction::PowerOff => {
+                                    if state.user_prefs.effective_auto_save_state(&platform.id) {
+                                        auto_save_resume_state_on_exit(
+                                            core,
+                                            state,
+                                            &resume_state_path,
                                         );
-                                        trigger_sfx(state, audio, SfxKind::Confirm);
-                                        ingame_toast = Some((
-                                            format!("即时存档已保存 (槽位 {})", session.save_slot),
-                                            Instant::now() + Duration::from_millis(1600),
-                                        ));
                                     }
-                                    Err(err) => {
-                                        eprintln!("FluxUI libretro: save state error: {err}");
-                                        trigger_sfx(state, audio, SfxKind::Back);
-                                        ingame_toast = Some((
-                                            err,
-                                            Instant::now() + Duration::from_millis(1800),
-                                        ));
+                                    if !state.netplay.guardrails().guest_sram_write_blocked {
+                                        let _ = core.save_sram(&sram_path);
                                     }
-                                }
-                                pause_dirty = 2;
-                            }
-                            2 => {
-                                // Push pre-load rewind anchor so accidental load can be undone via Rewind
-                                if rewind_active && !rewind_thread.is_disabled() {
-                                    if let Some(anchor) = core.serialize() {
-                                        rewind_thread.push(anchor);
-                                    }
-                                }
-                                match load_state_file(core, &state_path, session.save_slot) {
-                                    Ok(bytes) => {
-                                        eprintln!(
-                                            "FluxUI libretro: loaded state{} ({bytes} bytes) <- {}",
-                                            session.save_slot,
-                                            state_path.display()
-                                        );
-                                        audio.clear_game_stream();
-                                        trigger_sfx(state, audio, SfxKind::Confirm);
-                                        ingame_toast = Some((
-                                            format!("已读取即时存档 (槽位 {})", session.save_slot),
-                                            Instant::now() + Duration::from_millis(1600),
-                                        ));
-                                        paused = false;
-                                        resume_mask = true;
-                                        hotkeys.reset_with_held(joy, sys_btns);
-                                        next_frame = Instant::now();
-                                        break;
-                                    }
-                                    Err(err) => {
-                                        eprintln!("FluxUI libretro: load state error: {err}");
-                                        trigger_sfx(state, audio, SfxKind::Back);
-                                        ingame_toast = Some((
-                                            err,
-                                            Instant::now() + Duration::from_millis(1800),
-                                        ));
-                                        pause_dirty = 2;
-                                    }
-                                }
-                            }
-                            3 => {
-                                trigger_sfx(state, audio, SfxKind::Confirm);
-                                let has_override = state.user_prefs.game_controls.contains_key(&rom_key);
-                                remap_menu = Some(RemapMenuState::new(rom_key.clone(), has_override));
-                                pause_dirty = 2;
-                            }
-                            4 => {
-                                if let Some(first_guide) = guide_files.first() {
-                                    match GuideReaderState::open(first_guide) {
-                                        Ok(reader) => {
-                                            trigger_sfx(state, audio, SfxKind::Confirm);
-                                            guide_reader = Some(reader);
+                                    let bin = if selected == PowerAction::Reboot {
+                                        BASEOS_REBOOT_BIN
+                                    } else {
+                                        BASEOS_POWEROFF_BIN
+                                    };
+                                    match exec_power_command(bin) {
+                                        Ok(()) => {
+                                            persist_sram_and_finish(core, audio, state, &sram_path);
+                                            return Ok(InGameExit::Exited);
                                         }
                                         Err(err) => {
-                                            trigger_sfx(state, audio, SfxKind::Back);
+                                            power_menu.close();
                                             ingame_toast = Some((
                                                 err,
                                                 Instant::now() + Duration::from_millis(2000),
                                             ));
+                                            if paused {
+                                                pause_dirty = 2;
+                                            } else {
+                                                resume_mask = true;
+                                                hotkeys.reset_with_held(joy, sys_btns);
+                                                next_frame = Instant::now();
+                                            }
                                         }
                                     }
-                                } else {
-                                    trigger_sfx(state, audio, SfxKind::Back);
-                                    ingame_toast = Some((
-                                        format!(
-                                            "未找到攻略 · 请放入 Guides/{}/<游戏名>.txt|.epub",
-                                            platform.id
-                                        ),
-                                        Instant::now() + Duration::from_millis(2200),
-                                    ));
+                                    break;
                                 }
-                                pause_dirty = 2;
-                            }
-                            5 => {
-                                session.aspect_mode = session.aspect_mode.cycle(1);
-                                state.user_prefs.platform_aspect.insert(
-                                    platform.id.clone(),
-                                    session.aspect_mode.as_str().to_string(),
-                                );
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            6 => {
-                                state.user_prefs.video_filter =
-                                    state.user_prefs.effective_video_filter(&platform.id).cycle(1);
-                                state.user_prefs.platform_filters.remove(&platform.id);
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            7 => {
-                                state.user_prefs.bezel_enabled = !state.user_prefs.bezel_enabled;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            8 => {
-                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            9 => {
-                                state.cycle_blue_light(1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            10 => {
-                                state.cycle_handheld_color(1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            11 => {
-                                state.cycle_gb_palette(1);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            12 => {
-                                if cheat_set.entries.is_empty() {
-                                    trigger_sfx(state, audio, SfxKind::Back);
-                                    ingame_toast = Some((
-                                        "未找到对应 .cht 金手指文件".to_string(),
-                                        Instant::now() + Duration::from_millis(1600),
-                                    ));
-                                } else {
-                                    trigger_sfx(state, audio, SfxKind::Confirm);
-                                    cheat_menu_open = true;
-                                    cheat_idx = cheat_idx.min(cheat_set.entries.len() - 1);
-                                }
-                                pause_dirty = 2;
-                            }
-                            13 => {
-                                state.user_prefs.show_fps = !state.user_prefs.show_fps;
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            14 => {
-                                state.user_prefs.cycle_fast_forward_speed(1);
-                                state.save_user_prefs();
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            15 => {
-                                state.adjust_volume(5);
-                                trigger_sfx(state, audio, SfxKind::Tick);
-                                pause_dirty = 2;
-                            }
-                            16 => {
-                                trigger_sfx(state, audio, SfxKind::Confirm);
-                                suspend_session(core, audio, &sram_path);
-                                return Ok(InGameExit::Suspended);
-                            }
-                            17 => {
-                                trigger_sfx(state, audio, SfxKind::Confirm);
-                                if state.user_prefs.effective_auto_save_state(&platform.id) {
-                                    auto_save_resume_state_on_exit(
-                                        core,
+                                PowerAction::Sleep => {
+                                    power_menu.close();
+                                    run_ingame_sleep(
+                                        sdl,
+                                        audio,
                                         state,
-                                        &resume_state_path,
+                                        platform,
+                                        platform_perf_hint,
+                                        core,
+                                        &sram_path,
+                                        &mut axis_state,
+                                        paused,
+                                        session.fast_forward,
                                     );
+                                    let (w_joy, _, w_sys) = sdl.poll_ingame(&mut axis_state);
+                                    hotkeys.reset_with_held(w_joy, w_sys);
+                                    next_frame = Instant::now();
+                                    last_flip_start = next_frame - frame_dur;
+                                    if paused {
+                                        pause_dirty = 2;
+                                    } else {
+                                        overlay_dirty = true;
+                                    }
+                                    break;
                                 }
-                                persist_sram_and_finish(core, audio, state, &sram_path);
-                                return Ok(InGameExit::Exited);
                             }
-                            _ => {}
-                        },
+                        }
                         _ => {}
                     }
                 }
-            }
 
-            if paused && pause_dirty > 0 {
-                let since_last = last_flip_start.elapsed();
-                if since_last < Duration::from_micros(MIN_KMSDRM_FRAME_US) {
-                    std::thread::sleep(Duration::from_micros(MIN_KMSDRM_FRAME_US) - since_last);
-                }
-                let theme = state.effective_theme();
-                let accent = parse_hex_color(&platform.theme_color, 0xFF38_BDF8);
-                let active_filter = state.user_prefs.effective_video_filter(&platform.id);
-                let preview = load_slot_preview(&state_path, session.save_slot, &mut thumb_cache);
-                core.blit_to_canvas_filtered(
-                    &mut canvas.pixels,
-                    SCREEN_W,
-                    SCREEN_H,
-                    session.aspect_mode,
-                    active_filter,
-                );
-                if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
-                    if let Some(bez) = &bezel_pixels {
-                        blend_bezel_overlay(&mut canvas.pixels, bez);
+                if power_menu.open && power_dirty > 0 {
+                    let since_last = last_flip_start.elapsed();
+                    if since_last < Duration::from_micros(MIN_KMSDRM_FRAME_US) {
+                        std::thread::sleep(Duration::from_micros(MIN_KMSDRM_FRAME_US) - since_last);
                     }
-                }
-                if let Some(ref mut reader) = guide_reader {
-                    render_guide_reader(canvas, &theme, reader, accent);
-                } else if let Some(ref rm) = remap_menu {
-                    render_remap_submenu(
-                        canvas,
-                        &theme,
-                        &game.title,
-                        rm,
-                        &state.user_prefs,
-                        now,
-                        accent,
-                    );
-                } else if cheat_menu_open {
-                    render_cheat_submenu(
-                        canvas,
-                        &theme,
-                        &game.title,
-                        &cheat_set,
-                        cheat_idx,
-                        core.supports_cheats(),
-                        accent,
-                    );
-                } else {
-                    let ctrl_custom = state
-                        .user_prefs
-                        .effective_control_profile(&rom_key)
-                        .custom_count();
-                    render_pause_menu(
-                        canvas,
-                        &theme,
-                        &game.title,
-                        pause_idx,
-                        session.save_slot,
-                        ctrl_custom,
-                        guide_files.len(),
+                    let theme = state.effective_theme();
+                    let accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
+                    let active_filter = state.user_prefs.effective_video_filter(&platform.id);
+                    core.blit_to_canvas_filtered(
+                        &mut canvas.pixels,
+                        SCREEN_W,
+                        SCREEN_H,
                         session.aspect_mode,
                         active_filter,
-                        state.user_prefs.bezel_enabled,
-                        state.user_prefs.reflective_bezel,
-                        state.user_prefs.display_color.blue_light,
-                        state.user_prefs.display_color.handheld_color,
-                        state.user_prefs.display_color.gb_palette,
-                        cheat_set.entries.len(),
-                        state.user_prefs.show_fps,
-                        state.user_prefs.effective_fast_forward_speed(),
-                        state.system_volume,
-                        &preview,
+                    );
+                    if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
+                        if let Some(bez) = &bezel_pixels {
+                            blend_bezel_overlay(&mut canvas.pixels, bez);
+                        }
+                    }
+                    render_power_menu_modal(
+                        canvas,
+                        &theme,
+                        power_menu.selected_idx,
+                        power_battery_pct,
                         accent,
+                    );
+                    if let Some((msg, _)) = &ingame_toast {
+                        render_ingame_toast(canvas, &theme, msg, accent);
+                    }
+                    if let Some((vol, _)) = state.volume_osd {
+                        render_ingame_volume_osd(canvas, &theme, vol, accent);
+                    }
+                    last_flip_start = Instant::now();
+                    presenter.present_canvas_sync(
+                        &canvas.pixels,
+                        state.display_color_uniforms(None),
+                    )?;
+                    power_dirty -= 1;
+                } else if power_menu.open {
+                    sdl.delay(16);
+                }
+                continue;
+            }
+
+            if paused {
+                let state_path = rom_save_state_path(
+                    &saves_root,
+                    &platform.id,
+                    &game.rom_path,
+                    session.save_slot,
+                );
+                let mut close_pause_and_resume = false;
+
+                if let Some(ref mut reader) = guide_reader {
+                    let mut should_close = false;
+                    for &action in &actions {
+                        if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
+                            continue;
+                        }
+                        if action == InputAction::Menu {
+                            should_close = true;
+                            close_pause_and_resume = true;
+                            trigger_sfx(state, audio, SfxKind::Back);
+                            break;
+                        }
+                        if reader.handle_action(action) {
+                            should_close = true;
+                            trigger_sfx(state, audio, SfxKind::Back);
+                            break;
+                        } else {
+                            trigger_sfx(state, audio, SfxKind::Tick);
+                            pause_dirty = 2;
+                        }
+                    }
+                    if should_close {
+                        guide_reader = None;
+                        pause_dirty = 2;
+                    }
+                } else if let Some(ref mut rm) = remap_menu {
+                    if rm.is_capturing() {
+                        match rm.poll_capture(joy, sys_btns, now, &mut state.user_prefs) {
+                            CapturePollResult::Pending { remaining_secs } => {
+                                if remaining_secs != prev_capture_rem {
+                                    prev_capture_rem = remaining_secs;
+                                    pause_dirty = 2;
+                                }
+                            }
+                            CapturePollResult::Bound {
+                                hotkeys_changed,
+                                toast,
+                            } => {
+                                state.save_user_prefs();
+                                if hotkeys_changed {
+                                    hotkeys.set_config(state.user_prefs.hotkeys.clone());
+                                }
+                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                ingame_toast =
+                                    Some((toast, Instant::now() + Duration::from_millis(1400)));
+                                prev_capture_rem = 0;
+                                pause_dirty = 2;
+                            }
+                            CapturePollResult::TimedOut => {
+                                trigger_sfx(state, audio, SfxKind::Back);
+                                ingame_toast = Some((
+                                    "按键捕获超时，已自动退出".to_string(),
+                                    Instant::now() + Duration::from_millis(1400),
+                                ));
+                                prev_capture_rem = 0;
+                                pause_dirty = 2;
+                            }
+                            CapturePollResult::Cancelled => {
+                                trigger_sfx(state, audio, SfxKind::Back);
+                                prev_capture_rem = 0;
+                                pause_dirty = 2;
+                            }
+                            CapturePollResult::Idle => {}
+                        }
+                    } else {
+                        let mut should_close = false;
+                        for &action in &actions {
+                            if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
+                                continue;
+                            }
+                            if action == InputAction::Menu {
+                                should_close = true;
+                                close_pause_and_resume = true;
+                                trigger_sfx(state, audio, SfxKind::Back);
+                                break;
+                            }
+                            let out =
+                                rm.handle_action(action, joy, sys_btns, now, &mut state.user_prefs);
+                            if out.modified {
+                                state.save_user_prefs();
+                                if out.hotkeys_changed {
+                                    hotkeys.set_config(state.user_prefs.hotkeys.clone());
+                                }
+                                trigger_sfx(state, audio, SfxKind::Toggle);
+                            } else if out.closed {
+                                trigger_sfx(state, audio, SfxKind::Back);
+                            } else if rm.is_capturing() {
+                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                prev_capture_rem = 5;
+                            } else {
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                            }
+                            if let Some(msg) = out.toast {
+                                ingame_toast =
+                                    Some((msg, Instant::now() + Duration::from_millis(1400)));
+                            }
+                            pause_dirty = 2;
+                            if out.closed {
+                                should_close = true;
+                                break;
+                            }
+                            if rm.is_capturing() {
+                                break;
+                            }
+                        }
+                        if should_close {
+                            remap_menu = None;
+                            pause_dirty = 2;
+                        }
+                    }
+                } else {
+                    match pause_subpage {
+                        PauseSubpage::SaveGallery => {
+                            for &action in &actions {
+                                match action {
+                                    InputAction::Back => {
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        pause_subpage = PauseSubpage::None;
+                                        pause_dirty = 2;
+                                        break;
+                                    }
+                                    InputAction::Menu => {
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        pause_subpage = PauseSubpage::None;
+                                        close_pause_and_resume = true;
+                                        break;
+                                    }
+                                    InputAction::Up | InputAction::Left => {
+                                        session.save_slot = if session.save_slot == 0 {
+                                            9
+                                        } else {
+                                            session.save_slot - 1
+                                        };
+                                        trigger_sfx(state, audio, SfxKind::Tick);
+                                        pause_dirty = 2;
+                                    }
+                                    InputAction::Down | InputAction::Right => {
+                                        session.save_slot = (session.save_slot + 1) % 10;
+                                        trigger_sfx(state, audio, SfxKind::Tick);
+                                        pause_dirty = 2;
+                                    }
+                                    InputAction::Confirm => {
+                                        let slot_path = rom_save_state_path(
+                                            &saves_root,
+                                            &platform.id,
+                                            &game.rom_path,
+                                            session.save_slot,
+                                        );
+                                        if rewind_active && !rewind_thread.is_disabled() {
+                                            if let Some(anchor) = core.serialize() {
+                                                rewind_thread.push(anchor);
+                                            }
+                                        }
+                                        match load_state_file(core, &slot_path, session.save_slot) {
+                                            Ok(bytes) => {
+                                                eprintln!(
+                                                    "FluxUI libretro: loaded state{} ({bytes} bytes) <- {}",
+                                                    session.save_slot,
+                                                    slot_path.display()
+                                                );
+                                                audio.clear_game_stream();
+                                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                                ingame_toast = Some((
+                                                    format!(
+                                                        "已读取即时存档 (槽位 {})",
+                                                        session.save_slot
+                                                    ),
+                                                    Instant::now() + Duration::from_millis(1600),
+                                                ));
+                                                pause_subpage = PauseSubpage::None;
+                                                close_pause_and_resume = true;
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                trigger_sfx(state, audio, SfxKind::Back);
+                                                ingame_toast = Some((
+                                                    err,
+                                                    Instant::now() + Duration::from_millis(1800),
+                                                ));
+                                                pause_dirty = 2;
+                                            }
+                                        }
+                                    }
+                                    InputAction::QuickAction => {
+                                        let slot_path = rom_save_state_path(
+                                            &saves_root,
+                                            &platform.id,
+                                            &game.rom_path,
+                                            session.save_slot,
+                                        );
+                                        match save_state_file(core, &slot_path) {
+                                            Ok(bytes) => {
+                                                thumb_cache[(session.save_slot as usize).min(9)] =
+                                                    None;
+                                                eprintln!(
+                                                    "FluxUI libretro: saved state{} ({bytes} bytes) -> {}",
+                                                    session.save_slot,
+                                                    slot_path.display()
+                                                );
+                                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                                ingame_toast = Some((
+                                                    format!(
+                                                        "即时存档已保存 (槽位 {})",
+                                                        session.save_slot
+                                                    ),
+                                                    Instant::now() + Duration::from_millis(1600),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                trigger_sfx(state, audio, SfxKind::Back);
+                                                ingame_toast = Some((
+                                                    err,
+                                                    Instant::now() + Duration::from_millis(1800),
+                                                ));
+                                            }
+                                        }
+                                        pause_dirty = 2;
+                                    }
+                                    InputAction::Favorite => {
+                                        let slot_path = rom_save_state_path(
+                                            &saves_root,
+                                            &platform.id,
+                                            &game.rom_path,
+                                            session.save_slot,
+                                        );
+                                        let thumb_path = rom_save_state_thumb_path(&slot_path);
+                                        if slot_path.is_file() {
+                                            let _ = fs::remove_file(&slot_path);
+                                            let _ = fs::remove_file(&thumb_path);
+                                            thumb_cache[(session.save_slot as usize).min(9)] = None;
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            ingame_toast = Some((
+                                                format!("已删除槽位 {} 存档", session.save_slot),
+                                                Instant::now() + Duration::from_millis(1500),
+                                            ));
+                                        } else {
+                                            trigger_sfx(state, audio, SfxKind::Back);
+                                            ingame_toast = Some((
+                                                format!("槽位 {} 为空", session.save_slot),
+                                                Instant::now() + Duration::from_millis(1200),
+                                            ));
+                                        }
+                                        pause_dirty = 2;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PauseSubpage::Cheats => {
+                            for &action in &actions {
+                                match action {
+                                    InputAction::Back | InputAction::Menu => {
+                                        if let Some(cp) = &cheat_path {
+                                            let _ = cheat_set.save_atomic(cp);
+                                        }
+                                        if core.supports_cheats() {
+                                            if state.netplay.guardrails().cheats_disabled {
+                                                core.reset_cheats();
+                                            } else {
+                                                core.apply_cheats(&cheat_set.entries);
+                                            }
+                                        }
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        pause_subpage = PauseSubpage::None;
+                                        if action == InputAction::Menu {
+                                            close_pause_and_resume = true;
+                                        }
+                                        pause_dirty = 2;
+                                        break;
+                                    }
+                                    InputAction::Up => {
+                                        if !cheat_set.entries.is_empty() {
+                                            trigger_sfx(state, audio, SfxKind::Tick);
+                                            cheat_idx = if cheat_idx == 0 {
+                                                cheat_set.entries.len() - 1
+                                            } else {
+                                                cheat_idx - 1
+                                            };
+                                            pause_dirty = 2;
+                                        }
+                                    }
+                                    InputAction::Down => {
+                                        if !cheat_set.entries.is_empty() {
+                                            trigger_sfx(state, audio, SfxKind::Tick);
+                                            cheat_idx = (cheat_idx + 1) % cheat_set.entries.len();
+                                            pause_dirty = 2;
+                                        }
+                                    }
+                                    InputAction::Confirm
+                                    | InputAction::Left
+                                    | InputAction::Right => {
+                                        if let Some(entry) = cheat_set.entries.get_mut(cheat_idx) {
+                                            entry.enabled = !entry.enabled;
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            pause_dirty = 2;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PauseSubpage::Netplay => {
+                            let active = state.netplay.is_active();
+                            let row_count = if active { 1 } else { 2 + netplay_rooms.len() };
+                            if netplay_idx >= row_count {
+                                netplay_idx = row_count.saturating_sub(1);
+                            }
+                            for &action in &actions {
+                                match action {
+                                    InputAction::Back => {
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        pause_subpage = PauseSubpage::None;
+                                        pause_dirty = 2;
+                                        break;
+                                    }
+                                    InputAction::Menu => {
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        pause_subpage = PauseSubpage::None;
+                                        close_pause_and_resume = true;
+                                        break;
+                                    }
+                                    InputAction::Up => {
+                                        if row_count > 1 {
+                                            netplay_idx = if netplay_idx == 0 {
+                                                row_count - 1
+                                            } else {
+                                                netplay_idx - 1
+                                            };
+                                            trigger_sfx(state, audio, SfxKind::Tick);
+                                            pause_dirty = 2;
+                                        }
+                                    }
+                                    InputAction::Down => {
+                                        if row_count > 1 {
+                                            netplay_idx = (netplay_idx + 1) % row_count;
+                                            trigger_sfx(state, audio, SfxKind::Tick);
+                                            pause_dirty = 2;
+                                        }
+                                    }
+                                    InputAction::Confirm => {
+                                        if active {
+                                            state.netplay.stop();
+                                            netplay_idx = 0;
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            ingame_toast = Some((
+                                                "已断开联机".to_string(),
+                                                Instant::now() + Duration::from_millis(1600),
+                                            ));
+                                        } else if netplay_idx == 0 {
+                                            let cfg = HostConfig {
+                                                platform_id: platform.id.clone(),
+                                                game_title: game.title.clone(),
+                                                core_name: platform.core.clone(),
+                                                mode: NetplayMode::Lockstep,
+                                                ..Default::default()
+                                            };
+                                            match state.netplay.start_host(cfg) {
+                                                Ok(st) => {
+                                                    trigger_sfx(state, audio, SfxKind::Confirm);
+                                                    ingame_toast = Some((
+                                                        format!(
+                                                            "已创建主机房间 (端口 {})",
+                                                            st.tcp_port
+                                                        ),
+                                                        Instant::now()
+                                                            + Duration::from_millis(1800),
+                                                    ));
+                                                    netplay_idx = 0;
+                                                }
+                                                Err(err) => {
+                                                    trigger_sfx(state, audio, SfxKind::Back);
+                                                    ingame_toast = Some((
+                                                        format!("创建房间失败: {err}"),
+                                                        Instant::now()
+                                                            + Duration::from_millis(2000),
+                                                    ));
+                                                }
+                                            }
+                                        } else if netplay_idx == 1 {
+                                            netplay_rooms = state.netplay.list_rooms(None);
+                                            trigger_sfx(state, audio, SfxKind::Tick);
+                                            ingame_toast = Some((
+                                                format!("发现 {} 个局域网房间", netplay_rooms.len()),
+                                                Instant::now() + Duration::from_millis(1500),
+                                            ));
+                                        } else if let Some(room) =
+                                            netplay_rooms.get(netplay_idx - 2).cloned()
+                                        {
+                                            let cfg = JoinConfig {
+                                                host_ip: room.host_ip.clone(),
+                                                tcp_port: room.beacon.tcp_port,
+                                                client_id: format!("flux-{}", std::process::id()),
+                                                nickname: "Player".to_string(),
+                                                rom_sha256: String::new(),
+                                                core_name: platform.core.clone(),
+                                                requested_seat: None,
+                                            };
+                                            match state.netplay.join_room(cfg) {
+                                                Ok(_) => {
+                                                    trigger_sfx(state, audio, SfxKind::Confirm);
+                                                    ingame_toast = Some((
+                                                        format!(
+                                                            "已加入 {} 的房间",
+                                                            room.beacon.host_name
+                                                        ),
+                                                        Instant::now()
+                                                            + Duration::from_millis(1800),
+                                                    ));
+                                                    netplay_idx = 0;
+                                                }
+                                                Err((_code, msg)) => {
+                                                    trigger_sfx(state, audio, SfxKind::Back);
+                                                    ingame_toast = Some((
+                                                        format!("加入房间失败: {msg}"),
+                                                        Instant::now()
+                                                            + Duration::from_millis(2000),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        pause_dirty = 2;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PauseSubpage::HotkeyOverview => {
+                            for &action in &actions {
+                                match action {
+                                    InputAction::Back => {
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        pause_subpage = PauseSubpage::None;
+                                        pause_dirty = 2;
+                                        break;
+                                    }
+                                    InputAction::Menu => {
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        pause_subpage = PauseSubpage::None;
+                                        close_pause_and_resume = true;
+                                        break;
+                                    }
+                                    InputAction::QuickAction => {
+                                        trigger_sfx(state, audio, SfxKind::Confirm);
+                                        let has_override =
+                                            state.user_prefs.game_controls.contains_key(&rom_key);
+                                        remap_menu = Some(RemapMenuState::new(
+                                            rom_key.clone(),
+                                            has_override,
+                                        ));
+                                        pause_dirty = 2;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PauseSubpage::None => {
+                            for &action in &actions {
+                                match action {
+                                    InputAction::Back | InputAction::Menu => {
+                                        trigger_sfx(state, audio, SfxKind::Back);
+                                        close_pause_and_resume = true;
+                                        break;
+                                    }
+                                    InputAction::Home => {
+                                        suspend_session(core, audio, &sram_path);
+                                        return Ok(InGameExit::Suspended);
+                                    }
+                                    InputAction::Up => {
+                                        trigger_sfx(state, audio, SfxKind::Tick);
+                                        pause_idx = if pause_idx == 0 {
+                                            PAUSE_MENU_COUNT - 1
+                                        } else {
+                                            pause_idx - 1
+                                        };
+                                        pause_dirty = 2;
+                                    }
+                                    InputAction::Down => {
+                                        trigger_sfx(state, audio, SfxKind::Tick);
+                                        pause_idx = (pause_idx + 1) % PAUSE_MENU_COUNT;
+                                        pause_dirty = 2;
+                                    }
+                                    InputAction::Confirm => match pause_idx {
+                                        0 => {
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            pause_subpage = PauseSubpage::SaveGallery;
+                                            pause_dirty = 2;
+                                        }
+                                        1 => {
+                                            if cheat_set.entries.is_empty() {
+                                                trigger_sfx(state, audio, SfxKind::Back);
+                                                ingame_toast = Some((
+                                                    "未找到对应 .cht 金手指文件".to_string(),
+                                                    Instant::now() + Duration::from_millis(1600),
+                                                ));
+                                            } else {
+                                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                                pause_subpage = PauseSubpage::Cheats;
+                                                cheat_idx =
+                                                    cheat_idx.min(cheat_set.entries.len() - 1);
+                                            }
+                                            pause_dirty = 2;
+                                        }
+                                        2 => {
+                                            if let Some(first_guide) = guide_files.first() {
+                                                match GuideReaderState::open(first_guide) {
+                                                    Ok(reader) => {
+                                                        trigger_sfx(state, audio, SfxKind::Confirm);
+                                                        guide_reader = Some(reader);
+                                                    }
+                                                    Err(err) => {
+                                                        trigger_sfx(state, audio, SfxKind::Back);
+                                                        ingame_toast = Some((
+                                                            err,
+                                                            Instant::now()
+                                                                + Duration::from_millis(2000),
+                                                        ));
+                                                    }
+                                                }
+                                            } else {
+                                                trigger_sfx(state, audio, SfxKind::Back);
+                                                ingame_toast = Some((
+                                                    format!(
+                                                        "未找到攻略 · 请放入 Guides/{}/<游戏名>.txt|.epub",
+                                                        platform.id
+                                                    ),
+                                                    Instant::now() + Duration::from_millis(2200),
+                                                ));
+                                            }
+                                            pause_dirty = 2;
+                                        }
+                                        3 => {
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            netplay_rooms = state.netplay.list_rooms(None);
+                                            netplay_idx = 0;
+                                            pause_subpage = PauseSubpage::Netplay;
+                                            pause_dirty = 2;
+                                        }
+                                        4 => {
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            pause_subpage = PauseSubpage::HotkeyOverview;
+                                            pause_dirty = 2;
+                                        }
+                                        5 => {
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            if !state.netplay.guardrails().guest_sram_write_blocked
+                                            {
+                                                let _ = core.save_sram(&sram_path);
+                                            }
+                                            core.reset();
+                                            audio.clear_game_stream();
+                                            ingame_toast = Some((
+                                                "游戏已重新开始".to_string(),
+                                                Instant::now() + Duration::from_millis(1600),
+                                            ));
+                                            close_pause_and_resume = true;
+                                            break;
+                                        }
+                                        6 => {
+                                            trigger_sfx(state, audio, SfxKind::Confirm);
+                                            if state
+                                                .user_prefs
+                                                .effective_auto_save_state(&platform.id)
+                                            {
+                                                auto_save_resume_state_on_exit(
+                                                    core,
+                                                    state,
+                                                    &resume_state_path,
+                                                );
+                                            }
+                                            persist_sram_and_finish(core, audio, state, &sram_path);
+                                            return Ok(InGameExit::Exited);
+                                        }
+                                        _ => {}
+                                    },
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if close_pause_and_resume {
+                    paused = false;
+                    pause_subpage = PauseSubpage::None;
+                    resume_mask = true;
+                    hotkeys.reset_with_held(joy, sys_btns);
+                    let resume_ctx = if session.fast_forward {
+                        super::hwctrl::PerfContext::FastForward
+                    } else {
+                        super::hwctrl::PerfContext::InGame
+                    };
+                    super::hwctrl::apply_perf_profile_for_platform_with_hint(
+                        state.user_prefs.perf_profile,
+                        state.user_prefs.platform_perf.get(&platform.id).copied(),
+                        platform_perf_hint,
+                        &platform.id,
+                        resume_ctx,
+                    );
+                    next_frame = Instant::now();
+                    continue;
+                }
+
+                if paused && pause_dirty > 0 {
+                    let since_last = last_flip_start.elapsed();
+                    if since_last < Duration::from_micros(MIN_KMSDRM_FRAME_US) {
+                        std::thread::sleep(Duration::from_micros(MIN_KMSDRM_FRAME_US) - since_last);
+                    }
+                    let theme = state.effective_theme();
+                    let accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
+                    let active_filter = state.user_prefs.effective_video_filter(&platform.id);
+                    core.blit_to_canvas_filtered(
+                        &mut canvas.pixels,
+                        SCREEN_W,
+                        SCREEN_H,
+                        session.aspect_mode,
+                        active_filter,
+                    );
+                    if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
+                        if let Some(bez) = &bezel_pixels {
+                            blend_bezel_overlay(&mut canvas.pixels, bez);
+                        }
+                    }
+                    if let Some(ref mut reader) = guide_reader {
+                        render_guide_reader(canvas, &theme, reader, accent);
+                    } else if let Some(ref rm) = remap_menu {
+                        render_remap_submenu(
+                            canvas,
+                            &theme,
+                            &game.title,
+                            rm,
+                            &state.user_prefs,
+                            now,
+                            accent,
+                        );
+                    } else {
+                        match pause_subpage {
+                            PauseSubpage::SaveGallery => {
+                                let preview = load_slot_preview(
+                                    &state_path,
+                                    session.save_slot,
+                                    &mut thumb_cache,
+                                );
+                                let mut slot_exists = [false; 10];
+                                for (i, exists) in slot_exists.iter_mut().enumerate() {
+                                    let sp = rom_save_state_path(
+                                        &saves_root,
+                                        &platform.id,
+                                        &game.rom_path,
+                                        i as u8,
+                                    );
+                                    *exists = sp.is_file();
+                                }
+                                render_save_gallery(
+                                    canvas,
+                                    &theme,
+                                    &game.title,
+                                    session.save_slot,
+                                    &slot_exists,
+                                    &preview,
+                                    accent,
+                                );
+                            }
+                            PauseSubpage::Cheats => {
+                                render_cheat_submenu(
+                                    canvas,
+                                    &theme,
+                                    &game.title,
+                                    &cheat_set,
+                                    cheat_idx,
+                                    core.supports_cheats(),
+                                    accent,
+                                );
+                            }
+                            PauseSubpage::Netplay => {
+                                let np_status = state.netplay.status();
+                                render_netplay_submenu(
+                                    canvas,
+                                    &theme,
+                                    &game.title,
+                                    &np_status,
+                                    &netplay_rooms,
+                                    netplay_idx,
+                                    accent,
+                                );
+                            }
+                            PauseSubpage::HotkeyOverview => {
+                                render_hotkey_overview_submenu(
+                                    canvas,
+                                    &theme,
+                                    &state.user_prefs.hotkeys,
+                                    accent,
+                                );
+                            }
+                            PauseSubpage::None => {
+                                let np_status = state.netplay.status();
+                                render_pause_menu(
+                                    canvas,
+                                    &theme,
+                                    &game.title,
+                                    pause_idx,
+                                    session.save_slot,
+                                    cheat_set.entries.len(),
+                                    guide_files.len(),
+                                    &np_status,
+                                    accent,
+                                );
+                            }
+                        }
+                    }
+                    if let Some((msg, _)) = &ingame_toast {
+                        render_ingame_toast(canvas, &theme, msg, accent);
+                    }
+                    if let Some((vol, _)) = state.volume_osd {
+                        render_ingame_volume_osd(canvas, &theme, vol, accent);
+                    }
+                    last_flip_start = Instant::now();
+                    presenter.present_canvas_sync(
+                        &canvas.pixels,
+                        state.display_color_uniforms(None),
+                    )?;
+                    pause_dirty -= 1;
+                } else if paused {
+                    sdl.delay(16);
+                }
+                continue;
+            }
+
+            // Unconditional emergency exit (SELECT + START) so core error screens never trap the user.
+            if !resume_mask && joy.select && joy.start {
+                trigger_sfx(state, audio, SfxKind::Confirm);
+                persist_sram_and_finish(core, audio, state, &sram_path);
+                return Ok(InGameExit::Exited);
+            }
+
+            // Data-driven hotkey evaluation (always evaluated on raw physical buttons so remapping never locks out hotkeys)
+            let hk = hotkeys.update(joy, sys_btns, now);
+            for cmd in hk.commands {
+                match cmd {
+                    HotkeyCommand::PauseMenu => {
+                        paused = true;
+                        pause_subpage = PauseSubpage::None;
+                        audio.clear_game_stream();
+                        super::hwctrl::apply_perf_profile_for_platform_with_hint(
+                            state.user_prefs.perf_profile,
+                            state.user_prefs.platform_perf.get(&platform.id).copied(),
+                            platform_perf_hint,
+                            &platform.id,
+                            super::hwctrl::PerfContext::Paused,
+                        );
+                        trigger_sfx(state, audio, SfxKind::Toggle);
+                        pause_idx = 0;
+                        pause_dirty = 2;
+                    }
+                    HotkeyCommand::ExitGame => {
+                        trigger_sfx(state, audio, SfxKind::Confirm);
+                        if state.user_prefs.effective_auto_save_state(&platform.id) {
+                            auto_save_resume_state_on_exit(core, state, &resume_state_path);
+                        }
+                        persist_sram_and_finish(core, audio, state, &sram_path);
+                        return Ok(InGameExit::Exited);
+                    }
+                    HotkeyCommand::SuspendHome => {
+                        trigger_sfx(state, audio, SfxKind::Toggle);
+                        suspend_session(core, audio, &sram_path);
+                        return Ok(InGameExit::Suspended);
+                    }
+                    HotkeyCommand::QuickSave => {
+                        let st_path = rom_save_state_path(
+                            &saves_root,
+                            &platform.id,
+                            &game.rom_path,
+                            session.save_slot,
+                        );
+                        match save_state_file(core, &st_path) {
+                            Ok(bytes) => {
+                                thumb_cache[(session.save_slot as usize).min(9)] = None;
+                                eprintln!(
+                                    "FluxUI libretro: quick-saved state{} ({bytes} bytes) -> {}",
+                                    session.save_slot,
+                                    st_path.display()
+                                );
+                                ingame_toast = Some((
+                                    format!("即时存档已保存 (槽位 {})", session.save_slot),
+                                    Instant::now() + Duration::from_millis(1600),
+                                ));
+                            }
+                            Err(err) => {
+                                ingame_toast =
+                                    Some((err, Instant::now() + Duration::from_millis(1800)));
+                            }
+                        }
+                    }
+                    HotkeyCommand::QuickLoad => {
+                        if rewind_active && !rewind_thread.is_disabled() {
+                            if let Some(anchor) = core.serialize() {
+                                rewind_thread.push(anchor);
+                            }
+                        }
+                        let st_path = rom_save_state_path(
+                            &saves_root,
+                            &platform.id,
+                            &game.rom_path,
+                            session.save_slot,
+                        );
+                        match load_state_file(core, &st_path, session.save_slot) {
+                            Ok(bytes) => {
+                                eprintln!(
+                                    "FluxUI libretro: quick-loaded state{} ({bytes} bytes) <- {}",
+                                    session.save_slot,
+                                    st_path.display()
+                                );
+                                audio.clear_game_stream();
+                                ingame_toast = Some((
+                                    format!("已读取即时存档 (槽位 {})", session.save_slot),
+                                    Instant::now() + Duration::from_millis(1600),
+                                ));
+                            }
+                            Err(err) => {
+                                ingame_toast =
+                                    Some((err, Instant::now() + Duration::from_millis(1800)));
+                            }
+                        }
+                    }
+                    HotkeyCommand::SlotPrev => {
+                        session.save_slot = if session.save_slot == 0 {
+                            9
+                        } else {
+                            session.save_slot - 1
+                        };
+                        ingame_toast = Some((
+                            format!("存档槽位: {}", session.save_slot),
+                            Instant::now() + Duration::from_millis(1200),
+                        ));
+                    }
+                    HotkeyCommand::SlotNext => {
+                        session.save_slot = (session.save_slot + 1) % 10;
+                        ingame_toast = Some((
+                            format!("存档槽位: {}", session.save_slot),
+                            Instant::now() + Duration::from_millis(1200),
+                        ));
+                    }
+                    HotkeyCommand::AspectCycle => {
+                        session.aspect_mode = session.aspect_mode.cycle(1);
+                        state.user_prefs.platform_aspect.insert(
+                            platform.id.clone(),
+                            session.aspect_mode.as_str().to_string(),
+                        );
+                        state.save_user_prefs();
+                        ingame_toast = Some((
+                            format!("画面比例: {}", session.aspect_mode.label()),
+                            Instant::now() + Duration::from_millis(1200),
+                        ));
+                    }
+                    HotkeyCommand::FastForward => {
+                        session.fast_forward = !session.fast_forward;
+                        let ff_speed = state.user_prefs.effective_fast_forward_speed();
+                        let label = if session.fast_forward {
+                            format!("{ff_speed}× 锁定快进: 开启")
+                        } else {
+                            format!("{ff_speed}× 锁定快进: 关闭")
+                        };
+                        ingame_toast = Some((label, Instant::now() + Duration::from_millis(1200)));
+                    }
+                    HotkeyCommand::OpenGuide => {
+                        if let Some(first_guide) = guide_files.first() {
+                            match GuideReaderState::open(first_guide) {
+                                Ok(reader) => {
+                                    paused = true;
+                                    pause_subpage = PauseSubpage::None;
+                                    audio.clear_game_stream();
+                                    trigger_sfx(state, audio, SfxKind::Confirm);
+                                    guide_reader = Some(reader);
+                                    pause_dirty = 2;
+                                }
+                                Err(err) => {
+                                    ingame_toast =
+                                        Some((err, Instant::now() + Duration::from_millis(1800)));
+                                }
+                            }
+                        } else {
+                            ingame_toast = Some((
+                                format!("未找到攻略 · 请放入 Guides/{}/", platform.id),
+                                Instant::now() + Duration::from_millis(1800),
+                            ));
+                        }
+                    }
+                    HotkeyCommand::ToggleFps => {
+                        state.user_prefs.show_fps = !state.user_prefs.show_fps;
+                        state.save_user_prefs();
+                        let msg = if state.user_prefs.show_fps {
+                            "FPS 显示: 开启"
+                        } else {
+                            "FPS 显示: 关闭"
+                        };
+                        ingame_toast =
+                            Some((msg.to_string(), Instant::now() + Duration::from_millis(1100)));
+                    }
+                    HotkeyCommand::Rewind => {}
+                }
+            }
+            if paused {
+                continue;
+            }
+
+            // Prepare masked joypad state for the core, then apply 16-button remap & Turbo
+            let mut core_joy = hk.masked_joy;
+            if resume_mask {
+                if !joy.a
+                    && !joy.b
+                    && !joy.x
+                    && !joy.select
+                    && !joy.start
+                    && !sys_btns.back
+                    && !sys_btns.home
+                {
+                    resume_mask = false;
+                } else {
+                    core_joy.a = false;
+                    core_joy.b = false;
+                    core_joy.x = false;
+                    core_joy.select = false;
+                    core_joy.start = false;
+                }
+            }
+            control_frame_counter = control_frame_counter.wrapping_add(1);
+            if session.fast_resume_active && control_frame_counter >= 180 {
+                flux_core::clear_attempting(&flux_core::default_fast_resume_dir());
+                session.fast_resume_active = false;
+                eprintln!(
+                    "FluxUI fast-resume: game ran 180 frames stably; cleared attempting fuse"
+                );
+            }
+            let active_ctrl = state.user_prefs.effective_control_profile(&rom_key);
+            core_joy = apply_controls(core_joy, active_ctrl, control_frame_counter, fps);
+
+            if rewind_active && rewind_thread.is_disabled() {
+                rewind_active = false;
+                ingame_toast = Some((
+                    "当前核心存档过大，本次已自动禁用回溯".to_string(),
+                    Instant::now() + Duration::from_millis(2400),
+                ));
+            }
+
+            let rewinding = hk.rewind_held && rewind_active && !rewind_thread.is_disabled();
+            if rewinding && !prev_rewinding {
+                rewind_hold_peak_frames = rewind_thread.frame_count().max(1);
+            }
+
+            let ff_active = (session.fast_forward || hk.fast_forward_held) && !rewinding;
+            if ff_active != prev_ff_active {
+                prev_ff_active = ff_active;
+                let perf_ctx = if ff_active {
+                    super::hwctrl::PerfContext::FastForward
+                } else {
+                    super::hwctrl::PerfContext::InGame
+                };
+                super::hwctrl::apply_perf_profile_for_platform_with_hint(
+                    state.user_prefs.perf_profile,
+                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    platform_perf_hint,
+                    &platform.id,
+                    perf_ctx,
+                );
+            }
+
+            let t0 = Instant::now();
+            let ff_speed = state.user_prefs.effective_fast_forward_speed();
+            let mut frames_advanced: u32 = 1;
+            if rewinding {
+                if let Some(snap) = rewind_thread.pop() {
+                    if core.unserialize(&snap) {
+                        core.run_frame(&flux_libretro::JoypadState::default());
+                    }
+                    audio.clear_game_stream();
+                } else {
+                    audio.clear_game_stream();
+                    ingame_toast = Some((
+                        "已回溯到缓冲起点".to_string(),
+                        Instant::now() + Duration::from_millis(1000),
+                    ));
+                }
+            } else {
+                let np_active = state.netplay.is_active();
+                let steps = if ff_active && !np_active {
+                    ff_speed.max(1)
+                } else {
+                    1
+                };
+                frames_advanced = 0;
+                let mut last_pcm: &[i16] = &[];
+                for step in 0..steps {
+                    if np_active {
+                        let st = state.netplay.status();
+                        if st.mode == flux_libretro::NetplayMode::Netpacket {
+                            if core.supports_netpacket() {
+                                for (from_id, to_id, flags, payload) in
+                                    state.netplay.drain_netpacket_rx()
+                                {
+                                    core.push_netpacket_inbound(from_id, to_id, flags, payload);
+                                }
+                                core.poll_netpacket();
+                            }
+                            core.run_frame(&core_joy);
+                            if core.supports_netpacket() {
+                                for (_, to_id, flags, payload) in core.drain_netpacket_outbound() {
+                                    state.netplay.send_netpacket(to_id, flags, payload);
+                                }
+                            }
+                        } else {
+                            let seats = if st.local_seat == Some(0) {
+                                let csum = if st.frame % 120 == 0 {
+                                    core.serialize().map(|raw| {
+                                        state.netplay.set_host_state_raw(&raw);
+                                        flux_libretro::fnv1a_64(&raw)
+                                    })
+                                } else {
+                                    None
+                                };
+                                state.netplay.step_lockstep_host(&core_joy, csum)
+                            } else {
+                                state.netplay.step_lockstep_client(&core_joy)
+                            };
+                            if let Some(seat_inputs) = seats {
+                                core.run_frame_netplay(&seat_inputs);
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        core.run_frame(&core_joy);
+                    }
+                    frames_advanced += 1;
+                    last_pcm = core.audio_samples_44100();
+                    if core.shutdown_requested() {
+                        break;
+                    }
+                    if step + 1 < steps
+                        && t0.elapsed() >= Duration::from_micros(FAST_FORWARD_GUARD_US)
+                    {
+                        break;
+                    }
+                }
+
+                if !last_pcm.is_empty() {
+                    audio.push_pcm_i16(last_pcm);
+                }
+
+                if core.shutdown_requested() {
+                    break;
+                }
+
+                if rewind_active && !np_active && !rewind_thread.is_disabled() {
+                    rewind_frame_counter = rewind_frame_counter.wrapping_add(1);
+                    if rewind_frame_counter % REWIND_SAMPLE_INTERVAL_FRAMES == 0 {
+                        if let Some(snap) = core.serialize() {
+                            rewind_thread.push(snap);
+                        }
+                    }
+                }
+            }
+            let t1 = Instant::now();
+
+            let active_filter = state.user_prefs.effective_video_filter(&platform.id);
+
+            fps_window_frames += if rewinding { 1 } else { frames_advanced };
+            let fps_elapsed = now.duration_since(fps_window_start);
+            if fps_elapsed >= Duration::from_millis(250) {
+                fps_display_val = fps_window_frames as f32 / fps_elapsed.as_secs_f32().max(0.001);
+                fps_window_frames = 0;
+                fps_window_start = now;
+                if state.user_prefs.show_fps {
+                    overlay_dirty = true;
+                }
+            }
+
+            let rewind_rem_secs = if rewinding {
+                rewind_thread.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, fps)
+            } else {
+                0.0
+            };
+            let rewind_bar_pct = if rewinding {
+                let cur = rewind_thread.frame_count();
+                if cur == 0 {
+                    0
+                } else {
+                    ((cur as u64 * 100) / rewind_hold_peak_frames.max(1) as u64).clamp(1, 100) as u8
+                }
+            } else {
+                0
+            };
+            let cur_rewind_hud_key =
+                rewinding.then(|| (rewind_bar_pct, (rewind_rem_secs * 10.0).round() as u32));
+
+            let has_overlay = ingame_toast.is_some()
+                || state.volume_osd.is_some()
+                || state.user_prefs.show_fps
+                || rewinding;
+            let cur_toast_text = ingame_toast.as_ref().map(|(m, _)| m.as_str());
+            let cur_vol_val = state.volume_osd.map(|(v, _)| v);
+            if has_overlay != prev_has_overlay
+                || rewinding != prev_rewinding
+                || cur_rewind_hud_key != prev_rewind_hud_key
+                || cur_toast_text != prev_toast_text.as_deref()
+                || cur_vol_val != prev_vol_val
+            {
+                overlay_dirty = true;
+                prev_has_overlay = has_overlay;
+                prev_rewinding = rewinding;
+                prev_rewind_hud_key = cur_rewind_hud_key;
+                prev_toast_text = cur_toast_text.map(str::to_string);
+                prev_vol_val = cur_vol_val;
+            }
+
+            if has_overlay && overlay_dirty {
+                canvas.pixels.fill(0);
+                let theme = state.effective_theme();
+                let accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
+                if state.user_prefs.show_fps {
+                    render_fps_capsule(
+                        canvas,
+                        &theme,
+                        fps_display_val,
+                        ff_active,
+                        ff_speed,
+                        rewinding,
+                    );
+                }
+                if rewinding {
+                    render_rewind_indicator(
+                        canvas,
+                        &theme,
+                        accent,
+                        rewind_bar_pct,
+                        rewind_rem_secs,
                     );
                 }
                 if let Some((msg, _)) = &ingame_toast {
@@ -1382,478 +2122,63 @@ pub fn run_ingame_loop(
                 if let Some((vol, _)) = state.volume_osd {
                     render_ingame_volume_osd(canvas, &theme, vol, accent);
                 }
-                last_flip_start = Instant::now();
-                presenter.present_canvas_sync(&canvas.pixels, state.display_color_uniforms(None))?;
-                pause_dirty -= 1;
-            } else if paused {
-                sdl.delay(16);
+                presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
+                overlay_dirty = false;
             }
-            continue;
-        }
+            let t2 = Instant::now();
 
-        // Unconditional emergency exit (SELECT + START) so core error screens never trap the user.
-        if !resume_mask && joy.select && joy.start {
-            trigger_sfx(state, audio, SfxKind::Confirm);
-            persist_sram_and_finish(core, audio, state, &sram_path);
-            return Ok(InGameExit::Exited);
-        }
-
-        // Data-driven hotkey evaluation (always evaluated on raw physical buttons so remapping never locks out hotkeys)
-        let hk = hotkeys.update(joy, sys_btns, now);
-        for cmd in hk.commands {
-            match cmd {
-                HotkeyCommand::PauseMenu => {
-                    paused = true;
-                    audio.clear_game_stream();
-                    super::hwctrl::apply_perf_profile_for_platform_with_hint(
-                        state.user_prefs.perf_profile,
-                        state.user_prefs.platform_perf.get(&platform.id).copied(),
-                        platform_perf_hint,
-                        &platform.id,
-                        super::hwctrl::PerfContext::Paused,
-                    );
-                    trigger_sfx(state, audio, SfxKind::Toggle);
-                    pause_idx = 0;
-                    pause_dirty = 2;
-                }
-                HotkeyCommand::ExitGame => {
-                    trigger_sfx(state, audio, SfxKind::Confirm);
-                    if state.user_prefs.effective_auto_save_state(&platform.id) {
-                        auto_save_resume_state_on_exit(core, state, &resume_state_path);
-                    }
-                    persist_sram_and_finish(core, audio, state, &sram_path);
-                    return Ok(InGameExit::Exited);
-                }
-                HotkeyCommand::SuspendHome => {
-                    trigger_sfx(state, audio, SfxKind::Toggle);
-                    suspend_session(core, audio, &sram_path);
-                    return Ok(InGameExit::Suspended);
-                }
-                HotkeyCommand::QuickSave => {
-                    let st_path = rom_save_state_path(
-                        &saves_root,
-                        &platform.id,
-                        &game.rom_path,
-                        session.save_slot,
-                    );
-                    match save_state_file(core, &st_path) {
-                        Ok(bytes) => {
-                            thumb_cache[(session.save_slot as usize).min(9)] = None;
-                            eprintln!(
-                                "FluxUI libretro: quick-saved state{} ({bytes} bytes) -> {}",
-                                session.save_slot,
-                                st_path.display()
-                            );
-                            ingame_toast = Some((
-                                format!("即时存档已保存 (槽位 {})", session.save_slot),
-                                Instant::now() + Duration::from_millis(1600),
-                            ));
-                        }
-                        Err(err) => {
-                            ingame_toast = Some((err, Instant::now() + Duration::from_millis(1800)));
-                        }
-                    }
-                }
-                HotkeyCommand::QuickLoad => {
-                    // Push pre-load rewind anchor so an accidental QuickLoad can be undone by rewinding
-                    if rewind_active && !rewind_thread.is_disabled() {
-                        if let Some(anchor) = core.serialize() {
-                            rewind_thread.push(anchor);
-                        }
-                    }
-                    let st_path = rom_save_state_path(
-                        &saves_root,
-                        &platform.id,
-                        &game.rom_path,
-                        session.save_slot,
-                    );
-                    match load_state_file(core, &st_path, session.save_slot) {
-                        Ok(bytes) => {
-                            eprintln!(
-                                "FluxUI libretro: quick-loaded state{} ({bytes} bytes) <- {}",
-                                session.save_slot,
-                                st_path.display()
-                            );
-                            audio.clear_game_stream();
-                            ingame_toast = Some((
-                                format!("已读取即时存档 (槽位 {})", session.save_slot),
-                                Instant::now() + Duration::from_millis(1600),
-                            ));
-                        }
-                        Err(err) => {
-                            ingame_toast = Some((err, Instant::now() + Duration::from_millis(1800)));
-                        }
-                    }
-                }
-                HotkeyCommand::SlotPrev => {
-                    session.save_slot = if session.save_slot == 0 {
-                        9
-                    } else {
-                        session.save_slot - 1
-                    };
-                    ingame_toast = Some((
-                        format!("存档槽位: {}", session.save_slot),
-                        Instant::now() + Duration::from_millis(1200),
-                    ));
-                }
-                HotkeyCommand::SlotNext => {
-                    session.save_slot = (session.save_slot + 1) % 10;
-                    ingame_toast = Some((
-                        format!("存档槽位: {}", session.save_slot),
-                        Instant::now() + Duration::from_millis(1200),
-                    ));
-                }
-                HotkeyCommand::AspectCycle => {
-                    session.aspect_mode = session.aspect_mode.cycle(1);
-                    state.user_prefs.platform_aspect.insert(
-                        platform.id.clone(),
-                        session.aspect_mode.as_str().to_string(),
-                    );
-                    state.save_user_prefs();
-                    ingame_toast = Some((
-                        format!("画面比例: {}", session.aspect_mode.label()),
-                        Instant::now() + Duration::from_millis(1200),
-                    ));
-                }
-                HotkeyCommand::FastForward => {
-                    session.fast_forward = !session.fast_forward;
-                    let ff_speed = state.user_prefs.effective_fast_forward_speed();
-                    let label = if session.fast_forward {
-                        format!("{ff_speed}× 锁定快进: 开启")
-                    } else {
-                        format!("{ff_speed}× 锁定快进: 关闭")
-                    };
-                    ingame_toast = Some((
-                        label,
-                        Instant::now() + Duration::from_millis(1200),
-                    ));
-                }
-                HotkeyCommand::OpenGuide => {
-                    if let Some(first_guide) = guide_files.first() {
-                        match GuideReaderState::open(first_guide) {
-                            Ok(reader) => {
-                                paused = true;
-                                audio.clear_game_stream();
-                                trigger_sfx(state, audio, SfxKind::Confirm);
-                                guide_reader = Some(reader);
-                                pause_dirty = 2;
-                            }
-                            Err(err) => {
-                                ingame_toast =
-                                    Some((err, Instant::now() + Duration::from_millis(1800)));
-                            }
-                        }
-                    } else {
-                        ingame_toast = Some((
-                            format!("未找到攻略 · 请放入 Guides/{}/", platform.id),
-                            Instant::now() + Duration::from_millis(1800),
-                        ));
-                    }
-                }
-                HotkeyCommand::ToggleFps => {
-                    state.user_prefs.show_fps = !state.user_prefs.show_fps;
-                    state.save_user_prefs();
-                    let msg = if state.user_prefs.show_fps {
-                        "FPS 显示: 开启"
-                    } else {
-                        "FPS 显示: 关闭"
-                    };
-                    ingame_toast =
-                        Some((msg.to_string(), Instant::now() + Duration::from_millis(1100)));
-                }
-                HotkeyCommand::Rewind => {}
-            }
-        }
-        if paused {
-            continue;
-        }
-
-        // Prepare masked joypad state for the core, then apply 16-button remap & Turbo
-        let mut core_joy = hk.masked_joy;
-        if resume_mask {
-            if !joy.a && !joy.b && !joy.x && !joy.select && !joy.start && !sys_btns.back && !sys_btns.home {
-                resume_mask = false;
-            } else {
-                core_joy.a = false;
-                core_joy.b = false;
-                core_joy.x = false;
-                core_joy.select = false;
-                core_joy.start = false;
-            }
-        }
-        control_frame_counter = control_frame_counter.wrapping_add(1);
-        if session.fast_resume_active && control_frame_counter >= 180 {
-            flux_core::clear_attempting(&flux_core::default_fast_resume_dir());
-            session.fast_resume_active = false;
-            eprintln!("FluxUI fast-resume: game ran 180 frames stably; cleared attempting fuse");
-        }
-        let active_ctrl = state.user_prefs.effective_control_profile(&rom_key);
-        core_joy = apply_controls(core_joy, active_ctrl, control_frame_counter, fps);
-
-        if rewind_active && rewind_thread.is_disabled() {
-            rewind_active = false;
-            ingame_toast = Some((
-                "当前核心存档过大，本次已自动禁用回溯".to_string(),
-                Instant::now() + Duration::from_millis(2400),
-            ));
-        }
-
-        let rewinding = hk.rewind_held && rewind_active && !rewind_thread.is_disabled();
-        if rewinding && !prev_rewinding {
-            rewind_hold_peak_frames = rewind_thread.frame_count().max(1);
-        }
-
-        // Effective FF combines locked Toggle FF (`session.fast_forward`) and Hold FF (`hk.fast_forward_held`),
-        // mutually excluded while Rewind is actively held.
-        let ff_active = (session.fast_forward || hk.fast_forward_held) && !rewinding;
-        if ff_active != prev_ff_active {
-            prev_ff_active = ff_active;
-            let perf_ctx = if ff_active {
-                super::hwctrl::PerfContext::FastForward
-            } else {
-                super::hwctrl::PerfContext::InGame
-            };
-            super::hwctrl::apply_perf_profile_for_platform_with_hint(
-                state.user_prefs.perf_profile,
-                state.user_prefs.platform_perf.get(&platform.id).copied(),
-                platform_perf_hint,
-                &platform.id,
-                perf_ctx,
+            let (src_w, src_h) = core.frame_size();
+            presenter.submit_game_frame(
+                core.frame_pixels(),
+                GameFrameMeta {
+                    src_w,
+                    src_h,
+                    aspect_ratio: core.aspect_ratio(),
+                    aspect_mode: session.aspect_mode,
+                    filter: active_filter,
+                    draw_bezel: state.user_prefs.bezel_enabled,
+                    reflective_bezel: state.user_prefs.reflective_bezel,
+                    draw_overlay: has_overlay,
+                    color: state.display_color_uniforms(Some(&platform.id)),
+                },
             );
-        }
+            let t3 = Instant::now();
 
-        let t0 = Instant::now();
-        let ff_speed = state.user_prefs.effective_fast_forward_speed();
-        let mut frames_advanced: u32 = 1;
-        if rewinding {
-            if let Some(snap) = rewind_thread.pop() {
-                if core.unserialize(&snap) {
-                    // Advance 1 neutral frame so the libretro core immediately renders
-                    // the restored state into its video framebuffer (smooth 60 FPS reverse playback).
-                    core.run_frame(&flux_libretro::JoypadState::default());
+            if bench_fps {
+                bench_core_us += t1.duration_since(t0).as_micros() as u64;
+                bench_blit_us += t2.duration_since(t1).as_micros() as u64;
+                bench_present_us += t3.duration_since(t2).as_micros() as u64;
+                bench_frames += 1;
+                if bench_frames >= 60 {
+                    let wall_s = bench_window.elapsed().as_secs_f32().max(0.001);
+                    let eff_fps = bench_frames as f32 / wall_s;
+                    eprintln!(
+                        "FluxUI ingame perf ({bench_frames}f): core={:.2}ms blit={:.2}ms submit={:.2}ms eff={:.1} FPS",
+                        bench_core_us as f32 / bench_frames as f32 / 1000.0,
+                        bench_blit_us as f32 / bench_frames as f32 / 1000.0,
+                        bench_present_us as f32 / bench_frames as f32 / 1000.0,
+                        eff_fps
+                    );
+                    bench_frames = 0;
+                    bench_core_us = 0;
+                    bench_blit_us = 0;
+                    bench_present_us = 0;
+                    bench_window = Instant::now();
                 }
-                audio.clear_game_stream();
+            }
+
+            let proposed_next = next_frame + frame_dur;
+            let now_after = Instant::now();
+            if proposed_next > now_after {
+                std::thread::sleep(proposed_next - now_after);
+                next_frame = proposed_next;
             } else {
-                audio.clear_game_stream();
-                ingame_toast = Some((
-                    "已回溯到缓冲起点".to_string(),
-                    Instant::now() + Duration::from_millis(1000),
-                ));
-            }
-        } else {
-            let np_active = state.netplay.is_active();
-            let steps = if ff_active && !np_active { ff_speed.max(1) } else { 1 };
-            frames_advanced = 0;
-            let mut last_pcm: &[i16] = &[];
-            for step in 0..steps {
-                if np_active {
-                    let st = state.netplay.status();
-                    if st.mode == flux_libretro::NetplayMode::Netpacket {
-                        if core.supports_netpacket() {
-                            for (from_id, to_id, flags, payload) in state.netplay.drain_netpacket_rx() {
-                                core.push_netpacket_inbound(from_id, to_id, flags, payload);
-                            }
-                            core.poll_netpacket();
-                        }
-                        core.run_frame(&core_joy);
-                        if core.supports_netpacket() {
-                            for (_, to_id, flags, payload) in core.drain_netpacket_outbound() {
-                                state.netplay.send_netpacket(to_id, flags, payload);
-                            }
-                        }
-                    } else {
-                        let seats = if st.local_seat == Some(0) {
-                            let csum = if st.frame % 120 == 0 {
-                                core.serialize().map(|raw| {
-                                    state.netplay.set_host_state_raw(&raw);
-                                    flux_libretro::fnv1a_64(&raw)
-                                })
-                            } else {
-                                None
-                            };
-                            state.netplay.step_lockstep_host(&core_joy, csum)
-                        } else {
-                            state.netplay.step_lockstep_client(&core_joy)
-                        };
-                        if let Some(seat_inputs) = seats {
-                            core.run_frame_netplay(&seat_inputs);
-                        } else {
-                            break;
-                        }
-                    }
-                } else {
-                    core.run_frame(&core_joy);
-                }
-                frames_advanced += 1;
-                last_pcm = core.audio_samples_44100();
-                if core.shutdown_requested() {
-                    break;
-                }
-                if step + 1 < steps && t0.elapsed() >= Duration::from_micros(FAST_FORWARD_GUARD_US) {
-                    break;
-                }
-            }
-
-            if !last_pcm.is_empty() {
-                audio.push_pcm_i16(last_pcm);
-            }
-
-            if core.shutdown_requested() {
-                break;
-            }
-
-            // Async XOR+LZ4 snapshot capture every 2 display frames (continues during fast-forward
-            // so rewinding after FF steps smoothly through the fast-forwarded stretch).
-            if rewind_active && !np_active && !rewind_thread.is_disabled() {
-                rewind_frame_counter = rewind_frame_counter.wrapping_add(1);
-                if rewind_frame_counter % REWIND_SAMPLE_INTERVAL_FRAMES == 0 {
-                    if let Some(snap) = core.serialize() {
-                        rewind_thread.push(snap);
-                    }
-                }
-            }
-        }
-        let t1 = Instant::now();
-
-        let active_filter = state.user_prefs.effective_video_filter(&platform.id);
-
-        // Update 250ms rolling FPS counter
-        fps_window_frames += if rewinding { 1 } else { frames_advanced };
-        let fps_elapsed = now.duration_since(fps_window_start);
-        if fps_elapsed >= Duration::from_millis(250) {
-            fps_display_val = fps_window_frames as f32 / fps_elapsed.as_secs_f32().max(0.001);
-            fps_window_frames = 0;
-            fps_window_start = now;
-            if state.user_prefs.show_fps {
-                overlay_dirty = true;
+                next_frame = now_after;
             }
         }
 
-        let rewind_rem_secs = if rewinding {
-            rewind_thread.buffered_seconds(REWIND_SAMPLE_INTERVAL_FRAMES, fps)
-        } else {
-            0.0
-        };
-        let rewind_bar_pct = if rewinding {
-            let cur = rewind_thread.frame_count();
-            if cur == 0 {
-                0
-            } else {
-                ((cur as u64 * 100) / rewind_hold_peak_frames.max(1) as u64).clamp(1, 100) as u8
-            }
-        } else {
-            0
-        };
-        let cur_rewind_hud_key = rewinding.then(|| {
-            (rewind_bar_pct, (rewind_rem_secs * 10.0).round() as u32)
-        });
-
-        let has_overlay = ingame_toast.is_some()
-            || state.volume_osd.is_some()
-            || state.user_prefs.show_fps
-            || rewinding;
-        let cur_toast_text = ingame_toast.as_ref().map(|(m, _)| m.as_str());
-        let cur_vol_val = state.volume_osd.map(|(v, _)| v);
-        if has_overlay != prev_has_overlay
-            || rewinding != prev_rewinding
-            || cur_rewind_hud_key != prev_rewind_hud_key
-            || cur_toast_text != prev_toast_text.as_deref()
-            || cur_vol_val != prev_vol_val
-        {
-            overlay_dirty = true;
-            prev_has_overlay = has_overlay;
-            prev_rewinding = rewinding;
-            prev_rewind_hud_key = cur_rewind_hud_key;
-            prev_toast_text = cur_toast_text.map(str::to_string);
-            prev_vol_val = cur_vol_val;
-        }
-
-        if has_overlay && overlay_dirty {
-            canvas.pixels.fill(0);
-            let theme = state.effective_theme();
-            let accent = parse_hex_color(&platform.theme_color, 0xFF38_BDF8);
-            if state.user_prefs.show_fps {
-                render_fps_capsule(
-                    canvas,
-                    &theme,
-                    fps_display_val,
-                    ff_active,
-                    ff_speed,
-                    rewinding,
-                );
-            }
-            if rewinding {
-                render_rewind_indicator(
-                    canvas,
-                    &theme,
-                    accent,
-                    rewind_bar_pct,
-                    rewind_rem_secs,
-                );
-            }
-            if let Some((msg, _)) = &ingame_toast {
-                render_ingame_toast(canvas, &theme, msg, accent);
-            }
-            if let Some((vol, _)) = state.volume_osd {
-                render_ingame_volume_osd(canvas, &theme, vol, accent);
-            }
-            presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
-            overlay_dirty = false;
-        }
-        let t2 = Instant::now();
-
-        let (src_w, src_h) = core.frame_size();
-        presenter.submit_game_frame(
-            core.frame_pixels(),
-            GameFrameMeta {
-                src_w,
-                src_h,
-                aspect_ratio: core.aspect_ratio(),
-                aspect_mode: session.aspect_mode,
-                filter: active_filter,
-                draw_bezel: state.user_prefs.bezel_enabled,
-                reflective_bezel: state.user_prefs.reflective_bezel,
-                draw_overlay: has_overlay,
-                color: state.display_color_uniforms(Some(&platform.id)),
-            },
-        );
-        let t3 = Instant::now();
-
-        if bench_fps {
-            bench_core_us += t1.duration_since(t0).as_micros() as u64;
-            bench_blit_us += t2.duration_since(t1).as_micros() as u64;
-            bench_present_us += t3.duration_since(t2).as_micros() as u64;
-            bench_frames += 1;
-            if bench_frames >= 60 {
-                let wall_s = bench_window.elapsed().as_secs_f32().max(0.001);
-                let eff_fps = bench_frames as f32 / wall_s;
-                eprintln!(
-                    "FluxUI ingame perf ({bench_frames}f): core={:.2}ms blit={:.2}ms submit={:.2}ms eff={:.1} FPS",
-                    bench_core_us as f32 / bench_frames as f32 / 1000.0,
-                    bench_blit_us as f32 / bench_frames as f32 / 1000.0,
-                    bench_present_us as f32 / bench_frames as f32 / 1000.0,
-                    eff_fps
-                );
-                bench_frames = 0;
-                bench_core_us = 0;
-                bench_blit_us = 0;
-                bench_present_us = 0;
-                bench_window = Instant::now();
-            }
-        }
-
-        let proposed_next = next_frame + frame_dur;
-        let now_after = Instant::now();
-        if proposed_next > now_after {
-            std::thread::sleep(proposed_next - now_after);
-            next_frame = proposed_next;
-        } else {
-            next_frame = now_after;
-        }
-    }
-
-    persist_sram_and_finish(core, audio, state, &sram_path);
-    Ok(InGameExit::Exited)
+        persist_sram_and_finish(core, audio, state, &sram_path);
+        Ok(InGameExit::Exited)
     })();
 
     presenter.finish(sdl);
@@ -1879,7 +2204,8 @@ fn suspend_session(core: &LibretroCore, audio: &mut AudioEngine, sram_path: &Pat
 
 pub fn persist_sram_for_suspended(suspended: &SuspendedSession) {
     let saves_root = saves_root_dir();
-    let (sram_path, _) = rom_save_paths(&saves_root, &suspended.platform.id, &suspended.game.rom_path);
+    let (sram_path, _) =
+        rom_save_paths(&saves_root, &suspended.platform.id, &suspended.game.rom_path);
     if let Err(err) = suspended.core.save_sram(&sram_path) {
         eprintln!("FluxUI libretro: failed to save SRAM before dropping suspended session: {err}");
     }
@@ -1940,7 +2266,7 @@ fn render_ingame_toast(canvas: &mut Canvas, theme: &ThemeScheme, msg: &str, acce
     let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
     let toast_sz = theme.scaled_font(20);
     let tw = canvas.measure_text(toast_sz, msg);
-    let box_w = (tw + 48).clamp(220, 680);
+    let box_w = (tw + 48).clamp(220, 720);
     let bx = (SCREEN_W as i32 - box_w) / 2;
     let by = SCREEN_H as i32 - 74;
     canvas.fill_round_rect(bx, by, box_w, 46, 12, with_alpha(card_bg, 240));
@@ -1977,7 +2303,14 @@ fn render_fps_capsule(
     let bx = SCREEN_W as i32 - bw - 14;
     let by = 14;
     canvas.fill_round_rect(bx, by, bw, bh, 8, 0xB80B_0E14);
-    canvas.draw_text_centered(bx + bw / 2, by + (bh - sz as i32) / 2, sz, 0xFFE2_E8F0, bw - 8, &label);
+    canvas.draw_text_centered(
+        bx + bw / 2,
+        by + (bh - sz as i32) / 2,
+        sz,
+        0xFFE2_E8F0,
+        bw - 8,
+        &label,
+    );
 }
 
 fn render_rewind_indicator(
@@ -2014,7 +2347,351 @@ fn render_rewind_indicator(
     canvas.fill_round_rect(track_x, track_y, track_w, track_h, 3, 0x38FF_FFFF);
     let fill_w = ((track_w as u32 * u32::from(bar_pct.min(100))) / 100) as i32;
     if fill_w > 0 {
-        canvas.fill_round_rect(track_x, track_y, fill_w.max(6).min(track_w), track_h, 3, accent);
+        canvas.fill_round_rect(
+            track_x,
+            track_y,
+            fill_w.max(6).min(track_w),
+            track_h,
+            3,
+            accent,
+        );
+    }
+}
+
+fn button_label(btn: HotkeyButton) -> &'static str {
+    match btn {
+        HotkeyButton::Back => "BACK",
+        HotkeyButton::Home => "HOME",
+        HotkeyButton::Start => "START",
+        HotkeyButton::Select => "SELECT",
+        HotkeyButton::A => "A",
+        HotkeyButton::B => "B",
+        HotkeyButton::X => "X",
+        HotkeyButton::Y => "Y",
+        HotkeyButton::L1 => "L1",
+        HotkeyButton::R1 => "R1",
+        HotkeyButton::L2 => "L2",
+        HotkeyButton::R2 => "R2",
+        HotkeyButton::L3 => "L3",
+        HotkeyButton::R3 => "R3",
+        HotkeyButton::Up => "↑",
+        HotkeyButton::Down => "↓",
+        HotkeyButton::Left => "←",
+        HotkeyButton::Right => "→",
+    }
+}
+
+fn format_hotkey_trigger(trig: &HotkeyTrigger, modifiers: &[HotkeyButton]) -> String {
+    match trig {
+        HotkeyTrigger::ShortPress { button } => format!("短按 {}", button_label(*button)),
+        HotkeyTrigger::LongPress { button, hold_ms } => {
+            format!("长按 {} ({:.1}s)", button_label(*button), *hold_ms as f32 / 1000.0)
+        }
+        HotkeyTrigger::Hold { button } => format!("按住 {}", button_label(*button)),
+        HotkeyTrigger::DoubleTap { button, .. } => format!("双击 {}", button_label(*button)),
+        HotkeyTrigger::ModifierCombo { key } => {
+            let mods = if modifiers.is_empty() {
+                "MOD".to_string()
+            } else {
+                modifiers
+                    .iter()
+                    .map(|b| button_label(*b))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            format!("{mods} + {}", button_label(*key))
+        }
+        HotkeyTrigger::Combo { modifier, key } => {
+            format!("{} + {}", button_label(*modifier), button_label(*key))
+        }
+        HotkeyTrigger::Disabled => "已禁用".to_string(),
+    }
+}
+
+/// linkSlot-aligned 7-item single-page In-Game Pause Menu (`680×636px`, 65% dimmed backdrop).
+#[allow(clippy::too_many_arguments)]
+fn render_pause_menu(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    game_title: &str,
+    selected_idx: usize,
+    save_slot: u8,
+    cheat_count: usize,
+    guide_count: usize,
+    netplay: &NetplayStatus,
+    accent: u32,
+) {
+    let is_light = theme.variant == ThemeVariant::Light;
+    let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
+    let txt_subtle = if is_light { 0xFF4B_5563 } else { 0xFF9B_A5B7 };
+    let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
+    let hairline = with_alpha(
+        if is_light { 0x0000_0000 } else { 0x00FF_FFFF },
+        (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    );
+
+    // 65% dimmed game backdrop
+    let scrim = if is_light { 0xA6F0_ECE4 } else { 0xA607_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 680;
+    let mh = 636;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 248));
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let sub_sz = theme.scaled_font(17);
+    canvas.draw_text_ellipsis(mx + 32, my + 22, title_sz, txt_main, mw - 64, game_title);
+    canvas.draw_text(
+        mx + 32,
+        my + 58,
+        sub_sz,
+        txt_subtle,
+        mw - 64,
+        "游戏已暂停 · BACK 继续游戏 · HOME 后台挂起",
+    );
+    canvas.fill_rect(mx + 28, my + 90, mw - 56, 1, with_alpha(divider, 160));
+
+    let cheat_tag = if cheat_count > 0 {
+        format!("{cheat_count} 项 · A 进入 ▶")
+    } else {
+        "无 .cht 文件".to_string()
+    };
+    let guide_tag = if guide_count > 0 {
+        format!("{guide_count} 份 · A 阅读 ▶")
+    } else {
+        "无攻略文件".to_string()
+    };
+    let netplay_tag = match netplay.state {
+        NetplayState::Hosting => format!("主机中 · {} 人 ▶", netplay.seats.len().max(1)),
+        NetplayState::Connected => {
+            let p = netplay.local_seat.map(|s| s + 1).unwrap_or(2);
+            format!("已联机 · P{p} · {}ms ▶", netplay.rtt_ms)
+        }
+        NetplayState::Connecting => "连接中... ▶".to_string(),
+        _ => "局域网联机 · A 进入 ▶".to_string(),
+    };
+
+    let rows: [(&str, String); PAUSE_MENU_COUNT] = [
+        ("即时存档相册", format!("槽位 {save_slot} · A 进入 ▶")),
+        ("金手指", cheat_tag),
+        ("查看攻略", guide_tag),
+        ("联机", netplay_tag),
+        ("快捷键一览", "查看 / X 改键 ▶".to_string()),
+        ("重新开始游戏", "重置当前游戏".to_string()),
+        ("退出游戏", "保存并返回主界面".to_string()),
+    ];
+
+    let row_h = 64;
+    let start_y = my + 106;
+    let lbl_sz = theme.scaled_font(23);
+    let val_sz = theme.scaled_font(18);
+    let danger = 0xFFEF_4444;
+
+    for (idx, (label, value)) in rows.iter().enumerate() {
+        let ry = start_y + idx as i32 * row_h;
+        let selected = idx == selected_idx;
+        let is_exit = idx == PAUSE_MENU_COUNT - 1;
+        if selected {
+            let fill = if is_exit {
+                with_alpha(danger, 36)
+            } else {
+                surface
+            };
+            canvas.fill_round_rect(mx + 26, ry, mw - 52, row_h - 8, 12, fill);
+            canvas.stroke_round_rect(
+                mx + 26,
+                ry,
+                mw - 52,
+                row_h - 8,
+                12,
+                if is_exit { with_alpha(danger, 160) } else { hairline },
+            );
+            let bar_col = if is_exit { danger } else { accent };
+            canvas.fill_round_rect(mx + 32, ry + 10, 5, row_h - 28, 3, bar_col);
+        }
+        let lcol = if is_exit {
+            if selected {
+                0xFFFF_7A7A
+            } else {
+                with_alpha(danger, 210)
+            }
+        } else if selected {
+            txt_main
+        } else {
+            txt_subtle
+        };
+        let vcol = if selected {
+            if is_exit { 0xFFFF_7A7A } else { accent }
+        } else {
+            txt_subtle
+        };
+        let ty = ry + (row_h - 8 - lbl_sz as i32) / 2;
+        canvas.draw_text(mx + 50, ty, lbl_sz, lcol, 280, label);
+        let vw = canvas.measure_text(val_sz, value);
+        let vy = ry + (row_h - 8 - val_sz as i32) / 2;
+        canvas.draw_text(mx + mw - 46 - vw, vy, val_sz, vcol, vw + 8, value);
+    }
+
+    canvas.fill_rect(mx + 28, my + mh - 56, mw - 56, 1, with_alpha(divider, 140));
+    let foot_sz = theme.scaled_font(17);
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 42,
+        foot_sz,
+        txt_subtle,
+        mw - 56,
+        "[↑↓] 选择   [A] 确认   [B / BACK] 继续游戏",
+    );
+}
+
+/// Full-width Save-State Gallery subpage (`880×610px`, slots 0..=9 + thumbnail preview).
+fn render_save_gallery(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    game_title: &str,
+    selected_slot: u8,
+    slot_exists: &[bool; 10],
+    preview: &SlotPreviewInfo,
+    accent: u32,
+) {
+    let is_light = theme.variant == ThemeVariant::Light;
+    let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
+    let txt_subtle = if is_light { 0xFF4B_5563 } else { 0xFF9B_A5B7 };
+    let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
+    let hairline = with_alpha(
+        if is_light { 0x0000_0000 } else { 0x00FF_FFFF },
+        (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    );
+
+    let scrim = if is_light { 0xB8F0_ECE4 } else { 0xBC07_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 880;
+    let mh = 610;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 248));
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let sub_sz = theme.scaled_font(17);
+    let title = format!("即时存档相册 · {game_title}");
+    canvas.draw_text_ellipsis(mx + 30, my + 20, title_sz, txt_main, mw - 60, &title);
+    canvas.draw_text(
+        mx + 30,
+        my + 54,
+        sub_sz,
+        txt_subtle,
+        mw - 60,
+        "[A] 读取并续玩   [X] 覆盖保存   [Y] 删除槽位   [B] 返回菜单",
+    );
+    canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
+
+    // Left column: 10 slots (single page, zero scroll)
+    let list_w = 390;
+    let row_h = 47;
+    let start_y = my + 98;
+    let lbl_sz = theme.scaled_font(20);
+    let val_sz = theme.scaled_font(17);
+
+    for slot in 0..10u8 {
+        let ry = start_y + slot as i32 * row_h;
+        let selected = slot == selected_slot;
+        let has = slot_exists[slot as usize];
+        if selected {
+            canvas.fill_round_rect(mx + 28, ry, list_w, row_h - 6, 10, surface);
+            canvas.stroke_round_rect(mx + 28, ry, list_w, row_h - 6, 10, hairline);
+            canvas.fill_round_rect(mx + 34, ry + 8, 4, row_h - 22, 2, accent);
+        }
+        let ty = ry + (row_h - 6 - lbl_sz as i32) / 2;
+        let lcol = if selected { txt_main } else { txt_subtle };
+        let label = format!("槽位 {slot}");
+        canvas.draw_text(mx + 50, ty, lbl_sz, lcol, 160, &label);
+        let status = if has { "已有存档" } else { "空" };
+        let scol = if has {
+            if selected { accent } else { txt_main }
+        } else {
+            txt_subtle
+        };
+        let sw = canvas.measure_text(val_sz, status);
+        let vy = ry + (row_h - 6 - val_sz as i32) / 2;
+        canvas.draw_text(mx + 28 + list_w - 18 - sw, vy, val_sz, scol, sw + 8, status);
+    }
+
+    // Right column: Large thumbnail preview + metadata
+    let px = mx + 28 + list_w + 24;
+    let pw = mw - 28 - list_w - 24 - 28;
+    let py = start_y;
+    let ph = mh - 128;
+    canvas.fill_round_rect(px, py, pw, ph, 14, with_alpha(surface, 210));
+    canvas.stroke_round_rect(px, py, pw, ph, 14, hairline);
+
+    let thumb_box_w = 336;
+    let thumb_box_h = 252;
+    let tx = px + (pw - thumb_box_w) / 2;
+    let ty = py + 24;
+    canvas.fill_round_rect(tx, ty, thumb_box_w, thumb_box_h, 12, 0xFF0A_0D12);
+    canvas.stroke_round_rect(tx, ty, thumb_box_w, thumb_box_h, 12, hairline);
+
+    if let Some(img) = &preview.thumb {
+        canvas.draw_image_fit(img, tx, ty, thumb_box_w, thumb_box_h);
+    } else {
+        let placeholder = if preview.has_state { "无预览图" } else { "空槽位" };
+        let ph_sz = theme.scaled_font(22);
+        canvas.draw_text_centered(
+            tx + thumb_box_w / 2,
+            ty + (thumb_box_h - ph_sz as i32) / 2,
+            ph_sz,
+            txt_subtle,
+            thumb_box_w - 24,
+            placeholder,
+        );
+    }
+
+    let info_y = ty + thumb_box_h + 24;
+    let slot_hdr = format!("存档槽位 {selected_slot}");
+    let hdr_sz = theme.scaled_font(24);
+    canvas.draw_text_centered(px + pw / 2, info_y, hdr_sz, txt_main, pw - 24, &slot_hdr);
+
+    let meta_sz = theme.scaled_font(18);
+    if preview.has_state {
+        let mtime_txt = preview.mtime_label.as_deref().unwrap_or("时间未知");
+        let size_txt = preview.size_label.as_deref().unwrap_or("--");
+        canvas.draw_text_centered(
+            px + pw / 2,
+            info_y + 40,
+            meta_sz,
+            txt_subtle,
+            pw - 24,
+            mtime_txt,
+        );
+        canvas.draw_text_centered(
+            px + pw / 2,
+            info_y + 72,
+            meta_sz,
+            accent,
+            pw - 24,
+            size_txt,
+        );
+    } else {
+        canvas.draw_text_centered(
+            px + pw / 2,
+            info_y + 42,
+            meta_sz,
+            txt_subtle,
+            pw - 24,
+            "按 X 将当前画面保存到此槽位",
+        );
     }
 }
 
@@ -2041,12 +2718,12 @@ fn render_cheat_submenu(
     let scrim = if is_light { 0xB8F0_ECE4 } else { 0xBC07_090E };
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
-    let mw = 740;
-    let mh = 560;
+    let mw = 760;
+    let mh = 580;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 246));
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 248));
     canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
 
     let title_sz = theme.scaled_font(26);
@@ -2054,9 +2731,9 @@ fn render_cheat_submenu(
     let title = format!("金手指 · {game_title}");
     canvas.draw_text_ellipsis(mx + 28, my + 20, title_sz, txt_main, mw - 56, &title);
     let hint = if core_supported {
-        "A 切换启用/禁用 · BACK 保存并立即生效"
+        "[A] 切换启用/禁用   [B] 保存并返回菜单   [BACK] 返回游戏"
     } else {
-        "当前核心未导出金手指接口（仍可编辑 .cht）· BACK 返回"
+        "当前核心未导出金手指接口（仍可编辑 .cht）· [B] 返回"
     };
     canvas.draw_text(mx + 28, my + 54, sub_sz, txt_subtle, mw - 56, hint);
     canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
@@ -2069,9 +2746,9 @@ fn render_cheat_submenu(
         (selected_idx - max_visible / 2).min(total - max_visible)
     };
     let end = (start + max_visible).min(total);
-    let row_h = 48;
+    let row_h = 50;
     let start_y = my + 98;
-    let lbl_sz = theme.scaled_font(20);
+    let lbl_sz = theme.scaled_font(21);
 
     for (vis_i, idx) in (start..end).enumerate() {
         let entry = &cheat_set.entries[idx];
@@ -2092,27 +2769,13 @@ fn render_cheat_submenu(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_pause_menu(
+fn render_netplay_submenu(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
     game_title: &str,
+    status: &NetplayStatus,
+    rooms: &[DiscoveredRoom],
     selected_idx: usize,
-    save_slot: u8,
-    ctrl_custom_count: usize,
-    guide_count: usize,
-    aspect_mode: AspectMode,
-    video_filter: VideoFilter,
-    bezel_enabled: bool,
-    reflective_bezel: bool,
-    blue_light: BlueLightFilter,
-    handheld_color: HandheldColorMode,
-    gb_palette: GbPalette,
-    cheat_count: usize,
-    show_fps: bool,
-    ff_speed: u8,
-    volume: u8,
-    preview: &SlotPreviewInfo,
     accent: u32,
 ) {
     let is_light = theme.variant == ThemeVariant::Light;
@@ -2129,181 +2792,225 @@ fn render_pause_menu(
     let scrim = if is_light { 0xB8F0_ECE4 } else { 0xBC07_090E };
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
-    let mw = 860;
-    let mh = 620;
+    let mw = 760;
+    let mh = 560;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-
     canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 246));
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 248));
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let sub_sz = theme.scaled_font(18);
+    let title = format!("局域网联机 · {game_title}");
+    canvas.draw_text_ellipsis(mx + 30, my + 20, title_sz, txt_main, mw - 60, &title);
+
+    let status_line = match status.state {
+        NetplayState::Hosting => format!(
+            "状态：主机房间已开启 · 端口 {} · 已连 {} 人",
+            status.tcp_port,
+            status.seats.len().max(1)
+        ),
+        NetplayState::Connected => {
+            let p = status.local_seat.map(|s| s + 1).unwrap_or(2);
+            format!(
+                "状态：已加入房间 · 席位 P{p} · RTT {}ms · {} 人",
+                status.rtt_ms,
+                status.seats.len().max(1)
+            )
+        }
+        NetplayState::Connecting => "状态：正在连接局域网主机...".to_string(),
+        _ => "状态：未联机 · 同一 Wi-Fi / 热点下可自动发现房间".to_string(),
+    };
+    canvas.draw_text_ellipsis(mx + 30, my + 56, sub_sz, accent, mw - 60, &status_line);
+    canvas.fill_rect(mx + 28, my + 90, mw - 56, 1, with_alpha(divider, 160));
+
+    let lbl_sz = theme.scaled_font(21);
+    let val_sz = theme.scaled_font(17);
+    let row_h = 56;
+    let start_y = my + 108;
+    let active = !matches!(status.state, NetplayState::Idle);
+
+    if active {
+        let danger = 0xFFEF_4444;
+        canvas.fill_round_rect(mx + 28, start_y, mw - 56, row_h - 6, 12, with_alpha(danger, 38));
+        canvas.stroke_round_rect(
+            mx + 28,
+            start_y,
+            mw - 56,
+            row_h - 6,
+            12,
+            with_alpha(danger, 170),
+        );
+        canvas.fill_round_rect(mx + 34, start_y + 9, 4, row_h - 24, 2, danger);
+        let ty = start_y + (row_h - 6 - lbl_sz as i32) / 2;
+        canvas.draw_text(mx + 50, ty, lbl_sz, 0xFFFF_7A7A, 320, "断开当前联机");
+        let hint = "按 A 断开";
+        let hw = canvas.measure_text(val_sz, hint);
+        canvas.draw_text(mx + mw - 44 - hw, ty + 2, val_sz, 0xFFFF_7A7A, hw + 8, hint);
+
+        let info_y = start_y + 82;
+        let room_info = format!(
+            "房间号：{}   ·   模式：{:?}   ·   同步帧：{}",
+            if status.room_id.is_empty() {
+                "LAN"
+            } else {
+                &status.room_id
+            },
+            status.mode,
+            status.frame
+        );
+        canvas.draw_text_ellipsis(mx + 34, info_y, sub_sz, txt_main, mw - 68, &room_info);
+        if let Some(ev) = &status.last_event {
+            canvas.draw_text_ellipsis(
+                mx + 34,
+                info_y + 36,
+                val_sz,
+                txt_subtle,
+                mw - 68,
+                &format!("最近事件：{ev}"),
+            );
+        }
+    } else {
+        let mut items: Vec<(String, String)> = vec![
+            ("创建主机房间".to_string(), "Lockstep 帧同步 · A 开启".to_string()),
+            (
+                "刷新局域网房间".to_string(),
+                format!("当前发现 {} 个", rooms.len()),
+            ),
+        ];
+        for r in rooms.iter().take(5) {
+            items.push((
+                format!("{} · {}", r.beacon.host_name, r.beacon.game_title),
+                format!(
+                    "{}/{} 人 · {} · A 加入",
+                    r.beacon.players_count, r.beacon.max_players, r.host_ip
+                ),
+            ));
+        }
+        for (idx, (label, value)) in items.iter().enumerate() {
+            let ry = start_y + idx as i32 * row_h;
+            let selected = idx == selected_idx;
+            if selected {
+                canvas.fill_round_rect(mx + 28, ry, mw - 56, row_h - 6, 12, surface);
+                canvas.stroke_round_rect(mx + 28, ry, mw - 56, row_h - 6, 12, hairline);
+                canvas.fill_round_rect(mx + 34, ry + 9, 4, row_h - 24, 2, accent);
+            }
+            let ty = ry + (row_h - 6 - lbl_sz as i32) / 2;
+            let lcol = if selected { txt_main } else { txt_subtle };
+            let vcol = if selected { accent } else { txt_subtle };
+            canvas.draw_text_ellipsis(mx + 50, ty, lbl_sz, lcol, 340, label);
+            let vw = canvas.measure_text(val_sz, value);
+            let vy = ry + (row_h - 6 - val_sz as i32) / 2;
+            canvas.draw_text(mx + mw - 44 - vw, vy, val_sz, vcol, vw + 8, value);
+        }
+    }
+
+    canvas.fill_rect(mx + 28, my + mh - 54, mw - 56, 1, with_alpha(divider, 140));
+    let foot_sz = theme.scaled_font(17);
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 40,
+        foot_sz,
+        txt_subtle,
+        mw - 56,
+        "[↑↓] 选择   [A] 确认   [B] 返回暂停菜单   [BACK] 返回游戏",
+    );
+}
+
+fn render_hotkey_overview_submenu(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    cfg: &HotkeyConfig,
+    accent: u32,
+) {
+    let is_light = theme.variant == ThemeVariant::Light;
+    let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
+    let txt_subtle = if is_light { 0xFF4B_5563 } else { 0xFF9B_A5B7 };
+    let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
+    let hairline = with_alpha(
+        if is_light { 0x0000_0000 } else { 0x00FF_FFFF },
+        (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    );
+
+    let scrim = if is_light { 0xB8F0_ECE4 } else { 0xBC07_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 780;
+    let mh = 610;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 248));
     canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
 
     let title_sz = theme.scaled_font(26);
     let sub_sz = theme.scaled_font(17);
-    canvas.draw_text_ellipsis(mx + 30, my + 18, title_sz, txt_main, mw - 60, game_title);
+    canvas.draw_text(mx + 30, my + 20, title_sz, txt_main, mw - 60, "快捷键一览");
     canvas.draw_text(
         mx + 30,
-        my + 52,
+        my + 54,
         sub_sz,
         txt_subtle,
         mw - 60,
-        "BACK 菜单 / 长按存档退出 · HOME 挂起 · ◀▶ 调整选项 · A 进入子菜单",
+        "长按电源键弹出关机菜单 · 按 X 进入按键与快捷键自定义",
     );
-    canvas.fill_rect(mx + 28, my + 82, mw - 56, 1, with_alpha(divider, 160));
+    canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
 
-    let load_tag = if preview.has_state {
-        format!("◀ 槽位 {save_slot} · 已有 ▶")
-    } else {
-        format!("◀ 槽位 {save_slot} · 空 ▶")
-    };
-    let remap_tag = if ctrl_custom_count > 0 {
-        format!("已改 {ctrl_custom_count} 项 · A 编辑 ▶")
-    } else {
-        "按键 / 快捷键 · A 进入 ▶".to_string()
-    };
-    let guide_tag = if guide_count > 0 {
-        format!("{guide_count} 份攻略 · A 阅读 ▶")
-    } else {
-        "无 TXT/EPUB 攻略".to_string()
-    };
-    let cheat_tag = if cheat_count > 0 {
-        format!("{cheat_count} 项 · A 进入 ▶")
-    } else {
-        "无 .cht 文件".to_string()
-    };
-    let rows: [(&str, String); PAUSE_MENU_COUNT] = [
-        ("继续游戏", "返回画面".to_string()),
-        ("即时存档", format!("◀ 槽位 {save_slot} ▶")),
-        ("即时读档", load_tag),
-        ("改键与快捷键", remap_tag),
-        ("游戏攻略", guide_tag),
-        ("画面比例", format!("◀ {} ▶", aspect_mode.label())),
-        ("画面滤镜", format!("◀ {} ▶", video_filter.label())),
-        ("边框覆盖", if bezel_enabled { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
-        ("反射边框", if reflective_bezel { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
-        ("护眼蓝光", format!("◀ {} ▶", blue_light.label())),
-        ("掌机校色", format!("◀ {} ▶", handheld_color.label())),
-        ("GB 调色板", format!("◀ {} ▶", gb_palette.label())),
-        ("金手指", cheat_tag),
-        ("FPS 显示", if show_fps { "◀ 开启 ▶".into() } else { "◀ 关闭 ▶".into() }),
-        ("快进倍率", format!("◀ {ff_speed}× ▶")),
-        ("系统音量", format!("◀ {}% ▶", volume)),
-        ("挂起回主界面", "HOME · 0ms".to_string()),
-        ("退出回游戏列表", "保存 .srm".to_string()),
+    let mods = &cfg.modifiers;
+    let rows: [(&str, String); 11] = [
+        ("呼出/关闭游戏菜单", format_hotkey_trigger(&cfg.pause_menu, mods)),
+        ("保存并退出游戏", format_hotkey_trigger(&cfg.exit_game, mods)),
+        ("挂起回主界面 (0ms)", format_hotkey_trigger(&cfg.suspend_home, mods)),
+        ("快速即时存档", format_hotkey_trigger(&cfg.quick_save, mods)),
+        ("快速即时读档", format_hotkey_trigger(&cfg.quick_load, mods)),
+        (
+            "切换存档槽位",
+            format!(
+                "{} / {}",
+                format_hotkey_trigger(&cfg.slot_prev, mods),
+                format_hotkey_trigger(&cfg.slot_next, mods)
+            ),
+        ),
+        ("按住快进 / 锁定快进", format!(
+            "{} / {}",
+            format_hotkey_trigger(&cfg.fast_forward_hold, mods),
+            format_hotkey_trigger(&cfg.fast_forward, mods)
+        )),
+        ("按住时光回溯", format_hotkey_trigger(&cfg.rewind, mods)),
+        ("切换画面比例", format_hotkey_trigger(&cfg.aspect_cycle, mods)),
+        ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
+        ("切换 FPS 显示", format_hotkey_trigger(&cfg.toggle_fps, mods)),
     ];
 
-    let list_w = 530;
-    let vis_rows = 12usize;
     let row_h = 41;
     let start_y = my + 96;
     let lbl_sz = theme.scaled_font(19);
-    let val_sz = theme.scaled_font(17);
-    let (ws, we) = visible_window(PAUSE_MENU_COUNT, selected_idx, vis_rows);
-
-    for (slot, idx) in (ws..we).enumerate() {
-        let (label, value) = &rows[idx];
-        let ry = start_y + slot as i32 * row_h;
-        let selected = idx == selected_idx;
-        if selected {
-            canvas.fill_round_rect(mx + 24, ry, list_w - 30, row_h - 4, 9, surface);
-            canvas.stroke_round_rect(mx + 24, ry, list_w - 30, row_h - 4, 9, hairline);
-            let bar_col = if idx == PAUSE_MENU_COUNT - 1 { 0xFFEF_4444 } else { accent };
-            canvas.fill_round_rect(mx + 30, ry + 8, 4, row_h - 20, 2, bar_col);
+    let val_sz = theme.scaled_font(18);
+    for (idx, (label, combo)) in rows.iter().enumerate() {
+        let ry = start_y + idx as i32 * row_h;
+        if idx % 2 == 0 {
+            canvas.fill_round_rect(mx + 28, ry, mw - 56, row_h - 4, 8, with_alpha(surface, 130));
         }
-        let lcol = if selected { txt_main } else { txt_subtle };
-        let vcol = if selected {
-            if idx == PAUSE_MENU_COUNT - 1 { 0xFFEF_4444 } else { accent }
-        } else {
-            txt_subtle
-        };
         let ty = ry + (row_h - 4 - lbl_sz as i32) / 2;
-        canvas.draw_text(mx + 44, ty, lbl_sz, lcol, 220, label);
-        let vw = canvas.measure_text(val_sz, value);
+        canvas.draw_text(mx + 44, ty, lbl_sz, txt_main, 300, label);
+        let vw = canvas.measure_text(val_sz, combo);
         let vy = ry + (row_h - 4 - val_sz as i32) / 2;
-        canvas.draw_text(mx + list_w - 22 - vw, vy, val_sz, vcol, vw + 8, value);
+        canvas.draw_text(mx + mw - 44 - vw, vy, val_sz, accent, vw + 8, combo);
     }
 
-    // Subtle scroll indicator for the 18-row pause menu
-    let track_x = mx + list_w - 6;
-    let track_y = start_y + 2;
-    let track_h = vis_rows as i32 * row_h - 8;
-    canvas.fill_round_rect(track_x, track_y, 3, track_h, 2, with_alpha(txt_subtle, 50));
-    let thumb_h = ((track_h * vis_rows as i32) / PAUSE_MENU_COUNT as i32).max(40);
-    let max_start = PAUSE_MENU_COUNT.saturating_sub(vis_rows).max(1);
-    let thumb_y = track_y + ((track_h - thumb_h) * ws as i32) / max_start as i32;
-    canvas.fill_round_rect(track_x, thumb_y, 3, thumb_h, 2, with_alpha(accent, 210));
-
-    // Right-hand Save State Thumbnail Preview Panel
-    let px = mx + list_w + 18;
-    let pw = mw - list_w - 42;
-    let py = start_y;
-    let ph = mh - 130;
-    canvas.fill_round_rect(px, py, pw, ph, 14, with_alpha(surface, 200));
-    canvas.stroke_round_rect(px, py, pw, ph, 14, hairline);
-
-    let thumb_box_w = 240;
-    let thumb_box_h = 180;
-    let tx = px + (pw - thumb_box_w) / 2;
-    let ty = py + 20;
-    canvas.fill_round_rect(tx, ty, thumb_box_w, thumb_box_h, 10, 0xFF0A_0D12);
-    canvas.stroke_round_rect(tx, ty, thumb_box_w, thumb_box_h, 10, hairline);
-
-    if let Some(img) = &preview.thumb {
-        canvas.draw_image_fit(img, tx, ty, thumb_box_w, thumb_box_h);
-    } else {
-        let placeholder = if preview.has_state { "无预览图" } else { "空槽位" };
-        let ph_sz = theme.scaled_font(20);
-        canvas.draw_text_centered(
-            tx + thumb_box_w / 2,
-            ty + (thumb_box_h - ph_sz as i32) / 2,
-            ph_sz,
-            txt_subtle,
-            thumb_box_w - 20,
-            placeholder,
-        );
-    }
-
-    let info_y = ty + thumb_box_h + 22;
-    let slot_hdr = format!("存档槽位 {save_slot}");
-    let hdr_sz = theme.scaled_font(22);
-    canvas.draw_text_centered(px + pw / 2, info_y, hdr_sz, txt_main, pw - 24, &slot_hdr);
-
-    let meta_sz = theme.scaled_font(17);
-    if preview.has_state {
-        let mtime_txt = preview
-            .mtime_label
-            .as_deref()
-            .unwrap_or("时间未知");
-        let size_txt = preview
-            .size_label
-            .as_deref()
-            .unwrap_or("--");
-        canvas.draw_text_centered(
-            px + pw / 2,
-            info_y + 38,
-            meta_sz,
-            txt_subtle,
-            pw - 24,
-            mtime_txt,
-        );
-        canvas.draw_text_centered(
-            px + pw / 2,
-            info_y + 66,
-            meta_sz,
-            accent,
-            pw - 24,
-            size_txt,
-        );
-    } else {
-        canvas.draw_text_centered(
-            px + pw / 2,
-            info_y + 38,
-            meta_sz,
-            txt_subtle,
-            pw - 24,
-            "暂无即时存档",
-        );
-    }
+    canvas.fill_rect(mx + 28, my + mh - 54, mw - 56, 1, with_alpha(divider, 140));
+    let foot_sz = theme.scaled_font(17);
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 40,
+        foot_sz,
+        txt_subtle,
+        mw - 56,
+        "[X] 自定义改键与快捷键   [B] 返回暂停菜单   [BACK] 返回游戏",
+    );
 }
 
 #[cfg(test)]
@@ -2326,37 +3033,40 @@ mod tests {
     }
 
     #[test]
-    fn pause_menu_and_volume_osd_render_cleanly_without_panicking() {
+    fn pause_menu_has_seven_linkslot_items_and_renders_cleanly() {
+        assert_eq!(PAUSE_MENU_COUNT, 7);
         let mut canvas = Canvas::new();
         let theme = ThemeScheme::editorial_dark();
+        let np = NetplayStatus::default();
+        render_pause_menu(
+            &mut canvas,
+            &theme,
+            "釉色最终完美汉化版",
+            0,
+            2,
+            3,
+            1,
+            &np,
+            0xFF4B_5EAA,
+        );
         let preview = SlotPreviewInfo {
             has_state: true,
             size_label: Some("412 KB".into()),
             mtime_label: Some("2026-12-17 14:30".into()),
             thumb: None,
         };
-        render_pause_menu(
+        let slot_exists = [true, false, true, false, false, false, false, false, false, false];
+        render_save_gallery(
             &mut canvas,
             &theme,
             "釉色最终完美汉化版",
-            3,
             2,
-            4,
-            1,
-            AspectMode::Integer,
-            VideoFilter::Scanline,
-            true,
-            true,
-            BlueLightFilter::Medium,
-            HandheldColorMode::Auto,
-            GbPalette::DmgGreen,
-            2,
-            true,
-            4,
-            75,
+            &slot_exists,
             &preview,
             0xFF4B_5EAA,
         );
+        render_netplay_submenu(&mut canvas, &theme, "釉色最终完美汉化版", &np, &[], 0, 0xFF4B_5EAA);
+        render_hotkey_overview_submenu(&mut canvas, &theme, &HotkeyConfig::default(), 0xFF4B_5EAA);
         render_fps_capsule(&mut canvas, &theme, 59.7, false, 4, false);
         render_rewind_indicator(&mut canvas, &theme, 0xFF4B_5EAA, 72, 14.5);
         render_ingame_volume_osd(&mut canvas, &theme, 75, 0xFF4B_5EAA);
