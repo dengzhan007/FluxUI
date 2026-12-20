@@ -6,12 +6,16 @@
 //! - SoC thermal: `/sys/class/thermal/thermal_zone0` (`type = soc-thermal`, `temp` in millidegrees C)
 //! - Battery thermal: `/sys/class/thermal/thermal_zone1` (`type = battery`, `temp` in millidegrees C)
 
-use flux_mod::{FanCurvePoint, FanMode, FanPrefs, UserPrefs};
+use flux_mod::{
+    FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap, FanPrefs, PerfProfile,
+    UserPrefs,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -36,6 +40,22 @@ pub fn pct_to_pwm(pct: u8) -> u8 {
 
 pub fn pwm_to_pct(pwm: u8) -> u8 {
     (((pwm as u16) * 100 + 127) / 255).min(100) as u8
+}
+
+pub fn builtin_curves_map() -> BTreeMap<String, Vec<FanCurvePoint>> {
+    let mut map = BTreeMap::new();
+    for mode in [
+        FanMode::Auto,
+        FanMode::Quiet,
+        FanMode::Balanced,
+        FanMode::Performance,
+    ] {
+        map.insert(
+            mode.as_str().to_string(),
+            FanPrefs::preset_curve(mode).to_vec(),
+        );
+    }
+    map
 }
 
 /// Discover the Linux `pwm-fan` hwmon node containing `pwm1`.
@@ -125,6 +145,12 @@ pub struct FanSnapshot {
     pub pwm_raw: Option<u8>,
     pub duty_pct: Option<u8>,
     pub rpm: Option<u32>,
+    pub active_platform: Option<String>,
+    pub effective_perf_profile: PerfProfile,
+    pub effective_selector: String,
+    pub effective_label: String,
+    pub effective_source: String,
+    pub builtin_curves: BTreeMap<String, Vec<FanCurvePoint>>,
     pub prefs: FanPrefs,
     pub error: Option<String>,
 }
@@ -132,14 +158,38 @@ pub struct FanSnapshot {
 #[derive(Debug, Default, Deserialize)]
 pub struct FanPatch {
     pub mode: Option<FanMode>,
+    /// Set active saved custom preset ID; empty string clears `active_preset_id` to `None`.
+    pub active_preset_id: Option<String>,
+    #[serde(default)]
+    pub clear_active_preset: Option<bool>,
     pub fixed_pct: Option<u8>,
     pub curve: Option<Vec<FanCurvePoint>>,
+    pub custom_presets: Option<Vec<FanCustomPreset>>,
+    pub perf_map: Option<FanPerfMap>,
+    pub platform_modes: Option<BTreeMap<String, String>>,
 }
 
 impl FanPatch {
     pub fn apply_to(&self, prefs: &mut FanPrefs) {
+        if let Some(ref presets) = self.custom_presets {
+            prefs.custom_presets = presets.clone();
+        }
         if let Some(m) = self.mode {
             prefs.mode = m;
+            if self.active_preset_id.is_none() {
+                prefs.active_preset_id = None;
+            }
+        }
+        if self.clear_active_preset == Some(true) {
+            prefs.active_preset_id = None;
+        }
+        if let Some(ref pid) = self.active_preset_id {
+            let trimmed = pid.trim();
+            if trimmed.is_empty() {
+                prefs.active_preset_id = None;
+            } else {
+                prefs.active_preset_id = Some(trimmed.to_string());
+            }
         }
         if let Some(pct) = self.fixed_pct {
             prefs.fixed_pct = pct.min(100);
@@ -149,8 +199,26 @@ impl FanPatch {
                 prefs.curve = curve.clone();
             }
         }
+        if let Some(ref pm) = self.perf_map {
+            prefs.perf_map = pm.clone();
+        }
+        if let Some(ref plat) = self.platform_modes {
+            prefs.platform_modes = plat.clone();
+        }
         *prefs = prefs.clamped();
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FanPresetUpsert {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub kind: FanCustomKind,
+    pub fixed_pct: Option<u8>,
+    pub curve: Option<Vec<FanCurvePoint>>,
+    #[serde(default)]
+    pub activate: Option<bool>,
 }
 
 fn read_hwmon_metrics(dir: &Path) -> (Option<String>, Option<u8>, Option<u8>, Option<u32>) {
@@ -169,15 +237,18 @@ fn read_hwmon_metrics(dir: &Path) -> (Option<String>, Option<u8>, Option<u8>, Op
     (hwmon_name, pwm_raw, duty_pct, rpm)
 }
 
-/// Read current fan telemetry and preferences without writing sysfs.
-pub fn read_fan_snapshot_in(
-    prefs: &FanPrefs,
+/// Read current fan telemetry and resolved target for `user` without writing sysfs.
+pub fn read_fan_snapshot_for_user_in(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
     hwmon_root: &Path,
     thermal_root: &Path,
 ) -> FanSnapshot {
-    let clean = prefs.clamped();
+    let clean = user.fan.clamped();
     let (soc_temp_c, battery_temp_c) = read_thermal_temps(thermal_root);
-    let target_duty_pct = clean.evaluate_duty_pct(soc_temp_c);
+    let (target_duty_pct, target) = user.evaluate_fan_for(active_platform, soc_temp_c);
+    let builtin_curves = builtin_curves_map();
+
     if let Some(dir) = discover_fan_hwmon(hwmon_root) {
         let (hwmon_name, pwm_raw, duty_pct, rpm) = read_hwmon_metrics(&dir);
         FanSnapshot {
@@ -190,6 +261,12 @@ pub fn read_fan_snapshot_in(
             pwm_raw,
             duty_pct,
             rpm,
+            active_platform: target.active_platform,
+            effective_perf_profile: target.effective_perf,
+            effective_selector: target.selector,
+            effective_label: target.label,
+            effective_source: target.source,
+            builtin_curves,
             prefs: clean,
             error: None,
         }
@@ -204,24 +281,32 @@ pub fn read_fan_snapshot_in(
             pwm_raw: None,
             duty_pct: None,
             rpm: None,
+            active_platform: target.active_platform,
+            effective_perf_profile: target.effective_perf,
+            effective_selector: target.selector,
+            effective_label: target.label,
+            effective_source: target.source,
+            builtin_curves,
             prefs: clean,
             error: None,
         }
     }
 }
 
-/// Evaluate and apply `prefs` to the discovered `pwm-fan` `pwm1` sysfs node.
-/// When `last_written_pwm` is provided, duplicate writes with the same PWM value are skipped.
-pub fn apply_fan_prefs_in(
-    prefs: &FanPrefs,
+/// Evaluate and apply `user` fan preferences (including `FollowPerf` and per-platform overrides)
+/// to the discovered `pwm-fan` `pwm1` sysfs node.
+pub fn apply_fan_for_user_in(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
     hwmon_root: &Path,
     thermal_root: &Path,
     last_written_pwm: Option<&mut Option<u8>>,
 ) -> FanSnapshot {
-    let clean = prefs.clamped();
+    let clean = user.fan.clamped();
     let (soc_temp_c, battery_temp_c) = read_thermal_temps(thermal_root);
-    let target_duty_pct = clean.evaluate_duty_pct(soc_temp_c);
+    let (target_duty_pct, target) = user.evaluate_fan_for(active_platform, soc_temp_c);
     let target_pwm = pct_to_pwm(target_duty_pct);
+    let builtin_curves = builtin_curves_map();
 
     let Some(dir) = discover_fan_hwmon(hwmon_root) else {
         return FanSnapshot {
@@ -234,6 +319,12 @@ pub fn apply_fan_prefs_in(
             pwm_raw: None,
             duty_pct: None,
             rpm: None,
+            active_platform: target.active_platform,
+            effective_perf_profile: target.effective_perf,
+            effective_selector: target.selector,
+            effective_label: target.label,
+            effective_source: target.source,
+            builtin_curves,
             prefs: clean,
             error: None,
         };
@@ -265,9 +356,64 @@ pub fn apply_fan_prefs_in(
         pwm_raw,
         duty_pct,
         rpm,
+        active_platform: target.active_platform,
+        effective_perf_profile: target.effective_perf,
+        effective_selector: target.selector,
+        effective_label: target.label,
+        effective_source: target.source,
+        builtin_curves,
         prefs: clean,
         error,
     }
+}
+
+pub fn read_fan_snapshot_for_user(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
+) -> FanSnapshot {
+    read_fan_snapshot_for_user_in(
+        user,
+        active_platform,
+        &default_hwmon_dir(),
+        &default_thermal_dir(),
+    )
+}
+
+pub fn apply_fan_for_user(user: &UserPrefs, active_platform: Option<&str>) -> FanSnapshot {
+    apply_fan_for_user_in(
+        user,
+        active_platform,
+        &default_hwmon_dir(),
+        &default_thermal_dir(),
+        None,
+    )
+}
+
+/// Read current fan telemetry and preferences without writing sysfs (global default context).
+pub fn read_fan_snapshot_in(
+    prefs: &FanPrefs,
+    hwmon_root: &Path,
+    thermal_root: &Path,
+) -> FanSnapshot {
+    let user = UserPrefs {
+        fan: prefs.clone(),
+        ..UserPrefs::default()
+    };
+    read_fan_snapshot_for_user_in(&user, None, hwmon_root, thermal_root)
+}
+
+/// Evaluate and apply `prefs` to the discovered `pwm-fan` `pwm1` sysfs node (global default context).
+pub fn apply_fan_prefs_in(
+    prefs: &FanPrefs,
+    hwmon_root: &Path,
+    thermal_root: &Path,
+    last_written_pwm: Option<&mut Option<u8>>,
+) -> FanSnapshot {
+    let user = UserPrefs {
+        fan: prefs.clone(),
+        ..UserPrefs::default()
+    };
+    apply_fan_for_user_in(&user, None, hwmon_root, thermal_root, last_written_pwm)
 }
 
 pub fn read_fan_snapshot(prefs: &FanPrefs) -> FanSnapshot {
@@ -279,10 +425,11 @@ pub fn apply_fan_prefs(prefs: &FanPrefs) -> FanSnapshot {
 }
 
 /// Spawn a lightweight background thread that updates `pwm1` every 2 seconds according to
-/// `user.toml`'s `[fan]` config and live SoC temperature. Exits immediately if no `pwm-fan`
-/// hwmon node is present (e.g. on desktop/CI hosts).
+/// `user.toml`'s `[fan]` config, active in-game platform, effective `PerfProfile`, and live SoC
+/// temperature. Exits immediately if no `pwm-fan` hwmon node is present (e.g. on desktop/CI hosts).
 pub fn spawn_fan_controller(
     prefs_path: PathBuf,
+    active_platform: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 ) -> Option<thread::JoinHandle<()>> {
     let hwmon_root = default_hwmon_dir();
@@ -295,8 +442,15 @@ pub fn spawn_fan_controller(
         .spawn(move || {
             let mut last_pwm: Option<u8> = None;
             while !stop.load(Ordering::Acquire) {
-                let prefs = UserPrefs::load(&prefs_path).fan.clamped();
-                let _ = apply_fan_prefs_in(&prefs, &hwmon_root, &thermal_root, Some(&mut last_pwm));
+                let user = UserPrefs::load(&prefs_path);
+                let plat = active_platform.lock().ok().and_then(|g| g.clone());
+                let _ = apply_fan_for_user_in(
+                    &user,
+                    plat.as_deref(),
+                    &hwmon_root,
+                    &thermal_root,
+                    Some(&mut last_pwm),
+                );
                 for _ in 0..10 {
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -313,7 +467,8 @@ mod tests {
     use super::*;
 
     fn setup_mock_sysfs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("fluxui_fan_test_{}_{}", tag, std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("fluxui_fan_test_{}_{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let hwmon = root.join("hwmon");
         let thermal = root.join("thermal");
@@ -376,7 +531,12 @@ mod tests {
         let snap = apply_fan_prefs_in(&off, &hwmon, &thermal, Some(&mut last_pwm));
         assert_eq!(snap.target_duty_pct, 0);
         assert_eq!(snap.pwm_raw, Some(0));
-        assert_eq!(fs::read_to_string(hwmon.join("hwmon5/pwm1")).unwrap().trim(), "0");
+        assert_eq!(
+            fs::read_to_string(hwmon.join("hwmon5/pwm1"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
 
         // Custom fixed 80% -> pwm1 = 204
         let fixed = FanPrefs {
@@ -393,15 +553,67 @@ mod tests {
             mode: FanMode::CustomCurve,
             fixed_pct: 50,
             curve: vec![
-                FanCurvePoint { temp_c: 40, duty_pct: 0 },
-                FanCurvePoint { temp_c: 60, duty_pct: 40 },
-                FanCurvePoint { temp_c: 70, duty_pct: 80 },
-                FanCurvePoint { temp_c: 80, duty_pct: 100 },
+                FanCurvePoint {
+                    temp_c: 40,
+                    duty_pct: 0,
+                },
+                FanCurvePoint {
+                    temp_c: 60,
+                    duty_pct: 40,
+                },
+                FanCurvePoint {
+                    temp_c: 70,
+                    duty_pct: 80,
+                },
+                FanCurvePoint {
+                    temp_c: 80,
+                    duty_pct: 100,
+                },
             ],
+            ..FanPrefs::default()
         };
         let snap = apply_fan_prefs_in(&custom, &hwmon, &thermal, Some(&mut last_pwm));
         assert_eq!(snap.target_duty_pct, 60);
         assert_eq!(snap.pwm_raw, Some(153));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn applies_follow_perf_custom_presets_and_platform_overrides() {
+        let (root, hwmon, thermal) = setup_mock_sysfs("advanced");
+        let mut user = UserPrefs::default();
+        user.perf_profile = PerfProfile::PowerSave;
+        user.fan.mode = FanMode::FollowPerf;
+        user.fan
+            .upsert_custom_preset(
+                Some("night-low".into()),
+                "夜间微风".into(),
+                FanCustomKind::Fixed,
+                25,
+                flux_mod::default_fan_curve(),
+                false,
+            )
+            .unwrap();
+        user.fan.perf_map.power_save = "preset:night-low".into();
+        user.fan
+            .platform_modes
+            .insert("psp".into(), "performance".into());
+
+        // In menu under PowerSave -> FollowPerf resolves to preset:night-low (25%)
+        let snap_menu = apply_fan_for_user_in(&user, None, &hwmon, &thermal, None);
+        assert_eq!(snap_menu.target_duty_pct, 25);
+        assert_eq!(snap_menu.effective_selector, "preset:night-low");
+        assert_eq!(snap_menu.effective_source, "follow_perf");
+        assert_eq!(snap_menu.effective_perf_profile, PerfProfile::PowerSave);
+        assert!(snap_menu.builtin_curves.contains_key("quiet"));
+
+        // In PSP game -> platform override "performance" at 65°C -> 90%
+        let snap_psp = apply_fan_for_user_in(&user, Some("psp"), &hwmon, &thermal, None);
+        assert_eq!(snap_psp.target_duty_pct, 90);
+        assert_eq!(snap_psp.effective_selector, "performance");
+        assert_eq!(snap_psp.effective_source, "platform_override");
+        assert_eq!(snap_psp.active_platform.as_deref(), Some("psp"));
 
         let _ = fs::remove_dir_all(&root);
     }
