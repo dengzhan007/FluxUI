@@ -92,6 +92,35 @@ impl SilhouetteStyle {
     }
 }
 
+/// Right-side cover presentation mode: framed on cartridge/disc/cabinet vs. raw cover art.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverPresentation {
+    /// Map cover art onto cartridge label / optical disc surface / arcade CRT frame.
+    #[default]
+    Framed,
+    /// Display raw cover image directly without media frame.
+    Raw,
+}
+
+impl CoverPresentation {
+    pub const ALL: [CoverPresentation; 2] = [Self::Framed, Self::Raw];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Framed => "卡带与光盘",
+            Self::Raw => "原始封面",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Framed => Self::Raw,
+            Self::Raw => Self::Framed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseMode {
@@ -123,6 +152,8 @@ pub enum AccentColorMode {
     /// Follow the active platform's theme color (default).
     #[default]
     FollowPlatform,
+    /// Follow the active joystick LED preset color.
+    FollowLed,
     /// Use a user-selected custom `#RRGGBB` accent color (configured via Web `:8080`).
     Custom,
     /// Follow the dominant color extracted from the active wallpaper.
@@ -130,8 +161,9 @@ pub enum AccentColorMode {
 }
 
 impl AccentColorMode {
-    pub const ALL: [AccentColorMode; 3] = [
+    pub const ALL: [AccentColorMode; 4] = [
         Self::FollowPlatform,
+        Self::FollowLed,
         Self::Custom,
         Self::FollowWallpaper,
     ];
@@ -139,6 +171,7 @@ impl AccentColorMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::FollowPlatform => "跟随平台色",
+            Self::FollowLed => "跟随摇杆灯",
             Self::Custom => "自定义强调色",
             Self::FollowWallpaper => "跟随壁纸主色",
         }
@@ -1769,6 +1802,9 @@ pub struct UserPrefs {
     pub font_scale: Option<f32>,
     pub font_file: Option<String>,
     pub silhouette_style: Option<SilhouetteStyle>,
+    /// Right-side cover presentation (`framed` = cartridge/disc/arcade frame, `raw` = raw cover).
+    #[serde(default)]
+    pub cover_presentation: CoverPresentation,
     pub ui_sfx: Option<bool>,
     pub hotkeys: HotkeyConfig,
     pub platform_cores: BTreeMap<String, String>,
@@ -1785,8 +1821,11 @@ pub struct UserPrefs {
     #[serde(default)]
     pub game_controls: BTreeMap<String, ControlProfile>,
     pub wallpaper: Option<String>,
+    /// Optional per-platform wallpaper filename overrides (`platform_id -> wallpaper filename`).
+    #[serde(default)]
+    pub platform_wallpapers: BTreeMap<String, String>,
     pub wallpaper_dim: Option<f32>,
-    /// Accent color source (`follow_platform` / `custom` / `follow_wallpaper`).
+    /// Accent color source (`follow_platform` / `follow_led` / `custom` / `follow_wallpaper`).
     #[serde(default)]
     pub accent_mode: AccentColorMode,
     /// User-configured custom `#RRGGBB` accent color when `accent_mode == Custom`.
@@ -1873,6 +1912,7 @@ impl Default for UserPrefs {
             font_scale: None,
             font_file: None,
             silhouette_style: None,
+            cover_presentation: CoverPresentation::Framed,
             ui_sfx: None,
             hotkeys: HotkeyConfig::default(),
             platform_cores: BTreeMap::new(),
@@ -1880,6 +1920,7 @@ impl Default for UserPrefs {
             global_controls: ControlProfile::default(),
             game_controls: BTreeMap::new(),
             wallpaper: None,
+            platform_wallpapers: BTreeMap::new(),
             wallpaper_dim: None,
             accent_mode: AccentColorMode::FollowPlatform,
             accent_color: None,
@@ -1940,6 +1981,32 @@ impl UserPrefs {
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
         self.wallpaper_dim.unwrap_or(0.62).clamp(0.0, 0.85)
+    }
+
+    /// Resolve effective custom wallpaper spec for `platform_id`:
+    /// `platform_wallpapers[platform_id]` > global `wallpaper` > `None` (built-in default).
+    pub fn effective_wallpaper_for(&self, platform_id: Option<&str>) -> Option<&str> {
+        if let Some(pid) = platform_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(val) = self
+                .platform_wallpapers
+                .get(pid)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val);
+            }
+            for (k, v) in &self.platform_wallpapers {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && k.trim().eq_ignore_ascii_case(pid) {
+                    return Some(trimmed);
+                }
+            }
+        }
+        self.wallpaper
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn normalized_accent_hex(&self) -> Option<String> {
@@ -2167,6 +2234,8 @@ mod tests {
         let mut prefs = UserPrefs::default();
         assert_eq!(prefs.accent_mode, AccentColorMode::FollowPlatform);
         assert_eq!(prefs.accent_color, None);
+        assert_eq!(prefs.cover_presentation, CoverPresentation::Framed);
+        assert_eq!(CoverPresentation::Framed.toggle(), CoverPresentation::Raw);
         assert!(prefs.show_recent_tab);
         assert!((prefs.effective_wallpaper_dim() - 0.62).abs() < f32::EPSILON);
 
@@ -2179,9 +2248,17 @@ mod tests {
         prefs.accent_mode = AccentColorMode::Custom;
         prefs.accent_color = Some(" #10b981 ".into());
         assert_eq!(prefs.normalized_accent_hex().as_deref(), Some("#10B981"));
-        assert_eq!(AccentColorMode::FollowPlatform.cycle(1), AccentColorMode::Custom);
+        assert_eq!(AccentColorMode::FollowPlatform.cycle(1), AccentColorMode::FollowLed);
+        assert_eq!(AccentColorMode::FollowLed.cycle(1), AccentColorMode::Custom);
         assert_eq!(AccentColorMode::Custom.cycle(1), AccentColorMode::FollowWallpaper);
         assert_eq!(AccentColorMode::FollowWallpaper.cycle(1), AccentColorMode::FollowPlatform);
+
+        prefs.wallpaper = Some("global.jpg".into());
+        prefs.platform_wallpapers.insert("gba".into(), "gba_bg.png".into());
+        assert_eq!(prefs.effective_wallpaper_for(Some("gba")), Some("gba_bg.png"));
+        assert_eq!(prefs.effective_wallpaper_for(Some("GBA")), Some("gba_bg.png"));
+        assert_eq!(prefs.effective_wallpaper_for(Some("ps1")), Some("global.jpg"));
+        assert_eq!(prefs.effective_wallpaper_for(None), Some("global.jpg"));
     }
 
     #[test]
@@ -2293,14 +2370,19 @@ PS1 = "#22D3EE"
         .unwrap();
         fan.platform_modes.insert("psp".into(), "preset:psp-cool".into());
 
+        let mut platform_wallpapers = BTreeMap::new();
+        platform_wallpapers.insert("gba".into(), "gba_neon.jpg".into());
+
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.12),
             font_file: Some("HarmonyOS_Sans_SC.ttf".into()),
             silhouette_style: Some(SilhouetteStyle::RetroNeon),
+            cover_presentation: CoverPresentation::Raw,
             ui_sfx: Some(false),
             accent_mode: AccentColorMode::Custom,
             accent_color: Some("#F59E0B".into()),
+            platform_wallpapers,
             show_recent_tab: false,
             browse_mode: BrowseMode::Folder,
             display_color: DisplayColorPrefs {
@@ -2324,8 +2406,10 @@ PS1 = "#22D3EE"
         assert_eq!(loaded.font_file.as_deref(), Some("HarmonyOS_Sans_SC.ttf"));
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
         assert_eq!(loaded.silhouette_style, Some(SilhouetteStyle::RetroNeon));
+        assert_eq!(loaded.cover_presentation, CoverPresentation::Raw);
         assert_eq!(loaded.accent_mode, AccentColorMode::Custom);
         assert_eq!(loaded.normalized_accent_hex().as_deref(), Some("#F59E0B"));
+        assert_eq!(loaded.effective_wallpaper_for(Some("gba")), Some("gba_neon.jpg"));
         assert!(!loaded.show_recent_tab);
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
