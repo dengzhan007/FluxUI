@@ -27,7 +27,9 @@ pub use rewind::{
     RewindThread,
 };
 pub use video::{
-    AspectMode, PixelFormat, VideoFilter, blit_to_canvas, blit_to_canvas_filtered,
-    compute_dest_rect, convert_slice_to_argb8888, rgb565_to_argb8888, xrgb1555_to_argb8888,
+    AspectMode, BezelHole, PixelFormat, VideoFilter, ViewportAlign, blit_to_canvas,
+    blit_to_canvas_filtered, compute_dest_rect, compute_dest_rect_with_align,
+    convert_slice_to_argb8888, detect_bezel_transparent_hole, rgb565_to_argb8888,
+    set_active_bezel_hole, set_viewport_align_override, xrgb1555_to_argb8888,
     xrgb8888_to_argb8888,
 };
