@@ -50,6 +50,43 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
 
+/// RAII guard that publishes the active in-game platform ID to the Web/Fan controller
+/// and triggers immediate PWM fan re-evaluation on both game entry and return to menu.
+struct ActivePlatformGuard {
+    slot: Arc<Mutex<Option<String>>>,
+    prefs_path: Option<PathBuf>,
+    fallback_prefs: flux_mod::UserPrefs,
+}
+
+impl ActivePlatformGuard {
+    fn enter(slot: &Arc<Mutex<Option<String>>>, platform_id: &str, state: &AppState) -> Self {
+        let normalized = platform_id.trim().to_ascii_lowercase();
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(normalized.clone());
+        }
+        let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, Some(&normalized));
+        Self {
+            slot: Arc::clone(slot),
+            prefs_path: state.user_prefs_path.clone(),
+            fallback_prefs: state.user_prefs.clone(),
+        }
+    }
+}
+
+impl Drop for ActivePlatformGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.slot.lock() {
+            *g = None;
+        }
+        let prefs = self
+            .prefs_path
+            .as_deref()
+            .map(flux_mod::UserPrefs::load)
+            .unwrap_or_else(|| self.fallback_prefs.clone());
+        let _ = flux_web::fan::apply_fan_for_user(&prefs, None);
+    }
+}
+
 pub(crate) fn parse_debug_input_action(raw: &str) -> Option<InputAction> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "up" => Some(InputAction::Up),
@@ -240,6 +277,7 @@ pub fn run_ui(
     let reload_seq = Arc::new(AtomicU64::new(0));
     let mut last_reload_seq = 0u64;
     let web_suspended = Arc::new(Mutex::new(None::<String>));
+    let web_active_platform = Arc::new(Mutex::new(None::<String>));
     let test_hook_enabled = std::env::var("FLUXUI_TEST_HOOK").is_ok_and(|v| v == "1");
     let debug_screenshot = if test_hook_enabled {
         Some(Arc::new(Mutex::new(None::<Vec<u8>>)))
@@ -294,6 +332,7 @@ pub fn run_ui(
             bezels_dir: ingame::default_bezels_dir(),
             cheats_dir: flux_libretro::default_cheats_dir(),
             suspended_game: Arc::clone(&web_suspended),
+            active_platform: Arc::clone(&web_active_platform),
             debug_screenshot: debug_screenshot.clone(),
             debug_input_tx: debug_input_tx.clone(),
             net_services: Some(net_services),
@@ -369,6 +408,7 @@ pub fn run_ui(
                     &mut led_throttler,
                     &mut led_state,
                     &led,
+                    &web_active_platform,
                     &mut dirty_frames,
                     false,
                     true,
@@ -738,6 +778,7 @@ pub fn run_ui(
                                 &mut led_throttler,
                                 &mut led_state,
                                 &led,
+                                &web_active_platform,
                                 &mut dirty_frames,
                             )?;
                         }
@@ -806,6 +847,7 @@ pub fn run_ui(
                                 &mut led_throttler,
                                 &mut led_state,
                                 &led,
+                                &web_active_platform,
                                 &mut dirty_frames,
                             )?;
                         }
@@ -961,6 +1003,7 @@ pub fn run_ui(
                         &mut led_throttler,
                         &mut led_state,
                         &led,
+                        &web_active_platform,
                         &mut dirty_frames,
                     )?;
                 }
@@ -1220,6 +1263,7 @@ pub fn run_ui(
                             }
                             6 => {
                                 state.cycle_perf_profile(dir);
+                                let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, None);
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 state.set_toast(format!(
                                     "性能模式: {}",
@@ -1626,6 +1670,11 @@ pub fn run_ui(
                     if let Some(mut sess) = suspended_session.take() {
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                         led.mode(&sess.platform.led_color);
+                        let _fan_guard = ActivePlatformGuard::enter(
+                            &web_active_platform,
+                            &sess.platform.id,
+                            &state,
+                        );
                         let play_start = Instant::now();
                         let run_res = run_ingame_loop(
                             sdl_slot.as_mut().unwrap(),
@@ -1672,6 +1721,7 @@ pub fn run_ui(
                                 &mut led_throttler,
                                 &mut led_state,
                                 &led,
+                                &web_active_platform,
                                 &mut dirty_frames,
                             )?;
                         }
@@ -1715,6 +1765,7 @@ fn launch_or_resume_row(
     led_throttler: &mut LedAudioThrottler,
     led_state: &mut LedPulseState,
     led: &LedClient,
+    web_active_platform: &Arc<Mutex<Option<String>>>,
     dirty_frames: &mut u8,
 ) -> Result<(), String> {
     if suspended_session
@@ -1724,6 +1775,11 @@ fn launch_or_resume_row(
         if let Some(mut sess) = suspended_session.take() {
             trigger_sfx(state, audio, SfxKind::Confirm);
             led.mode(&sess.platform.led_color);
+            let _fan_guard = ActivePlatformGuard::enter(
+                web_active_platform,
+                &sess.platform.id,
+                state,
+            );
             let play_start = Instant::now();
             let run_res = run_ingame_loop(
                 sdl_slot.as_mut().unwrap(),
@@ -1796,6 +1852,7 @@ fn launch_or_resume_row(
         led_throttler,
         led_state,
         led,
+        web_active_platform,
         dirty_frames,
         skip_auto_load,
         false,
@@ -1818,6 +1875,7 @@ fn launch_game_now(
     led_throttler: &mut LedAudioThrottler,
     led_state: &mut LedPulseState,
     led: &LedClient,
+    web_active_platform: &Arc<Mutex<Option<String>>>,
     dirty_frames: &mut u8,
 ) -> Result<(), String> {
     launch_game_now_opts(
@@ -1833,6 +1891,7 @@ fn launch_game_now(
         led_throttler,
         led_state,
         led,
+        web_active_platform,
         dirty_frames,
         false,
         false,
@@ -1853,6 +1912,7 @@ fn launch_game_now_opts(
     led_throttler: &mut LedAudioThrottler,
     led_state: &mut LedPulseState,
     led: &LedClient,
+    web_active_platform: &Arc<Mutex<Option<String>>>,
     dirty_frames: &mut u8,
     skip_auto_load: bool,
     fast_resume_mode: bool,
@@ -1874,6 +1934,7 @@ fn launch_game_now_opts(
         &platform.id,
         hwctrl::PerfContext::InGame,
     );
+    let _fan_guard = ActivePlatformGuard::enter(web_active_platform, &platform.id, state);
     let mut launch_platform = platform.clone();
     if let Some(ref m) = core_mod {
         match m.entry.runner {

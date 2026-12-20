@@ -73,6 +73,8 @@ th{color:var(--muted);font-weight:600}
 .log-pre{background:#080A0E;border:1px solid var(--border);border-radius:10px;padding:12px;margin-top:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#CBD5E1;max-height:300px;overflow:auto;white-space:pre-wrap;word-break:break-all;display:none}
 .fs-link{color:var(--accent);cursor:pointer;font-weight:600}
 .fs-link:hover{text-decoration:underline}
+.subpanel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-top:12px}
+.subpanel h3{font-size:14px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
 </style>
 </head>
 <body>
@@ -327,6 +329,153 @@ th{color:var(--muted);font-weight:600}
       </div>
       <div style="margin-top:14px">
         <button class="btn-primary" onclick="saveHardware()">应用并热更新硬件设置</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>风扇控制与自定义（PWM 温控 · 性能联动 · 平台专属）
+        <span class="row" style="gap:6px">
+          <span class="badge overlay" id="fan-soc-badge">SoC --°C</span>
+          <span class="badge" id="fan-bat-badge">电池 --°C</span>
+          <span class="badge" id="fan-duty-badge">PWM --%</span>
+          <span class="badge overlay" id="fan-eff-badge">生效: --</span>
+          <span class="badge" id="fan-hw-badge">检测中</span>
+          <button class="btn-sm" onclick="refreshFanStatus(true)">刷新状态</button>
+        </span>
+      </h2>
+      <div class="form-grid">
+        <div>
+          <label>全局风扇模式</label>
+          <select id="fan-mode" onchange="toggleFanModeUi()">
+            <option value="auto">自动温控（默认）</option>
+            <option value="follow_perf">跟随性能模式（按省电/均衡/性能自动匹配）</option>
+            <option value="quiet">静音模式（50°C 起转 · 低噪）</option>
+            <option value="balanced">均衡模式（45°C 起转 · 75°C 满速）</option>
+            <option value="performance">强冷模式（40°C 起转 · 70°C 满速）</option>
+            <option value="off">关闭风扇（0% 停转）</option>
+            <option value="custom_fixed">临时自定义固定转速</option>
+            <option value="custom_curve">临时自定义温控曲线</option>
+            <optgroup id="fan-mode-presets-group" label="已保存的自定义模式"></optgroup>
+          </select>
+        </div>
+        <div id="fan-fixed-wrap" style="display:none">
+          <label>临时固定 PWM 占空比 (<strong id="fan-fixed-val">50%</strong>)</label>
+          <input type="range" id="fan-fixed" min="0" max="100" step="5" value="50" oninput="document.getElementById('fan-fixed-val').textContent=this.value+'%'">
+        </div>
+      </div>
+      <div id="fan-preset-hint" style="font-size:12px;color:var(--muted);margin-top:10px"></div>
+      <div id="fan-curve-wrap" style="display:none;margin-top:12px">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+          临时 4 段温控点（按 SoC 温度线性插值；0% 时自动切断 <code>fan-vcc</code> 供电，温度范围 30–95°C）：
+        </div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>档位</th><th>SoC 温度 (°C)</th><th>目标占空比 (%)</th></tr></thead>
+            <tbody id="fan-curve-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px;gap:10px">
+        <button class="btn-primary" onclick="saveFanConfig()">应用全局模式</button>
+        <button onclick="cloneCurrentFanModeToEditor()">基于当前模式自定义</button>
+        <button class="btn-danger" onclick="resetFanConfig()">恢复默认</button>
+      </div>
+
+      <!-- 跟随性能模式映射 -->
+      <div class="subpanel" id="fan-perf-map-wrap">
+        <h3>跟随性能模式映射（选择「跟随性能模式」或平台规则指向它时生效）
+          <span class="badge" id="fan-perf-cur-badge">当前性能: --</span>
+        </h3>
+        <div class="form-grid">
+          <div>
+            <label>省电模式 (PowerSave) 对应风扇</label>
+            <select id="fan-pm-power_save"></select>
+          </div>
+          <div>
+            <label>均衡模式 (Balanced) 对应风扇</label>
+            <select id="fan-pm-balanced"></select>
+          </div>
+          <div>
+            <label>性能模式 (Performance) 对应风扇</label>
+            <select id="fan-pm-performance"></select>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;gap:8px">
+          <button class="btn-sm btn-primary" onclick="saveFanPerfMap(false)">保存性能联动映射</button>
+          <button class="btn-sm" onclick="saveFanPerfMap(true)">保存并启用「跟随性能模式」</button>
+        </div>
+      </div>
+
+      <!-- 多套自定义模式保存与编辑 -->
+      <div class="subpanel" id="fan-presets-section">
+        <h3>多套自定义风扇模式（最多保存 16 套 · 支持基于现有模式微调）
+          <span class="row" style="gap:6px">
+            <span class="badge" id="fan-presets-count">0 / 16</span>
+            <button class="btn-sm" onclick="cloneCurrentFanModeToEditor()">复制当前模式参数</button>
+            <button class="btn-sm" onclick="resetFanEditor()">新建空白</button>
+          </span>
+        </h3>
+        <div id="fan-presets-list" class="row" style="gap:10px;margin-bottom:12px"></div>
+        <div id="fan-editor-box" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px">
+            <strong style="font-size:13px">自定义模式编辑器</strong>
+            <span class="badge overlay" id="fan-edit-badge">新建自定义模式</span>
+          </div>
+          <input type="hidden" id="fan-edit-id" value="">
+          <div class="form-grid">
+            <div>
+              <label>自定义模式名称</label>
+              <input type="text" id="fan-edit-name" placeholder="例如：PSP 强冷 / 夜间静音">
+            </div>
+            <div>
+              <label>调速方式</label>
+              <select id="fan-edit-kind" onchange="toggleFanEditorKindUi()">
+                <option value="curve">4 段温控曲线</option>
+                <option value="fixed">固定 PWM 占空比</option>
+              </select>
+            </div>
+            <div id="fan-edit-fixed-wrap" style="display:none">
+              <label>固定占空比 (<strong id="fan-edit-fixed-val">50%</strong>)</label>
+              <input type="range" id="fan-edit-fixed" min="0" max="100" step="5" value="50" oninput="document.getElementById('fan-edit-fixed-val').textContent=this.value+'%'">
+            </div>
+          </div>
+          <div id="fan-edit-curve-wrap" style="margin-top:10px;overflow-x:auto">
+            <table>
+              <thead><tr><th>档位</th><th>SoC 温度 (°C)</th><th>目标占空比 (%)</th></tr></thead>
+              <tbody id="fan-edit-curve-tbody"></tbody>
+            </table>
+          </div>
+          <div class="row" style="margin-top:12px;gap:8px">
+            <button class="btn-sm btn-primary" onclick="saveFanPreset(false,true)">保存并立即启用</button>
+            <button class="btn-sm" onclick="saveFanPreset(false,false)">仅保存预设</button>
+            <button class="btn-sm" onclick="saveFanPreset(true,true)">另存为新模式并启用</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 按平台自定义风扇模式 -->
+      <div class="subpanel" id="fan-plat-section">
+        <h3>按平台自定义风扇模式（进入对应平台游戏自动切换，退出恢复全局模式）
+          <span class="badge" id="fan-plat-active-badge">当前菜单中</span>
+        </h3>
+        <div class="form-grid">
+          <div>
+            <label>选择游戏平台</label>
+            <select id="fan-plat-id"></select>
+          </div>
+          <div>
+            <label>该平台专属风扇模式</label>
+            <select id="fan-plat-mode"></select>
+          </div>
+          <div style="display:flex;align-items:flex-end">
+            <button class="btn-sm btn-primary" onclick="saveFanPlatformRule()">添加 / 更新平台规则</button>
+          </div>
+        </div>
+        <div style="margin-top:10px;overflow-x:auto">
+          <table>
+            <thead><tr><th>平台</th><th>专属风扇模式</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="fan-plat-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </div>
     <div class="card">
@@ -846,13 +995,14 @@ const ACTIONS=[
   ["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],
   ["open_guide","打开攻略"],["toggle_fps","切换 FPS"]
 ];
-let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=null,gFsPath='';
+let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=null,gFsPath='',gFan=null;
 
 document.querySelectorAll('.tab').forEach(btn=>{
   btn.onclick=()=>{
     document.querySelectorAll('.tab,.panel').forEach(e=>e.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById('tab-'+btn.dataset.tab).classList.add('active');
+    if(btn.dataset.tab==='themes'){refreshFanStatus(false);}
     if(btn.dataset.tab==='cloud'){loadCloudConfig();loadCloudConflicts();}
     if(btn.dataset.tab==='ops'){loadClockStatus();loadStorageHealth();loadPortMasterStatus();loadOtaStatus();loadOpsLogs();loadFsDir();}
   };
@@ -875,11 +1025,11 @@ async function api(url,opt){
 }
 
 async function refreshAll(){
-  const [st,prefs,wps,themes,cores,plats,hw,dc,fonts,svcs]=await Promise.all([
+  const [st,prefs,wps,themes,cores,plats,hw,dc,fonts,svcs,fan]=await Promise.all([
     api('/api/status'),api('/api/prefs'),api('/api/wallpapers'),
     api('/api/themes'),api('/api/cores'),api('/api/platforms'),
     api('/api/system/hardware'),api('/api/system/display'),api('/api/fonts'),
-    api('/api/system/services')
+    api('/api/system/services'),api('/api/system/fan')
   ]);
   gPrefs=prefs;gCores=cores;gPlatforms=plats.platforms||[];
   document.getElementById('st-url').textContent=st.lan_url;
@@ -898,6 +1048,7 @@ async function refreshAll(){
   renderFonts(fonts);
   renderPlatforms(gPlatforms,cores.emmc_cores||[]);
   renderHardware(hw);
+  renderFan(fan,true);
   renderDisplayColor(dc);
   renderServices(svcs);
 }
@@ -1071,8 +1222,459 @@ async function saveHardware(){
   };
   const hw=await api('/api/system/hardware',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   renderHardware(hw);
+  refreshFanStatus(false);
   toast('硬件控制设置已热更新');
 }
+
+const FAN_PRESET_HINTS={
+  auto:'自动温控（默认均衡曲线）：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',
+  follow_perf:'跟随性能模式：根据当前 RK3562 性能档位（省电/均衡/性能）自动套用下方映射的风扇模式',
+  quiet:'静音曲线：50°C→0% · 60°C→25% · 70°C→55% · 80°C→100%',
+  balanced:'均衡曲线：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',
+  performance:'强冷曲线：40°C→25% · 50°C→55% · 60°C→80% · 70°C→100%',
+  off:'关闭风扇：强制输出 PWM 0%，由内核自动切断 fan-vcc 供电（高负载请留意 SoC 温度）',
+  custom_fixed:'临时固定转速：风扇恒定维持下方设定的 PWM 占空比（如需多套复用请在下方保存为自定义模式）',
+  custom_curve:''
+};
+const FAN_BUILTIN_LABELS={
+  auto:'自动温控',follow_perf:'跟随性能模式',quiet:'静音模式',
+  balanced:'均衡模式',performance:'强冷模式',off:'关闭风扇',
+  custom_fixed:'临时固定转速',custom_curve:'临时温控曲线'
+};
+const PERF_LABELS={power_save:'省电',balanced:'均衡',performance:'性能'};
+const DEFAULT_FAN_CURVE=[
+  {temp_c:45,duty_pct:0},
+  {temp_c:55,duty_pct:35},
+  {temp_c:65,duty_pct:65},
+  {temp_c:75,duty_pct:100}
+];
+
+function fmtFanCurve(curve){
+  if(!curve||!curve.length)return '';
+  return curve.map(p=>`${p.temp_c}°C→${p.duty_pct}%`).join(' · ');
+}
+
+function fanSelectorLabel(sel){
+  if(!sel)return '自动温控';
+  if(sel.startsWith('preset:')){
+    const id=sel.slice(7);
+    const p=(gFan&&gFan.prefs&&gFan.prefs.custom_presets||[]).find(x=>x.id===id);
+    return p?`自定义: ${p.name}`:`自定义 (${id})`;
+  }
+  return FAN_BUILTIN_LABELS[sel]||sel;
+}
+
+function buildFanSelectorOptions(includeFollowPerf,presets){
+  const base=[
+    ['auto','自动温控（默认）'],
+    ...(includeFollowPerf?[['follow_perf','跟随性能模式']]:[]),
+    ['quiet','静音模式'],
+    ['balanced','均衡模式'],
+    ['performance','强冷模式'],
+    ['off','关闭风扇'],
+    ['custom_fixed','临时固定转速'],
+    ['custom_curve','临时温控曲线']
+  ];
+  let html=base.map(([v,l])=>`<option value="${v}">${l}</option>`).join('');
+  if(presets&&presets.length){
+    html+=`<optgroup label="已保存的自定义模式">`+
+      presets.map(p=>`<option value="preset:${esc(p.id)}">${esc(p.name)} (${p.kind==='fixed'?`固定 ${p.fixed_pct}%`:'温控曲线'})</option>`).join('')+
+      `</optgroup>`;
+  }
+  return html;
+}
+
+function toggleFanModeUi(){
+  const mode=document.getElementById('fan-mode').value;
+  document.getElementById('fan-fixed-wrap').style.display=mode==='custom_fixed'?'block':'none';
+  document.getElementById('fan-curve-wrap').style.display=mode==='custom_curve'?'block':'none';
+  const hint=document.getElementById('fan-preset-hint');
+  if(mode.startsWith('preset:')){
+    const id=mode.slice(7);
+    const p=(gFan&&gFan.prefs&&gFan.prefs.custom_presets||[]).find(x=>x.id===id);
+    hint.textContent=p
+      ?(p.kind==='fixed'?`已选自定义预设「${p.name}」：固定占空比 ${p.fixed_pct}%`:`已选自定义预设「${p.name}」：${fmtFanCurve(p.curve)}`)
+      :'';
+  }else{
+    hint.textContent=FAN_PRESET_HINTS[mode]||'';
+  }
+  hint.style.display=hint.textContent?'block':'none';
+}
+
+function toggleFanEditorKindUi(){
+  const kind=document.getElementById('fan-edit-kind').value;
+  document.getElementById('fan-edit-fixed-wrap').style.display=kind==='fixed'?'block':'none';
+  document.getElementById('fan-edit-curve-wrap').style.display=kind==='curve'?'block':'none';
+}
+
+function renderFanCurveRowsInto(tbodyId,prefix,curve){
+  const pts=(curve&&curve.length>=2)?curve.slice(0,8):DEFAULT_FAN_CURVE;
+  const rows=pts.length>=4?pts.slice(0,4):pts.concat(DEFAULT_FAN_CURVE.slice(pts.length));
+  document.getElementById(tbodyId).innerHTML=rows.map((pt,i)=>`<tr>
+    <td><strong>点 ${i+1}</strong></td>
+    <td><input type="number" id="${prefix}-t-${i}" min="30" max="95" value="${pt.temp_c}"></td>
+    <td><input type="number" id="${prefix}-d-${i}" min="0" max="100" value="${pt.duty_pct}"></td>
+  </tr>`).join('');
+}
+
+function readCurveRows(prefix){
+  const curve=[];
+  for(let i=0;i<4;i++){
+    const tEl=document.getElementById(`${prefix}-t-${i}`);
+    const dEl=document.getElementById(`${prefix}-d-${i}`);
+    if(tEl&&dEl){
+      curve.push({
+        temp_c:Math.max(30,Math.min(95,Math.round(Number(tEl.value)||45))),
+        duty_pct:Math.max(0,Math.min(100,Math.round(Number(dEl.value)||0)))
+      });
+    }
+  }
+  return curve.length>=2?curve:DEFAULT_FAN_CURVE;
+}
+
+function populateFanPlatformSelect(){
+  const sel=document.getElementById('fan-plat-id');
+  if(!sel)return;
+  const cur=sel.value;
+  const opts=gPlatforms.length
+    ?gPlatforms.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id.toUpperCase())})</option>`).join('')
+    :'<option value="psp">PSP (psp)</option><option value="psx">PlayStation (psx)</option><option value="dc">Dreamcast (dc)</option><option value="n64">N64 (n64)</option><option value="gba">GBA (gba)</option>';
+  sel.innerHTML=opts;
+  if(cur)sel.value=cur;
+}
+
+function renderFanPresetsList(prefs){
+  const list=prefs.custom_presets||[];
+  const activeId=prefs.active_preset_id||null;
+  document.getElementById('fan-presets-count').textContent=`${list.length} / 16`;
+  const box=document.getElementById('fan-presets-list');
+  if(!list.length){
+    box.innerHTML='<div style="font-size:12px;color:var(--muted)">尚未保存自定义模式。点击「基于当前模式自定义」或在下方编辑器填写后保存，即可供全局、性能联动或平台规则复用。</div>';
+    return;
+  }
+  box.innerHTML=list.map(p=>{
+    const isAct=activeId===p.id;
+    const desc=p.kind==='fixed'?`固定 ${p.fixed_pct}%`:fmtFanCurve(p.curve);
+    return `<div class="cloud-prof ${isAct?'active':''}">
+      <div class="row" style="justify-content:space-between;gap:6px">
+        <strong style="font-size:13px">${esc(p.name)}</strong>
+        <span class="badge ${isAct?'overlay':''}">${p.kind==='fixed'?'固定':'曲线'}${isAct?' · 全局启用':''}</span>
+      </div>
+      <div style="font-size:11px;color:var(--muted)">${esc(desc)}</div>
+      <div class="row" style="gap:6px;margin-top:4px">
+        ${isAct?'':`<button class="btn-sm btn-primary" onclick='activateFanPreset(${JSON.stringify(p.id)})'>启用</button>`}
+        <button class="btn-sm" onclick='editFanPreset(${JSON.stringify(p.id)},false)'>编辑</button>
+        <button class="btn-sm" onclick='editFanPreset(${JSON.stringify(p.id)},true)'>基于此复制</button>
+        <button class="btn-sm btn-danger" onclick='deleteFanPreset(${JSON.stringify(p.id)})'>删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderFanPlatformRules(prefs,activePlat){
+  const map=prefs.platform_modes||{};
+  const keys=Object.keys(map).sort();
+  const tb=document.getElementById('fan-plat-tbody');
+  if(!keys.length){
+    tb.innerHTML='<tr><td colspan="4" style="color:var(--muted);text-align:center">暂无平台专属规则（所有平台默认跟随上方全局风扇模式）</td></tr>';
+    return;
+  }
+  tb.innerHTML=keys.map(pid=>{
+    const sel=map[pid];
+    const platObj=gPlatforms.find(x=>String(x.id).toLowerCase()===pid);
+    const platTitle=platObj?`${platObj.name} (${pid.toUpperCase()})`:pid.toUpperCase();
+    const isLive=activePlat&&String(activePlat).toLowerCase()===pid;
+    return `<tr>
+      <td><strong>${esc(platTitle)}</strong></td>
+      <td>${esc(fanSelectorLabel(sel))}</td>
+      <td>${isLive?'<span class="badge ok">游戏中生效</span>':'<span class="badge">待命</span>'}</td>
+      <td><button class="btn-sm btn-danger" onclick='deleteFanPlatformRule(${JSON.stringify(pid)})'>移除</button></td>
+    </tr>`;
+  }).join('');
+}
+
+function fillFanEditor(id,name,kind,fixedPct,curve,badgeText){
+  document.getElementById('fan-edit-id').value=id||'';
+  document.getElementById('fan-edit-name').value=name||'';
+  document.getElementById('fan-edit-kind').value=kind==='fixed'?'fixed':'curve';
+  const fp=fixedPct??50;
+  document.getElementById('fan-edit-fixed').value=fp;
+  document.getElementById('fan-edit-fixed-val').textContent=fp+'%';
+  renderFanCurveRowsInto('fan-edit-curve-tbody','fan-ec',curve||DEFAULT_FAN_CURVE);
+  document.getElementById('fan-edit-badge').textContent=badgeText||(id?`编辑中: ${name}`:'新建自定义模式');
+  toggleFanEditorKindUi();
+}
+
+function resetFanEditor(){
+  fillFanEditor('','','curve',50,DEFAULT_FAN_CURVE,'新建自定义模式');
+}
+
+function editFanPreset(id,asCopy){
+  const list=(gFan&&gFan.prefs&&gFan.prefs.custom_presets)||[];
+  const p=list.find(x=>x.id===id);
+  if(!p)return;
+  if(asCopy){
+    fillFanEditor('',`${p.name} · 副本`,p.kind,p.fixed_pct,p.curve,`基于「${p.name}」新建`);
+    toast(`已复制「${p.name}」到编辑器，修改后点击保存即可`);
+  }else{
+    fillFanEditor(p.id,p.name,p.kind,p.fixed_pct,p.curve,`正在编辑: ${p.name}`);
+  }
+  document.getElementById('fan-editor-box').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+
+function cloneCurrentFanModeToEditor(){
+  const sel=document.getElementById('fan-mode').value||'auto';
+  const presets=(gFan&&gFan.prefs&&gFan.prefs.custom_presets)||[];
+  const builtins=(gFan&&gFan.builtin_curves)||{};
+  let baseSel=sel;
+  if(baseSel==='follow_perf'&&gFan&&gFan.effective_selector){
+    baseSel=gFan.effective_selector;
+  }
+  if(baseSel.startsWith('preset:')){
+    const p=presets.find(x=>x.id===baseSel.slice(7));
+    if(p){
+      fillFanEditor('',`${p.name} · 自定义`,p.kind,p.fixed_pct,p.curve,`基于「${p.name}」自定义`);
+      toast(`已复制「${p.name}」参数到编辑器`);
+      document.getElementById('fan-editor-box').scrollIntoView({behavior:'smooth',block:'nearest'});
+      return;
+    }
+  }
+  if(baseSel==='off'){
+    fillFanEditor('','低噪固定 · 自定义','fixed',0,DEFAULT_FAN_CURVE,'基于「关闭风扇」自定义');
+  }else if(baseSel==='custom_fixed'){
+    const fp=Number(document.getElementById('fan-fixed').value)||50;
+    fillFanEditor('','固定转速 · 自定义','fixed',fp,DEFAULT_FAN_CURVE,'基于「固定转速」自定义');
+  }else if(baseSel==='custom_curve'){
+    const curve=readCurveRows('fan-c');
+    fillFanEditor('','温控曲线 · 自定义','curve',50,curve,'基于「自定义曲线」修改');
+  }else{
+    const curve=builtins[baseSel]||DEFAULT_FAN_CURVE;
+    const lbl=FAN_BUILTIN_LABELS[baseSel]||baseSel;
+    fillFanEditor('',`${lbl} · 自定义`,'curve',50,curve,`基于「${lbl}」自定义`);
+  }
+  toast('已复制当前选定模式的参数到编辑器，微调后点击保存即可');
+  document.getElementById('fan-editor-box').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+
+function renderFan(f,syncInputs){
+  if(!f)return;
+  gFan=f;
+  const socTxt=f.soc_temp_c!=null?`SoC ${Number(f.soc_temp_c).toFixed(1)}°C`:'SoC --°C';
+  const batTxt=f.battery_temp_c!=null?`电池 ${Number(f.battery_temp_c).toFixed(1)}°C`:'电池 --°C';
+  const shownDuty=f.duty_pct!=null?f.duty_pct:f.target_duty_pct;
+  const rpmPart=f.rpm!=null?` · ${f.rpm} RPM`:'';
+  document.getElementById('fan-soc-badge').textContent=socTxt;
+  document.getElementById('fan-bat-badge').textContent=batTxt;
+  document.getElementById('fan-duty-badge').textContent=`PWM ${shownDuty??'--'}%${rpmPart}`;
+  const perfLbl=PERF_LABELS[f.effective_perf_profile]||f.effective_perf_profile||'均衡';
+  const srcTag=f.effective_source==='platform'&&f.active_platform
+    ?`平台·${f.active_platform.toUpperCase()}`
+    :(f.effective_source==='follow_perf'?`跟随性能·${perfLbl}`:'全局');
+  document.getElementById('fan-eff-badge').textContent=`生效: ${f.effective_label||'自动温控'} (${srcTag})`;
+  document.getElementById('fan-perf-cur-badge').textContent=`当前性能: ${perfLbl}`;
+  const platBadge=document.getElementById('fan-plat-active-badge');
+  if(f.active_platform){
+    platBadge.textContent=`游戏中: ${f.active_platform.toUpperCase()}`;
+    platBadge.className='badge ok';
+  }else{
+    platBadge.textContent='当前菜单中';
+    platBadge.className='badge';
+  }
+  const hwBadge=document.getElementById('fan-hw-badge');
+  if(f.available){
+    hwBadge.textContent=f.error?'写入异常':`pwm-fan 就绪 (${f.hwmon_name||'hwmon'})`;
+    hwBadge.className='badge '+(f.error?'err':'ok');
+    hwBadge.title=f.error||f.hwmon_path||'';
+  }else{
+    hwBadge.textContent='未检测到 pwm-fan';
+    hwBadge.className='badge warn';
+    hwBadge.title='当前主机未挂载 /sys/class/hwmon/*/pwm1，设置仍会保存到 user.toml';
+  }
+  if(syncInputs&&f.prefs){
+    const presets=f.prefs.custom_presets||[];
+    const grp=document.getElementById('fan-mode-presets-group');
+    grp.innerHTML=presets.map(p=>`<option value="preset:${esc(p.id)}">${esc(p.name)} (${p.kind==='fixed'?`固定 ${p.fixed_pct}%`:'曲线'})</option>`).join('');
+    const activeVal=f.prefs.active_preset_id?`preset:${f.prefs.active_preset_id}`:(f.prefs.mode||'auto');
+    document.getElementById('fan-mode').value=activeVal;
+    const fp=f.prefs.fixed_pct??50;
+    document.getElementById('fan-fixed').value=fp;
+    document.getElementById('fan-fixed-val').textContent=fp+'%';
+    renderFanCurveRowsInto('fan-curve-tbody','fan-c',f.prefs.curve||DEFAULT_FAN_CURVE);
+    toggleFanModeUi();
+
+    const pmOpts=buildFanSelectorOptions(false,presets);
+    const pm=f.prefs.perf_map||{power_save:'quiet',balanced:'balanced',performance:'performance'};
+    ['power_save','balanced','performance'].forEach(k=>{
+      const el=document.getElementById(`fan-pm-${k}`);
+      if(el){el.innerHTML=pmOpts;el.value=pm[k]||'balanced';}
+    });
+
+    const platModeEl=document.getElementById('fan-plat-mode');
+    if(platModeEl){
+      const prev=platModeEl.value;
+      platModeEl.innerHTML=buildFanSelectorOptions(true,presets);
+      if(prev)platModeEl.value=prev;
+    }
+    populateFanPlatformSelect();
+    renderFanPresetsList(f.prefs);
+    renderFanPlatformRules(f.prefs,f.active_platform);
+    if(!document.getElementById('fan-edit-curve-tbody').children.length){
+      resetFanEditor();
+    }
+  }else if(f.prefs){
+    renderFanPlatformRules(f.prefs,f.active_platform);
+  }
+}
+
+async function refreshFanStatus(syncInputs){
+  try{
+    const f=await api('/api/system/fan');
+    renderFan(f,!!syncInputs);
+  }catch(_){}
+}
+
+async function saveFanConfig(){
+  const sel=document.getElementById('fan-mode').value;
+  const fixed_pct=Number(document.getElementById('fan-fixed').value);
+  const curve=readCurveRows('fan-c');
+  const payload=sel.startsWith('preset:')
+    ?{active_preset_id:sel.slice(7),fixed_pct,curve}
+    :{mode:sel,clear_active_preset:true,fixed_pct,curve};
+  try{
+    const f=await api('/api/system/fan',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(payload)
+    });
+    renderFan(f,true);
+    toast(f.error?`设置已保存，但硬件写入失败: ${f.error}`:`全局风扇模式已生效（${f.effective_label} · 目标 ${f.target_duty_pct}%）`);
+  }catch(e){
+    toast('风扇设置失败: '+e.message);
+  }
+}
+
+async function saveFanPerfMap(enableFollow){
+  const perf_map={
+    power_save:document.getElementById('fan-pm-power_save').value,
+    balanced:document.getElementById('fan-pm-balanced').value,
+    performance:document.getElementById('fan-pm-performance').value
+  };
+  const payload=enableFollow
+    ?{mode:'follow_perf',clear_active_preset:true,perf_map}
+    :{perf_map};
+  try{
+    const f=await api('/api/system/fan',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(payload)
+    });
+    renderFan(f,true);
+    toast(enableFollow?'已保存映射并启用「跟随性能模式」':'性能联动映射已保存');
+  }catch(e){
+    toast('保存映射失败: '+e.message);
+  }
+}
+
+async function saveFanPreset(asNew,activate){
+  const id=asNew?'':document.getElementById('fan-edit-id').value.trim();
+  const name=document.getElementById('fan-edit-name').value.trim();
+  if(!name){toast('请先填写自定义模式名称');document.getElementById('fan-edit-name').focus();return;}
+  const kind=document.getElementById('fan-edit-kind').value;
+  const fixed_pct=Number(document.getElementById('fan-edit-fixed').value);
+  const curve=readCurveRows('fan-ec');
+  try{
+    const res=await api('/api/system/fan/presets',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({id:id||null,name,kind,fixed_pct,curve,activate:!!activate})
+    });
+    if(res.snapshot)renderFan(res.snapshot,true);
+    if(res.preset){
+      fillFanEditor(res.preset.id,res.preset.name,res.preset.kind,res.preset.fixed_pct,res.preset.curve,`已保存: ${res.preset.name}`);
+    }
+    toast(activate?`已保存并启用「${name}」`:`已保存自定义模式「${name}」`);
+  }catch(e){
+    toast('保存自定义模式失败: '+e.message);
+  }
+}
+
+async function activateFanPreset(id){
+  try{
+    const f=await api('/api/system/fan',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({active_preset_id:id})
+    });
+    renderFan(f,true);
+    toast(`已启用自定义风扇模式（${f.effective_label}）`);
+  }catch(e){
+    toast('启用失败: '+e.message);
+  }
+}
+
+async function deleteFanPreset(id){
+  if(!confirm('确认删除该自定义风扇模式？（引用它的性能映射或平台规则将自动回退）'))return;
+  try{
+    const f=await api('/api/system/fan/presets/'+encodeURIComponent(id),{method:'DELETE'});
+    if(document.getElementById('fan-edit-id').value===id)resetFanEditor();
+    renderFan(f,true);
+    toast('已删除自定义风扇模式');
+  }catch(e){
+    toast('删除失败: '+e.message);
+  }
+}
+
+async function saveFanPlatformRule(){
+  const pid=(document.getElementById('fan-plat-id').value||'').trim().toLowerCase();
+  const mode=document.getElementById('fan-plat-mode').value;
+  if(!pid){toast('请先选择平台');return;}
+  const next=Object.assign({},(gFan&&gFan.prefs&&gFan.prefs.platform_modes)||{});
+  next[pid]=mode;
+  try{
+    const f=await api('/api/system/fan',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({platform_modes:next})
+    });
+    renderFan(f,true);
+    toast(`已为 ${pid.toUpperCase()} 设置专属风扇模式: ${fanSelectorLabel(mode)}`);
+  }catch(e){
+    toast('保存平台规则失败: '+e.message);
+  }
+}
+
+async function deleteFanPlatformRule(pid){
+  const next=Object.assign({},(gFan&&gFan.prefs&&gFan.prefs.platform_modes)||{});
+  delete next[pid];
+  try{
+    const f=await api('/api/system/fan',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({platform_modes:next})
+    });
+    renderFan(f,true);
+    toast(`已移除 ${pid.toUpperCase()} 平台风扇规则`);
+  }catch(e){
+    toast('移除失败: '+e.message);
+  }
+}
+
+async function resetFanConfig(){
+  if(!confirm('确认恢复默认风扇设置？（将重置全局模式、清空自定义预设与平台规则）'))return;
+  try{
+    const f=await api('/api/system/fan/reset',{method:'POST'});
+    resetFanEditor();
+    renderFan(f,true);
+    toast('已恢复默认自动温控风扇设置');
+  }catch(e){
+    toast('重置失败: '+e.message);
+  }
+}
+
+setInterval(()=>{
+  const p=document.getElementById('tab-themes');
+  if(p&&p.classList.contains('active'))refreshFanStatus(false);
+},5000);
 
 let gServices=null;
 function renderServices(s){
@@ -1277,6 +1879,7 @@ function renderPlatforms(list,emmc){
     <td><span class="badge ${p.source==='overlay'?'overlay':''}">${p.source}</span></td>
     <td>${p.source==='overlay'?`<button class="btn-sm btn-danger" onclick="deletePlatform('${p.id}')">删除覆盖</button>`:''}</td>
   </tr>`).join('');
+  populateFanPlatformSelect();
 }
 
 async function savePlatform(){
@@ -1860,7 +2463,7 @@ async function uploadCheat(){
   }catch(e){toast('上传失败: '+e.message);}
 }
 
-// ---- Tab 7: Ops Suite (Clock / Storage / PortMaster / OTA / Logs / File Manager) ----
+// ---- Tab 7: Ops Suite (Clock, Storage, PortMaster, OTA, Logs, File Manager) ----
 
 async function loadClockStatus(){
   try{

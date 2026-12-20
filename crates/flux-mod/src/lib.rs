@@ -6,6 +6,11 @@
 //!   to customize palette, surface translucency, typography, layout geometry, and media styling
 //!   without bloating the core runtime.
 
+pub mod fan;
+pub use fan::{
+    FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap, FanPrefs,
+    MAX_CUSTOM_FAN_PRESETS, ResolvedFanTarget, clamp_fan_curve, default_fan_curve,
+};
 pub use flux_libretro::VideoFilter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -1749,6 +1754,9 @@ pub struct UserPrefs {
     pub browse_mode: BrowseMode,
     #[serde(default)]
     pub display_color: DisplayColorPrefs,
+    /// PWM fan mode, multi-preset custom profiles, perf matching, and per-platform overrides.
+    #[serde(default)]
+    pub fan: FanPrefs,
     /// Boot directly into the last running game when power was cut in-game (no prompt/delay).
     #[serde(default = "default_enabled")]
     pub fast_resume: bool,
@@ -1813,6 +1821,7 @@ impl Default for UserPrefs {
             platform_aspect: BTreeMap::new(),
             browse_mode: BrowseMode::Flat,
             display_color: DisplayColorPrefs::default(),
+            fan: FanPrefs::default(),
             fast_resume: true,
             auto_load_state: true,
             platform_auto_load: BTreeMap::new(),
@@ -1900,6 +1909,21 @@ impl UserPrefs {
         } else {
             self.perf_profile
         }
+    }
+
+    /// Resolve and evaluate target PWM fan duty (`0..=100`) for the current context
+    /// (`active_platform = Some(id)` while in-game, `None` while in the FluxUI menu).
+    pub fn evaluate_fan_for(
+        &self,
+        active_platform: Option<&str>,
+        soc_temp_c: Option<f32>,
+    ) -> (u8, ResolvedFanTarget) {
+        let eff_perf = match active_platform {
+            Some(pid) if !pid.trim().is_empty() => self.effective_perf_profile(pid),
+            _ => self.perf_profile,
+        };
+        self.fan
+            .evaluate_duty_pct_for(active_platform, eff_perf, soc_temp_c)
     }
 
     pub fn clamp_fast_forward_speed(speed: u8) -> u8 {
@@ -2067,6 +2091,36 @@ PS1 = "#22D3EE"
         let mut game_controls = BTreeMap::new();
         game_controls.insert("/mnt/sdcard/Games/GBA/Aria.gba".into(), ctrl.clone());
 
+        let mut fan = FanPrefs {
+            mode: FanMode::CustomCurve,
+            fixed_pct: 60,
+            curve: vec![
+                FanCurvePoint {
+                    temp_c: 42,
+                    duty_pct: 10,
+                },
+                FanCurvePoint {
+                    temp_c: 62,
+                    duty_pct: 70,
+                },
+                FanCurvePoint {
+                    temp_c: 74,
+                    duty_pct: 100,
+                },
+            ],
+            ..FanPrefs::default()
+        };
+        fan.upsert_custom_preset(
+            Some("psp-cool".into()),
+            "PSP 强冷".into(),
+            FanCustomKind::Fixed,
+            85,
+            default_fan_curve(),
+            false,
+        )
+        .unwrap();
+        fan.platform_modes.insert("psp".into(), "preset:psp-cool".into());
+
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
@@ -2084,6 +2138,7 @@ PS1 = "#22D3EE"
                 handheld_color: HandheldColorMode::Gba,
                 gb_palette: GbPalette::DmgGreen,
             },
+            fan,
             game_cores,
             game_controls,
             ..UserPrefs::default()
@@ -2096,6 +2151,16 @@ PS1 = "#22D3EE"
         assert_eq!(loaded.silhouette_style, Some(SilhouetteStyle::RetroNeon));
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
+        assert_eq!(loaded.fan.mode, FanMode::CustomCurve);
+        assert_eq!(loaded.fan.curve.len(), 3);
+        assert_eq!(loaded.fan.custom_presets.len(), 1);
+        assert_eq!(
+            loaded.fan.platform_modes.get("psp").map(String::as_str),
+            Some("preset:psp-cool")
+        );
+        let (psp_duty, psp_target) = loaded.evaluate_fan_for(Some("psp"), Some(40.0));
+        assert_eq!(psp_duty, 85);
+        assert_eq!(psp_target.source, "platform_override");
         assert_eq!(
             loaded.effective_control_profile("/mnt/sdcard/Games/GBA/Aria.gba"),
             &ctrl
@@ -2182,7 +2247,6 @@ PS1 = "#22D3EE"
         assert_eq!(clamped.effective_handheld_mode("gba"), 0);
         assert_eq!(clamped.effective_gb_palette("gb"), 1);
         assert_eq!(clamped.effective_gb_palette("gba"), 0);
-        // Strong warm tint attenuates blue significantly below green/red
         let tint = clamped.tint_uniform();
         assert!(tint[0] > tint[1] && tint[1] > tint[2]);
 
@@ -2215,7 +2279,6 @@ PS1 = "#22D3EE"
         assert_eq!(prof.effective_target(GameButton::R3), RemapTarget::Disabled);
         assert_eq!(prof.effective_target(GameButton::R3).as_button(), None);
 
-        // Setting back to identity removes entry from map
         prof.set_remap(GameButton::Up, RemapTarget::Up);
         assert!(!prof.remap.contains_key(&GameButton::Up));
 
@@ -2349,7 +2412,6 @@ SDL_AUDIODRIVER = "alsa"
             }
         );
 
-        // Dual modifier slot editing
         cfg.set_modifier_slot(1, Some(HotkeyButton::L3));
         assert_eq!(cfg.modifiers, vec![HotkeyButton::Home, HotkeyButton::L3]);
         cfg.set_modifier_slot(1, Some(HotkeyButton::Select));
@@ -2501,13 +2563,11 @@ priority = 200
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Performance);
         assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Balanced);
 
-        // User manual override takes precedence over built-in table
         prefs.platform_perf.insert("dc".into(), PerfProfile::Balanced);
         prefs.platform_perf.insert("gba".into(), PerfProfile::Performance);
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Balanced);
         assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Performance);
 
-        // Explicit global PowerSave applies when no per-platform override exists
         prefs.platform_perf.clear();
         prefs.perf_profile = PerfProfile::PowerSave;
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::PowerSave);
