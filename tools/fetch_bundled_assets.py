@@ -2,7 +2,9 @@
 """Fetch and prepare bundled open-license runtime assets for FluxUI Pocket AIS builds:
 
 1. Vanamo Online Game Museum (Evan-Amos, Public Domain / CC0) real console PNG icons
-   from Wikimedia Commons -> <out>/platform_icons/<platform_id>.png (max 180x120 RGBA).
+   from Wikimedia Commons + open-license icons for arcade/computer/fantasy/port platforms
+   (Libretro retroarch-assets CC-BY 4.0, PortMaster MIT, Ruffle MIT/Apache-2.0)
+   -> <out>/platform_icons/<platform_id>.png (max 180x120 RGBA).
 2. Non-4:3 handheld bezels from llj503/dArkOS4RK3562 (libretro console-border shaders)
    cropped & calibrated to 1024x768 (4:3) AspectFit viewports -> <out>/bezels/<platform_id>.png.
 """
@@ -61,6 +63,28 @@ VANAMO_ICONS: list[tuple[str, str, bool]] = [
     ("sg1000", "Sega-SG-1000-Console-Set.jpg", True),
     ("atari5200", "Atari-5200-4-Port-wController-L.jpg", True),
     ("pcfx", "PC-FX-Console-Set.jpg", True),
+]
+
+RA_SYSTEMATIC_BASE = (
+    "https://raw.githubusercontent.com/libretro/retroarch-assets/master/xmb/systematic/png/"
+)
+
+# 13 remaining FluxUI catalog platforms + Atomiswave (supported by Flycast core)
+EXTRA_OPEN_ICONS: list[tuple[str, str]] = [
+    ("fbneo", RA_SYSTEMATIC_BASE + "FBNeo%20-%20Arcade%20Games.png"),
+    ("mame", RA_SYSTEMATIC_BASE + "MAME%202003-Plus.png"),
+    ("cps1", RA_SYSTEMATIC_BASE + "Capcom%20-%20CP%20System%20I.png"),
+    ("cps2", RA_SYSTEMATIC_BASE + "Capcom%20-%20CP%20System%20II%20(J).png"),
+    ("cps3", RA_SYSTEMATIC_BASE + "Capcom%20-%20CP%20System%20III.png"),
+    ("naomi", RA_SYSTEMATIC_BASE + "Sega%20-%20Naomi.png"),
+    ("atomiswave", RA_SYSTEMATIC_BASE + "Atomiswave.png"),
+    ("dos", RA_SYSTEMATIC_BASE + "DOSBox.png"),
+    ("msx", RA_SYSTEMATIC_BASE + "Microsoft%20-%20MSX.png"),
+    ("scummvm", RA_SYSTEMATIC_BASE + "ScummVM.png"),
+    ("pokemini", RA_SYSTEMATIC_BASE + "Nintendo%20-%20Pokemon%20Mini.png"),
+    ("pico8", RA_SYSTEMATIC_BASE + "TIC-80.png"),
+    ("ports", "https://raw.githubusercontent.com/PortsMaster/PortMaster-GUI/main/PortMaster/trimui/icon.png"),
+    ("flash", "https://raw.githubusercontent.com/ruffle-rs/ruffle/master/web/packages/extension/assets/images/icon128.png"),
 ]
 
 DARKOS_BEZEL_BASE = (
@@ -180,10 +204,27 @@ def fetch_vanamo_icons(out_dir: Path) -> int:
             print(f"[icon] WARN {plat_id}: {e}", file=sys.stderr)
         time.sleep(0.15)
 
+    for plat_id, url in EXTRA_OPEN_ICONS:
+        try:
+            raw = download_bytes(url)
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            im = trim_and_fit(im, 180, 120)
+            dest = out_dir / f"{plat_id}.png"
+            im.save(dest, format="PNG", optimize=True)
+            ok += 1
+            print(f"[icon] {plat_id:10s} <- {url.rsplit('/', 1)[-1]} ({im.size[0]}x{im.size[1]})")
+        except Exception as e:  # noqa: BLE001
+            print(f"[icon] WARN {plat_id}: {e}", file=sys.stderr)
+
     (out_dir / "ATTRIBUTION.txt").write_text(
-        "Console hardware photographs by Evan-Amos (The Vanamo Online Game Museum),\n"
-        "released into the Public Domain (CC0) on Wikimedia Commons.\n"
-        "https://commons.wikimedia.org/wiki/User:Evan-Amos\n",
+        "Platform icons bundled in FluxUI:\n"
+        "- Console hardware photographs by Evan-Amos (The Vanamo Online Game Museum),\n"
+        "  released into the Public Domain (CC0) on Wikimedia Commons.\n"
+        "  https://commons.wikimedia.org/wiki/User:Evan-Amos\n"
+        "- Arcade / computer / fantasy console icons from libretro/retroarch-assets (xmb/systematic),\n"
+        "  licensed under CC-BY 4.0 (https://github.com/libretro/retroarch-assets).\n"
+        "- PortMaster icon from PortsMaster/PortMaster-GUI (MIT License).\n"
+        "- Flash / Ruffle icon from ruffle-rs/ruffle (MIT / Apache-2.0 License).\n",
         encoding="utf-8",
     )
     return ok
@@ -294,12 +335,13 @@ def main() -> int:
     args = parser.parse_args()
 
     out_root = Path(args.out)
+    total_icons = len(VANAMO_ICONS) + len(EXTRA_OPEN_ICONS)
     icon_ok = fetch_vanamo_icons(out_root / "platform_icons")
     bezel_ok = fetch_darkos_bezels(out_root / "bezels")
-    print(f"Bundled assets summary: {icon_ok}/{len(VANAMO_ICONS)} icons, {bezel_ok}/{len(DARKOS_BEZELS)} bezels")
+    print(f"Bundled assets summary: {icon_ok}/{total_icons} icons, {bezel_ok}/{len(DARKOS_BEZELS)} bezels")
 
-    if icon_ok < 25:
-        print(f"ERROR: too few Vanamo icons fetched ({icon_ok})", file=sys.stderr)
+    if icon_ok < 38:
+        print(f"ERROR: too few platform icons fetched ({icon_ok})", file=sys.stderr)
         return 1
     if bezel_ok < 5:
         print(f"ERROR: too few dArkOS bezels fetched ({bezel_ok})", file=sys.stderr)
