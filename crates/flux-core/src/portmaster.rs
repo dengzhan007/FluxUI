@@ -9,14 +9,20 @@
 //!    7-screen 4:3 two-pane layout tuned for 1024x768 with `font-scale`, `line-height-scale`,
 //!    Noto Sans CJK / system CJK fallback `font-override`, Night/Day schemes, and localized labels.
 //! 4. Non-destructive `config/config.json` sync preserving all user-managed PortMaster settings.
+//! 5. Installation detection, runtime inventory, and preferred SD-card target resolution.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const POCKET_AIS_THEME_ID: &str = "fluxui_pocket_ais";
 pub const RK3562_JOYSTICK_GUID: &str = "1900a4dd726b333536322d6a6f797300";
+
+/// Official PortMaster GUI release archive (downloaded on-demand from Web management UI).
+pub const PORTMASTER_RELEASE_ZIP_URL: &str =
+    "https://github.com/PortsMaster/PortMaster-GUI/releases/latest/download/PortMaster.zip";
 
 /// Default candidate PortMaster installation directories on Pocket AIS / BaseOS.
 pub const DEFAULT_PORTMASTER_DIRS: &[&str] = &[
@@ -166,12 +172,89 @@ pub struct PortMasterApplyReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PortMasterStatus {
+    pub installed: bool,
     pub config: PortMasterConfig,
     pub detected_dirs: Vec<String>,
+    pub runtimes: Vec<String>,
     pub theme_installed: bool,
     pub ab_mapping_label: String,
     pub sdl_gamecontrollerconfig: String,
+    pub release_zip_url: &'static str,
     pub supported_languages: Vec<(&'static str, &'static str)>,
+}
+
+/// Returns `true` when `dir` looks like a real PortMaster installation rather than an empty folder.
+pub fn is_valid_portmaster_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && (dir.join("control.txt").is_file()
+            || dir.join("PortMaster.sh").is_file()
+            || dir.join("pugwash").is_file())
+}
+
+/// Collects candidate PortMaster directories from an optional active `games_dir` and default paths.
+pub fn candidate_portmaster_dirs(games_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(root) = games_dir {
+        for sub in ["Ports", "ports", "PORTS"] {
+            out.push(root.join(sub).join("PortMaster"));
+        }
+    }
+    for cand in DEFAULT_PORTMASTER_DIRS {
+        out.push(PathBuf::from(cand));
+    }
+    out
+}
+
+/// Detects valid, deduplicated PortMaster installation directories.
+pub fn detect_portmaster_dirs(games_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for dir in candidate_portmaster_dirs(games_dir) {
+        if !is_valid_portmaster_dir(&dir) {
+            continue;
+        }
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen.insert(key) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Returns `true` if a valid PortMaster installation exists on the SD card / configured games dir.
+pub fn is_portmaster_installed(games_dir: Option<&Path>) -> bool {
+    !detect_portmaster_dirs(games_dir).is_empty()
+}
+
+/// Resolves the preferred `Ports` directory under `games_dir`, reusing existing casing if present.
+pub fn preferred_portmaster_ports_dir(games_dir: &Path) -> PathBuf {
+    for sub in ["ports", "Ports", "PORTS"] {
+        let cand = games_dir.join(sub);
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    games_dir.join("Ports")
+}
+
+/// Lists installed PortMaster runtimes inside `<pm_dir>/runtimes`.
+pub fn list_installed_runtimes(pm_dir: &Path) -> Vec<String> {
+    let rt_dir = pm_dir.join("runtimes");
+    let Ok(rd) = fs::read_dir(&rt_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        out.push(name);
+    }
+    out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    out
 }
 
 /// Returns the SDL2 `gamecontrollerdb` mapping line for Pocket AIS (`rk3562-joystick`).
@@ -854,17 +937,18 @@ pub fn apply_adaptation_to_dir(
     }
 }
 
-/// Applies Pocket AIS adaptation across all detected PortMaster directories and eMMC config dir.
-pub fn apply_portmaster_adaptation(cfg: &PortMasterConfig) -> PortMasterApplyReport {
+/// Applies Pocket AIS adaptation across all detected PortMaster directories (including `games_dir`)
+/// and the eMMC config directory when present.
+pub fn apply_portmaster_adaptation_in(
+    cfg: &PortMasterConfig,
+    games_dir: Option<&Path>,
+) -> PortMasterApplyReport {
     let clean = cfg.clone().sanitized();
     let font_candidates: Vec<&Path> = SYSTEM_CJK_FONT_CANDIDATES.iter().map(Path::new).collect();
     let mut applied_dirs = Vec::new();
 
-    for cand in DEFAULT_PORTMASTER_DIRS {
-        let dir = Path::new(cand);
-        if dir.is_dir() {
-            applied_dirs.push(apply_adaptation_to_dir(dir, &clean, &font_candidates));
-        }
+    for dir in detect_portmaster_dirs(games_dir) {
+        applied_dirs.push(apply_adaptation_to_dir(&dir, &clean, &font_candidates));
     }
 
     let emmc_gcdb = Path::new(EMMC_PORTMASTER_CONFIG_DIR).join("gamecontrollerdb.txt");
@@ -888,6 +972,11 @@ pub fn apply_portmaster_adaptation(cfg: &PortMasterConfig) -> PortMasterApplyRep
     }
 }
 
+/// Applies Pocket AIS adaptation across all default PortMaster directories and eMMC config dir.
+pub fn apply_portmaster_adaptation(cfg: &PortMasterConfig) -> PortMasterApplyReport {
+    apply_portmaster_adaptation_in(cfg, None)
+}
+
 pub fn ab_mapping_label(swap_ab: bool) -> &'static str {
     if swap_ab {
         "Xbox 模式 (B 确认 / A 返回)"
@@ -896,32 +985,50 @@ pub fn ab_mapping_label(swap_ab: bool) -> &'static str {
     }
 }
 
-pub fn inspect_portmaster_status(cfg: &PortMasterConfig) -> PortMasterStatus {
+pub fn inspect_portmaster_status_in(
+    cfg: &PortMasterConfig,
+    games_dir: Option<&Path>,
+) -> PortMasterStatus {
     let clean = cfg.clone().sanitized();
-    let mut detected_dirs = Vec::new();
+    let dirs = detect_portmaster_dirs(games_dir);
+    let mut detected_dirs = Vec::with_capacity(dirs.len());
     let mut theme_installed = false;
-    for cand in DEFAULT_PORTMASTER_DIRS {
-        let dir = Path::new(cand);
-        if dir.is_dir() {
-            detected_dirs.push(cand.to_string());
-            if dir
-                .join("themes")
-                .join(POCKET_AIS_THEME_ID)
-                .join("theme.json")
-                .is_file()
-            {
-                theme_installed = true;
+    let mut runtime_set: HashSet<String> = HashSet::new();
+    let mut runtimes = Vec::new();
+
+    for dir in dirs {
+        detected_dirs.push(dir.to_string_lossy().into_owned());
+        if dir
+            .join("themes")
+            .join(POCKET_AIS_THEME_ID)
+            .join("theme.json")
+            .is_file()
+        {
+            theme_installed = true;
+        }
+        for rt in list_installed_runtimes(&dir) {
+            if runtime_set.insert(rt.to_ascii_lowercase()) {
+                runtimes.push(rt);
             }
         }
     }
+    runtimes.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+
     PortMasterStatus {
+        installed: !detected_dirs.is_empty(),
         ab_mapping_label: ab_mapping_label(clean.swap_ab).to_string(),
         sdl_gamecontrollerconfig: rk3562_gamecontroller_line(clean.swap_ab).to_string(),
         config: clean,
         detected_dirs,
+        runtimes,
         theme_installed,
+        release_zip_url: PORTMASTER_RELEASE_ZIP_URL,
         supported_languages: SUPPORTED_LANGUAGES.to_vec(),
     }
+}
+
+pub fn inspect_portmaster_status(cfg: &PortMasterConfig) -> PortMasterStatus {
+    inspect_portmaster_status_in(cfg, None)
 }
 
 #[cfg(test)]
@@ -1059,6 +1166,37 @@ unset SCRIPT_DIR
         let cfg_raw = fs::read_to_string(pm_dir.join("config/config.json")).unwrap();
         assert!(cfg_raw.contains(POCKET_AIS_THEME_ID));
         assert!(cfg_raw.contains("zh_CN"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_portmaster_installation_and_runtimes_under_games_dir() {
+        let root = std::env::temp_dir().join(format!("fluxui_pm_detect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let games = root.join("Games");
+        fs::create_dir_all(&games).unwrap();
+
+        assert_eq!(preferred_portmaster_ports_dir(&games), games.join("Ports"));
+
+        // Empty PortMaster folder is NOT considered valid.
+        let pm_dir = games.join("ports").join("PortMaster");
+        fs::create_dir_all(&pm_dir).unwrap();
+        assert_eq!(preferred_portmaster_ports_dir(&games), games.join("ports"));
+        assert!(!is_valid_portmaster_dir(&pm_dir));
+
+        // Adding control.txt + a runtime marks it installed.
+        fs::write(pm_dir.join("control.txt"), "# control\n").unwrap();
+        fs::create_dir_all(pm_dir.join("runtimes").join("love_11.5")).unwrap();
+        fs::write(pm_dir.join("runtimes").join(".gitkeep"), "").unwrap();
+
+        assert!(is_valid_portmaster_dir(&pm_dir));
+        assert!(is_portmaster_installed(Some(&games)));
+
+        let st = inspect_portmaster_status_in(&PortMasterConfig::default(), Some(&games));
+        assert!(st.installed);
+        assert!(st.detected_dirs.iter().any(|d| d.ends_with("PortMaster")));
+        assert_eq!(st.runtimes, vec!["love_11.5".to_string()]);
 
         let _ = fs::remove_dir_all(&root);
     }
