@@ -25,10 +25,11 @@ pub use platform::{
     default_platforms_overlay_dir, discover_emmc_cores,
 };
 pub use portmaster::{
-    PORTMASTER_RELEASE_ZIP_URL, PortMasterApplyReport, PortMasterConfig, PortMasterStatus,
-    apply_portmaster_adaptation, apply_portmaster_adaptation_in, detect_portmaster_dirs,
+    EMMC_OFFLINE_PORTMASTER_ZIP_CANDIDATES, PORTMASTER_RELEASE_ZIP_URL, PortMasterApplyReport,
+    PortMasterConfig, PortMasterStatus, apply_portmaster_adaptation,
+    apply_portmaster_adaptation_in, detect_offline_portmaster_zip, detect_portmaster_dirs,
     inspect_portmaster_status, inspect_portmaster_status_in, is_portmaster_installed,
-    portmaster_launch_env, preferred_portmaster_ports_dir,
+    portmaster_launch_env, preferred_portmaster_ports_dir, resolve_portmaster_download_url,
 };
 pub use scanner::{
     GameEntry, PlatformLibrary, find_platform_dir, game_rel_dir, scan_library, scan_platform,
