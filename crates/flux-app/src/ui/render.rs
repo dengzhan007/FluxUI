@@ -1148,12 +1148,12 @@ fn draw_category_icon(canvas: &mut Canvas, cat: SysCategory, x: i32, y: i32, siz
             canvas.fill_round_rect(cx - 9, cy + 1, 8, 8, 2, with_alpha(color, 150));
             canvas.stroke_round_rect(cx + 1, cy + 1, 8, 8, 2, color);
         }
-        SysCategory::Audio => {
-            // Speaker cone + sound waves
-            canvas.fill_round_rect(cx - 9, cy - 4, 5, 8, 1, color);
-            canvas.fill_round_rect(cx - 5, cy - 7, 5, 14, 2, color);
-            canvas.fill_rect(cx + 3, cy - 4, 2, 8, color);
-            canvas.fill_rect(cx + 7, cy - 7, 2, 14, with_alpha(color, 165));
+        SysCategory::Game => {
+            // Cartridge silhouette with recessed label + notch
+            canvas.stroke_round_rect(cx - 8, cy - 9, 16, 18, 3, color);
+            canvas.fill_round_rect(cx - 5, cy - 6, 10, 8, 1, with_alpha(color, 120));
+            canvas.fill_rect(cx - 4, cy + 4, 8, 2, color);
+            canvas.fill_rect(cx - 3, cy + 7, 6, 2, with_alpha(color, 180));
         }
         SysCategory::Controls => {
             // Gamepad D-pad cross + action dots
@@ -1787,7 +1787,7 @@ fn render_info_modal(
     card_bg: u32,
     surface: u32,
     txt_main: u32,
-    txt_subtle: u32,
+    _txt_subtle: u32,
     accent: u32,
     divider: u32,
     hairline: u32,
