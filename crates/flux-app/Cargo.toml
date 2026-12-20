@@ -9,6 +9,7 @@ name = "fluxui"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph.workspace = true
 encoding_rs.workspace = true
 flux-audio = { path = "../flux-audio" }
 flux-cloud = { path = "../flux-cloud" }
@@ -17,7 +18,6 @@ flux-led = { path = "../flux-led" }
 flux-libretro = { path = "../flux-libretro" }
 flux-mod = { path = "../flux-mod" }
 flux-web = { path = "../flux-web" }
-fontdue.workspace = true
 libc.workspace = true
 png.workspace = true
 roxmltree.workspace = true
