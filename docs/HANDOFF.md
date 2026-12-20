@@ -1,45 +1,114 @@
-# FluxUI Handoff — PR #45 实机复测（F2 字号缩放修复：`ab_glyph` 精确 em 像素换算）
+# FluxUI Handoff — M15 实现与实机验收（Fast-Resume + 退出自动存档/长按 A + SMB/FTP/SSH）
 
-- **Active Owner**: `Gemini-Web`
-- **Branch**: `chore/handoff-reverify-pr45` (based on `main` @ `145c50a51e247dffaaf6f35f99a9af9c78abd639`, CI Run `50580694372` / #212)
-- **Spec / Checklist**: `docs/ACCEPTANCE_CHECKLIST.md`
+- **Active Owner**: `Antigravity`
+- **Branch**: `feat/m15-fast-resume-net-services` (based on `main` @ `e9c406e3faa0cfba1bb3622d92db143b93a56a60`)
+- **Spec / Backlog**: `docs/BACKLOG.md`（M15 章节）
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
 
-## 已合并修复清单（`main` @ `145c50a5` / PR #45）
-- **P1 — F2 字号放大回归修复** (`crates/flux-app/src/canvas.rs`)：
-  - 将误把像素按 72 DPI pt 放大 `96/72 = 1.333×` 的 `chosen.pt_to_px_scale(size as f32)` 替换为精确的 em 像素换算：
-    `PxScale::from((size as f32) * chosen.height_unscaled() / upm)`（`upm = chosen.units_per_em()`），使 `ab_glyph` 内部缩放因子严格等于 `size / units_per_em`，与原 `fontdue` 保持 **1.000×** 一致（同时避免裸传 `PxScale::from(size)` 导致 `NotoSansCJKsc-Regular.otf` 缩小至 ~0.69× 的副作用）。
-  - PR #45 的 GitHub Actions CI（`Host Check & Test` 全部 58 项单测 + `Build Pocket AIS (aarch64)`）已全绿通过，并已合并至 `main`（CI Run `50580694372` / #212 已上传 `fluxui-pocket-ais` 产物）。
-
 ## 硬性约束
-- **禁止本地交叉编译**：直接使用 `main` CI Run `50580694372` 的已就绪产物执行 `tools/adb-update.ps1 -RunId 50580694372 -NoReboot` 部署。
-- **安全边界**：绝不写入 `/dev/mmcblk0`；不直接 push `main` 或自行合并 PR；临时截屏仅保存在本地 `verify_frames/`（不提交二进制图片至 git）；测完务必恢复默认不带 `FLUXUI_TEST_HOOK` 启动。
+- **禁止本地交叉编译**：本地可跑 `cargo test --workspace` 验证 Host 单测；`aarch64` 产物一律推送至本分支后等待 GitHub Actions CI（`Host Check & Test` + `Build Pocket AIS (aarch64)`）全绿，再通过 `tools/adb-update.ps1 -RunId <run_id> -NoReboot` 部署实机测试。
+- **严禁写入 `/dev/mmcblk0`**：BaseOS 根文件系统与 `/etc/shadow` 位于内存态（tmpfs/initramfs），持久配置与主机密钥统一落在 TF 卡 FluxUI 配置目录。
+- **保持掌机 START 菜单简洁（不新增 SMB/FTP/SSH 开关行）**：三个网络服务开关统一放在 Web 管理端；掌机内仅在现有网络/状态页只读展示本机 IP、端口、启停状态与默认账密（`root` / `root`）。
+- **不得直接 push `main` 或自行合并 PR**；临时截图仅留本地 `verify_frames/`（不提交二进制图片至 git）；测完恢复默认不带 `FLUXUI_TEST_HOOK` 启动。
 
-## 派单复测步骤（请按顺序执行）
+---
 
-1. **部署并快速核对 F1 基线未退化**：
-   - 使用 `tools/adb-update.ps1 -RunId 50580694372 -NoReboot` 部署；
-   - 快速记录冷启动耗时（预期保持 `≤ 5s`，参考上轮 `1.94s`）与 `/proc/$(pidof fluxui)/status` 中的 `VmRSS` / `VmHWM`（预期保持 `< 120 MB`，参考上轮 `~81.7 MB`）。
-2. **启用 `FLUXUI_TEST_HOOK=1` 实机复测 F2（字号比例与排版一致性）**：
-   - 拉取主界面、START 系统菜单与 Wi-Fi 列表实时截图（`GET /api/debug/screenshot`）；
-   - 重点核验：
-     - 主界面底部提示栏 **`ST 菜单` 与 `Editorial Dark` 间距清晰、无任何文字重叠**；
-     - 默认 `1.00× (标准)` 字号大小与原 `fontdue` 版本一致（既无 PR #43 的 1.33× 偏大，也无缩小偏小现象）；
-     - 左侧选中胶囊与右侧标题区可视字符数恢复正常，中/英/符号/Wi-Fi 矢量锁、基线对齐、截断省略号（`…`）与跑马灯滚动均正常无缺字。
-3. **恢复环境并回填报告**：
-   - 恢复默认不带 `FLUXUI_TEST_HOOK=1` 启动 FluxUI，确认 `GET /api/debug/screenshot` 返回 HTTP **404** 且 `/mnt/sdcard/Fonts/` 为空；
-   - 在下方 `## Re-verification Report (Antigravity)` 填写对比数据与结果，将顶部 `Active Owner` 改回 `Gemini-Web`，提交并推送到 `chore/handoff-reverify-pr45`。
+## 模块 A：Fast-Resume 无提示开机直进 + 退出自动存档 + 长按 A 从头开
 
-## Re-verification Report (Antigravity)
+### A1. 持久化配置（`UserPrefs` / `user.toml`）
+- 新增字段（全部向后兼容 `#[serde(default = ...)]`）：
+  - `fast_resume: bool`（默认 `true`）
+  - `auto_load_state: bool`（默认 `true`）+ 分平台覆盖映射
+  - `auto_save_state: bool`（默认 `true`）+ 分平台覆盖映射
+- Web 端设置页同步开放上述开关配置。
 
-- **测试固件 / CI Run**: `main` @ `145c50a51e247dffaaf6f35f99a9af9c78abd639` / CI Run `50580694372`
+### A2. 退出自动存档 + 主界面长按 A 从头开
+- **直启核心（`flux-libretro`）**：
+  - 退出游戏时若 `auto_save_state` 启用，保存独立恢复档 `resume.state` 与缩略图 `resume.png`（不覆盖手动即时存档槽位 `slot0..`）；
+  - 主界面**短按 A** 启动游戏：若 `auto_load_state` 启用且存在 `resume.state`，自动加载续玩；
+  - 主界面**长按 A（~0.5s）** 启动游戏：强制 `skip_auto_load = true`，忽略 `resume.state` 从游戏开头启动。
+- **外置 RetroArch（`crates/flux-core/src/launcher.rs`）**：
+  - 生成 `/tmp/fluxui-ra.cfg` 时，根据 `auto_save_state` / `auto_load_state`（以及 `skip_auto_load`）动态注入 `savestate_auto_save = "true"|"false"` 与 `savestate_auto_load = "true"|"false"`。
+
+### A3. Fast-Resume（开机无提示直进 + 崩溃防死循环熔断 + 全核心分级适配）
+- **无提示直进**：开机启动 FluxUI 时，若 `fast_resume == true` 且存在有效 `fast_resume.toml` 且**不存在** `fast_resume.attempting`，**不显示任何恢复提示框、不做倒计时延迟**，直接启动记录的游戏；用户想换游戏时手动退出即可。
+- **崩溃自动熔断（严禁占用 BaseOS 开机 `L1`/`R1` 键）**：
+  - 进入 Fast-Resume 前立即写入 `fast_resume.attempting`；
+  - 游戏稳定运行数秒（例如直启核心跑满 180 帧 / ~3s，或正常退出回到主界面）后删除 `fast_resume.attempting`；
+  - 若上次因坏档或核心异常导致崩溃/强制重启，下次开机检测到 `fast_resume.attempting` 仍残留，则自动清理 `fast_resume.attempting` 与 `fast_resume.toml`，安全回退至 FluxUI 主界面。
+- **全核心分级适配**：
+  1. **直启核心（`flux-libretro`）**：游戏内关机/重启前保存 `resume.state` + 写入 `fast_resume.toml` + `sync`，开机直载恢复画面；
+  2. **外置 RetroArch**：游戏内关机前发送优雅退出信号（`SIGTERM`）等待 RetroArch 落盘 `.state.auto`，写入 `fast_resume.toml` + `sync`，开机重拉恢复画面；
+  3. **独立模拟器（PPSSPP / DuckStation / DraStic / Flycast）**：若 eMMC 预装版本支持自动存读档参数则对接，否则优雅退出落盘游戏内存档并降级为开机直进该游戏（Fast-Launch）；
+  4. **PortMaster 等外部程序**：优雅退出 + `sync` + 写入 `fast_resume.toml`，开机跳过主界面直接启动。
+- **正常手动退回主界面**：用户主动退出游戏返回主界面时，清除 `fast_resume.toml`，确保下次开机正常进入主界面。
+
+---
+
+## 模块 B：SMB / FTP 文件共享与 SSH 服务（默认 `root` / `root`）
+
+### B1. 底座探针已核实环境（Pocket AIS）
+- **SSH**：BaseOS 已预装 `/usr/sbin/dropbear -> dropbearmulti` 与 `/usr/sbin/dropbearkey`（**无** `passwd`/`chpasswd`）；
+- **SMB**：eMMC 已预装 `/run/emmc-sys/usr/sbin/smbd`（无内核 `ksmbd`/`CONFIG_CIFS`）；
+- **FTP**：底座无 `vsftpd`/BusyBox `ftpd`/`tcpsvd`，由 `flux-web` 内嵌纯 Rust 轻量 FTP 服务。
+
+### B2. 默认策略与持久化
+- `smb_enabled: bool` — 默认 **`true`**（端口 `445`）
+- `ftp_enabled: bool` — 默认 **`true`**（端口 `21`，若非 root 宿主环境绑定 `21` 失败自动回退 `2121`）
+- `ssh_enabled: bool` — 默认 **`false`**（端口 `22`）
+- 三个服务的默认用户名和密码统一为 **`root` / `root`**。
+
+### B3. 三个服务后端实现要点
+1. **纯 Rust 轻量 FTP 服务（内嵌于 `flux-web`）**：
+   - 零新增第三方 crate（直接基于 `std::net::TcpListener`）；
+   - 支持 RFC 959 常用命令：`USER`/`PASS`（校验 `root`/`root`）、`SYST`、`FEAT`（声明 `UTF8`）、`OPTS UTF8 ON`、`PWD`/`CWD`/`CDUP`、`TYPE I`/`A`、`PASV`、`LIST`/`NLST`/`MLSD`、`SIZE`、`RETR`、`STOR`、`DELE`、`MKD`、`RMD`、`RNFR`/`RNTO`、`NOOP`、`QUIT`；
+   - 根目录严格限制在 `/mnt/sdcard`（Host 单测可注入自定义根目录），严防 `..` 路径穿越与符号链接逃逸；
+   - 支持 Web 开关实时启停，无需重启 FluxUI。
+2. **SMB 服务（复用 `/run/emmc-sys/usr/sbin/smbd`）**：
+   - 启动时通过 `baseos-emmc-bridge mount` 确保 eMMC 挂载就绪，在 `/tmp/fluxui-smb/` 动态生成最小化 `smb.conf`（共享名 `FluxUI`，路径指向 TF 卡 `/storage/roms` 或完整 TF 卡挂载点，视 `baseos-emmc-bridge` 实际 bind 路径而定，优先暴露整个 TF 卡 `/mnt/sdcard`、`valid users = root`、`guest ok = no`、启用 SMB2/SMB3）；
+   - 初始化 Samba `root` 密码为 `root`（调用 `/run/emmc-sys/usr/bin/smbpasswd -s -a root` 或等效方式，状态目录放 `/tmp/fluxui-smb/` 不写 eMMC）；
+   - 经 `baseos-emmc-bridge exec /usr/sbin/smbd -F --no-process-group -s ...` 启动并托管 PID，Web 关闭开关时干净停止。
+3. **SSH 服务（复用 BaseOS `/usr/sbin/dropbear`）**：
+   - 持久化 Ed25519 主机密钥至 TF 卡 FluxUI 配置目录（缺失时调用 `/usr/sbin/dropbearkey -t ed25519 -f ...` 生成）；
+   - 开启前检查内存态 `/etc/shadow`（或 `/etc/passwd`），若 `root` 尚未设置 `root` 密码，直接写入标准 SHA-512/MD5 crypt 哈希使 `root` / `root` 可通过 Dropbear 密码认证（绝不写入 `/dev/mmcblk0`）；
+   - 启动 `/usr/sbin/dropbear -r <hostkey> -p 22 -P /tmp/fluxui-dropbear.pid`，关闭开关时按 PID 干净终止。
+
+### B4. Web API、Web 管理端开关与掌机只读状态
+- **API**：
+  - `GET /api/system/services`：返回本机局域网 IP、默认凭据（`username: "root"`, `password: "root"`），以及 `smb` / `ftp` / `ssh` 的 `enabled`、`running`、`port`、`url`、`error`（如有）；
+  - `POST /api/system/services`：接收 `smb_enabled` / `ftp_enabled` / `ssh_enabled`（支持局部更新），持久化配置并立即启停对应服务，返回最新状态。
+- **Web 管理端**：在设置/网络区域新增「文件共享与 SSH」卡片，提供 SMB / FTP / SSH 三个开关、实时运行状态徽章、端口、`root` / `root` 显示及一键复制连接地址（`\\<IP>\FluxUI`、`ftp://root:root@<IP>:21`、`ssh root@<IP>`）。
+- **掌机系统内（只读展示）**：在现有网络设置页或系统状态区域紧凑显示本机 IP、SMB/FTP/SSH 开关状态与端口、默认账密 `root / root`，不新增 START 菜单行。
+
+---
+
+## 测试与验收要求
+1. **单元测试**：`cargo test --workspace` 全绿，覆盖：
+   - Fast-Resume 配置读写、`fast_resume.attempting` 崩溃熔断状态机、RetroArch `savestate_auto_save`/`savestate_auto_load` 生成逻辑；
+   - 纯 Rust FTP 服务端认证、目录列举、上传/下载/删除/重命名及路径穿越拒绝；
+   - `/api/system/services` 状态与切换序列化。
+2. **GitHub Actions CI**：推送至 `feat/m15-fast-resume-net-services` 后确认 `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 全绿。
+3. **Pocket AIS 实机验收**（用 CI Run 产物 `tools/adb-update.ps1 -RunId <run_id> -NoReboot` 部署）：
+   - **M15-1**：直启核心退出自动存档 + 短按 A 续玩 + 长按 A（~0.5s）从头开；
+   - **M15-2**：Fast-Resume 游戏内关机/重启后无提示直进游戏，以及模拟残留 `fast_resume.attempting` 时自动熔断回主界面；
+   - **M15-3**：外置 RetroArch 至少 1 款游戏验证 `savestate_auto_save/load` + Fast-Resume；
+   - **M15-4**：默认开机确认 **SMB（445）与 FTP（21）已自动运行、SSH（22）默认关闭**；实测 FTP（`root`/`root`）登录列目录与读写、SMB 共享可访问、Web 端打开 SSH 后 `root`/`root` 登录成功、关闭后端口释放；
+   - **M15-5**：截屏确认掌机网络页只读显示 IP / 端口 / 状态 / `root:root`，且 START 菜单仍保持简洁。
+4. 完成后在下方回填验收报告，将顶部 `Active Owner` 改回 `Gemini-Web` 并推送至 `feat/m15-fast-resume-net-services`。
+
+## Implementation & Verification Report (Antigravity)
+
+- **CI Run / Commit**: `PENDING`
 - **测试设备**: `pocket-ais-baseos` (`AISLPC_Pocket_AIS`, RK3562, 1024×768, ARM Mali-G52)
-- **复测汇总表**:
+- **验收汇总表**:
 
-| 编号 | 复测项 | 方式 | 结果 (`PASS`/`FAIL`) | 关键输出 / 修复前后对比 / 截屏核验 |
+| 编号 | 验收项 | 方式 | 结果 (`PASS`/`FAIL`) | 关键输出 / 备注 |
 | --- | --- | --- | --- | --- |
-| F1-Check | 冷启动耗时 & `VmRSS` / `VmHWM` 回归抽检 | 实机计时 + `/proc` | `PASS` | 部署校验 SHA256: `365b5a13ad188c7509359682cf75eda967e94ba14dabbcb022aacbb4e58c13b0`（11 文件推送成功）。默认启动 `pid=28428`：`/proc/uptime` 实测 `< 2.43s` 就绪（`8432.03` → `8434.46` 含工具调用间隔），`FLUXUI_TEST_HOOK=1` 首帧 HTTP 200 实测 `2.36s`（`2362ms`，含 `launch.sh` 内部 `killall`/`sleep`），满足 `≤ 5s`。内存：默认启动 `VmRSS = 83360 kB` / `VmHWM = 83360 kB`（约 `81.41 MB`）；恢复默认启动 `pid=30143` 后 `VmRSS = VmHWM = 83356 kB`（约 `81.40 MB`），满足 `< 120 MB`，较上轮 `~81.7 MB` 无退化。 |
-| F2 | `ab_glyph` 精确 em 像素换算后主界面（底栏 `ST 菜单` vs `Editorial Dark`）/ 系统菜单 / Wi-Fi 列表字号与排版一致性 | UI + 截屏 | `PASS` | 实机拉取 `verify_frames/pr45_home.png`、`pr45_start_menu.png`、`pr45_start_menu_scroll.png`、`pr45_start_menu_scroll2.png`、`pr45_wifi.png`、`pr45_wifi2.png`（均仅保留本地未提交）。核验结果：① 主界面底栏 **`ST 菜单` 与 `Editorial Dark` 间距充裕、无任何重叠**；② 系统菜单显示 `界面字号 ◀ 1.00× (标准) ▶`，整体字号与原 `fontdue` 一致，既无 PR #43 的 1.33× 偏大也无缩小偏小现象；③ 左侧选中胶囊（`Zelda no Densetsu - Yume o M`）与右侧标题/标签/卡带预览区可视字符数恢复正常，卡带内长标题省略号（`…`）正常，菜单滚动时背景跑马灯正常滚动（`Shima (J` / `no Dense` / `ev 1) Ze`）；④ Wi-Fi 列表（`pr45_wifi2.png`）中矢量锁图标、SSID（含 `CMCC-sJ29-5G-FAST_5G_EXT` 长名）及信号百分比基线对齐清晰、无缺字无重叠。 |
+| M15-1 | 退出自动存档 + 短按 A 续玩 + 长按 A 从头开 | 实机 + 截屏 | `PENDING` | |
+| M15-2 | Fast-Resume 无提示直进 + 崩溃标记熔断 | 实机 + 日志 | `PENDING` | |
+| M15-3 | 外置 RetroArch 自动存读档与 Fast-Resume | 实机 + 日志 | `PENDING` | |
+| M15-4 | SMB（默认开）/ FTP（默认开）/ SSH（默认关）Web 开关与 `root`/`root` 实测 | 局域网实测 + API | `PENDING` | |
+| M15-5 | 掌机只读状态展示 & START 菜单回归 & 环境恢复 | UI + 截屏 | `PENDING` | |
 
-- **环境恢复核验**: `PASS` — 已恢复默认不带 `FLUXUI_TEST_HOOK` 启动 FluxUI（`pid=30143`）；确认 `GET /api/debug/screenshot` 返回 HTTP **404**；确认 `/mnt/sdcard/Fonts/` 为空；已移除本地 `adb forward tcp:18080`。
-- **遗留 / 新发现问题**: 无。PR #45 的 F2 字号修复已通过实机复测，F1 启动耗时与内存占用未退化，可交由 `Gemini-Web` 审阅并待用户批准后合并 PR。
+- **环境恢复核验**: `PENDING`
+- **遗留 / 注意事项**: `PENDING`
