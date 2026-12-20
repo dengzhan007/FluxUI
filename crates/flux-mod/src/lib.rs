@@ -1749,6 +1749,30 @@ pub struct UserPrefs {
     pub browse_mode: BrowseMode,
     #[serde(default)]
     pub display_color: DisplayColorPrefs,
+    /// Boot directly into the last running game when power was cut in-game (no prompt/delay).
+    #[serde(default = "default_enabled")]
+    pub fast_resume: bool,
+    /// Automatically load `resume.state` (or RetroArch `.state.auto`) when launching a game.
+    #[serde(default = "default_enabled")]
+    pub auto_load_state: bool,
+    /// Per-platform override for `auto_load_state`.
+    #[serde(default)]
+    pub platform_auto_load: BTreeMap<String, bool>,
+    /// Automatically save `resume.state` (or RetroArch `.state.auto`) when exiting a game.
+    #[serde(default = "default_enabled")]
+    pub auto_save_state: bool,
+    /// Per-platform override for `auto_save_state`.
+    #[serde(default)]
+    pub platform_auto_save: BTreeMap<String, bool>,
+    /// Enable SMB file sharing (port 445, reusing eMMC `smbd`). Default `true`.
+    #[serde(default = "default_enabled")]
+    pub smb_enabled: bool,
+    /// Enable embedded pure-Rust FTP server (port 21, fallback 2121). Default `true`.
+    #[serde(default = "default_enabled")]
+    pub ftp_enabled: bool,
+    /// Enable SSH server (port 22, reusing BaseOS `dropbear`). Default `false`.
+    #[serde(default)]
+    pub ssh_enabled: bool,
 }
 
 impl Default for UserPrefs {
@@ -1789,6 +1813,14 @@ impl Default for UserPrefs {
             platform_aspect: BTreeMap::new(),
             browse_mode: BrowseMode::Flat,
             display_color: DisplayColorPrefs::default(),
+            fast_resume: true,
+            auto_load_state: true,
+            platform_auto_load: BTreeMap::new(),
+            auto_save_state: true,
+            platform_auto_save: BTreeMap::new(),
+            smb_enabled: true,
+            ftp_enabled: true,
+            ssh_enabled: false,
         }
     }
 }
@@ -1823,6 +1855,20 @@ impl UserPrefs {
             .get(platform_id)
             .map(String::as_str)
             .unwrap_or(self.aspect_mode.as_str())
+    }
+
+    pub fn effective_auto_load_state(&self, platform_id: &str) -> bool {
+        self.platform_auto_load
+            .get(platform_id)
+            .copied()
+            .unwrap_or(self.auto_load_state)
+    }
+
+    pub fn effective_auto_save_state(&self, platform_id: &str) -> bool {
+        self.platform_auto_save
+            .get(platform_id)
+            .copied()
+            .unwrap_or(self.auto_save_state)
     }
 
     pub fn effective_rewind_enabled(&self, platform_id: &str) -> bool {

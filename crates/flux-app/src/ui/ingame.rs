@@ -44,6 +44,8 @@ pub struct InGameSessionState {
     pub aspect_mode: AspectMode,
     pub save_slot: u8,
     pub fast_forward: bool,
+    pub skip_auto_load: bool,
+    pub fast_resume_active: bool,
 }
 
 impl Default for InGameSessionState {
@@ -52,6 +54,8 @@ impl Default for InGameSessionState {
             aspect_mode: AspectMode::AspectFit,
             save_slot: 0,
             fast_forward: false,
+            skip_auto_load: false,
+            fast_resume_active: false,
         }
     }
 }
@@ -186,6 +190,21 @@ pub fn rom_save_state_thumb_path(state_path: &Path) -> PathBuf {
     let mut os = state_path.as_os_str().to_os_string();
     os.push(".png");
     PathBuf::from(os)
+}
+
+/// Dedicated auto-save/resume state path (`<stem>.resume.state`), isolated from manual `slot0..`.
+pub fn rom_resume_state_path(
+    saves_root: &Path,
+    platform_id: &str,
+    rom_path: &Path,
+) -> PathBuf {
+    let dir = platform_save_dir(saves_root, platform_id);
+    let stem = rom_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("game");
+    dir.join(format!("{stem}.resume.state"))
 }
 
 /// Scale an `ARGB8888` frame buffer proportionally to fit within `max_w × max_h`.
@@ -540,6 +559,32 @@ pub fn run_ingame_loop(
     hotkeys.reset_with_held(init_joy, init_sys);
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
+
+    // Auto-load dedicated `resume.state` on fresh game start unless user long-pressed A (skip_auto_load).
+    let resume_state_path = rom_resume_state_path(&saves_root, &platform.id, &game.rom_path);
+    if !session.skip_auto_load
+        && state.user_prefs.effective_auto_load_state(&platform.id)
+        && resume_state_path.is_file()
+    {
+        match load_state_file(core, &resume_state_path, 0) {
+            Ok(bytes) => {
+                eprintln!(
+                    "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) <- {}",
+                    resume_state_path.display()
+                );
+                ingame_toast = Some((
+                    "已从自动存档续玩".to_string(),
+                    Instant::now() + Duration::from_secs(2),
+                ));
+            }
+            Err(err) => {
+                eprintln!(
+                    "FluxUI libretro: auto-load resume.state skipped ({err}); starting fresh"
+                );
+            }
+        }
+    }
+    session.skip_auto_load = true;
     let mut overlay_dirty = true;
     let mut prev_has_overlay = false;
     let mut prev_rewinding = false;
@@ -1224,6 +1269,13 @@ pub fn run_ingame_loop(
                             }
                             17 => {
                                 trigger_sfx(state, audio, SfxKind::Confirm);
+                                if state.user_prefs.effective_auto_save_state(&platform.id) {
+                                    auto_save_resume_state_on_exit(
+                                        core,
+                                        state,
+                                        &resume_state_path,
+                                    );
+                                }
                                 persist_sram_and_finish(core, audio, state, &sram_path);
                                 return Ok(InGameExit::Exited);
                             }
@@ -1346,13 +1398,9 @@ pub fn run_ingame_loop(
                 }
                 HotkeyCommand::ExitGame => {
                     trigger_sfx(state, audio, SfxKind::Confirm);
-                    let st_path = rom_save_state_path(
-                        &saves_root,
-                        &platform.id,
-                        &game.rom_path,
-                        session.save_slot,
-                    );
-                    auto_save_state_on_exit(core, state, &st_path, session.save_slot);
+                    if state.user_prefs.effective_auto_save_state(&platform.id) {
+                        auto_save_resume_state_on_exit(core, state, &resume_state_path);
+                    }
                     persist_sram_and_finish(core, audio, state, &sram_path);
                     return Ok(InGameExit::Exited);
                 }
@@ -1514,6 +1562,11 @@ pub fn run_ingame_loop(
             }
         }
         control_frame_counter = control_frame_counter.wrapping_add(1);
+        if session.fast_resume_active && control_frame_counter >= 180 {
+            flux_core::clear_attempting(&flux_core::default_fast_resume_dir());
+            session.fast_resume_active = false;
+            eprintln!("FluxUI fast-resume: game ran 180 frames stably; cleared attempting fuse");
+        }
         let active_ctrl = state.user_prefs.effective_control_profile(&rom_key);
         core_joy = apply_controls(core_joy, active_ctrl, control_frame_counter, fps);
 
@@ -1773,22 +1826,21 @@ pub fn persist_sram_for_suspended(suspended: &SuspendedSession) {
     }
 }
 
-fn auto_save_state_on_exit(
+fn auto_save_resume_state_on_exit(
     core: &LibretroCore,
     state: &mut AppState,
-    state_path: &Path,
-    slot: u8,
+    resume_path: &Path,
 ) {
-    match save_state_file(core, state_path) {
+    match save_state_file(core, resume_path) {
         Ok(bytes) => {
             eprintln!(
-                "FluxUI libretro: auto-saved state{slot} on exit ({bytes} bytes) -> {}",
-                state_path.display()
+                "FluxUI libretro: auto-saved resume.state on exit ({bytes} bytes) -> {}",
+                resume_path.display()
             );
-            state.set_toast(format!("已自动保存即时存档 (槽位 {slot})"));
+            state.set_toast("已自动保存恢复存档".to_string());
         }
         Err(err) => {
-            eprintln!("FluxUI libretro: auto-save state on exit skipped: {err}");
+            eprintln!("FluxUI libretro: auto-save resume.state on exit skipped: {err}");
         }
     }
 }

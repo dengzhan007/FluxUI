@@ -1504,7 +1504,7 @@ fn render_network_modal(
 
         // Row 0: Toggle Wi-Fi, Row 1: Rescan, Row 2..: Networks
         let total = 2 + snap.wifi_networks.len();
-        let (ws, we) = visible_window(total, state.wifi_idx, 9);
+        let (ws, we) = visible_window(total, state.wifi_idx, 7);
         let row_h = 48;
         let start_y = my + 74;
         for (vis_i, idx) in (ws..we).enumerate() {
@@ -1556,6 +1556,43 @@ fn render_network_modal(
             let rw = canvas.measure_text(val_sz, &right).min(280);
             canvas.draw_text_ellipsis(mx + mw - 42 - rw, ry + 13, val_sz, rcol, 280, &right);
         }
+        // Compact read-only LAN services bar (SMB / FTP / SSH + root/root; toggles live in Web UI)
+        let svc_y = my + mh - 102;
+        canvas.fill_round_rect(mx + 24, svc_y, mw - 48, 56, 10, surface);
+        canvas.stroke_round_rect(mx + 24, svc_y, mw - 48, 56, 10, hairline);
+        let ip_str = snap
+            .wifi_ip
+            .as_deref()
+            .or_else(|| {
+                state
+                    .web_listen_addr
+                    .as_deref()
+                    .and_then(|s| s.split(':').next())
+            })
+            .unwrap_or("未联网");
+        let (smb_on, ftp_port, ftp_on, ssh_on) = if let Some(ref mgr) = state.net_services {
+            let s = mgr.snapshot(ip_str);
+            (s.smb.running, s.ftp.port, s.ftp.running, s.ssh.running)
+        } else {
+            (
+                state.user_prefs.smb_enabled,
+                21,
+                state.user_prefs.ftp_enabled,
+                state.user_prefs.ssh_enabled,
+            )
+        };
+        let fmt_st = |on: bool| if on { "开" } else { "关" };
+        let line1 = format!("共享服务 (Web端开关)  ·  IP: {ip_str}  ·  账密: root / root");
+        let line2 = format!(
+            "SMB(445): {}   ·   FTP({ftp_port}): {}   ·   SSH(22): {}",
+            fmt_st(smb_on),
+            fmt_st(ftp_on),
+            fmt_st(ssh_on)
+        );
+        let svc_sz = theme.scaled_font(15);
+        canvas.draw_text_ellipsis(mx + 40, svc_y + 8, svc_sz, txt_main, mw - 80, &line1);
+        canvas.draw_text_ellipsis(mx + 40, svc_y + 31, svc_sz, accent, mw - 80, &line2);
+
         let foot = snap
             .last_result
             .as_deref()
