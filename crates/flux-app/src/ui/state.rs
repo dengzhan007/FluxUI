@@ -766,24 +766,21 @@ impl AppState {
         if !self.cloud_config.enabled {
             return "已关闭".to_string();
         }
-        if let Some(p) = self.cloud_config.active_profile() {
-            let prov = if p.provider.eq_ignore_ascii_case("linksave") {
-                "LinkSave"
-            } else {
-                "WebDAV"
-            };
-            let name = if p.name.trim().is_empty() {
-                prov
-            } else {
-                p.name.trim()
-            };
-            if p.endpoint.trim().is_empty() {
-                format!("{name} (未填地址)")
-            } else {
-                format!("{name} ({prov})")
-            }
+        let p = self.cloud_config.active_profile();
+        let prov = if p.provider.eq_ignore_ascii_case("linksave") {
+            "LinkSave"
         } else {
-            "未配置 (Web 端添加)".to_string()
+            "WebDAV"
+        };
+        let name = if p.name.trim().is_empty() {
+            prov
+        } else {
+            p.name.trim()
+        };
+        if p.endpoint.trim().is_empty() {
+            format!("{name} (未填地址)")
+        } else {
+            format!("{name} ({prov})")
         }
     }
 
@@ -854,7 +851,7 @@ impl AppState {
             return Err("云存档未启用，请先在 START 菜单或网络设置选择同步方式".to_string());
         }
         let active = self.cloud_config.active_profile();
-        let endpoint_ok = active.is_some_and(|p| !p.endpoint.trim().is_empty())
+        let endpoint_ok = !active.endpoint.trim().is_empty()
             || !self.cloud_config.endpoint.trim().is_empty();
         if !endpoint_ok {
             return Err("未配置云端地址，请先在 Web 管理页填写 WebDAV / LinkSave 地址".to_string());
@@ -867,7 +864,7 @@ impl AppState {
         let profile_label = self.cloud_profile_label();
         let sync_states = cfg.sync_states;
         let (tx, rx) = std::sync::mpsc::channel();
-        let pid_bg = platform_id.clone();
+        let plat_bg = platform.clone();
         std::thread::Builder::new()
             .name("flux-cloud-manual".into())
             .spawn(move || {
@@ -875,7 +872,7 @@ impl AppState {
                     &cfg,
                     &saves_root,
                     Some(&games_dir),
-                    &pid_bg,
+                    &plat_bg,
                     flux_cloud::SyncDirection::Both,
                 );
                 let _ = tx.send(res);
