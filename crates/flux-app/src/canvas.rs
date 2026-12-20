@@ -2,7 +2,7 @@
 //! soft radial ambient glow, multi-ring drop shadows, 1px hairline strokes, and vector badges.
 
 use fontdue::{Font, FontSettings};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -183,24 +183,78 @@ pub fn extract_dominant_color(img: &DecodedImage) -> (u8, u8, u8) {
 pub struct Canvas {
     pub pixels: Vec<u32>,
     font: Option<Font>,
+    fallback_fonts: Vec<Font>,
     glyph_cache: HashMap<(char, u16), (fontdue::Metrics, Vec<u8>)>,
 }
 
 impl Canvas {
     pub fn new() -> Self {
-        let font = load_system_font(None);
+        let (font, primary_path) = load_system_font(None);
+        let fallback_fonts = load_fallback_fonts(primary_path.as_deref());
+        eprintln!(
+            "FluxUI fonts: primary={} fallbacks={}",
+            primary_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            fallback_fonts.len()
+        );
         Self {
             pixels: vec![0xFF0D_1016; SCREEN_W * SCREEN_H],
             font,
+            fallback_fonts,
             glyph_cache: HashMap::with_capacity(512),
         }
     }
 
     pub fn set_custom_font(&mut self, path: Option<&Path>) {
-        if let Some(f) = load_system_font(path) {
+        let (font, _primary_path) = load_system_font(path);
+        if let Some(f) = font {
             self.font = Some(f);
             self.glyph_cache.clear();
         }
+    }
+
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.font
+            .as_ref()
+            .is_some_and(|f| f.lookup_glyph_index(ch) != 0)
+            || self
+                .fallback_fonts
+                .iter()
+                .any(|f| f.lookup_glyph_index(ch) != 0)
+    }
+
+    fn ensure_glyph(&mut self, ch: char, size: u16) -> bool {
+        let key = (ch, size);
+        if self.glyph_cache.contains_key(&key) {
+            return true;
+        }
+        let chosen = if let Some(primary) = self.font.as_ref() {
+            if primary.lookup_glyph_index(ch) != 0 {
+                primary
+            } else if let Some(fb) = self
+                .fallback_fonts
+                .iter()
+                .find(|f| f.lookup_glyph_index(ch) != 0)
+            {
+                fb
+            } else {
+                primary
+            }
+        } else if let Some(fb) = self
+            .fallback_fonts
+            .iter()
+            .find(|f| f.lookup_glyph_index(ch) != 0)
+            .or_else(|| self.fallback_fonts.first())
+        {
+            fb
+        } else {
+            return false;
+        };
+        let (metrics, bitmap) = chosen.rasterize(ch, size as f32);
+        self.glyph_cache.insert(key, (metrics, bitmap));
+        true
     }
 
     pub fn clear_gradient(&mut self, top: u32, bottom: u32) {
@@ -559,20 +613,18 @@ impl Canvas {
     }
 
     pub fn measure_text(&mut self, size: u16, text: &str) -> i32 {
-        let Some(font) = self.font.as_ref() else {
+        if self.font.is_none() && self.fallback_fonts.is_empty() {
             return 0;
-        };
+        }
         let mut w = 0.0f32;
         for ch in text.chars() {
             if ch == '\n' {
                 break;
             }
-            let key = (ch, size);
-            if !self.glyph_cache.contains_key(&key) {
-                let (metrics, bitmap) = font.rasterize(ch, size as f32);
-                self.glyph_cache.insert(key, (metrics, bitmap));
+            if !self.ensure_glyph(ch, size) {
+                continue;
             }
-            w += self.glyph_cache[&key].0.advance_width;
+            w += self.glyph_cache[&(ch, size)].0.advance_width;
         }
         w.ceil() as i32
     }
@@ -669,16 +721,14 @@ impl Canvas {
             self.draw_text(x, y, size, color, max_w, text);
             return;
         }
-        let Some(font) = self.font.as_ref() else {
+        if self.font.is_none() && self.fallback_fonts.is_empty() {
             return;
-        };
-        let ell = "…";
-        let ell_key = ('…', size);
-        if !self.glyph_cache.contains_key(&ell_key) {
-            let (m, b) = font.rasterize('…', size as f32);
-            self.glyph_cache.insert(ell_key, (m, b));
         }
-        let ell_w = self.glyph_cache[&ell_key].0.advance_width;
+        let ell = "…";
+        if !self.ensure_glyph('…', size) {
+            return;
+        }
+        let ell_w = self.glyph_cache[&('…', size)].0.advance_width;
         let budget = (max_w as f32 - ell_w).max(0.0);
 
         let mut acc = 0.0f32;
@@ -687,12 +737,10 @@ impl Canvas {
             if ch == '\n' {
                 break;
             }
-            let key = (ch, size);
-            if !self.glyph_cache.contains_key(&key) {
-                let (m, b) = font.rasterize(ch, size as f32);
-                self.glyph_cache.insert(key, (m, b));
+            if !self.ensure_glyph(ch, size) {
+                continue;
             }
-            let adv = self.glyph_cache[&key].0.advance_width;
+            let adv = self.glyph_cache[&(ch, size)].0.advance_width;
             if acc + adv > budget {
                 break;
             }
@@ -750,9 +798,9 @@ impl Canvas {
         clip_max_x: i32,
         text: &str,
     ) {
-        let Some(font) = self.font.as_ref() else {
+        if self.font.is_none() && self.fallback_fonts.is_empty() {
             return;
-        };
+        }
         let vis_min_x = clip_min_x.max(0);
         let vis_max_x = clip_max_x.min(SCREEN_W as i32);
         if vis_min_x >= vis_max_x {
@@ -770,12 +818,10 @@ impl Canvas {
             if ch == '\n' {
                 break;
             }
-            let key = (ch, size);
-            if !self.glyph_cache.contains_key(&key) {
-                let (metrics, bitmap) = font.rasterize(ch, size as f32);
-                self.glyph_cache.insert(key, (metrics, bitmap));
+            if !self.ensure_glyph(ch, size) {
+                continue;
             }
-            let (metrics, bitmap) = &self.glyph_cache[&key];
+            let (metrics, bitmap) = &self.glyph_cache[&(ch, size)];
             let gx = cursor_x.round() as i32 + metrics.xmin;
             if gx >= vis_max_x {
                 break;
@@ -850,9 +896,9 @@ impl Canvas {
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, size: u16, color: u32, max_w: i32, text: &str) {
-        let Some(font) = self.font.as_ref() else {
+        if self.font.is_none() && self.fallback_fonts.is_empty() {
             return;
-        };
+        }
         let mut cursor_x = x as f32;
         let baseline = y as f32 + size as f32 * 0.85;
         let limit_x = (x + max_w) as f32;
@@ -861,12 +907,10 @@ impl Canvas {
             if ch == '\n' {
                 break;
             }
-            let key = (ch, size);
-            if !self.glyph_cache.contains_key(&key) {
-                let (metrics, bitmap) = font.rasterize(ch, size as f32);
-                self.glyph_cache.insert(key, (metrics, bitmap));
+            if !self.ensure_glyph(ch, size) {
+                continue;
             }
-            let (metrics, bitmap) = &self.glyph_cache[&key];
+            let (metrics, bitmap) = &self.glyph_cache[&(ch, size)];
             if cursor_x + metrics.advance_width > limit_x {
                 break;
             }
@@ -909,7 +953,30 @@ impl Canvas {
     }
 }
 
-pub fn resolve_font_candidates(custom: Option<&Path>, env_path: Option<&Path>) -> Vec<PathBuf> {
+fn detect_pkg_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("BASEOS_PACKAGE_DIR") {
+        let p = PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            if bin_dir.file_name().is_some_and(|n| n == "bin") {
+                if let Some(pkg) = bin_dir.parent() {
+                    return Some(pkg.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_font_candidates_with_pkg(
+    custom: Option<&Path>,
+    env_path: Option<&Path>,
+    pkg_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = custom {
         if !p.as_os_str().is_empty() {
@@ -919,6 +986,13 @@ pub fn resolve_font_candidates(custom: Option<&Path>, env_path: Option<&Path>) -
     if let Some(p) = env_path {
         if !p.as_os_str().is_empty() {
             out.push(p.to_path_buf());
+        }
+    }
+    if let Some(dir) = pkg_dir {
+        if !dir.as_os_str().is_empty() {
+            out.push(dir.join("assets/fonts/NotoSansCJKsc-Regular.otf"));
+            out.push(dir.join("assets/fonts/NotoSansSC-Regular.otf"));
+            out.push(dir.join("assets/fonts/SarasaUiSC-Regular.ttf"));
         }
     }
     let system_candidates = [
@@ -944,16 +1018,65 @@ pub fn resolve_font_candidates(custom: Option<&Path>, env_path: Option<&Path>) -
     out
 }
 
-fn load_system_font(custom: Option<&Path>) -> Option<Font> {
+pub fn resolve_font_candidates(custom: Option<&Path>, env_path: Option<&Path>) -> Vec<PathBuf> {
+    resolve_font_candidates_with_pkg(custom, env_path, None)
+}
+
+pub fn resolve_fallback_font_candidates(pkg_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = pkg_dir {
+        if !dir.as_os_str().is_empty() {
+            out.push(dir.join("assets/fonts/NotoSansSymbols2-Regular.ttf"));
+            out.push(dir.join("assets/fonts/NotoEmoji-Regular.ttf"));
+        }
+    }
+    let local_and_system = [
+        "assets/fonts/NotoSansSymbols2-Regular.ttf",
+        "assets/fonts/NotoEmoji-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+        "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
+    ];
+    for p in local_and_system {
+        out.push(PathBuf::from(p));
+    }
+    out
+}
+
+fn load_system_font(custom: Option<&Path>) -> (Option<Font>, Option<PathBuf>) {
     let env_font = std::env::var_os("FLUXUI_FONT_PATH").map(PathBuf::from);
-    for path in resolve_font_candidates(custom, env_font.as_deref()) {
+    let pkg_dir = detect_pkg_dir().or_else(|| Some(PathBuf::from(".")));
+    for path in resolve_font_candidates_with_pkg(custom, env_font.as_deref(), pkg_dir.as_deref()) {
         if let Ok(bytes) = fs::read(&path) {
             if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
+                return (Some(font), Some(path));
             }
         }
     }
-    None
+    (None, None)
+}
+
+fn load_fallback_fonts(primary_path: Option<&Path>) -> Vec<Font> {
+    let pkg_dir = detect_pkg_dir();
+    let mut seen = HashSet::new();
+    if let Some(p) = primary_path {
+        seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    }
+    let mut out = Vec::new();
+    for path in resolve_fallback_font_candidates(pkg_dir.as_deref()) {
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                out.push(font);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -969,6 +1092,36 @@ mod tests {
         assert_eq!(list[1], env_p);
         assert_eq!(list[2], Path::new("/usr/share/baseos/boot-cjk.ttc"));
         assert!(list.iter().any(|p| p == Path::new(r"C:\Windows\Fonts\msyh.ttc")));
+    }
+
+    #[test]
+    fn bundled_noto_font_precedes_baseos_boot_font_when_pkg_dir_present() {
+        let custom = Path::new("themes/custom/font.ttf");
+        let env_p = Path::new("/tmp/override.ttc");
+        let pkg = Path::new("/mnt/sdcard/.baseos/frontends/fluxui");
+        let list = resolve_font_candidates_with_pkg(Some(custom), Some(env_p), Some(pkg));
+        assert_eq!(list[0], custom);
+        assert_eq!(list[1], env_p);
+        assert_eq!(
+            list[2],
+            pkg.join("assets/fonts/NotoSansCJKsc-Regular.otf")
+        );
+        let baseos_pos = list
+            .iter()
+            .position(|p| p == Path::new("/usr/share/baseos/boot-cjk.ttc"))
+            .expect("baseos boot-cjk.ttc must stay in fallback chain");
+        assert!(baseos_pos > 2);
+    }
+
+    #[test]
+    fn fallback_font_candidates_include_bundled_symbols_and_emoji_first() {
+        let pkg = Path::new("/mnt/sdcard/.baseos/frontends/fluxui");
+        let list = resolve_fallback_font_candidates(Some(pkg));
+        assert_eq!(
+            list[0],
+            pkg.join("assets/fonts/NotoSansSymbols2-Regular.ttf")
+        );
+        assert_eq!(list[1], pkg.join("assets/fonts/NotoEmoji-Regular.ttf"));
     }
 
     #[test]
