@@ -868,6 +868,29 @@ pub(crate) fn handle_ops_request(
 ) {
     let method = req.method().clone();
     let resp = match (method, path) {
+        // ---- Combined System Health Summary (Clock + Storage) ----
+        (Method::Get, "/api/ops/health") => {
+            let cfg_path = syshealth::ClockConfig::path_for_prefs(&ctx.user_prefs_path);
+            let cfg = syshealth::ClockConfig::load(&cfg_path);
+            let clock = syshealth::clock_status(&cfg);
+            let target = resolve_storage_target_dir(ctx);
+            let storage = syshealth::inspect_storage_health(&target);
+            let storage_val = serde_json::to_value(&storage).unwrap_or_else(|_| json!({}));
+            let healthy = storage_val["status"]
+                .as_str()
+                .is_some_and(|s| s == "healthy" || s == "ok");
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "healthy": healthy,
+                    "version": ctx.version,
+                    "clock": clock,
+                    "storage": storage_val,
+                }),
+            )
+        }
+
         // ---- OTA ----
         (Method::Get, "/api/ops/ota/status") => {
             let pkg = resolve_package_dir();
@@ -1583,10 +1606,21 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn server");
         let port = handle.port;
+
+        // 0. Combined health endpoint
+        let (code, raw) = http_call_raw(port, "GET", "/api/ops/health", &[], &[]);
+        assert_eq!(code, 200);
+        let hv: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(hv["ok"], true);
+        assert_eq!(hv["version"], "0.9.9-ops");
+        assert!(hv["clock"].is_object());
+        assert!(hv["storage"].is_object());
 
         // 1. OTA status
         let (code, raw) = http_call_raw(port, "GET", "/api/ops/ota/status", &[], &[]);
