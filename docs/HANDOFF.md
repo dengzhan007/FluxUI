@@ -1,6 +1,6 @@
 # FluxUI Handoff — PR #45 实机复测（F2 字号缩放修复：`ab_glyph` 精确 em 像素换算）
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `chore/handoff-reverify-pr45` (based on `main` @ `145c50a51e247dffaaf6f35f99a9af9c78abd639`, CI Run `50580694372` / #212)
 - **Spec / Checklist**: `docs/ACCEPTANCE_CHECKLIST.md`
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
@@ -38,8 +38,8 @@
 
 | 编号 | 复测项 | 方式 | 结果 (`PASS`/`FAIL`) | 关键输出 / 修复前后对比 / 截屏核验 |
 | --- | --- | --- | --- | --- |
-| F1-Check | 冷启动耗时 & `VmRSS` / `VmHWM` 回归抽检 | 实机计时 + `/proc` | `PENDING` | |
-| F2 | `ab_glyph` 精确 em 像素换算后主界面（底栏 `ST 菜单` vs `Editorial Dark`）/ 系统菜单 / Wi-Fi 列表字号与排版一致性 | UI + 截屏 | `PENDING` | |
+| F1-Check | 冷启动耗时 & `VmRSS` / `VmHWM` 回归抽检 | 实机计时 + `/proc` | `PASS` | 部署校验 SHA256: `365b5a13ad188c7509359682cf75eda967e94ba14dabbcb022aacbb4e58c13b0`（11 文件推送成功）。默认启动 `pid=28428`：`/proc/uptime` 实测 `< 2.43s` 就绪（`8432.03` → `8434.46` 含工具调用间隔），`FLUXUI_TEST_HOOK=1` 首帧 HTTP 200 实测 `2.36s`（`2362ms`，含 `launch.sh` 内部 `killall`/`sleep`），满足 `≤ 5s`。内存：默认启动 `VmRSS = 83360 kB` / `VmHWM = 83360 kB`（约 `81.41 MB`）；恢复默认启动 `pid=30143` 后 `VmRSS = VmHWM = 83356 kB`（约 `81.40 MB`），满足 `< 120 MB`，较上轮 `~81.7 MB` 无退化。 |
+| F2 | `ab_glyph` 精确 em 像素换算后主界面（底栏 `ST 菜单` vs `Editorial Dark`）/ 系统菜单 / Wi-Fi 列表字号与排版一致性 | UI + 截屏 | `PASS` | 实机拉取 `verify_frames/pr45_home.png`、`pr45_start_menu.png`、`pr45_start_menu_scroll.png`、`pr45_start_menu_scroll2.png`、`pr45_wifi.png`、`pr45_wifi2.png`（均仅保留本地未提交）。核验结果：① 主界面底栏 **`ST 菜单` 与 `Editorial Dark` 间距充裕、无任何重叠**；② 系统菜单显示 `界面字号 ◀ 1.00× (标准) ▶`，整体字号与原 `fontdue` 一致，既无 PR #43 的 1.33× 偏大也无缩小偏小现象；③ 左侧选中胶囊（`Zelda no Densetsu - Yume o M`）与右侧标题/标签/卡带预览区可视字符数恢复正常，卡带内长标题省略号（`…`）正常，菜单滚动时背景跑马灯正常滚动（`Shima (J` / `no Dense` / `ev 1) Ze`）；④ Wi-Fi 列表（`pr45_wifi2.png`）中矢量锁图标、SSID（含 `CMCC-sJ29-5G-FAST_5G_EXT` 长名）及信号百分比基线对齐清晰、无缺字无重叠。 |
 
-- **环境恢复核验**: `PENDING`
-- **遗留 / 新发现问题**: `PENDING`
+- **环境恢复核验**: `PASS` — 已恢复默认不带 `FLUXUI_TEST_HOOK` 启动 FluxUI（`pid=30143`）；确认 `GET /api/debug/screenshot` 返回 HTTP **404**；确认 `/mnt/sdcard/Fonts/` 为空；已移除本地 `adb forward tcp:18080`。
+- **遗留 / 新发现问题**: 无。PR #45 的 F2 字号修复已通过实机复测，F1 启动耗时与内存占用未退化，可交由 `Gemini-Web` 审阅并待用户批准后合并 PR。
