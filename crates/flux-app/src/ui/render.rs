@@ -1061,6 +1061,14 @@ fn render_status_cluster(
     let _ = (state, badge_bg);
 }
 
+fn draw_padlock_icon(canvas: &mut Canvas, x: i32, y: i32, color: u32, bg_col: u32) {
+    // Crisp 13x15 vector padlock (avoids missing emoji glyphs in boot-cjk.ttc)
+    canvas.stroke_round_rect(x + 2, y, 9, 8, 4, color);
+    canvas.stroke_round_rect(x + 3, y + 1, 7, 7, 3, color);
+    canvas.fill_round_rect(x, y + 6, 13, 9, 2, color);
+    canvas.fill_rect(x + 6, y + 9, 1, 3, bg_col);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_keycap_hint(
     canvas: &mut Canvas,
@@ -1506,15 +1514,15 @@ fn render_network_modal(
                 canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, surface);
                 canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, hairline);
             }
-            let (left, right) = match idx {
+            let (secured, left, right) = match idx {
                 0 => (
+                    false,
                     "Wi-Fi 开关".to_string(),
                     if snap.wifi_enabled { "开启 (A 切换)" } else { "关闭 (A 切换)" }.to_string(),
                 ),
-                1 => ("重新扫描附近网络".to_string(), "A 扫描".to_string()),
+                1 => (false, "重新扫描附近网络".to_string(), "A 扫描".to_string()),
                 _ => {
                     let net_item = &snap.wifi_networks[idx - 2];
-                    let lock = if net_item.is_secured() { "🔒 " } else { "" };
                     let tag = if net_item.connected {
                         "✓ 已连接 (Y 断开)"
                     } else if net_item.saved {
@@ -1523,14 +1531,28 @@ fn render_network_modal(
                         "A 连接"
                     };
                     (
-                        format!("{lock}{}", net_item.ssid),
+                        net_item.is_secured(),
+                        net_item.ssid.clone(),
                         format!("{}% · {tag}", net_item.signal),
                     )
                 }
             };
             let lcol = if sel { txt_main } else { txt_subtle };
             let rcol = if sel { accent } else { txt_subtle };
-            canvas.draw_text_ellipsis(mx + 42, ry + 11, lbl_sz, lcol, 340, &left);
+            let text_x = if secured {
+                draw_padlock_icon(
+                    canvas,
+                    mx + 42,
+                    ry + 13,
+                    lcol,
+                    if sel { surface } else { card_bg },
+                );
+                mx + 62
+            } else {
+                mx + 42
+            };
+            let max_left_w = if secured { 320 } else { 340 };
+            canvas.draw_text_ellipsis(text_x, ry + 11, lbl_sz, lcol, max_left_w, &left);
             let rw = canvas.measure_text(val_sz, &right).min(280);
             canvas.draw_text_ellipsis(mx + mw - 42 - rw, ry + 13, val_sz, rcol, 280, &right);
         }
