@@ -595,8 +595,8 @@ pub fn apply_perf_profile_for_context(
 pub fn apply_perf_profile_for_platform_with_hint(
     global: PerfProfile,
     platform_override: Option<PerfProfile>,
-    platform_id: &str,
     platform_default: Option<PerfProfile>,
+    platform_id: &str,
     context: PerfContext,
 ) -> usize {
     let target = resolve_effective_perf_profile_with_hint(
@@ -616,7 +616,7 @@ pub fn apply_perf_profile_for_platform(
     platform_id: &str,
     context: PerfContext,
 ) -> usize {
-    apply_perf_profile_for_platform_with_hint(global, platform_override, platform_id, None, context)
+    apply_perf_profile_for_platform_with_hint(global, platform_override, None, platform_id, context)
 }
 
 #[allow(dead_code)]
