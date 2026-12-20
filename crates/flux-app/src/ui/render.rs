@@ -196,18 +196,9 @@ pub fn render_frame_with_net(
                     state.user_prefs.browse_mode.label()
                 )
             } else if state.user_prefs.browse_mode == BrowseMode::Folder {
-                format!(
-                    "{} 项 ({} 款) · 核心: {}",
-                    browse_items.len(),
-                    lib.games.len(),
-                    state.active_core_label(&lib.platform)
-                )
+                format!("{} 项 ({} 款)", browse_items.len(), lib.games.len())
             } else {
-                format!(
-                    "{} 款游戏 · 核心: {}",
-                    lib.games.len(),
-                    state.active_core_label(&lib.platform)
-                )
+                format!("{} 款游戏", lib.games.len())
             };
             (
                 title,
@@ -532,13 +523,36 @@ pub fn render_frame_with_net(
                     }
 
                     // Editorial Spec Plate below showcase (compact Play Record + Hardware Watermark).
-                    // Adapts cleanly to both Dark and Light themes as well as active wallpapers.
+                    // Adapts cleanly to Dark/Light themes and protects readability over bright/busy wallpapers.
                     let has_wp = state.wallpaper_image.is_some();
                     let meta_y = content_y + 458;
                     let col_w = right_w / 3;
                     let lbl_sz = theme.scaled_font(15);
                     let val_sz = theme.scaled_font(20);
                     let spec_sz = theme.scaled_font(15);
+
+                    if has_wp {
+                        let grad_top = meta_y - 24;
+                        let grad_h = (706 - grad_top).max(1);
+                        let tint_rgb = if is_light { 0x00F6_F4EE } else { 0x0008_0A0E };
+                        let max_a: f32 = if is_light { 125.0 } else { 115.0 };
+                        let steps = 16;
+                        for s in 0..steps {
+                            let y0 = grad_top + (grad_h * s) / steps;
+                            let y1 = grad_top + (grad_h * (s + 1)) / steps;
+                            let t = (s as f32 + 0.5) / steps as f32;
+                            let a = (t * t * max_a).round() as u8;
+                            if a > 0 && y1 > y0 {
+                                canvas.fill_rect(
+                                    right_x,
+                                    y0,
+                                    right_w,
+                                    y1 - y0,
+                                    with_alpha(tint_rgb, a),
+                                );
+                            }
+                        }
+                    }
 
                     let rom_str = game.rom_path.to_string_lossy();
                     let play_meta = state.play_stats.get(&rom_str);
@@ -552,7 +566,7 @@ pub fn render_frame_with_net(
                     let lbl_col = with_alpha(
                         txt_subtle,
                         if has_wp {
-                            220
+                            235
                         } else if is_light {
                             205
                         } else {
@@ -562,7 +576,7 @@ pub fn render_frame_with_net(
                     let sep_col = with_alpha(
                         divider,
                         if has_wp {
-                            155
+                            170
                         } else if is_light {
                             135
                         } else {
@@ -572,15 +586,28 @@ pub fn render_frame_with_net(
                     let spec_col = with_alpha(
                         txt_subtle,
                         if has_wp {
-                            155
+                            205
                         } else if is_light {
-                            135
+                            145
                         } else {
-                            110
+                            115
                         },
                     );
-                    let muted_val_col =
-                        with_alpha(txt_subtle, if is_light { 215 } else { 195 });
+                    let muted_val_col = with_alpha(
+                        txt_subtle,
+                        if has_wp {
+                            235
+                        } else if is_light {
+                            215
+                        } else {
+                            195
+                        },
+                    );
+                    let wp_shadow = if is_light {
+                        with_alpha(0x00FF_FFFF, 185)
+                    } else {
+                        with_alpha(0x0000_0000, 180)
+                    };
 
                     let metrics: [(&str, &str, u32); 3] = [
                         (
@@ -603,6 +630,10 @@ pub fn render_frame_with_net(
                             let sx = right_x + col_w * i as i32;
                             canvas.fill_rect(sx, meta_y + 6, 1, 38, sep_col);
                         }
+                        if has_wp {
+                            canvas.draw_text_centered(cx, meta_y + 1, lbl_sz, wp_shadow, cell_max_w, lbl);
+                            canvas.draw_text_centered(cx, meta_y + 25, val_sz, wp_shadow, cell_max_w, val);
+                        }
                         canvas.draw_text_centered(cx, meta_y, lbl_sz, lbl_col, cell_max_w, lbl);
                         canvas.draw_text_centered(cx, meta_y + 24, val_sz, *vcol, cell_max_w, val);
                     }
@@ -615,12 +646,23 @@ pub fn render_frame_with_net(
                         sep_col,
                     );
                     let hw_spec = platform_hardware_spec(plat);
+                    let spec_max_w = (right_w - 12).max(80);
+                    if has_wp {
+                        canvas.draw_text_centered(
+                            right_x + right_w / 2,
+                            meta_y + 81,
+                            spec_sz,
+                            wp_shadow,
+                            spec_max_w,
+                            &hw_spec,
+                        );
+                    }
                     canvas.draw_text_centered(
                         right_x + right_w / 2,
                         meta_y + 80,
                         spec_sz,
                         spec_col,
-                        (right_w - 12).max(80),
+                        spec_max_w,
                         &hw_spec,
                     );
                 }
