@@ -72,17 +72,31 @@ fn next_noise(state: &mut u32) -> f32 {
     (x as f32 / u32::MAX as f32) * 2.0 - 1.0
 }
 
+/// Crisp ~24 ms damped tactile wooden/mechanical click (Switch/Analogue-style navigation tick).
 fn synth_tick() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.060) as usize;
+    let sr = SAMPLE_RATE as f32;
+    let len = (sr * 0.024) as usize;
     let mut out = Vec::with_capacity(len);
-    let mut phase = 0.0f32;
+    let mut rng = 0x6C8E_9CF5u32;
+    let mut lp = 0.0f32;
+    let alpha = 0.34f32;
+
     for i in 0..len {
-        let t = i as f32 / len as f32;
-        let freq = 760.0 - 280.0 * t;
-        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-        let env = (1.0 - t).powf(1.1) * (i as f32 / 20.0).min(1.0);
-        let tone = phase.sin() * 0.72 + (phase * 2.0).sin() * 0.28;
-        out.push(soft_loud(tone * env, 2.4, 0.96));
+        let dt = i as f32 / sr;
+        let attack = (i as f32 / 14.0).min(1.0);
+
+        // Short filtered tactile transient (~3.5 ms)
+        let n = next_noise(&mut rng);
+        lp += alpha * (n - lp);
+        let click = lp * (-dt * 420.0).exp() * 0.28;
+
+        // Clean damped woody resonance (no pitch droop, no harsh clipping)
+        let body_env = attack * (-dt * 185.0).exp();
+        let overtone_env = attack * (-dt * 320.0).exp();
+        let body = (2.0 * PI * 1180.0 * dt).sin() * 0.62 * body_env
+            + (2.0 * PI * 2360.0 * dt).sin() * 0.16 * overtone_env;
+
+        out.push(soft_loud(click + body, 1.2, 0.68));
     }
     out
 }
@@ -110,17 +124,36 @@ fn synth_confirm() -> Vec<f32> {
     out
 }
 
+/// Warm ~88 ms two-note descending marimba chime (E5 -> B4), pairing cleanly with Confirm (C5 -> E5).
 fn synth_back() -> Vec<f32> {
-    let len = (SAMPLE_RATE as f32 * 0.100) as usize;
+    let sr = SAMPLE_RATE as f32;
+    let len = (sr * 0.088) as usize;
     let mut out = Vec::with_capacity(len);
-    let mut phase = 0.0f32;
+    let note2_start = (sr * 0.032) as usize;
+
     for i in 0..len {
-        let t = i as f32 / len as f32;
-        let freq = 440.0 - 110.0 * t;
-        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
-        let attack = (i as f32 / 55.0).min(1.0);
-        let env = attack * (1.0 - t).powf(1.25);
-        out.push(soft_loud(phase.sin() * env, 2.4, 0.96));
+        let dt1 = i as f32 / sr;
+        let atk1 = (i as f32 / 36.0).min(1.0);
+        let env1 = atk1 * (-dt1 * 52.0).exp();
+        let n1 = ((2.0 * PI * 659.25 * dt1).sin() * 0.82
+            + (2.0 * PI * 1318.50 * dt1).sin() * 0.12 * (-dt1 * 120.0).exp())
+            * env1
+            * 0.56;
+
+        let n2 = if i >= note2_start {
+            let k = i - note2_start;
+            let dt2 = k as f32 / sr;
+            let atk2 = (k as f32 / 40.0).min(1.0);
+            let env2 = atk2 * (-dt2 * 44.0).exp();
+            ((2.0 * PI * 493.88 * dt2).sin() * 0.86
+                + (2.0 * PI * 987.77 * dt2).sin() * 0.10 * (-dt2 * 110.0).exp())
+                * env2
+                * 0.64
+        } else {
+            0.0
+        };
+
+        out.push(soft_loud(n1 + n2, 1.25, 0.76));
     }
     out
 }
