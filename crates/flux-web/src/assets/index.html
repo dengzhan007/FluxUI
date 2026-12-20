@@ -612,6 +612,30 @@ th{color:var(--muted);font-weight:600}
         </table>
       </div>
     </div>
+    <div class="card">
+      <h2>.fxp 扩展包管理（FluxUI Pack · SHA-256 校验与 BIOS 保护）</h2>
+      <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn" onclick="document.getElementById('fxp-file').click()">批量上传安装 .fxp</button>
+        <input type="file" id="fxp-file" accept=".fxp,.zip" multiple style="display:none" onchange="uploadFxpBatch(this.files)">
+        <button class="btn-sm" onclick="loadInstalledFxp()">刷新列表</button>
+        <span id="fxp-status" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div style="margin-top:12px;overflow-x:auto">
+        <table>
+          <thead><tr><th>扩展包</th><th>类型</th><th>版本</th><th>文件数</th><th>操作</th></tr></thead>
+          <tbody id="fxp-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Lua 5.4 脚本 Mod 与权限沙箱</h2>
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+        <span style="font-size:12px;color:var(--muted)">新发现脚本 Mod 默认禁用且无权限；沙箱禁用 io/os/package/debug，16 MiB 内存 / 3s 超时。</span>
+        <button class="btn-sm" onclick="loadScriptMods()">刷新脚本 Mod</button>
+      </div>
+      <div id="lua-mods-list"></div>
+      <pre id="lua-run-log" style="display:none;margin-top:10px;padding:10px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:12px;max-height:200px;overflow:auto;white-space:pre-wrap"></pre>
+    </div>
   </div>
 
   <!-- Tab 4: Platforms & Emulators -->
@@ -706,6 +730,19 @@ th{color:var(--muted);font-weight:600}
       </div>
       <div class="prog-wrap" id="rom-prog-wrap"><div class="prog-bar" id="rom-prog-bar"></div></div>
       <div id="rom-prog-txt" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
+    </div>
+    <div class="card">
+      <h2>平台合集导入 / 导出（ZIP · 8 MiB 分片 · SHA-256 自动去重）</h2>
+      <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn" onclick="exportCurrentCollection()">导出当前平台合集 ZIP</button>
+        <label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12px;color:var(--muted)">
+          <input type="checkbox" id="col-inc-saves" style="width:auto"> 包含存档（默认关闭）
+        </label>
+        <button class="btn-sm" onclick="document.getElementById('col-zip-file').click()">导入合集 ZIP</button>
+        <input type="file" id="col-zip-file" accept=".zip" style="display:none" onchange="if(this.files[0])importCollectionChunked(this.files[0])">
+      </div>
+      <div class="prog-wrap" id="col-prog-wrap" style="margin-top:10px"><div class="prog-bar" id="col-prog-bar"></div></div>
+      <div id="col-status" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
     </div>
     <div class="card">
       <h2>游戏列表 <span class="badge" id="lib-count">0</span></h2>
@@ -2977,6 +3014,195 @@ function uploadModZip(file){
     if(e.dataTransfer&&e.dataTransfer.files[0])uploadModZip(e.dataTransfer.files[0]);
   };
 })();
+
+// ---- M16: Collection ZIP Export / 8 MiB Chunked Import ----
+function exportCurrentCollection(){
+  const pid=document.getElementById('lib-plat')?.value||'';
+  if(!pid){toast('请先选择平台');return;}
+  const inc=document.getElementById('col-inc-saves')?.checked?'1':'0';
+  window.location.href=`/api/collections/export?platform=${encodeURIComponent(pid)}&include_saves=${inc}`;
+}
+
+async function importCollectionChunked(file){
+  const pid=document.getElementById('lib-plat')?.value||'';
+  const wrap=document.getElementById('col-prog-wrap');
+  const bar=document.getElementById('col-prog-bar');
+  const st=document.getElementById('col-status');
+  const chunkSize=8*1024*1024;
+  if(wrap)wrap.style.display='block';
+  if(bar)bar.style.width='0%';
+  if(st)st.textContent=`初始化分片上传: ${file.name}...`;
+  let uploadId='';
+  try{
+    const initRes=await fetch('/api/collections/import/init',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({filename:file.name,total_size:file.size,chunk_size:chunkSize})
+    });
+    const initData=await initRes.json();
+    if(!initRes.ok||!initData.upload_id)throw new Error(initData.error||'init failed');
+    uploadId=initData.upload_id;
+    const step=initData.chunk_size||chunkSize;
+    const totalChunks=Math.max(1,Math.ceil(file.size/step));
+    for(let i=0;i<totalChunks;i++){
+      const slice=file.slice(i*step,Math.min(file.size,(i+1)*step));
+      const cRes=await fetch(`/api/collections/import/chunk?upload_id=${encodeURIComponent(uploadId)}&index=${i}`,{
+        method:'POST',
+        body:slice
+      });
+      if(!cRes.ok){const ce=await cRes.json().catch(()=>({}));throw new Error(ce.error||`chunk ${i} failed`);}
+      const pct=Math.round(((i+1)/totalChunks)*90);
+      if(bar)bar.style.width=pct+'%';
+      if(st)st.textContent=`上传分片 ${i+1}/${totalChunks} (${pct}%)...`;
+    }
+    if(st)st.textContent='正在校验 ZIP 与 SHA-256 去重导入...';
+    const commitRes=await fetch('/api/collections/import/commit',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({upload_id:uploadId,target_platform:pid||undefined})
+    });
+    const res=await commitRes.json();
+    if(!commitRes.ok||!res.ok)throw new Error(res.error||'commit failed');
+    if(bar)bar.style.width='100%';
+    if(st)st.textContent=`导入完成：新增 ${res.imported}，跳过重复 ${res.skipped_duplicates}，补齐资源 ${res.assets_added}`;
+    toast(`合集导入完成 (+${res.imported})`);
+    loadLibrary();
+  }catch(err){
+    if(uploadId)fetch(`/api/collections/import/${encodeURIComponent(uploadId)}`,{method:'DELETE'}).catch(()=>{});
+    if(st)st.textContent='导入失败: '+err.message;
+    toast('合集导入失败: '+err.message);
+  }
+}
+
+// ---- M16: .fxp Extension Packs ----
+async function loadInstalledFxp(){
+  const tb=document.getElementById('fxp-tbody');
+  if(!tb)return;
+  try{
+    const res=await fetch('/api/fxp/installed');
+    const data=await res.json();
+    const items=data.items||[];
+    if(!items.length){
+      tb.innerHTML='<tr><td colspan="5" style="color:var(--muted);text-align:center">暂无已安装的 .fxp 扩展包</td></tr>';
+      return;
+    }
+    tb.innerHTML=items.map(p=>`<tr>
+      <td><strong>${esc(p.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(p.id)}</div></td>
+      <td><span class="badge">${esc(p.kind)}</span></td>
+      <td>${esc(p.version)}</td>
+      <td>${p.files_count||0}</td>
+      <td><button class="btn-sm btn-danger" onclick="uninstallFxp('${esc(p.id)}')">卸载</button></td>
+    </tr>`).join('');
+  }catch(e){
+    tb.innerHTML=`<tr><td colspan="5" style="color:#f87171">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function uploadFxpBatch(files){
+  const st=document.getElementById('fxp-status');
+  const list=Array.from(files||[]);
+  if(!list.length)return;
+  let ok=0,fail=0;
+  for(const f of list){
+    if(st)st.textContent=`正在安装 ${f.name}...`;
+    try{
+      const res=await fetch('/api/fxp/install',{method:'POST',headers:{'X-Filename':f.name},body:f});
+      const data=await res.json();
+      if(!res.ok||!data.ok)throw new Error(data.error||'install failed');
+      ok++;
+    }catch(e){
+      fail++;
+      toast(`${f.name} 失败: ${e.message}`);
+    }
+  }
+  if(st)st.textContent=`批量安装完成：成功 ${ok}，失败 ${fail}`;
+  loadInstalledFxp();
+}
+
+async function uninstallFxp(id){
+  if(!confirm(`确认卸载扩展包 ${id}？（不会删除 ROM、存档或用户原有 BIOS）`))return;
+  const res=await fetch(`/api/fxp/${encodeURIComponent(id)}`,{method:'DELETE'});
+  const data=await res.json().catch(()=>({}));
+  if(res.ok&&data.ok){toast(`已卸载 ${id}`);loadInstalledFxp();}
+  else{toast('卸载失败: '+(data.error||res.statusText));}
+}
+
+// ---- M16: Lua 5.4 Script Mods & Permissions ----
+async function loadScriptMods(){
+  const box=document.getElementById('lua-mods-list');
+  if(!box)return;
+  try{
+    const res=await fetch('/api/mods/scripts');
+    const data=await res.json();
+    const items=data.items||[];
+    const allPerms=data.all_permissions||[];
+    if(!items.length){
+      box.innerHTML='<div style="font-size:12px;color:var(--muted)">未发现包含 action.json 的脚本 Mod</div>';
+      return;
+    }
+    box.innerHTML=items.map(m=>{
+      const permsHtml=allPerms.map(p=>{
+        const checked=(m.granted||[]).includes(p)?'checked':'';
+        const req=(m.permissions||[]).includes(p)?' *':'';
+        return `<label style="display:inline-flex;align-items:center;gap:4px;margin:2px 10px 2px 0;font-size:12px">
+          <input type="checkbox" class="lua-perm-${esc(m.id)}" value="${esc(p)}" ${checked} style="width:auto">${esc(p)}${req}
+        </label>`;
+      }).join('');
+      const actsHtml=(m.manual_actions||[]).map(a=>
+        `<button class="btn-sm" ${m.enabled?'':'disabled'} onclick="runLuaAction('${esc(m.id)}','${esc(a.id)}',${!!a.confirm})">${esc(a.label)}</button>`
+      ).join(' ');
+      return `<div style="border:1px solid var(--border,#334155);border-radius:8px;padding:10px;margin-bottom:10px">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <div><strong>${esc(m.name)}</strong> <span class="badge">${esc(m.id)} v${esc(m.version)}</span>
+            <div style="font-size:12px;color:var(--muted)">${esc(m.description||'')}</div>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12px">
+            <input type="checkbox" id="lua-en-${esc(m.id)}" ${m.enabled?'checked':''} style="width:auto"> 启用
+          </label>
+        </div>
+        <div style="margin-top:8px">${permsHtml}</div>
+        <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+          <button class="btn-sm" onclick="saveLuaPerms('${esc(m.id)}')">保存权限</button>
+          ${actsHtml}
+        </div>
+      </div>`;
+    }).join('');
+  }catch(e){
+    box.innerHTML=`<div style="color:#f87171">${esc(e.message)}</div>`;
+  }
+}
+
+async function saveLuaPerms(modId){
+  const enabled=!!document.getElementById(`lua-en-${modId}`)?.checked;
+  const granted=Array.from(document.querySelectorAll(`.lua-perm-${modId}:checked`)).map(el=>el.value);
+  const res=await fetch('/api/mods/scripts/permissions',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mod_id:modId,enabled,granted})
+  });
+  const data=await res.json().catch(()=>({}));
+  if(res.ok&&data.ok){toast(`已保存 ${modId} 权限`);loadScriptMods();}
+  else{toast('保存失败: '+(data.error||res.statusText));}
+}
+
+async function runLuaAction(modId,actionId,needConfirm){
+  if(needConfirm&&!confirm(`确认执行动作 ${modId} -> ${actionId}？`))return;
+  const logEl=document.getElementById('lua-run-log');
+  if(logEl){logEl.style.display='block';logEl.textContent=`运行 ${modId}:${actionId}...`;}
+  const res=await fetch('/api/mods/scripts/run',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mod_id:modId,action_id:actionId})
+  });
+  const data=await res.json().catch(()=>({}));
+  if(logEl){
+    logEl.textContent=JSON.stringify(data,null,2);
+  }
+  toast(data.ok?`执行成功 (${data.duration_ms}ms)`:('执行失败: '+(data.error||res.statusText)));
+}
+
+loadInstalledFxp();
+loadScriptMods();
 </script>
 </body>
 </html>

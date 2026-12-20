@@ -7,6 +7,12 @@
 //!   without bloating the core runtime.
 
 pub mod fan;
+pub mod lua_sandbox;
+pub use lua_sandbox::{
+    ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
+    ModPermissionEntry, ModPermissionsStore, SandboxRuntimePaths, ScriptActionManifest,
+    ScriptRunResult, discover_script_mods, run_script_hook, trigger_hook_for_enabled_mods,
+};
 pub use fan::{
     DEFAULT_FAN_HYSTERESIS_C, FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap,
     FanPrefs, MAX_CUSTOM_FAN_PRESETS, MAX_FAN_HYSTERESIS_C, MIN_FAN_SPIN_DUTY_PCT,
