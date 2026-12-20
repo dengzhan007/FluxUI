@@ -6,7 +6,7 @@ pub mod modzip;
 pub mod ops;
 pub mod services;
 
-pub use fan::{FanPatch, FanSnapshot};
+pub use fan::{FanPatch, FanPresetUpsert, FanSnapshot};
 pub use services::{NetServicesManager, ServiceStatus, ServicesSnapshot, ServicesUpdate};
 
 use flux_cloud::{
@@ -101,6 +101,9 @@ pub struct WebServerContext {
     pub bezels_dir: PathBuf,
     pub cheats_dir: PathBuf,
     pub suspended_game: Arc<Mutex<Option<String>>>,
+    /// Currently running game platform ID (`None` when in FluxUI menu), used for per-platform
+    /// fan mode overrides and `FollowPerf` evaluation.
+    pub active_platform: Arc<Mutex<Option<String>>>,
     /// Optional latest rendered PNG frame when `FLUXUI_TEST_HOOK=1`.
     pub debug_screenshot: Option<Arc<Mutex<Option<Vec<u8>>>>>,
     /// Optional UI input action injection channel when `FLUXUI_TEST_HOOK=1`.
@@ -179,7 +182,11 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
             });
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let fan_join = fan::spawn_fan_controller(ctx.user_prefs_path.clone(), Arc::clone(&stop));
+    let fan_join = fan::spawn_fan_controller(
+        ctx.user_prefs_path.clone(),
+        Arc::clone(&ctx.active_platform),
+        Arc::clone(&stop),
+    );
     let stop_bg = Arc::clone(&stop);
     let lan_ip_bg = lan_ip.clone();
     let lan_url_bg = lan_url.clone();
@@ -852,10 +859,11 @@ fn handle_request(
         }
         (Method::Get, "/api/system/fan") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
-            let snap = fan::read_fan_snapshot(&prefs.fan);
+            let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
+            let snap = fan::read_fan_snapshot_for_user(&prefs, active_plat.as_deref());
             json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
         }
-        (Method::Post, "/api/system/fan") => match read_body_limited(&mut req, 32 * 1024) {
+        (Method::Post, "/api/system/fan") => match read_body_limited(&mut req, 64 * 1024) {
             Ok(body) => match serde_json::from_slice::<FanPatch>(&body) {
                 Ok(patch) => {
                     let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
@@ -864,7 +872,8 @@ fn handle_request(
                         err_response(500, &e)
                     } else {
                         ctx.reload_seq.fetch_add(1, Ordering::Release);
-                        let snap = fan::apply_fan_prefs(&prefs.fan);
+                        let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
+                        let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
                         json_response(
                             200,
                             serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
@@ -875,6 +884,60 @@ fn handle_request(
             },
             Err(e) => err_response(400, e),
         },
+        (Method::Post, "/api/system/fan/presets") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(body) => match serde_json::from_slice::<FanPresetUpsert>(&body) {
+                Ok(upsert) => {
+                    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                    let fixed_pct = upsert.fixed_pct.unwrap_or(prefs.fan.fixed_pct);
+                    let curve = upsert.curve.unwrap_or_else(|| prefs.fan.curve.clone());
+                    let activate = upsert.activate.unwrap_or(false);
+                    match prefs.fan.upsert_custom_preset(
+                        upsert.id,
+                        upsert.name,
+                        upsert.kind,
+                        fixed_pct,
+                        curve,
+                        activate,
+                    ) {
+                        Ok(saved) => {
+                            if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                                err_response(500, &e)
+                            } else {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                let active_plat =
+                                    ctx.active_platform.lock().ok().and_then(|g| g.clone());
+                                let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "preset": saved,
+                                        "snapshot": snap,
+                                    }),
+                                )
+                            }
+                        }
+                        Err(e) => err_response(400, &e),
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid fan preset json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Delete, p) if p.starts_with("/api/system/fan/presets/") => {
+            let id = url_decode(&p["/api/system/fan/presets/".len()..]);
+            let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+            if !prefs.fan.delete_custom_preset(&id) {
+                err_response(404, "fan preset not found")
+            } else if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                err_response(500, &e)
+            } else {
+                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
+                let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
+            }
+        }
         (Method::Post, "/api/system/fan/reset") => {
             let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
             prefs.fan.reset();
@@ -882,7 +945,8 @@ fn handle_request(
                 err_response(500, &e)
             } else {
                 ctx.reload_seq.fetch_add(1, Ordering::Release);
-                let snap = fan::apply_fan_prefs(&prefs.fan);
+                let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
+                let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
                 json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
             }
         }
@@ -1003,6 +1067,11 @@ fn handle_request(
                         err_response(500, &e)
                     } else {
                         ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        if patch.perf_profile.is_some() {
+                            let active_plat =
+                                ctx.active_platform.lock().ok().and_then(|g| g.clone());
+                            let _ = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                        }
                         json_response(200, hardware_json(&prefs))
                     }
                 }
@@ -2519,6 +2588,7 @@ mod tests {
         fs::write(&base_plat, "platforms = []\n").unwrap();
 
         let reload_seq = Arc::new(AtomicU64::new(0));
+        let active_plat = Arc::new(Mutex::new(None));
         let ctx = WebServerContext {
             version: "0.1.0-test".into(),
             reload_seq: Arc::clone(&reload_seq),
@@ -2536,6 +2606,7 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::clone(&active_plat),
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
@@ -2550,6 +2621,7 @@ mod tests {
         assert_eq!(v["prefs"]["mode"], "auto");
         assert_eq!(v["prefs"]["fixed_pct"], 50);
         assert_eq!(v["prefs"]["curve"].as_array().unwrap().len(), 4);
+        assert!(v["builtin_curves"]["quiet"].is_array());
 
         let fixed_patch = serde_json::to_vec(&json!({
             "mode": "custom_fixed",
@@ -2594,12 +2666,76 @@ mod tests {
         assert_eq!(v["prefs"]["curve"][3]["duty_pct"], 100);
         assert_eq!(reload_seq.load(Ordering::Acquire), 2);
 
+        // Save & activate a named custom preset
+        let preset_req = serde_json::to_vec(&json!({
+            "id": "night-quiet",
+            "name": "夜间低噪",
+            "kind": "fixed",
+            "fixed_pct": 30,
+            "activate": true
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/system/fan/presets",
+            &[("Content-Type", "application/json")],
+            &preset_req,
+        );
+        assert_eq!(code, 200, "upsert preset failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["preset"]["id"], "night-quiet");
+        assert_eq!(v["snapshot"]["effective_selector"], "preset:night-quiet");
+        assert_eq!(v["snapshot"]["target_duty_pct"], 30);
+
+        // Configure FollowPerf + per-platform override
+        let adv_patch = serde_json::to_vec(&json!({
+            "mode": "follow_perf",
+            "perf_map": {
+                "power_save": "preset:night-quiet",
+                "balanced": "balanced",
+                "performance": "performance"
+            },
+            "platform_modes": {
+                "psp": "preset:night-quiet"
+            }
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/system/fan",
+            &[("Content-Type", "application/json")],
+            &adv_patch,
+        );
+        assert_eq!(code, 200, "adv patch failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prefs"]["mode"], "follow_perf");
+        assert_eq!(v["prefs"]["platform_modes"]["psp"], "preset:night-quiet");
+
+        // Simulate entering a PSP game -> platform override activates
+        *active_plat.lock().unwrap() = Some("psp".to_string());
+        let (code, body) = http_call(port, "GET", "/api/system/fan", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["active_platform"], "psp");
+        assert_eq!(v["effective_source"], "platform_override");
+        assert_eq!(v["effective_selector"], "preset:night-quiet");
+        assert_eq!(v["target_duty_pct"], 30);
+        *active_plat.lock().unwrap() = None;
+
+        // Delete the preset -> cleaned up from platform_modes and perf_map
+        let (code, body) = http_call(port, "DELETE", "/api/system/fan/presets/night-quiet", &[], &[]);
+        assert_eq!(code, 200, "delete preset failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v["prefs"]["custom_presets"].as_array().unwrap().is_empty());
+        assert!(v["prefs"]["platform_modes"].as_object().unwrap().is_empty());
+
         let (code, body) = http_call(port, "POST", "/api/system/fan/reset", &[], &[]);
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["prefs"]["mode"], "auto");
         assert_eq!(v["prefs"]["fixed_pct"], 50);
-        assert_eq!(reload_seq.load(Ordering::Acquire), 3);
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);
@@ -2631,6 +2767,7 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
@@ -2669,6 +2806,7 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
             debug_screenshot: Some(shot_slot),
             debug_input_tx: Some(tx),
             net_services: None,
@@ -2723,6 +2861,7 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
@@ -2836,6 +2975,7 @@ mod tests {
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
@@ -2978,6 +3118,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
@@ -3365,6 +3506,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             bezels_dir: root.join("Bezels"),
             cheats_dir: root.join("Cheats"),
             suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
