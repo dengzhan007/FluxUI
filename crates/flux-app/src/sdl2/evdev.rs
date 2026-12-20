@@ -352,6 +352,10 @@ mod linux_impl {
             self.dpad_filter.set_tier(tier);
         }
 
+        pub fn a_held(&self) -> bool {
+            self.held.a
+        }
+
         pub fn poll(&mut self, out: &mut Vec<InputAction>) {
             let now = std::time::Instant::now();
             self.dpad_filter.flush(now);
@@ -693,6 +697,10 @@ impl EvdevDevice {
     pub fn merge_system_buttons(&self, _out: &mut SystemButtons) {}
 
     pub fn set_dpad_debounce(&mut self, _tier: DpadDebounceTier) {}
+
+    pub fn a_held(&self) -> bool {
+        false
+    }
 }
 
 /// Background volume-key listener (`/dev/input/event*` `adc-keys`) active while an external

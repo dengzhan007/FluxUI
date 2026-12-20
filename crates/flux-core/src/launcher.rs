@@ -219,7 +219,29 @@ input_save_state_btn = \"nul\"
 input_load_state_btn = \"nul\"
 ";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetroarchAutoStateOpts {
+    pub auto_save: bool,
+    pub auto_load: bool,
+}
+
+impl Default for RetroarchAutoStateOpts {
+    fn default() -> Self {
+        Self {
+            auto_save: true,
+            auto_load: true,
+        }
+    }
+}
+
 pub fn build_chroot_retroarch_cfg(platform_id: &str) -> String {
+    build_chroot_retroarch_cfg_with_opts(platform_id, RetroarchAutoStateOpts::default())
+}
+
+pub fn build_chroot_retroarch_cfg_with_opts(
+    platform_id: &str,
+    opts: RetroarchAutoStateOpts,
+) -> String {
     let mut cfg = String::from(CHROOT_RETROARCH_CFG_CONTENT);
     if !platform_id.is_empty() {
         let save_dir = format!("/storage/saves/{platform_id}");
@@ -227,6 +249,11 @@ pub fn build_chroot_retroarch_cfg(platform_id: &str) -> String {
             "savefile_directory = \"{save_dir}\"\nsavestate_directory = \"{save_dir}\"\n"
         ));
     }
+    cfg.push_str(&format!(
+        "savestate_auto_save = \"{}\"\nsavestate_auto_load = \"{}\"\n",
+        if opts.auto_save { "true" } else { "false" },
+        if opts.auto_load { "true" } else { "false" }
+    ));
     cfg
 }
 
@@ -643,6 +670,20 @@ pub fn execute_launch_plan_cancellable(
     hook: &dyn LaunchHook,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<i32, String> {
+    execute_launch_plan_cancellable_with_opts(
+        plan,
+        hook,
+        cancel_flag,
+        RetroarchAutoStateOpts::default(),
+    )
+}
+
+pub fn execute_launch_plan_cancellable_with_opts(
+    plan: &LaunchPlan,
+    hook: &dyn LaunchHook,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    auto_state_opts: RetroarchAutoStateOpts,
+) -> Result<i32, String> {
     hook.pre_launch(plan)?;
     let is_wayland_sandbox = plan
         .command
@@ -724,7 +765,7 @@ pub fn execute_launch_plan_cancellable(
             }
             let _ = std::fs::write(
                 CHROOT_RETROARCH_APPEND_CFG,
-                build_chroot_retroarch_cfg(&plan.platform_id),
+                build_chroot_retroarch_cfg_with_opts(&plan.platform_id, auto_state_opts),
             );
         }
         if plan.platform_id == "dc" {
@@ -1411,5 +1452,32 @@ mod tests {
         assert!(injected.iter().any(|a| a == "DISPLAY_WIDTH=1024"));
         assert!(injected.iter().any(|a| a == "ASPECT_X=4"));
         assert_eq!(injected.last().unwrap(), "/storage/roms/ports/PortMaster.sh");
+    }
+
+    #[test]
+    fn retroarch_cfg_injects_auto_save_and_auto_load() {
+        let def = build_chroot_retroarch_cfg("gba");
+        assert!(def.contains("savestate_auto_save = \"true\""));
+        assert!(def.contains("savestate_auto_load = \"true\""));
+
+        let skip = build_chroot_retroarch_cfg_with_opts(
+            "gba",
+            RetroarchAutoStateOpts {
+                auto_save: true,
+                auto_load: false,
+            },
+        );
+        assert!(skip.contains("savestate_auto_save = \"true\""));
+        assert!(skip.contains("savestate_auto_load = \"false\""));
+
+        let off = build_chroot_retroarch_cfg_with_opts(
+            "ps1",
+            RetroarchAutoStateOpts {
+                auto_save: false,
+                auto_load: false,
+            },
+        );
+        assert!(off.contains("savestate_auto_save = \"false\""));
+        assert!(off.contains("savestate_auto_load = \"false\""));
     }
 }

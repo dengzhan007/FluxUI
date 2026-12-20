@@ -20,15 +20,17 @@ use details::GameDetailState;
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
 use flux_cloud::{CloudLaunchHook, default_cloud_config_path};
 use flux_core::{
-    LaunchHook, PlatformCatalog, RunnerKind, build_launch_plan, default_platforms_overlay_dir,
-    execute_launch_plan_cancellable,
+    FastResumeEntry, FastResumeStartup, LaunchHook, PlatformCatalog, RetroarchAutoStateOpts,
+    RunnerKind, build_launch_plan, check_startup_fast_resume, clear_attempting, clear_fast_resume,
+    default_fast_resume_dir, default_platforms_overlay_dir,
+    execute_launch_plan_cancellable_with_opts, mark_attempting,
 };
 use flux_led::LedClient;
 use flux_mod::{
     AnimationSpeed, CoreRunnerPreference, default_fonts_dir, default_mods_roots,
     default_wallpapers_dir,
 };
-use flux_web::{WebConfig, WebServerContext, spawn_server};
+use flux_web::{NetServicesManager, WebConfig, WebServerContext, spawn_server};
 use guide::GuideReaderState;
 use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
@@ -261,6 +263,16 @@ pub fn run_ui(
                 .unwrap_or_else(|| pkg_dir.clone())
                 .join("user.toml")
         });
+        let config_dir = prefs_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| pkg_dir.clone());
+        let net_services = Arc::new(NetServicesManager::new(
+            PathBuf::from("/mnt/sdcard"),
+            config_dir,
+        ));
+        state.net_services = Some(Arc::clone(&net_services));
         let play_stats_path = state
             .play_stats_path
             .clone()
@@ -284,6 +296,7 @@ pub fn run_ui(
             suspended_game: Arc::clone(&web_suspended),
             debug_screenshot: debug_screenshot.clone(),
             debug_input_tx: debug_input_tx.clone(),
+            net_services: Some(net_services),
         };
         let handle = spawn_server(ctx, web_cfg.port);
         if let Some(ref h) = handle {
@@ -318,6 +331,59 @@ pub fn run_ui(
     let mut bench_render_us: u64 = 0;
     let mut bench_present_us: u64 = 0;
     let mut bench_window_start = Instant::now();
+
+    // Fast-Resume boot check (no prompt, no delay; automatic crash-loop fuse via fast_resume.attempting).
+    let fr_dir = default_fast_resume_dir();
+    match check_startup_fast_resume(&fr_dir, state.user_prefs.fast_resume) {
+        FastResumeStartup::TrippedFuse => {
+            eprintln!("FluxUI fast-resume: attempting marker detected; fuse tripped and cleared");
+            state.set_toast("检测到上次恢复异常，已自动回到主界面".to_string());
+        }
+        FastResumeStartup::Resume(entry) => {
+            let found = state
+                .libraries
+                .iter()
+                .find(|l| l.platform.id == entry.platform_id)
+                .and_then(|lib| {
+                    lib.games
+                        .iter()
+                        .find(|g| g.rom_path == entry.rom_path)
+                        .map(|g| (lib.platform.clone(), g.clone()))
+                });
+            if let Some((plat, game)) = found {
+                eprintln!(
+                    "FluxUI fast-resume: booting directly into [{}] {} ({})",
+                    plat.id, game.title, entry.runner
+                );
+                let _ = mark_attempting(&fr_dir);
+                let _ = launch_game_now_opts(
+                    &plat,
+                    &game,
+                    &mut state,
+                    &mut sdl_slot,
+                    &mut canvas,
+                    &mut audio,
+                    &sys,
+                    &mut suspended_session,
+                    &mut axis_state,
+                    &mut led_throttler,
+                    &mut led_state,
+                    &led,
+                    &mut dirty_frames,
+                    false,
+                    true,
+                );
+                clear_fast_resume(&fr_dir);
+            } else {
+                eprintln!(
+                    "FluxUI fast-resume: target ROM not found ({:?}); clearing stale marker",
+                    entry.rom_path
+                );
+                clear_fast_resume(&fr_dir);
+            }
+        }
+        FastResumeStartup::Disabled | FastResumeStartup::None => {}
+    }
 
     loop {
         if state.sleeping {
@@ -1300,6 +1366,7 @@ pub fn run_ui(
                             }
                             25 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                clear_fast_resume(&default_fast_resume_dir());
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
                                     drop(old);
@@ -1315,6 +1382,7 @@ pub fn run_ui(
                             }
                             26 if action == InputAction::Confirm => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                clear_fast_resume(&default_fast_resume_dir());
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
                                     drop(old);
@@ -1697,7 +1765,25 @@ fn launch_or_resume_row(
         return Ok(());
     }
 
-    launch_game_now(
+    let mut skip_auto_load = false;
+    if let Some(sdl) = sdl_slot.as_mut() {
+        if sdl.is_a_held() {
+            let start = Instant::now();
+            while start.elapsed().as_millis() < 500 {
+                let _ = sdl.poll_actions(axis_state);
+                if !sdl.is_a_held() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            if sdl.is_a_held() {
+                skip_auto_load = true;
+                state.set_toast("长按 A：从头启动".to_string());
+            }
+        }
+    }
+
+    let res = launch_game_now_opts(
         &row.platform,
         &row.game,
         state,
@@ -1711,7 +1797,11 @@ fn launch_or_resume_row(
         led_state,
         led,
         dirty_frames,
-    )
+        skip_auto_load,
+        false,
+    );
+    clear_fast_resume(&default_fast_resume_dir());
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1729,6 +1819,43 @@ fn launch_game_now(
     led_state: &mut LedPulseState,
     led: &LedClient,
     dirty_frames: &mut u8,
+) -> Result<(), String> {
+    launch_game_now_opts(
+        platform,
+        game,
+        state,
+        sdl_slot,
+        canvas,
+        audio,
+        sys,
+        suspended_session,
+        axis_state,
+        led_throttler,
+        led_state,
+        led,
+        dirty_frames,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_game_now_opts(
+    platform: &flux_core::PlatformDef,
+    game: &flux_core::GameEntry,
+    state: &mut AppState,
+    sdl_slot: &mut Option<SdlVideo>,
+    canvas: &mut Canvas,
+    audio: &mut AudioEngine,
+    sys: &SystemStatus,
+    suspended_session: &mut Option<SuspendedSession>,
+    axis_state: &mut (i8, i8),
+    led_throttler: &mut LedAudioThrottler,
+    led_state: &mut LedPulseState,
+    led: &LedClient,
+    dirty_frames: &mut u8,
+    skip_auto_load: bool,
+    fast_resume_mode: bool,
 ) -> Result<(), String> {
     if let Some(old) = suspended_session.take() {
         persist_sram_for_suspended(&old);
@@ -1773,7 +1900,11 @@ fn launch_game_now(
         }
     }
     let plan = build_launch_plan(&launch_platform, game);
-    let total_ms = launch_duration_ms(state.theme().anim_speed);
+    let total_ms = if fast_resume_mode {
+        0
+    } else {
+        launch_duration_ms(state.theme().anim_speed)
+    };
     if total_ms > 0 {
         let theme_snapshot = state.effective_theme();
         let start = Instant::now();
@@ -1831,10 +1962,16 @@ fn launch_game_now(
                         aspect_mode: flux_libretro::AspectMode::from_str_lossy(
                             state.user_prefs.effective_aspect_mode_str(&platform.id),
                         ),
+                        skip_auto_load,
+                        fast_resume_active: fast_resume_mode,
                         ..InGameSessionState::default()
                     },
                 };
                 let play_start = Instant::now();
+                let _ = flux_core::save_fast_resume(
+                    &default_fast_resume_dir(),
+                    &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, "direct"),
+                );
                 let run_res = run_ingame_loop(
                     sdl_slot.as_mut().unwrap(),
                     canvas,
@@ -1847,6 +1984,9 @@ fn launch_game_now(
                 );
                 let play_secs = play_start.elapsed().as_secs();
                 let is_exited = matches!(run_res, Ok(InGameExit::Exited));
+                if is_exited {
+                    clear_fast_resume(&default_fast_resume_dir());
+                }
                 finish_ingame_return(
                     run_res,
                     play_secs,
@@ -1890,7 +2030,31 @@ fn launch_game_now(
     let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
     let force_exit = vol_watcher.force_exit_flag();
     let play_start = Instant::now();
-    let res = execute_launch_plan_cancellable(&plan, &cloud_hook, Some(&force_exit));
+    let auto_state_opts = RetroarchAutoStateOpts {
+        auto_save: state.user_prefs.effective_auto_save_state(&platform.id),
+        auto_load: !skip_auto_load && state.user_prefs.effective_auto_load_state(&platform.id),
+    };
+    let runner_tier = if launch_platform.runner == RunnerKind::Retroarch {
+        "retroarch"
+    } else if platform.id == "ports" {
+        "portmaster"
+    } else {
+        "standalone"
+    };
+    let _ = flux_core::save_fast_resume(
+        &default_fast_resume_dir(),
+        &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, runner_tier),
+    );
+    let res = execute_launch_plan_cancellable_with_opts(
+        &plan,
+        &cloud_hook,
+        Some(&force_exit),
+        auto_state_opts,
+    );
+    if fast_resume_mode {
+        clear_attempting(&default_fast_resume_dir());
+    }
+    clear_fast_resume(&default_fast_resume_dir());
     let play_secs = play_start.elapsed().as_secs();
     state.system_volume = vol_watcher.stop();
     std::thread::sleep(std::time::Duration::from_millis(60));

@@ -1,3 +1,4 @@
+pub mod fast_resume;
 pub mod history;
 pub mod launcher;
 pub mod platform;
@@ -5,12 +6,19 @@ pub mod portmaster;
 pub mod scanner;
 pub mod search;
 
+pub use fast_resume::{
+    FAST_RESUME_ATTEMPTING_FILE, FAST_RESUME_FILE, FastResumeEntry, FastResumeStartup,
+    check_startup_fast_resume, clear_attempting, clear_fast_resume, default_fast_resume_dir,
+    fast_resume_attempting_path, fast_resume_path, is_attempting, load_fast_resume,
+    mark_attempting, save_fast_resume,
+};
 pub use history::{
     GamePlayMeta, PlayStatsStore, default_play_stats_path, format_play_duration, now_unix_secs,
 };
 pub use launcher::{
-    LaunchCommand, LaunchHook, LaunchPlan, NoopLaunchHook, build_launch_plan, execute_launch_plan,
-    execute_launch_plan_cancellable,
+    LaunchCommand, LaunchHook, LaunchPlan, NoopLaunchHook, RetroarchAutoStateOpts,
+    build_chroot_retroarch_cfg_with_opts, build_launch_plan, execute_launch_plan,
+    execute_launch_plan_cancellable, execute_launch_plan_cancellable_with_opts,
 };
 pub use platform::{
     MediaType, PlatformCatalog, PlatformCategory, PlatformDef, PlatformSaveRule, RunnerKind,

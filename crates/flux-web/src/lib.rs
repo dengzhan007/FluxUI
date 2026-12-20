@@ -1,7 +1,11 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
+pub mod ftp;
 pub mod modzip;
 pub mod ops;
+pub mod services;
+
+pub use services::{NetServicesManager, ServiceStatus, ServicesSnapshot, ServicesUpdate};
 
 use flux_cloud::{
     CloudProfileUpsert, CloudProfileView, CloudSyncConfig as RealCloudSyncConfig,
@@ -99,6 +103,8 @@ pub struct WebServerContext {
     pub debug_screenshot: Option<Arc<Mutex<Option<Vec<u8>>>>>,
     /// Optional UI input action injection channel when `FLUXUI_TEST_HOOK=1`.
     pub debug_input_tx: Option<Sender<String>>,
+    /// Optional LAN services manager (SMB / FTP / SSH).
+    pub net_services: Option<Arc<NetServicesManager>>,
 }
 
 pub struct WebServerHandle {
@@ -155,6 +161,17 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
         detect_lan_ip()
     };
     let lan_url = format!("{lan_ip}:{port}");
+    if let Some(ref mgr) = ctx.net_services {
+        let mgr_bg = Arc::clone(mgr);
+        let prefs_path_bg = ctx.user_prefs_path.clone();
+        let ip_bg = lan_ip.clone();
+        let _ = thread::Builder::new()
+            .name("fluxui-net-svc-init".into())
+            .spawn(move || {
+                let prefs = UserPrefs::load(&prefs_path_bg);
+                mgr_bg.apply_prefs(&prefs, &ip_bg);
+            });
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let lan_ip_bg = lan_ip.clone();
@@ -412,6 +429,9 @@ struct HardwarePrefsPatch {
     rewind_buffer_mb: Option<u32>,
     bgm_enabled: Option<bool>,
     bgm_volume: Option<u8>,
+    fast_resume: Option<bool>,
+    auto_load_state: Option<bool>,
+    auto_save_state: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -503,6 +523,9 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "rewind_buffer_mb": prefs.effective_rewind_buffer_mb(),
         "bgm_enabled": prefs.bgm_enabled,
         "bgm_volume": prefs.effective_bgm_volume(),
+        "fast_resume": prefs.fast_resume,
+        "auto_load_state": prefs.auto_load_state,
+        "auto_save_state": prefs.auto_save_state,
         "cpu_governor": cpu_governor,
         "cpu_freq_mhz": cpu_freq_mhz,
         "gpu_governor": gpu_governor,
@@ -819,6 +842,72 @@ fn handle_request(
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
             json_response(200, hardware_json(&prefs))
         }
+        (Method::Get, "/api/system/services") => {
+            if let Some(ref mgr) = ctx.net_services {
+                let snap = mgr.snapshot(lan_ip);
+                json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
+            } else {
+                let prefs = UserPrefs::load(&ctx.user_prefs_path);
+                json_response(
+                    200,
+                    json!({
+                        "ip": lan_ip,
+                        "username": "root",
+                        "password": "root",
+                        "smb": { "enabled": prefs.smb_enabled, "running": false, "port": 445, "url": format!(r"\\{lan_ip}\FluxUI") },
+                        "ftp": { "enabled": prefs.ftp_enabled, "running": false, "port": 21, "url": format!("ftp://root:root@{lan_ip}:21") },
+                        "ssh": { "enabled": prefs.ssh_enabled, "running": false, "port": 22, "url": format!("ssh root@{lan_ip}") },
+                    }),
+                )
+            }
+        }
+        (Method::Post, "/api/system/services") => match read_body_limited(&mut req, 16 * 1024) {
+            Ok(body) => match serde_json::from_slice::<ServicesUpdate>(&body) {
+                Ok(upd) => {
+                    if let Some(ref mgr) = ctx.net_services {
+                        match mgr.apply_update(&ctx.user_prefs_path, upd, lan_ip) {
+                            Ok(snap) => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(
+                                    200,
+                                    serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
+                                )
+                            }
+                            Err(e) => err_response(500, &e),
+                        }
+                    } else {
+                        let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                        if let Some(v) = upd.smb_enabled {
+                            prefs.smb_enabled = v;
+                        }
+                        if let Some(v) = upd.ftp_enabled {
+                            prefs.ftp_enabled = v;
+                        }
+                        if let Some(v) = upd.ssh_enabled {
+                            prefs.ssh_enabled = v;
+                        }
+                        if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                            err_response(500, &e)
+                        } else {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(
+                                200,
+                                json!({
+                                    "ip": lan_ip,
+                                    "username": "root",
+                                    "password": "root",
+                                    "smb": { "enabled": prefs.smb_enabled, "running": false, "port": 445, "url": format!(r"\\{lan_ip}\FluxUI") },
+                                    "ftp": { "enabled": prefs.ftp_enabled, "running": false, "port": 21, "url": format!("ftp://root:root@{lan_ip}:21") },
+                                    "ssh": { "enabled": prefs.ssh_enabled, "running": false, "port": 22, "url": format!("ssh root@{lan_ip}") },
+                                }),
+                            )
+                        }
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid services json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
         (Method::Post, "/api/system/hardware") => match read_body_limited(&mut req, 64 * 1024) {
             Ok(body) => match serde_json::from_slice::<HardwarePrefsPatch>(&body) {
                 Ok(patch) => {
@@ -856,6 +945,15 @@ fn handle_request(
                     }
                     if let Some(bvol) = patch.bgm_volume {
                         prefs.bgm_volume = bvol.min(100);
+                    }
+                    if let Some(fr) = patch.fast_resume {
+                        prefs.fast_resume = fr;
+                    }
+                    if let Some(al) = patch.auto_load_state {
+                        prefs.auto_load_state = al;
+                    }
+                    if let Some(asv) = patch.auto_save_state {
+                        prefs.auto_save_state = asv;
                     }
                     if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
                         err_response(500, &e)
@@ -2392,6 +2490,7 @@ mod tests {
             suspended_game: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
+            net_services: None,
         };
         let h_off = spawn_server_bind(ctx_off, "127.0.0.1:0").expect("spawn off server");
         let (code, _) = http_call(h_off.port, "GET", "/api/debug/screenshot", &[], &[]);
@@ -2429,6 +2528,7 @@ mod tests {
             suspended_game: Arc::new(Mutex::new(None)),
             debug_screenshot: Some(shot_slot),
             debug_input_tx: Some(tx),
+            net_services: None,
         };
         let h_on = spawn_server_bind(ctx_on, "127.0.0.1:0").expect("spawn on server");
         let (code, raw) = http_call_bytes(h_on.port, "GET", "/api/debug/screenshot", &[], &[]);
@@ -2482,6 +2582,7 @@ mod tests {
             suspended_game: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
+            net_services: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -2594,6 +2695,7 @@ mod tests {
             suspended_game: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
+            net_services: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -2735,6 +2837,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             suspended_game: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
+            net_services: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
@@ -3121,6 +3224,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             suspended_game: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
+            net_services: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");

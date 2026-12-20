@@ -659,6 +659,10 @@ impl SdlVideo {
         Ok(())
     }
 
+    pub fn is_a_held(&self) -> bool {
+        self.evdevs.iter().any(EvdevDevice::a_held)
+    }
+
     pub fn poll_actions(&mut self, axis_state: &mut (i8, i8)) -> Vec<InputAction> {
         let mut actions = Vec::new();
         let use_evdev = !self.evdevs.is_empty();

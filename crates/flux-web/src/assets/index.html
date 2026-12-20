@@ -303,9 +303,68 @@ th{color:var(--muted);font-weight:600}
           <label>BGM 音量 (<span id="hw-bgm-vol-val">55%</span>)</label>
           <input type="range" id="hw-bgm-vol" min="0" max="100" step="5" value="55" oninput="document.getElementById('hw-bgm-vol-val').textContent=this.value+'%'">
         </div>
+        <div>
+          <label>开机 Fast-Resume 直进</label>
+          <select id="hw-fast-resume">
+            <option value="true">开启 (无提示直进)</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+        <div>
+          <label>启动自动读档 (resume.state)</label>
+          <select id="hw-auto-load">
+            <option value="true">开启 (长按 A 可跳过)</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+        <div>
+          <label>退出自动存档 (resume.state)</label>
+          <select id="hw-auto-save">
+            <option value="true">开启</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
       </div>
       <div style="margin-top:14px">
         <button class="btn-primary" onclick="saveHardware()">应用并热更新硬件设置</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>文件共享与 SSH <span class="badge" id="svc-cred-badge">默认账密: root / root</span></h2>
+      <div class="form-grid" id="svc-grid">
+        <div class="card" style="margin:0;padding:12px">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <strong>SMB 文件共享 (445)</strong>
+            <span class="badge" id="svc-smb-badge">--</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin:6px 0" id="svc-smb-url">\\--</div>
+          <div class="row" style="gap:6px">
+            <button class="btn-sm btn-primary" id="svc-smb-btn" onclick="toggleService('smb')">切换</button>
+            <button class="btn-sm" onclick="copyServiceUrl('smb')">复制地址</button>
+          </div>
+        </div>
+        <div class="card" style="margin:0;padding:12px">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <strong>FTP 文件服务 (<span id="svc-ftp-port">21</span>)</strong>
+            <span class="badge" id="svc-ftp-badge">--</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin:6px 0" id="svc-ftp-url">ftp://--</div>
+          <div class="row" style="gap:6px">
+            <button class="btn-sm btn-primary" id="svc-ftp-btn" onclick="toggleService('ftp')">切换</button>
+            <button class="btn-sm" onclick="copyServiceUrl('ftp')">复制地址</button>
+          </div>
+        </div>
+        <div class="card" style="margin:0;padding:12px">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <strong>SSH 远程终端 (22)</strong>
+            <span class="badge" id="svc-ssh-badge">--</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin:6px 0" id="svc-ssh-url">ssh root@--</div>
+          <div class="row" style="gap:6px">
+            <button class="btn-sm btn-primary" id="svc-ssh-btn" onclick="toggleService('ssh')">切换</button>
+            <button class="btn-sm" onclick="copyServiceUrl('ssh')">复制地址</button>
+          </div>
+        </div>
       </div>
     </div>
     <div class="card">
@@ -816,10 +875,11 @@ async function api(url,opt){
 }
 
 async function refreshAll(){
-  const [st,prefs,wps,themes,cores,plats,hw,dc,fonts]=await Promise.all([
+  const [st,prefs,wps,themes,cores,plats,hw,dc,fonts,svcs]=await Promise.all([
     api('/api/status'),api('/api/prefs'),api('/api/wallpapers'),
     api('/api/themes'),api('/api/cores'),api('/api/platforms'),
-    api('/api/system/hardware'),api('/api/system/display'),api('/api/fonts')
+    api('/api/system/hardware'),api('/api/system/display'),api('/api/fonts'),
+    api('/api/system/services')
   ]);
   gPrefs=prefs;gCores=cores;gPlatforms=plats.platforms||[];
   document.getElementById('st-url').textContent=st.lan_url;
@@ -839,6 +899,7 @@ async function refreshAll(){
   renderPlatforms(gPlatforms,cores.emmc_cores||[]);
   renderHardware(hw);
   renderDisplayColor(dc);
+  renderServices(svcs);
 }
 
 function renderFonts(d){
@@ -984,6 +1045,9 @@ function renderHardware(hw){
   const bvol=hw.bgm_volume??55;
   document.getElementById('hw-bgm-vol').value=bvol;
   document.getElementById('hw-bgm-vol-val').textContent=bvol+'%';
+  document.getElementById('hw-fast-resume').value=hw.fast_resume===false?'false':'true';
+  document.getElementById('hw-auto-load').value=hw.auto_load_state===false?'false':'true';
+  document.getElementById('hw-auto-save').value=hw.auto_save_state===false?'false':'true';
   const freq=hw.cpu_freq_mhz?` · ${hw.cpu_freq_mhz} MHz`:'';
   document.getElementById('hw-cpu-badge').textContent=`${hw.cpu_governor||'unknown'}${freq}`;
 }
@@ -1000,11 +1064,48 @@ async function saveHardware(){
     rewind_mode:document.getElementById('hw-rewind-mode').value,
     rewind_buffer_mb:Number(document.getElementById('hw-rewind-mb').value),
     bgm_enabled:document.getElementById('hw-bgm').value==='true',
-    bgm_volume:Number(document.getElementById('hw-bgm-vol').value)
+    bgm_volume:Number(document.getElementById('hw-bgm-vol').value),
+    fast_resume:document.getElementById('hw-fast-resume').value==='true',
+    auto_load_state:document.getElementById('hw-auto-load').value==='true',
+    auto_save_state:document.getElementById('hw-auto-save').value==='true'
   };
   const hw=await api('/api/system/hardware',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   renderHardware(hw);
   toast('硬件控制设置已热更新');
+}
+
+let gServices=null;
+function renderServices(s){
+  if(!s)return;
+  gServices=s;
+  document.getElementById('svc-cred-badge').textContent=`默认账密: ${s.username||'root'} / ${s.password||'root'}`;
+  ['smb','ftp','ssh'].forEach(k=>{
+    const item=s[k];if(!item)return;
+    const badge=document.getElementById(`svc-${k}-badge`);
+    badge.textContent=item.running?'运行中':(item.enabled?'启动异常':'已关闭');
+    badge.className='badge '+(item.running?'ok':'');
+    document.getElementById(`svc-${k}-url`).textContent=item.error?`${item.url} (${item.error})`:item.url;
+    document.getElementById(`svc-${k}-btn`).textContent=item.enabled?'关闭':'开启';
+    if(k==='ftp')document.getElementById('svc-ftp-port').textContent=String(item.port||21);
+  });
+}
+async function toggleService(k){
+  if(!gServices||!gServices[k])return;
+  const next=!gServices[k].enabled;
+  const payload={};
+  payload[`${k}_enabled`]=next;
+  const res=await api('/api/system/services',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  renderServices(res);
+  toast(`${k.toUpperCase()} 已${next?'开启':'关闭'}`);
+}
+function copyServiceUrl(k){
+  if(!gServices||!gServices[k])return;
+  const url=gServices[k].url||'';
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(url).then(()=>toast('已复制: '+url)).catch(()=>toast(url));
+  }else{
+    toast(url);
+  }
 }
 
 function renderWallpapers(list){
