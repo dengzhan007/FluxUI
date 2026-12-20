@@ -47,9 +47,24 @@ use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
+const ACCENT_PANEL_HTML: &str = include_str!("assets/accent_panel.html");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROM_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB streaming limit
+
+fn serve_index_html() -> String {
+    if let Some(pos) = INDEX_HTML.rfind("</body>") {
+        let mut out = String::with_capacity(INDEX_HTML.len() + ACCENT_PANEL_HTML.len() + 2);
+        out.push_str(&INDEX_HTML[..pos]);
+        out.push('\n');
+        out.push_str(ACCENT_PANEL_HTML);
+        out.push('\n');
+        out.push_str(&INDEX_HTML[pos..]);
+        out
+    } else {
+        format!("{INDEX_HTML}\n{ACCENT_PANEL_HTML}")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebConfig {
@@ -1226,7 +1241,7 @@ fn handle_request(
     }
 
     let resp = match (method, path) {
-        (Method::Get, "/") => html_response(INDEX_HTML),
+        (Method::Get, "/") => html_response(&serve_index_html()),
         (Method::Get, "/api/debug/screenshot") => match &ctx.debug_screenshot {
             None => err_response(404, "debug hooks disabled (set FLUXUI_TEST_HOOK=1)"),
             Some(slot) => {
@@ -1331,6 +1346,9 @@ fn handle_request(
                     "led_color": led_color,
                     "led_color_hex": led_preset_hex(led_color),
                     "led_color_source": prefs.led_color_source,
+                    "accent_mode": prefs.accent_mode,
+                    "accent_color": prefs.normalized_accent_hex(),
+                    "wallpaper_dim": prefs.effective_wallpaper_dim(),
                 }),
             )
         }
@@ -1649,6 +1667,7 @@ fn handle_request(
                     if let Some(dim) = prefs.wallpaper_dim {
                         prefs.wallpaper_dim = Some(dim.clamp(0.0, 0.85));
                     }
+                    prefs.accent_color = prefs.normalized_accent_hex();
                     prefs.display_color = prefs.display_color.clamped();
                     prefs.fan = prefs.fan.clamped();
                     if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
@@ -2857,7 +2876,7 @@ fn handle_request(
                     Err(e) => err_response(500, &format!("failed to start netplay host: {e}")),
                 }
             }
-            Err(e) => err_response(400, &e),
+            Err(e) => err_response(400, e),
         },
         (Method::Post, "/api/netplay/join") => match read_body_limited(&mut req, 64 * 1024) {
             Ok(body) => {
@@ -2897,7 +2916,7 @@ fn handle_request(
                 }
                 }
             }
-            Err(e) => err_response(400, &e),
+            Err(e) => err_response(400, e),
         },
         (Method::Post, "/api/netplay/swap") => match read_body_limited(&mut req, 32 * 1024) {
             Ok(body) => {
@@ -2912,7 +2931,7 @@ fn handle_request(
                     err_response(409, "not currently hosting a netplay room")
                 }
             }
-            Err(e) => err_response(400, &e),
+            Err(e) => err_response(400, e),
         },
         (Method::Post, "/api/netplay/stop") => {
             ctx.netplay.stop();
@@ -3821,9 +3840,14 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
         let port = handle.port;
 
+        let (code, html_body) = http_call(port, "GET", "/", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(html_body.contains("flux-accent-card"));
+
         let (code, body) = http_call(port, "GET", "/api/status", &[], &[]);
         assert_eq!(code, 200);
         assert!(body.contains("0.1.0-test"));
+        assert!(body.contains("\"accent_mode\""));
 
         let (code, cores_body) = http_call(port, "GET", "/api/cores", &[], &[]);
         assert_eq!(code, 200);
@@ -3836,10 +3860,12 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         let prefs_json = serde_json::to_vec(&UserPrefs {
             wallpaper_dim: Some(0.55),
             led_color_source: LedColorSource::FollowWallpaper,
+            accent_mode: flux_mod::AccentColorMode::Custom,
+            accent_color: Some("a855f7".into()),
             ..UserPrefs::default()
         })
         .unwrap();
-        let (code, _) = http_call(
+        let (code, prefs_put_body) = http_call(
             port,
             "PUT",
             "/api/prefs",
@@ -3847,6 +3873,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             &prefs_json,
         );
         assert_eq!(code, 200);
+        assert!(prefs_put_body.contains("\"#A855F7\""));
         assert_eq!(reload_seq.load(Ordering::Acquire), 1);
 
         let (code, hw_body) = http_call(port, "GET", "/api/system/hardware", &[], &[]);
