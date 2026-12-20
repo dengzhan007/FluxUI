@@ -1976,7 +1976,7 @@ fn sys_item_value_label(
             if let Some(addr) = state.web_listen_addr.as_deref() {
                 format!("http://{addr} ›")
             } else {
-                "A 查看状态 ›".into()
+                "未联网 ›".into()
             }
         }
         SysMenuItem::BluetoothManager => {
@@ -2160,6 +2160,10 @@ fn render_system_menu(
             let web_s = format!("Web 管理: http://{addr}");
             let ww = canvas.measure_text(hint_sz, &web_s);
             canvas.draw_text(mx + mw - 28 - ww, my + mh - 42, hint_sz, accent, ww + 8, &web_s);
+        } else {
+            let web_s = "Web 管理: 未联网";
+            let ww = canvas.measure_text(hint_sz, web_s);
+            canvas.draw_text(mx + mw - 28 - ww, my + mh - 42, hint_sz, txt_subtle, ww + 8, web_s);
         }
     }
 }
