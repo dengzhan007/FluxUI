@@ -307,6 +307,7 @@ pub fn build_smb_conf() -> String {
     lock directory = {CHROOT_SMB_RUN_DIR}
     state directory = {CHROOT_SMB_RUN_DIR}
     cache directory = {CHROOT_SMB_RUN_DIR}
+    ncalrpc dir = {CHROOT_SMB_RUN_DIR}/ncalrpc
     private dir = {CHROOT_SMB_RUN_DIR}/private
     smb passwd file = {CHROOT_SMB_RUN_DIR}/private/smbpasswd
     passdb backend = tdbsam:{CHROOT_SMB_RUN_DIR}/private/passdb.tdb
@@ -380,7 +381,10 @@ fn reconcile_smb(st: &mut InnerState) {
 
     let run_dir = Path::new(HOST_SMB_RUN_DIR);
     let private_dir = run_dir.join("private");
-    if let Err(e) = fs::create_dir_all(&private_dir) {
+    let ncalrpc_dir = run_dir.join("ncalrpc");
+    if let Err(e) = fs::create_dir_all(&private_dir)
+        .and_then(|_| fs::create_dir_all(&ncalrpc_dir))
+    {
         st.smb_error = Some(format!("failed to create smb dir: {e}"));
         return;
     }
@@ -506,6 +510,14 @@ fn reconcile_ssh(st: &mut InnerState, config_dir: &Path) {
 
     if let Err(e) = ensure_ram_root_password() {
         st.ssh_error = Some(e);
+        return;
+    }
+
+    // If BaseOS already has dropbear listening on port 22, treat SSH as active with root/root set.
+    if std::net::TcpStream::connect(("127.0.0.1", SSH_PORT)).is_ok() {
+        st.ssh_running = true;
+        st.ssh_error = None;
+        eprintln!("FluxUI SSH: port {SSH_PORT} already active (BaseOS dropbear); root/root ensured");
         return;
     }
 
