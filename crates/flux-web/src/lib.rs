@@ -16,8 +16,8 @@ use flux_core::{
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_mod::{
     BlueLightFilter, DpadDebounceTier, GbPalette, HandheldColorMode, HotkeyConfig, LedColorSource,
-    PerfProfile, RewindMode, UserPrefs, discover_core_mods, discover_themes, discover_wallpapers,
-    is_supported_wallpaper_ext,
+    PerfProfile, RewindMode, UserPrefs, discover_core_mods, discover_fonts, discover_themes,
+    discover_wallpapers, is_supported_font_ext, is_supported_wallpaper_ext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -34,6 +34,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
+const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROM_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB streaming limit
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,7 @@ pub struct WebServerContext {
     pub user_prefs_path: PathBuf,
     pub play_stats_path: PathBuf,
     pub wallpapers_dir: PathBuf,
+    pub fonts_dir: PathBuf,
     pub platforms_overlay_dir: PathBuf,
     pub base_platforms_path: PathBuf,
     pub themes_root: PathBuf,
@@ -210,6 +212,25 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
     Some(trimmed)
 }
 
+pub fn sanitize_font_filename(raw: &str) -> Option<String> {
+    let trimmed = sanitize_plain_filename(raw)?;
+    let p = Path::new(&trimmed);
+    if !is_supported_font_ext(p) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn is_valid_font_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    matches!(
+        &bytes[0..4],
+        b"OTTO" | [0x00, 0x01, 0x00, 0x00] | b"ttcf" | b"true"
+    )
+}
+
 pub fn sanitize_plain_filename(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -275,7 +296,7 @@ fn read_body_limited(req: &mut Request, limit: usize) -> Result<Vec<u8>, &'stati
         .read_to_end(&mut buf)
         .map_err(|_| "failed to read request body")?;
     if buf.len() > limit {
-        return Err("payload exceeds 15MB limit");
+        return Err("payload exceeds size limit");
     }
     Ok(buf)
 }
@@ -786,6 +807,7 @@ fn handle_request(
                     "game_count": game_count,
                     "suspended_game": suspended,
                     "wallpaper": prefs.wallpaper,
+                    "font_file": prefs.font_file,
                     "dominant_hex": dom_hex,
                     "led_color": led_color,
                     "led_color_hex": led_preset_hex(led_color),
@@ -1077,6 +1099,200 @@ fn handle_request(
                         == Some(name.as_str());
                     if active_matches {
                         prefs.wallpaper = None;
+                        let _ = save_prefs_atomic(&prefs, &ctx.user_prefs_path);
+                    }
+                    ctx.reload_seq.fetch_add(1, Ordering::Release);
+                    json_response(200, json!({ "ok": true }))
+                }
+            }
+        }
+        (Method::Get, "/api/fonts") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let discovered = discover_fonts(&ctx.fonts_dir);
+            let configured = prefs
+                .font_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (effective_active, mode): (Option<String>, &str) = match configured {
+                Some(c) if c.eq_ignore_ascii_case("default") => (None, "default"),
+                Some(c) => {
+                    let candidate = if Path::new(c).is_absolute() {
+                        PathBuf::from(c)
+                    } else {
+                        ctx.fonts_dir.join(c)
+                    };
+                    if candidate.is_file() {
+                        let name = candidate
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(c)
+                            .to_string();
+                        (Some(name), "manual")
+                    } else {
+                        let auto = discovered
+                            .first()
+                            .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                            .map(|s| s.to_string());
+                        (auto, "auto")
+                    }
+                }
+                None => {
+                    let auto = discovered
+                        .first()
+                        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                        .map(|s| s.to_string());
+                    (auto, "auto")
+                }
+            };
+            let list: Vec<serde_json::Value> = discovered
+                .into_iter()
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let active = effective_active.as_deref() == Some(name.as_str());
+                    Some(json!({
+                        "name": name,
+                        "size": size,
+                        "active": active,
+                    }))
+                })
+                .collect();
+            json_response(
+                200,
+                json!({
+                    "configured": prefs.font_file,
+                    "active": effective_active,
+                    "mode": mode,
+                    "fonts_dir": ctx.fonts_dir.to_string_lossy(),
+                    "fonts": list,
+                }),
+            )
+        }
+        (Method::Post, "/api/fonts/upload") => {
+            let content_type = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Content-Type"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            let header_fname = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("X-Filename"))
+                .map(|h| url_decode(h.value.as_str()));
+
+            match read_body_limited(&mut req, MAX_FONT_UPLOAD_BYTES) {
+                Err(e) => err_response(400, e),
+                Ok(body) => {
+                    let parsed = if content_type.contains("multipart/form-data") {
+                        extract_multipart_file(&content_type, &body)
+                    } else {
+                        header_fname.map(|n| (n, body))
+                    };
+                    match parsed {
+                        None => err_response(400, "missing filename or multipart payload"),
+                        Some((raw_name, bytes)) => match sanitize_font_filename(&raw_name) {
+                            None => err_response(403, "invalid or unsupported font filename (.ttf/.otf/.ttc)"),
+                            Some(name) => {
+                                if !is_valid_font_header(&bytes) {
+                                    err_response(400, "invalid TrueType/OpenType font file header")
+                                } else if let Err(e) = fs::create_dir_all(&ctx.fonts_dir) {
+                                    err_response(500, &format!("mkdir failed: {e}"))
+                                } else {
+                                    let dest = ctx.fonts_dir.join(&name);
+                                    let tmp = ctx.fonts_dir.join(format!(".{name}.tmp"));
+                                    if let Err(e) =
+                                        fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &dest))
+                                    {
+                                        let _ = fs::remove_file(&tmp);
+                                        err_response(500, &format!("write failed: {e}"))
+                                    } else {
+                                        let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                                        prefs.font_file = Some(name.clone());
+                                        let _ = save_prefs_atomic(&prefs, &ctx.user_prefs_path);
+                                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                        json_response(
+                                            200,
+                                            json!({
+                                                "ok": true,
+                                                "name": name,
+                                                "size": bytes.len(),
+                                            }),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        (Method::Post, "/api/fonts/select") => {
+            #[derive(Deserialize)]
+            struct SelectFontReq {
+                #[serde(default)]
+                name: Option<String>,
+            }
+            match read_body_limited(&mut req, 16 * 1024) {
+                Err(e) => err_response(400, e),
+                Ok(body) => match serde_json::from_slice::<SelectFontReq>(&body) {
+                    Err(e) => err_response(400, &format!("invalid font select json: {e}")),
+                    Ok(sel) => {
+                        let raw = sel.name.as_deref().map(str::trim).unwrap_or("");
+                        let next_pref = if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+                            Ok(None)
+                        } else if raw.eq_ignore_ascii_case("default") {
+                            Ok(Some("default".to_string()))
+                        } else {
+                            match sanitize_font_filename(raw) {
+                                None => Err((403, "invalid font filename")),
+                                Some(safe) => {
+                                    if ctx.fonts_dir.join(&safe).is_file() {
+                                        Ok(Some(safe))
+                                    } else {
+                                        Err((404, "font file not found"))
+                                    }
+                                }
+                            }
+                        };
+                        match next_pref {
+                            Err((code, msg)) => err_response(code, msg),
+                            Ok(val) => {
+                                let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                                prefs.font_file = val;
+                                if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                                    err_response(500, &e)
+                                } else {
+                                    ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                    json_response(
+                                        200,
+                                        json!({ "ok": true, "font_file": prefs.font_file }),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        (Method::Delete, p) if p.starts_with("/api/fonts/") => {
+            let raw_name = url_decode(&p["/api/fonts/".len()..]);
+            match sanitize_font_filename(&raw_name) {
+                None => err_response(403, "invalid font filename"),
+                Some(name) => {
+                    let target = ctx.fonts_dir.join(&name);
+                    if target.is_file() {
+                        let _ = fs::remove_file(&target);
+                    }
+                    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                    let active_matches = prefs
+                        .font_file
+                        .as_deref()
+                        .and_then(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
+                        == Some(name.as_str());
+                    if active_matches {
+                        prefs.font_file = None;
                         let _ = save_prefs_atomic(&prefs, &ctx.user_prefs_path);
                     }
                     ctx.reload_seq.fetch_add(1, Ordering::Release);
@@ -2163,6 +2379,7 @@ mod tests {
             user_prefs_path: root.join("user.toml"),
             play_stats_path: root.join("play_stats.toml"),
             wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
             platforms_overlay_dir: root.join("platforms.d"),
             base_platforms_path: base_plat.clone(),
             themes_root: root.join("themes"),
@@ -2199,6 +2416,7 @@ mod tests {
             user_prefs_path: root.join("user.toml"),
             play_stats_path: root.join("play_stats.toml"),
             wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
             platforms_overlay_dir: root.join("platforms.d"),
             base_platforms_path: base_plat,
             themes_root: root.join("themes"),
@@ -2251,6 +2469,7 @@ mod tests {
             user_prefs_path: root.join("user.toml"),
             play_stats_path: root.join("play_stats.toml"),
             wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
             platforms_overlay_dir: root.join("platforms.d"),
             base_platforms_path: base_plat,
             themes_root: root.join("themes"),
@@ -2362,6 +2581,7 @@ mod tests {
             user_prefs_path: root.join("user.toml"),
             play_stats_path: root.join("play_stats.toml"),
             wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
             platforms_overlay_dir: root.join("platforms.d"),
             base_platforms_path: base_plat,
             themes_root: root.join("themes"),
@@ -2502,6 +2722,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             user_prefs_path: root.join("user.toml"),
             play_stats_path: root.join("play_stats.toml"),
             wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
             platforms_overlay_dir: root.join("platforms.d"),
             base_platforms_path: base_plat,
             themes_root: root.join("themes"),
@@ -2867,6 +3088,149 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert!(cores_dir.join("custom_libretro.so").is_file());
         modzip::delete_installed_package("core", "custom_libretro.so", &root.join("Mods"), &cores_dir).unwrap();
         assert!(!cores_dir.join("custom_libretro.so").exists());
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fonts_api_upload_select_list_and_delete() {
+        let root = std::env::temp_dir().join(format!("fluxui_web_fonts_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // 1. Empty directory -> auto mode, no active custom font
+        let (code, body) = http_call(port, "GET", "/api/fonts", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "auto");
+        assert!(v["active"].is_null());
+        assert!(v["fonts"].as_array().unwrap().is_empty());
+
+        // 2. Reject invalid extension, path traversal, and invalid header
+        let fake_ttf = [0x00u8, 0x01, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4];
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/fonts/upload",
+            &[("X-Filename", "../evil.ttf")],
+            &fake_ttf,
+        );
+        assert_eq!(code, 403);
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/fonts/upload",
+            &[("X-Filename", "bad.txt")],
+            &fake_ttf,
+        );
+        assert_eq!(code, 403);
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/fonts/upload",
+            &[("X-Filename", "corrupt.ttf")],
+            b"not-a-real-font-file",
+        );
+        assert_eq!(code, 400);
+
+        // 3. Upload valid TTF -> activates immediately and bumps reload_seq
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/fonts/upload",
+            &[("X-Filename", "PixelCJK.ttf")],
+            &fake_ttf,
+        );
+        assert_eq!(code, 200, "upload failed: {body}");
+        assert_eq!(reload_seq.load(Ordering::Acquire), 1);
+        assert!(root.join("Fonts/PixelCJK.ttf").is_file());
+
+        let (code, body) = http_call(port, "GET", "/api/fonts", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "manual");
+        assert_eq!(v["active"], "PixelCJK.ttf");
+        assert_eq!(v["fonts"].as_array().unwrap().len(), 1);
+        assert_eq!(v["fonts"][0]["active"], true);
+
+        // 4. Drop another OTF directly on disk (LinkSlot-style) & switch to auto mode
+        let fake_otf = b"OTTO\x00\x01\x00\x00\x00\x00\x00\x00abcd";
+        fs::write(root.join("Fonts/Alpha.otf"), fake_otf).unwrap();
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/fonts/select",
+            &[("Content-Type", "application/json")],
+            br#"{"name":""}"#,
+        );
+        assert_eq!(code, 200);
+        let (code, body) = http_call(port, "GET", "/api/fonts", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "auto");
+        assert_eq!(v["active"], "Alpha.otf");
+
+        // 5. Force built-in default
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/fonts/select",
+            &[("Content-Type", "application/json")],
+            br#"{"name":"default"}"#,
+        );
+        assert_eq!(code, 200);
+        let (code, body) = http_call(port, "GET", "/api/fonts", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "default");
+        assert!(v["active"].is_null());
+
+        // 6. Select PixelCJK.ttf then delete it -> clears configured and falls back to Alpha.otf
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/fonts/select",
+            &[("Content-Type", "application/json")],
+            br#"{"name":"PixelCJK.ttf"}"#,
+        );
+        assert_eq!(code, 200);
+        let (code, _) = http_call(port, "DELETE", "/api/fonts/PixelCJK.ttf", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(!root.join("Fonts/PixelCJK.ttf").exists());
+
+        let (code, body) = http_call(port, "GET", "/api/fonts", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["mode"], "auto");
+        assert_eq!(v["active"], "Alpha.otf");
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);

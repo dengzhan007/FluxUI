@@ -1596,6 +1596,7 @@ mod tests {
             user_prefs_path: root.join("user.toml"),
             play_stats_path: root.join("play_stats.toml"),
             wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
             platforms_overlay_dir: root.join("platforms.d"),
             base_platforms_path: base_plat,
             themes_root: root.join("themes"),

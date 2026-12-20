@@ -24,7 +24,10 @@ use flux_core::{
     execute_launch_plan_cancellable,
 };
 use flux_led::LedClient;
-use flux_mod::{AnimationSpeed, CoreRunnerPreference, default_mods_roots, default_wallpapers_dir};
+use flux_mod::{
+    AnimationSpeed, CoreRunnerPreference, default_fonts_dir, default_mods_roots,
+    default_wallpapers_dir,
+};
 use flux_web::{WebConfig, WebServerContext, spawn_server};
 use guide::GuideReaderState;
 use ingame::{
@@ -268,6 +271,7 @@ pub fn run_ui(
             user_prefs_path: prefs_path,
             play_stats_path,
             wallpapers_dir: default_wallpapers_dir(),
+            fonts_dir: default_fonts_dir(),
             platforms_overlay_dir: default_platforms_overlay_dir(),
             base_platforms_path: base_platforms_path.clone(),
             themes_root: pkg_dir.join("themes"),

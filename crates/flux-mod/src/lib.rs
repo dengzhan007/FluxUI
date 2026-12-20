@@ -1510,6 +1510,41 @@ pub fn discover_wallpapers(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+pub fn default_fonts_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_FONTS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Fonts"))
+}
+
+pub fn is_supported_font_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            matches!(lower.as_str(), "ttf" | "otf" | "ttc")
+        })
+}
+
+pub fn discover_fonts(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_supported_font_ext(p))
+        .collect();
+    out.sort_by(|a, b| {
+        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        na.to_ascii_lowercase()
+            .cmp(&nb.to_ascii_lowercase())
+            .then_with(|| na.cmp(nb))
+    });
+    out
+}
+
 fn default_rewind_buffer_mb() -> u32 {
     48
 }
@@ -1653,6 +1688,7 @@ fn default_aspect_mode() -> String {
 pub struct UserPrefs {
     pub theme_id: Option<String>,
     pub font_scale: Option<f32>,
+    pub font_file: Option<String>,
     pub silhouette_style: Option<SilhouetteStyle>,
     pub ui_sfx: Option<bool>,
     pub hotkeys: HotkeyConfig,
@@ -1720,6 +1756,7 @@ impl Default for UserPrefs {
         Self {
             theme_id: None,
             font_scale: None,
+            font_file: None,
             silhouette_style: None,
             ui_sfx: None,
             hotkeys: HotkeyConfig::default(),
@@ -1987,6 +2024,7 @@ PS1 = "#22D3EE"
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
             font_scale: Some(1.15),
+            font_file: Some("HarmonyOS_Sans_SC.ttf".into()),
             silhouette_style: Some(SilhouetteStyle::RetroNeon),
             ui_sfx: Some(false),
             browse_mode: BrowseMode::Folder,
@@ -2007,6 +2045,7 @@ PS1 = "#22D3EE"
         prefs.save(&path).expect("save user prefs");
         let mut loaded = UserPrefs::load(&path);
         assert_eq!(loaded, prefs);
+        assert_eq!(loaded.font_file.as_deref(), Some("HarmonyOS_Sans_SC.ttf"));
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
         assert_eq!(loaded.silhouette_style, Some(SilhouetteStyle::RetroNeon));
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
@@ -2036,6 +2075,34 @@ PS1 = "#22D3EE"
             loaded.effective_control_profile("/mnt/sdcard/Games/GBA/恶魔城.gba"),
             &ctrl
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_and_filters_supported_fonts() {
+        let dir = std::env::temp_dir().join(format!("fluxui_fonts_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Zed.OTF"), b"OTTO").unwrap();
+        fs::write(dir.join("alpha.ttf"), b"\x00\x01\x00\x00").unwrap();
+        fs::write(dir.join("Beta.ttc"), b"ttcf").unwrap();
+        fs::write(dir.join("readme.txt"), b"ignore").unwrap();
+        fs::write(dir.join("cover.png"), b"ignore").unwrap();
+        fs::create_dir_all(dir.join("nested.ttf")).unwrap();
+
+        assert!(is_supported_font_ext(Path::new("foo.ttf")));
+        assert!(is_supported_font_ext(Path::new("foo.OTF")));
+        assert!(is_supported_font_ext(Path::new("foo.ttc")));
+        assert!(!is_supported_font_ext(Path::new("foo.woff2")));
+        assert!(!is_supported_font_ext(Path::new("foo.png")));
+
+        let found = discover_fonts(&dir);
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+            .collect();
+        assert_eq!(names, vec!["alpha.ttf", "Beta.ttc", "Zed.OTF"]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

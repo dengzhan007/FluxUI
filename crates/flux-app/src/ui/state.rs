@@ -13,8 +13,8 @@ use flux_core::{
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
     BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs,
-    default_mods_roots, default_wallpapers_dir, discover_core_mods, discover_themes,
-    discover_wallpapers,
+    default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
+    discover_fonts, discover_themes, discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -224,6 +224,8 @@ pub struct AppState {
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
+    pub fonts_dir: PathBuf,
+    pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
     pub wallpapers: Vec<PathBuf>,
     pub wallpaper_image: Option<DecodedImage>,
@@ -323,6 +325,8 @@ impl AppState {
             .and_then(|id| themes.iter().position(|t| t.scheme.id == id))
             .unwrap_or(0);
         let system_volume = read_rk817_volume().unwrap_or(85);
+        let fonts_dir = default_fonts_dir();
+        let fonts = discover_fonts(&fonts_dir);
         let wallpapers_dir = default_wallpapers_dir();
         let wallpapers = discover_wallpapers(&wallpapers_dir);
         let mut s = Self {
@@ -355,6 +359,8 @@ impl AppState {
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
+            fonts_dir,
+            fonts,
             wallpapers_dir,
             wallpapers,
             wallpaper_image: None,
@@ -491,6 +497,8 @@ impl AppState {
             cover_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
+            fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
+            fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
             wallpapers: Vec::new(),
             wallpaper_image: None,
@@ -597,6 +605,30 @@ impl AppState {
             "自定义"
         };
         format!("{s:.2}× ({tag})")
+    }
+
+    /// Resolve active user custom font path:
+    /// 1. `user_prefs.font_file == Some("default")` => force built-in / theme font (`None`).
+    /// 2. `user_prefs.font_file == Some(name)` => load from `fonts_dir` (or absolute path) if present.
+    /// 3. `None` (or configured file missing) => auto-load the first discovered font in `fonts_dir`
+    ///    (LinkSlot-style drop-in folder auto-loading).
+    pub fn resolve_user_font_path(&self) -> Option<PathBuf> {
+        if let Some(spec) = self.user_prefs.font_file.as_deref().map(str::trim) {
+            if spec.eq_ignore_ascii_case("default") {
+                return None;
+            }
+            if !spec.is_empty() {
+                let p = Path::new(spec);
+                if p.is_absolute() && p.is_file() {
+                    return Some(p.to_path_buf());
+                }
+                let joined = self.fonts_dir.join(spec);
+                if joined.is_file() {
+                    return Some(joined);
+                }
+            }
+        }
+        self.fonts.iter().find(|p| p.is_file()).cloned()
     }
 
     pub fn toggle_ui_sfx(&mut self) {
@@ -900,7 +932,9 @@ impl AppState {
 
     pub fn apply_theme_assets(&mut self, canvas: &mut Canvas) {
         let loaded = &self.themes[self.theme_idx];
-        let font_path = loaded.resolved_font_path();
+        let font_path = self
+            .resolve_user_font_path()
+            .or_else(|| loaded.resolved_font_path());
         canvas.set_custom_font(font_path.as_deref());
         self.bg_image = loaded
             .resolved_background_path()
@@ -1351,6 +1385,7 @@ impl AppState {
             }
         }
         self.theme_idx = self.theme_idx.min(self.themes.len().saturating_sub(1));
+        self.fonts = discover_fonts(&self.fonts_dir);
         self.apply_theme_assets(canvas);
         self.refresh_wallpaper();
         super::hwctrl::apply_backlight_pct(self.user_prefs.effective_brightness_pct());
@@ -1717,5 +1752,34 @@ mod tests {
         // Cycle once more wraps back to 跟随平台 (removes override key)
         assert_eq!(state.cycle_game_core("gba", &rom_a, 1).as_deref(), Some("跟随平台"));
         assert!(!state.user_prefs.game_cores.contains_key(rom_a.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn custom_font_resolution_and_auto_load() {
+        let dir = std::env::temp_dir().join(format!("fluxui_state_fonts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.fonts_dir = dir.clone();
+
+        // 1. Empty folder -> built-in default
+        assert!(state.resolve_user_font_path().is_none());
+
+        // 2. Drop-in folder auto-load (LinkSlot style) when user_prefs.font_file is None
+        std::fs::write(dir.join("HarmonyOS.ttf"), b"\x00\x01\x00\x00").unwrap();
+        std::fs::write(dir.join("MiSans.otf"), b"OTTO").unwrap();
+        state.fonts = discover_fonts(&dir);
+        assert_eq!(state.resolve_user_font_path(), Some(dir.join("HarmonyOS.ttf")));
+
+        // 3. Explicit selection from Web UI overrides auto-load
+        state.user_prefs.font_file = Some("MiSans.otf".into());
+        assert_eq!(state.resolve_user_font_path(), Some(dir.join("MiSans.otf")));
+
+        // 4. Explicit "default" forces built-in Noto even when custom fonts exist
+        state.user_prefs.font_file = Some("default".into());
+        assert!(state.resolve_user_font_path().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
