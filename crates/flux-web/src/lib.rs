@@ -1,10 +1,12 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
+pub mod fan;
 pub mod ftp;
 pub mod modzip;
 pub mod ops;
 pub mod services;
 
+pub use fan::{FanPatch, FanSnapshot};
 pub use services::{NetServicesManager, ServiceStatus, ServicesSnapshot, ServicesUpdate};
 
 use flux_cloud::{
@@ -113,6 +115,7 @@ pub struct WebServerHandle {
     pub lan_url: String,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
+    fan_join: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for WebServerHandle {
@@ -120,6 +123,9 @@ impl Drop for WebServerHandle {
         self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
+        }
+        if let Some(fj) = self.fan_join.take() {
+            let _ = fj.join();
         }
     }
 }
@@ -173,6 +179,7 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
             });
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let fan_join = fan::spawn_fan_controller(ctx.user_prefs_path.clone(), Arc::clone(&stop));
     let stop_bg = Arc::clone(&stop);
     let lan_ip_bg = lan_ip.clone();
     let lan_url_bg = lan_url.clone();
@@ -196,6 +203,7 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
         lan_url,
         stop,
         join: Some(join),
+        fan_join,
     })
 }
 
@@ -842,6 +850,42 @@ fn handle_request(
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
             json_response(200, hardware_json(&prefs))
         }
+        (Method::Get, "/api/system/fan") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let snap = fan::read_fan_snapshot(&prefs.fan);
+            json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Post, "/api/system/fan") => match read_body_limited(&mut req, 32 * 1024) {
+            Ok(body) => match serde_json::from_slice::<FanPatch>(&body) {
+                Ok(patch) => {
+                    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                    patch.apply_to(&mut prefs.fan);
+                    if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                        err_response(500, &e)
+                    } else {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        let snap = fan::apply_fan_prefs(&prefs.fan);
+                        json_response(
+                            200,
+                            serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
+                        )
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid fan json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/system/fan/reset") => {
+            let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+            prefs.fan.reset();
+            if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                err_response(500, &e)
+            } else {
+                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                let snap = fan::apply_fan_prefs(&prefs.fan);
+                json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
+            }
+        }
         (Method::Get, "/api/system/services") => {
             if let Some(ref mgr) = ctx.net_services {
                 let snap = mgr.snapshot(lan_ip);
@@ -1037,6 +1081,7 @@ fn handle_request(
                         prefs.wallpaper_dim = Some(dim.clamp(0.0, 0.85));
                     }
                     prefs.display_color = prefs.display_color.clamped();
+                    prefs.fan = prefs.fan.clamped();
                     if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
                         err_response(500, &e)
                     } else {
@@ -2460,6 +2505,104 @@ mod tests {
             writer.write_image_data(&data).unwrap();
         }
         out
+    }
+
+    #[test]
+    fn fan_control_api_roundtrip_modes_custom_curve_and_reset() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_web_fan_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        let (code, body) = http_call(port, "GET", "/api/system/fan", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prefs"]["mode"], "auto");
+        assert_eq!(v["prefs"]["fixed_pct"], 50);
+        assert_eq!(v["prefs"]["curve"].as_array().unwrap().len(), 4);
+
+        let fixed_patch = serde_json::to_vec(&json!({
+            "mode": "custom_fixed",
+            "fixed_pct": 75
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/system/fan",
+            &[("Content-Type", "application/json")],
+            &fixed_patch,
+        );
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prefs"]["mode"], "custom_fixed");
+        assert_eq!(v["prefs"]["fixed_pct"], 75);
+        assert_eq!(v["target_duty_pct"], 75);
+        assert_eq!(reload_seq.load(Ordering::Acquire), 1);
+
+        let curve_patch = serde_json::to_vec(&json!({
+            "mode": "custom_curve",
+            "curve": [
+                { "temp_c": 42, "duty_pct": 10 },
+                { "temp_c": 56, "duty_pct": 45 },
+                { "temp_c": 68, "duty_pct": 80 },
+                { "temp_c": 78, "duty_pct": 100 }
+            ]
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/system/fan",
+            &[("Content-Type", "application/json")],
+            &curve_patch,
+        );
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prefs"]["mode"], "custom_curve");
+        assert_eq!(v["prefs"]["curve"][0]["temp_c"], 42);
+        assert_eq!(v["prefs"]["curve"][3]["duty_pct"], 100);
+        assert_eq!(reload_seq.load(Ordering::Acquire), 2);
+
+        let (code, body) = http_call(port, "POST", "/api/system/fan/reset", &[], &[]);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prefs"]["mode"], "auto");
+        assert_eq!(v["prefs"]["fixed_pct"], 50);
+        assert_eq!(reload_seq.load(Ordering::Acquire), 3);
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
