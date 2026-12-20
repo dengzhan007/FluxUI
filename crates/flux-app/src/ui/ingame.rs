@@ -484,6 +484,10 @@ pub fn run_ingame_loop(
     let saves_root = saves_root_dir();
     let (sram_path, _) = rom_save_paths(&saves_root, &platform.id, &game.rom_path);
     let rom_key = game.rom_path.to_string_lossy().into_owned();
+    let platform_perf_hint = platform
+        .perf_profile
+        .as_deref()
+        .and_then(flux_mod::PerfProfile::from_str_opt);
 
     let fps = core.fps();
     let target_frame_us = ((1_000_000.0 / fps).round() as u64).max(MIN_KMSDRM_FRAME_US);
@@ -607,9 +611,10 @@ pub fn run_ingame_loop(
     } else {
         super::hwctrl::PerfContext::InGame
     };
-    super::hwctrl::apply_perf_profile_for_platform(
+    super::hwctrl::apply_perf_profile_for_platform_with_hint(
         state.user_prefs.perf_profile,
         state.user_prefs.platform_perf.get(&platform.id).copied(),
+        platform_perf_hint,
         &platform.id,
         init_perf_ctx,
     );
@@ -643,9 +648,10 @@ pub fn run_ingame_loop(
             audio.end_game_stream();
             audio.pause_and_release();
             let _ = core.save_sram(&sram_path);
-            super::hwctrl::apply_perf_profile_for_platform(
+            super::hwctrl::apply_perf_profile_for_platform_with_hint(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                platform_perf_hint,
                 &platform.id,
                 super::hwctrl::PerfContext::Sleep,
             );
@@ -701,9 +707,10 @@ pub fn run_ingame_loop(
             } else {
                 super::hwctrl::PerfContext::InGame
             };
-            super::hwctrl::apply_perf_profile_for_platform(
+            super::hwctrl::apply_perf_profile_for_platform_with_hint(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                platform_perf_hint,
                 &platform.id,
                 wake_ctx,
             );
@@ -899,9 +906,10 @@ pub fn run_ingame_loop(
                             } else {
                                 super::hwctrl::PerfContext::InGame
                             };
-                            super::hwctrl::apply_perf_profile_for_platform(
+                            super::hwctrl::apply_perf_profile_for_platform_with_hint(
                                 state.user_prefs.perf_profile,
                                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                platform_perf_hint,
                                 &platform.id,
                                 resume_ctx,
                             );
@@ -1081,9 +1089,10 @@ pub fn run_ingame_loop(
                                 } else {
                                     super::hwctrl::PerfContext::InGame
                                 };
-                                super::hwctrl::apply_perf_profile_for_platform(
+                                super::hwctrl::apply_perf_profile_for_platform_with_hint(
                                     state.user_prefs.perf_profile,
                                     state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                    platform_perf_hint,
                                     &platform.id,
                                     resume_ctx,
                                 );
@@ -1386,9 +1395,10 @@ pub fn run_ingame_loop(
                 HotkeyCommand::PauseMenu => {
                     paused = true;
                     audio.clear_game_stream();
-                    super::hwctrl::apply_perf_profile_for_platform(
+                    super::hwctrl::apply_perf_profile_for_platform_with_hint(
                         state.user_prefs.perf_profile,
                         state.user_prefs.platform_perf.get(&platform.id).copied(),
+                        platform_perf_hint,
                         &platform.id,
                         super::hwctrl::PerfContext::Paused,
                     );
@@ -1593,9 +1603,10 @@ pub fn run_ingame_loop(
             } else {
                 super::hwctrl::PerfContext::InGame
             };
-            super::hwctrl::apply_perf_profile_for_platform(
+            super::hwctrl::apply_perf_profile_for_platform_with_hint(
                 state.user_prefs.perf_profile,
                 state.user_prefs.platform_perf.get(&platform.id).copied(),
+                platform_perf_hint,
                 &platform.id,
                 perf_ctx,
             );
