@@ -44,8 +44,9 @@ use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager};
 use render::{render_frame, render_frame_with_net};
 use state::{
-    ActiveGameRow, AppState, BrowseItem, DiscSelectState, LedPulseState, NetworkPage, SearchFocus,
-    SearchModalState, SuspendedGameBadge, WifiOskState, build_disc_options, visible_selected_row,
+    ActiveGameRow, AppState, BrowseItem, CloudSyncStage, DiscSelectState, LedPulseState,
+    NetworkPage, SearchFocus, SearchModalState, StartQuickModalState, SuspendedGameBadge,
+    WifiOskState, build_disc_options, visible_selected_row,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +54,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
 
-/// Cloud save sync is strictly manual (triggered from Web UI), never auto-run on launch/exit.
+/// Cloud save sync is strictly manual (triggered by long-press Y, START modal, or Web UI),
+/// never auto-run on game launch/exit.
 struct NoopCloudHook;
 impl LaunchHook for NoopCloudHook {}
 
@@ -142,6 +144,7 @@ pub(crate) fn parse_debug_input_action(raw: &str) -> Option<InputAction> {
         "back" | "b" => Some(InputAction::Back),
         "toggle_theme" | "x" => Some(InputAction::ToggleTheme),
         "platform_menu" | "y" => Some(InputAction::PlatformMenu),
+        "cloud_sync" | "y_long" => Some(InputAction::CloudSync),
         "prev_cat" | "l1" => Some(InputAction::PrevCat),
         "next_cat" | "r1" => Some(InputAction::NextCat),
         "jump_prev" | "l2" => Some(InputAction::JumpPrev),
@@ -595,6 +598,39 @@ pub fn run_ui(
             AnimationSpeed::Full => 0.14,
         };
         let mut animating = false;
+        if let Some(ov) = state.cloud_sync_overlay.as_mut() {
+            if ov.poll() {
+                dirty_frames = dirty_frames.max(2);
+                match &ov.stage {
+                    CloudSyncStage::Done(_) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                    CloudSyncStage::Error(_) => trigger_sfx(&state, &mut audio, SfxKind::Back),
+                    CloudSyncStage::Running => {}
+                }
+            }
+            if ov.is_running() {
+                animating = true;
+            }
+        }
+        let y_prog = if !state.sys_menu.open
+            && !state.power_menu.open
+            && state.info_modal.is_none()
+            && !state.show_grid
+            && state.search_modal.is_none()
+            && state.game_detail.is_none()
+            && state.guide_reader.is_none()
+            && state.start_modal.is_none()
+            && state.cloud_sync_overlay.is_none()
+            && state.disc_select.is_none()
+            && state.network_page == NetworkPage::None
+        {
+            sdl_slot.as_ref().unwrap().y_hold_progress()
+        } else {
+            0.0
+        };
+        if (y_prog - state.y_hold_progress).abs() > 0.01 {
+            state.y_hold_progress = y_prog;
+            dirty_frames = dirty_frames.max(1);
+        }
         let dy = target_row - state.cursor_y_anim;
         if dy.abs() > linear_step {
             state.cursor_y_anim += dy.signum() * linear_step;
@@ -621,6 +657,8 @@ pub fn run_ui(
             && state.search_modal.is_none()
             && state.game_detail.is_none()
             && state.guide_reader.is_none()
+            && state.start_modal.is_none()
+            && state.cloud_sync_overlay.is_none()
             && state.marquee_active
             && state.theme().anim_speed != AnimationSpeed::Off
         {
@@ -812,6 +850,24 @@ pub fn run_ui(
                 continue;
             }
 
+            if state.cloud_sync_overlay.is_some() {
+                if matches!(
+                    action,
+                    InputAction::Back | InputAction::Menu | InputAction::Confirm
+                ) {
+                    let still_running = state
+                        .cloud_sync_overlay
+                        .as_ref()
+                        .is_some_and(|ov| ov.is_running());
+                    state.cloud_sync_overlay = None;
+                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    if still_running {
+                        state.set_toast("云同步已在后台继续运行");
+                    }
+                }
+                continue;
+            }
+
             if state.info_modal.is_some() {
                 if matches!(
                     action,
@@ -986,6 +1042,117 @@ pub fn run_ui(
                                 &web_active_platform,
                                 &mut dirty_frames,
                             )?;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // linkSlot-aligned START quick modal:
+            // Core override + Cloud Sync profile/content switch + direct Y/A manual sync.
+            if state.start_modal.is_some() {
+                match action {
+                    InputAction::Back | InputAction::Menu | InputAction::Exit => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.start_modal = None;
+                    }
+                    InputAction::Up => {
+                        if let Some(sm) = state.start_modal.as_mut() {
+                            sm.move_up();
+                        }
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                    }
+                    InputAction::Down => {
+                        if let Some(sm) = state.start_modal.as_mut() {
+                            sm.move_down();
+                        }
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                    }
+                    InputAction::Left | InputAction::Right => {
+                        let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
+                        if let Some(sm) = state.start_modal.clone() {
+                            match sm.selected_idx {
+                                0 => {
+                                    let changed = if let Some(ref g) = sm.game {
+                                        state.cycle_game_core(&sm.platform.id, &g.rom_path, dir)
+                                    } else {
+                                        state.cycle_platform_core(&sm.platform.id, dir)
+                                    };
+                                    if changed.is_some() {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                1 => {
+                                    state.cycle_cloud_profile(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                2 => {
+                                    state.toggle_cloud_sync_states();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    InputAction::Confirm => {
+                        if let Some(sm) = state.start_modal.clone() {
+                            match sm.selected_idx {
+                                0 => {
+                                    let changed = if let Some(ref g) = sm.game {
+                                        state.cycle_game_core(&sm.platform.id, &g.rom_path, 1)
+                                    } else {
+                                        state.cycle_platform_core(&sm.platform.id, 1)
+                                    };
+                                    if changed.is_some() {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                1 => {
+                                    state.cycle_cloud_profile(1);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                2 => {
+                                    state.toggle_cloud_sync_states();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                3 => {
+                                    state.start_modal = None;
+                                    let title = sm.game.as_ref().map(|g| g.title.clone());
+                                    match state.start_manual_cloud_sync(
+                                        &sm.platform,
+                                        title,
+                                        ingame::saves_root_dir(),
+                                    ) {
+                                        Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                                        Err(err) => {
+                                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                            state.set_toast(err);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    InputAction::PlatformMenu | InputAction::CloudSync => {
+                        if let Some(sm) = state.start_modal.take() {
+                            let title = sm.game.as_ref().map(|g| g.title.clone());
+                            match state.start_manual_cloud_sync(
+                                &sm.platform,
+                                title,
+                                ingame::saves_root_dir(),
+                            ) {
+                                Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                                Err(err) => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    state.set_toast(err);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1516,9 +1683,9 @@ pub fn run_ui(
                                             "A：启动 / 继续挂起游戏 / 进入文件夹".to_string(),
                                             "B：返回上级目录或关闭当前弹窗".to_string(),
                                             "X：打开全库即时搜索（支持拼音首字母）".to_string(),
-                                            "Y：打开 46 平台网格选择器（支持循环切换）".to_string(),
+                                            "Y：短按打开 46 平台网格 · 长按 (1秒) 手动云同步".to_string(),
                                             "SELECT：一键收藏 / 取消收藏当前游戏".to_string(),
-                                            "START：快速切换当前游戏 / 平台核心".to_string(),
+                                            "START：核心与云存档快捷菜单（按 Y 可直接云同步）".to_string(),
                                             "L1 / R1：切换顶部平台分类标签".to_string(),
                                             "L2 / R2：按首字母快速跳转列表".to_string(),
                                             "BACK：唤出 / 关闭系统设置菜单".to_string(),
@@ -1630,7 +1797,7 @@ pub fn run_ui(
                                             format!("FTP 服务 ({ftp_port})：{}  ·  ftp://{ip_str}:{ftp_port}", st(ftp_on)),
                                             format!("SSH 终端 (22)：{}  ·  ssh root@{ip_str}", st(ssh_on)),
                                             "默认账密：root / root（可在 Web 管理页开关各服务）".to_string(),
-                                            "强调色、分平台壁纸、云存档手动同步均可在 Web 端操作".to_string(),
+                                            "强调色、分平台壁纸、云存档账号均可在 Web 端配置".to_string(),
                                         ],
                                     ));
                                 }
@@ -1640,6 +1807,14 @@ pub fn run_ui(
                                     net_mgr.snapshot.last_result = None;
                                     state.network_page = NetworkPage::Bluetooth;
                                     net_mgr.send(NetworkCommand::RefreshBt);
+                                }
+                                SysMenuItem::CloudSyncProfile => {
+                                    state.cycle_cloud_profile(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::CloudSyncContent => {
+                                    state.toggle_cloud_sync_states();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::PowerProfile => {
                                     state.cycle_perf_profile(dir);
@@ -1713,7 +1888,7 @@ pub fn run_ui(
                                             "平台：AISLPC Pocket AIS (RK3562 · 1024×768 4:3 · Mali-G52)".to_string(),
                                             format!("已识别平台：{} 个（支持 46 平台目录）", state.libraries.len()),
                                             format!("Web 管理后台：{web_s}"),
-                                            "云存档：纯手动同步（Web 端触发，启动/退出不阻塞）".to_string(),
+                                            "云存档：纯手动同步（长按 Y / START / Web 端触发，启动退出不阻塞）".to_string(),
                                         ],
                                     ));
                                 }
@@ -1737,6 +1912,7 @@ pub fn run_ui(
                     InputAction::Menu => {
                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                         state.show_grid = false;
+                        state.reload_cloud_config();
                         state.sys_menu.open_menu();
                     }
                     InputAction::ToggleTheme => {
@@ -1802,10 +1978,12 @@ pub fn run_ui(
             }
 
             // Main UI Screen Bindings:
-            // BACK = Settings Menu, X = Search, Y = Platform Grid, SEL = Favorite, START = Cycle Core
+            // BACK = Settings Menu, X = Search, Y (short) = Platform Grid, Y (long 1s) = Manual Cloud Sync,
+            // SEL = Favorite, START = Core & Cloud Quick Modal
             match action {
                 InputAction::Menu => {
                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                    state.reload_cloud_config();
                     state.sys_menu.open_menu();
                 }
                 InputAction::ToggleTheme => {
@@ -1813,25 +1991,37 @@ pub fn run_ui(
                     state.search_modal = Some(SearchModalState::new());
                 }
                 InputAction::Exit => {
+                    state.reload_cloud_config();
                     if let Some(row) = state.active_selected_row() {
-                        if let Some(lbl) =
-                            state.cycle_game_core(&row.platform.id, &row.game.rom_path, 1)
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        state.start_modal =
+                            Some(StartQuickModalState::new(row.platform, Some(row.game)));
+                    } else if let Some(lib) = state.active_library().cloned() {
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        state.start_modal = Some(StartQuickModalState::new(lib.platform, None));
+                    }
+                }
+                InputAction::CloudSync => {
+                    let target = if let Some(row) = state.active_selected_row() {
+                        Some((row.platform, Some(row.game.title)))
+                    } else {
+                        state
+                            .active_library()
+                            .cloned()
+                            .map(|lib| (lib.platform, None))
+                    };
+                    if let Some((plat, title)) = target {
+                        match state.start_manual_cloud_sync(&plat, title, ingame::saves_root_dir())
                         {
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            state.set_toast(format!("核心切换: {lbl}"));
-                        } else {
-                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                            state.set_toast(format!(
-                                "当前核心: {} (无其他核心 Mod)",
-                                state.active_game_core_label(&row.platform, &row.game.rom_path)
-                            ));
+                            Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                            Err(err) => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                state.set_toast(err);
+                            }
                         }
-                    } else if let Some(lib) = state.active_library() {
-                        let pid = lib.platform.id.clone();
-                        if let Some(lbl) = state.cycle_platform_core(&pid, 1) {
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
-                        }
+                    } else {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.set_toast("请先选择一个平台或游戏再同步云存档");
                     }
                 }
                 InputAction::ToggleFavorite => {
@@ -2739,6 +2929,14 @@ mod tests {
         assert_eq!(
             parse_debug_input_action("toggle_favorite"),
             Some(InputAction::ToggleFavorite)
+        );
+        assert_eq!(
+            parse_debug_input_action("cloud_sync"),
+            Some(InputAction::CloudSync)
+        );
+        assert_eq!(
+            parse_debug_input_action("Y_LONG"),
+            Some(InputAction::CloudSync)
         );
         assert_eq!(parse_debug_input_action("unknown_btn"), None);
     }
