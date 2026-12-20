@@ -116,6 +116,61 @@ impl BrowseMode {
     }
 }
 
+/// Accent color source mode for FluxUI highlights, active tabs, and focus bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColorMode {
+    /// Follow the active platform's theme color (default).
+    #[default]
+    FollowPlatform,
+    /// Use a user-selected custom `#RRGGBB` accent color (configured via Web `:8080`).
+    Custom,
+    /// Follow the dominant color extracted from the active wallpaper.
+    FollowWallpaper,
+}
+
+impl AccentColorMode {
+    pub const ALL: [AccentColorMode; 3] = [
+        Self::FollowPlatform,
+        Self::Custom,
+        Self::FollowWallpaper,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FollowPlatform => "跟随平台色",
+            Self::Custom => "自定义强调色",
+            Self::FollowWallpaper => "跟随壁纸主色",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let len = Self::ALL.len() as i32;
+        let next = (idx as i32 + dir as i32).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+/// Normalize a `#RGB` or `#RRGGBB` hex color string into canonical uppercase `#RRGGBB`.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = String::with_capacity(7);
+        out.push('#');
+        for &ch in trimmed.as_bytes() {
+            let c = (ch as char).to_ascii_uppercase();
+            out.push(c);
+            out.push(c);
+        }
+        return Some(out);
+    }
+    if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("#{}", trimmed.to_ascii_uppercase()));
+    }
+    None
+}
+
 /// Global eye-care warm blue-light attenuation filter applied in Mali-G52 GLES2 shaders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1731,6 +1786,15 @@ pub struct UserPrefs {
     pub game_controls: BTreeMap<String, ControlProfile>,
     pub wallpaper: Option<String>,
     pub wallpaper_dim: Option<f32>,
+    /// Accent color source (`follow_platform` / `custom` / `follow_wallpaper`).
+    #[serde(default)]
+    pub accent_mode: AccentColorMode,
+    /// User-configured custom `#RRGGBB` accent color when `accent_mode == Custom`.
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    /// Whether to show the "最近游玩" tab in the main UI category bar.
+    #[serde(default = "default_enabled")]
+    pub show_recent_tab: bool,
     pub led_color_source: LedColorSource,
     pub video_filter: VideoFilter,
     pub platform_filters: BTreeMap<String, VideoFilter>,
@@ -1817,6 +1881,9 @@ impl Default for UserPrefs {
             game_controls: BTreeMap::new(),
             wallpaper: None,
             wallpaper_dim: None,
+            accent_mode: AccentColorMode::FollowPlatform,
+            accent_color: None,
+            show_recent_tab: true,
             led_color_source: LedColorSource::default(),
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
@@ -1867,12 +1934,16 @@ pub fn default_platform_perf(platform_id: &str) -> PerfProfile {
 }
 
 impl UserPrefs {
-    pub const FONT_SCALE_PRESETS: [f32; 4] = [0.85, 1.00, 1.15, 1.30];
+    pub const FONT_SCALE_PRESETS: [f32; 3] = [0.90, 1.00, 1.12];
     pub const SLEEP_TIMEOUT_PRESETS: [u32; 5] = [0, 60, 180, 300, 600];
     pub const FAST_FORWARD_SPEED_PRESETS: [u8; 4] = [2, 3, 4, 6];
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
-        self.wallpaper_dim.unwrap_or(0.45).clamp(0.0, 0.85)
+        self.wallpaper_dim.unwrap_or(0.62).clamp(0.0, 0.85)
+    }
+
+    pub fn normalized_accent_hex(&self) -> Option<String> {
+        self.accent_color.as_deref().and_then(normalize_hex_color)
     }
 
     pub fn effective_video_filter(&self, platform_id: &str) -> VideoFilter {
@@ -2092,6 +2163,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accent_color_mode_hex_normalization_and_wallpaper_dim_default() {
+        let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.accent_mode, AccentColorMode::FollowPlatform);
+        assert_eq!(prefs.accent_color, None);
+        assert!(prefs.show_recent_tab);
+        assert!((prefs.effective_wallpaper_dim() - 0.62).abs() < f32::EPSILON);
+
+        assert_eq!(normalize_hex_color("#38bdf8").as_deref(), Some("#38BDF8"));
+        assert_eq!(normalize_hex_color("f43f5e").as_deref(), Some("#F43F5E"));
+        assert_eq!(normalize_hex_color("#0af").as_deref(), Some("#00AAFF"));
+        assert_eq!(normalize_hex_color("not-a-hex"), None);
+        assert_eq!(normalize_hex_color("#12345"), None);
+
+        prefs.accent_mode = AccentColorMode::Custom;
+        prefs.accent_color = Some(" #10b981 ".into());
+        assert_eq!(prefs.normalized_accent_hex().as_deref(), Some("#10B981"));
+        assert_eq!(AccentColorMode::FollowPlatform.cycle(1), AccentColorMode::Custom);
+        assert_eq!(AccentColorMode::Custom.cycle(1), AccentColorMode::FollowWallpaper);
+        assert_eq!(AccentColorMode::FollowWallpaper.cycle(1), AccentColorMode::FollowPlatform);
+    }
+
+    #[test]
     fn parses_partial_mod_scheme_with_defaults() {
         let raw = r##"
 id = "custom-mint"
@@ -2202,10 +2295,13 @@ PS1 = "#22D3EE"
 
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
-            font_scale: Some(1.15),
+            font_scale: Some(1.12),
             font_file: Some("HarmonyOS_Sans_SC.ttf".into()),
             silhouette_style: Some(SilhouetteStyle::RetroNeon),
             ui_sfx: Some(false),
+            accent_mode: AccentColorMode::Custom,
+            accent_color: Some("#F59E0B".into()),
+            show_recent_tab: false,
             browse_mode: BrowseMode::Folder,
             display_color: DisplayColorPrefs {
                 brightness: 5,
@@ -2228,6 +2324,9 @@ PS1 = "#22D3EE"
         assert_eq!(loaded.font_file.as_deref(), Some("HarmonyOS_Sans_SC.ttf"));
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
         assert_eq!(loaded.silhouette_style, Some(SilhouetteStyle::RetroNeon));
+        assert_eq!(loaded.accent_mode, AccentColorMode::Custom);
+        assert_eq!(loaded.normalized_accent_hex().as_deref(), Some("#F59E0B"));
+        assert!(!loaded.show_recent_tab);
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
         assert_eq!(loaded.fan.mode, FanMode::CustomCurve);
