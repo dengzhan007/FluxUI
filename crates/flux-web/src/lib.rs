@@ -2723,15 +2723,15 @@ fn handle_request(
         }
         (Method::Post, "/api/cloud/sync") => {
             if ctx.netplay.guardrails().cloud_sync_disabled {
-                return json_response(
+                json_response(
                     409,
                     json!({
                         "ok": false,
                         "error": "cloud sync is disabled while LAN netplay is active",
                         "cloud_sync_disabled": true
                     }),
-                );
-            }
+                )
+            } else {
             let cfg = RealCloudSyncConfig::load(&ctx.cloud_config_path);
             let catalog = load_effective_catalog(ctx).unwrap_or_default();
             let plat_filter = query_param(&raw_url, "platform").unwrap_or_default();
@@ -2762,6 +2762,7 @@ fn handle_request(
                     json_response(200, serde_json::to_value(summary).unwrap_or_else(|_| json!({})))
                 }
                 Err(e) => err_response(400, &e),
+            }
             }
         }
         (Method::Get, "/api/netplay/status") => {
@@ -2863,8 +2864,8 @@ fn handle_request(
                 let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
                 let host_ip = parsed["host_ip"].as_str().unwrap_or("").trim().to_string();
                 if host_ip.is_empty() {
-                    return err_response(400, "missing host_ip");
-                }
+                    err_response(400, "missing host_ip")
+                } else {
                 let tcp_port = parsed["tcp_port"].as_u64().unwrap_or(DEFAULT_TCP_PORT as u64) as u16;
                 let nickname = parsed["nickname"].as_str().unwrap_or("Player").to_string();
                 let client_id = parsed["client_id"]
@@ -2893,6 +2894,7 @@ fn handle_request(
                         409,
                         json!({ "ok": false, "reason": reason, "detail": detail }),
                     ),
+                }
                 }
             }
             Err(e) => err_response(400, &e),
