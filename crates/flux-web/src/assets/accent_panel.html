@@ -587,4 +587,131 @@
     mount();
   }
 })();
+
+(function initViewportAlignPanel() {
+  async function ensureBezelsDir() {
+    await fetch('/api/ops/fs/mkdir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root: 'sdcard', path: '', name: 'Bezels' })
+    }).catch(() => {});
+  }
+
+  async function writeAlignFile(text) {
+    await ensureBezelsDir();
+    const res = await fetch('/api/ops/fs/upload', {
+      method: 'POST',
+      headers: {
+        'X-Fs-Root': 'sdcard',
+        'X-Fs-Dir': 'Bezels',
+        'X-Filename': 'viewport_align.txt'
+      },
+      body: new TextEncoder().encode(text.trim() + '\n')
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(() => '');
+      throw new Error(msg || ('HTTP ' + res.status));
+    }
+    return res.json();
+  }
+
+  function mount() {
+    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    if (!container || document.getElementById('flux-vp-align-card')) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-vp-align-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:16px;">游戏画面位置 & 遮罩透明区吸附</h3>
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">仅适用于 FluxUI 直启核心。开启「自动吸附」时会自动检测遮罩 PNG 透明开孔并把画面对齐进窗口；也可强制靠上显示，把底部留宽给遮罩装饰（保存至 <code>/mnt/sdcard/Bezels/viewport_align.txt</code>，1 秒内热更新）。</div>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;align-items:end;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>垂直对齐模式</span>
+          <select id="vp-align-mode" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+            <option value="auto">自动吸附遮罩透明区 (默认)</option>
+            <option value="top">画面靠上显示 (底部留宽)</option>
+            <option value="center">始终垂直居中</option>
+          </select>
+        </label>
+        <label id="vp-top-margin-wrap" style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>顶部留白 (px，靠上模式生效)</span>
+          <input id="vp-top-margin" type="number" min="0" max="200" step="2" value="16" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-family:monospace;">
+        </label>
+        <button id="vp-align-save" type="button" style="padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">应用画面位置</button>
+      </div>
+      <div id="vp-align-status" style="font-size:12px;margin-top:8px;min-height:16px;opacity:.85;"></div>
+    `;
+
+    const sfxCard = document.getElementById('flux-sfx-card') || document.getElementById('flux-accent-card');
+    if (sfxCard && sfxCard.parentNode === container) {
+      container.insertBefore(card, sfxCard.nextSibling);
+    } else {
+      container.insertBefore(card, container.firstChild);
+    }
+
+    const modeSel = card.querySelector('#vp-align-mode');
+    const marginInput = card.querySelector('#vp-top-margin');
+    const marginWrap = card.querySelector('#vp-top-margin-wrap');
+    const saveBtn = card.querySelector('#vp-align-save');
+    const statusMsg = card.querySelector('#vp-align-status');
+
+    function syncMarginState() {
+      const isTop = modeSel.value === 'top';
+      marginInput.disabled = !isTop;
+      marginWrap.style.opacity = isTop ? '1' : '.48';
+    }
+
+    modeSel.addEventListener('change', syncMarginState);
+
+    saveBtn.addEventListener('click', async () => {
+      const mode = modeSel.value || 'auto';
+      let payload = mode;
+      if (mode === 'top') {
+        const px = Math.max(0, Math.min(200, Math.round(Number(marginInput.value) || 0)));
+        marginInput.value = String(px);
+        payload = 'top:' + px;
+      }
+      statusMsg.textContent = '正在保存画面位置设置...';
+      try {
+        await writeAlignFile(payload);
+        statusMsg.textContent = `已保存 (${payload})，游戏运行中 1 秒内热更新生效。`;
+      } catch (e) {
+        statusMsg.textContent = '保存失败: ' + e.message;
+      }
+    });
+
+    async function loadCurrent() {
+      try {
+        const r = await fetch('/api/ops/fs/download?root=sdcard&path=Bezels/viewport_align.txt&t=' + Date.now());
+        if (r.ok) {
+          const txt = (await r.text()).trim().toLowerCase();
+          if (txt === 'center') {
+            modeSel.value = 'center';
+          } else if (txt === 'top' || txt.startsWith('top:')) {
+            modeSel.value = 'top';
+            const n = txt.startsWith('top:') ? parseInt(txt.slice(4), 10) : 0;
+            if (!Number.isNaN(n)) marginInput.value = String(Math.max(0, Math.min(200, n)));
+          } else {
+            modeSel.value = 'auto';
+          }
+        }
+      } catch (_) {}
+      syncMarginState();
+    }
+
+    loadCurrent();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
 </script>
