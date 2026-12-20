@@ -3,6 +3,7 @@
 set -eu
 
 PKG_DIR="${BASEOS_PACKAGE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+export BASEOS_PACKAGE_DIR="$PKG_DIR"
 BIN="$PKG_DIR/bin/fluxui"
 PLATFORMS="$PKG_DIR/config/platforms.toml"
 
