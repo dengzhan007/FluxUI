@@ -1,6 +1,6 @@
 # FluxUI Handoff — 第 2 轮实机验收（PR #39 / #40 / #41：Wi-Fi 矢量锁、Noto 字体回退链、自定义字体双通道）
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `chore/handoff-verify-pr39-pr41` (based on `main` @ `8d04ba5993dbe510e4b9872b7a49edbb7ca08fa2`, CI Run `50577306209` / #201 green)
 - **Spec / Checklist**: `docs/ACCEPTANCE_CHECKLIST.md`（重点执行 **模块 9**）
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
@@ -42,19 +42,27 @@
 
 ## Acceptance Report (Antigravity)
 
-- **测试固件 / CI Run**: `TBD`
+- **测试固件 / CI Run**: CI Run `50577306209` (`main` @ `8d04ba59`, `tools/adb-update.ps1 -RunId 50577306209 -NoReboot`, `11 files pushed`, verified SHA256: `148eb0dd8154cfa1326b9e8dfd5db2f8075058bf39296df7e404c2d4b438618a`)
+- **测试设备**: `pocket-ais-baseos` (`AISLPC_Pocket_AIS` / RK3562 / Mali-G52 / 1024×768 KMSDRM + GLES2)
 - **验收汇总表**:
 
 | 编号 | 验收项 | 方式 | 结果 (`PASS`/`FAIL`/`DEFERRED`) | 关键输出 / 截屏核验 |
 | --- | --- | --- | --- | --- |
-| 0 | 基线部署 + 内置 Noto 三字体文件 + `/api/status` & `/api/fonts` | 日志/API | | |
-| A1 | 加密 Wi-Fi 矢量锁图标无缺字 (PR #39) | UI + 截屏 | | |
-| A2 | 网络弹窗切页/退出残留状态清理 (PR #39) | UI + 截屏 | | |
-| B1 | 内置 Noto 多字体回退链 & START 27 项菜单回归 (PR #40) | API + 截屏 | | |
-| C1 | TF 卡 `/mnt/sdcard/Fonts/` 即放即用自动加载与清空回退 (PR #41) | 文件 + 截屏 | | |
-| C2 | Web `/api/fonts/upload` 合法上传与伪造文件魔数拦截 (PR #41) | API | | |
-| C3 | Web `/api/fonts/select` 切换/自动/强制默认热重载 & `DELETE` 清理 (PR #41) | API + 截屏 | | |
-| D1 | S3 深度休眠待机功耗（拔 USB 2h+，可选） | 日志 | | |
+| 0 | 基线部署 + 内置 Noto 三字体文件 + `/api/status` & `/api/fonts` | 日志/API | `PASS` | 实际路径 `/mnt/sdcard/Frontends/fluxui/assets/fonts/`（含 `NotoSansCJKsc-Regular.otf` 15.7M、`NotoEmoji-Regular.ttf` 1.9M、`NotoSansSymbols2-Regular.ttf` 1.2M、`OFL-Noto.txt` 4.2K）；日志 `FluxUI fonts: primary=.../NotoSansCJKsc-Regular.otf fallbacks=2`；`/api/status` HTTP 200 含 `"font_file":null`、`platform_count:46`、`game_count:26`；`/api/fonts` HTTP 200 返回 `{"active":null,"configured":null,"fonts":[],"fonts_dir":"/mnt/sdcard/Fonts","mode":"auto"}`。 |
+| A1 | 加密 Wi-Fi 矢量锁图标无缺字 (PR #39) | UI + 截屏 | `PASS` | `verify_frames/pr39_41_09_wifi_hotspots.png`：开启 Wi-Fi 扫描出 7 个加密热点（`CMCC-t9P4` 等），矢量锁图标清晰锐利无缺字方框（位于 SSID 左侧）。 |
+| A2 | 网络弹窗切页/退出残留状态清理 (PR #39) | UI + 截屏 | `PASS` | `verify_frames/pr39_41_06_wifi_on.png` 触发底部 `Wi-Fi 已关闭` 提示后，退出并进入蓝牙页（`verify_frames/pr39_41_08_bt_after_wifi_toast.png`），底部旧提示已清空无跨页残留。 |
+| B1 | 内置 Noto 多字体回退链 & START 27 项菜单回归 (PR #40) | API + 截屏 | `PASS` | `verify_frames/pr39_41_01_main.png`、`verify_frames/pr39_41_04_sysmenu_bottom.png`：中/英、箭头三角（`◀`/`▶`）、圆点、电量、Wi-Fi 图标均无缺字；系统菜单仍为 27 项，无字体设置行。 |
+| C1 | TF 卡 `/mnt/sdcard/Fonts/` 即放即用自动加载与清空回退 (PR #41) | 文件 + 截屏 | `PASS` | 拷贝 `/usr/share/baseos/boot-cjk.ttc` 至 `/mnt/sdcard/Fonts/_verify_auto.ttc` 后 `/api/fonts` 自动识别为 `active:"_verify_auto.ttc", mode:"auto"`，触发重载无崩溃（`verify_frames/pr39_41_10_c1_auto_loaded.png`）；删除并重载后平滑回退 `active:null, fonts:[]`（`verify_frames/pr39_41_11_c1_auto_cleared.png`）。 |
+| C2 | Web `/api/fonts/upload` 合法上传与伪造文件魔数拦截 (PR #41) | API | `PASS` | 伪造文本 `_verify_fake.ttf` 返回 `HTTP 400` 拦截；合法字体 `_verify_f1.ttf`（78628B）与含空格/中文名 `_verify 测试.ttf`（URL 编码上传，1233128B）均返回 `HTTP 200 {"ok":true}` 并正确出现在 `GET /api/fonts`。 |
+| C3 | Web `/api/fonts/select` 切换/自动/强制默认热重载 & `DELETE` 清理 (PR #41) | API + 截屏 | `PASS` | 依次调用 `POST /api/fonts/select`（请求字段为 `"name"`）：`_verify_f1.ttf`（`verify_frames/pr39_41_12_c3_f1.png` 实机即时热重载生效）→ `_verify 测试.ttf` → `""`（`mode:"auto"`）→ `"default"`（`mode:"default", active:null`），`/api/status` 实时一致；`DELETE` 清理两测试字体后重置 `auto`，`/mnt/sdcard/Fonts/` 为空无残留。 |
+| D1 | S3 深度休眠待机功耗（拔 USB 2h+，可选） | 日志 | `DEFERRED` | 本轮为即时 ADB 回归，需拔 USB 静置 2h+ 长测，建议单独安排。 |
+
+- **环境恢复核验**:
+  - 已恢复默认不带 `FLUXUI_TEST_HOOK=1` 启动 FluxUI（26s 就绪），`GET /api/debug/screenshot` 返回 `HTTP 404`；
+  - `/mnt/sdcard/Fonts/` 已清空，`/api/fonts` 返回 `{"active":null,"configured":null,"fonts":[],"fonts_dir":"/mnt/sdcard/Fonts","mode":"auto"}`；
+  - 已移除临时 `adb forward tcp:18080`。
 
 - **遗留 / 新发现问题**:
-  - （待填写）
+  - **内存与启动耗时**：加载内置 15.7 MB `NotoSansCJKsc-Regular.otf` + 2 个回退字体后，真机启动约 **26s** 才开启 Web 端口，进程 `VmRSS` 达 **746312 kB (~729 MB)**（整机 1965 MB，剩余 `available` 1173 MB），建议后续排查字体缓存/常驻内存占用。
+  - **自定义纯拉丁字体缺 CJK 回退**：`C3` 选中 `/usr/share/baseos/boot.ttf`（`_verify_f1.ttf`）时，热重载生效但所有汉字变为 `.notdef` 缺字框（见 `verify_frames/pr39_41_12_c3_f1.png`），因为 `fallback_fonts` 未在自定义主字体生效时保留 `NotoSansCJKsc-Regular.otf` 作为中文回退。
+  - **文档与实际细节差异（供同步文档）**：内置字体实际打包路径为 `/mnt/sdcard/Frontends/fluxui/assets/fonts/`（非 `/fonts/`）；`GET /api/fonts` 字段为 `active`/`configured`/`mode`（非 `selected`）；`POST /api/fonts/select` 参数名为 `"name"`；Wi-Fi 矢量锁位于 SSID **左侧**（文档写右侧）。
