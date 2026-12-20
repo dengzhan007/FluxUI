@@ -2320,7 +2320,7 @@ fn launch_game_now_opts(
 
     // Optical disc direct launch: continuous 60fps spin while loading core in background thread,
     // transitioning to gameplay as soon as loading completes — with peak-aligned LED breathing-to-solid.
-    let mut preloaded_direct: Option<Result<flux_libretro::LibretroCore, String>> = None;
+    let mut preloaded_direct = None;
     if platform.media_type == MediaType::Disc && try_direct && total_ms > 0 {
         let lp_bg = launch_platform.clone();
         let game_bg = game.clone();
