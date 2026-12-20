@@ -647,6 +647,15 @@ th{color:var(--muted);font-weight:600}
         </div>
         <div><label>核心 / 可执行路径</label><input type="text" id="pl-core" placeholder="mgba_libretro.so"></div>
         <div><label>eMMC 已探测核心快速填入</label><select id="emmc-cores" onchange="if(this.value)document.getElementById('pl-core').value=this.value"><option value="">-- 选择已探测核心 --</option></select></div>
+        <div><label>推荐性能模式（可选 · Mod 平台默认）</label>
+          <select id="pl-perf">
+            <option value="">自动匹配（默认）</option>
+            <option value="power_save">省电 (PowerSave · 1.0G / 400M)</option>
+            <option value="balanced">均衡 (Balanced · 1.4G / 600M)</option>
+            <option value="performance">性能 (Performance · 1.8G / 800M)</option>
+            <option value="max">满血 (Max · 2.0G / 900M)</option>
+          </select>
+        </div>
         <div><label>主题色 (#RRGGBB)</label><input type="text" id="pl-color" value="#38BDF8"></div>
         <div><label>摇杆灯预设色</label>
           <select id="pl-led">
@@ -1891,7 +1900,7 @@ function renderPlatforms(list,emmc){
   document.getElementById('emmc-cores').innerHTML='<option value="">-- 选择已探测核心 ('+emmc.length+') --</option>'+
     emmc.map(c=>`<option value="${c}">${c}</option>`).join('');
   document.getElementById('pl-tbody').innerHTML=list.map(p=>`<tr>
-    <td><strong>${p.id}</strong></td><td>${p.name}</td><td>${p.runner}</td>
+    <td><strong>${p.id}</strong></td><td>${p.name}</td><td>${p.runner}${p.perf_profile?` <span class="badge">${esc(PERF_LABELS[p.perf_profile]||p.perf_profile)}</span>`:''}</td>
     <td style="font-family:monospace;font-size:12px">${p.core}</td>
     <td><span class="badge ${p.source==='overlay'?'overlay':''}">${p.source}</span></td>
     <td>${p.source==='overlay'?`<button class="btn-sm btn-danger" onclick="deletePlatform('${p.id}')">删除覆盖</button>`:''}</td>
@@ -1906,6 +1915,7 @@ async function savePlatform(){
     if(idx>0)env[line.slice(0,idx).trim()]=line.slice(idx+1).trim();
   }
   const args=document.getElementById('pl-args').value.trim()?document.getElementById('pl-args').value.trim().split(/\s+/):[];
+  const perf_profile=document.getElementById('pl-perf').value||null;
   const payload={
     id:document.getElementById('pl-id').value.trim(),
     name:document.getElementById('pl-name').value.trim(),
@@ -1917,7 +1927,8 @@ async function savePlatform(){
     extensions:document.getElementById('pl-ext').value.split(',').map(s=>s.trim()).filter(Boolean),
     runner:document.getElementById('pl-runner').value,
     core:document.getElementById('pl-core').value.trim(),
-    args,env
+    args,env,
+    ...(perf_profile?{perf_profile}:{})
   };
   await api('/api/platforms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   toast(`已保存平台 ${payload.id}`);
