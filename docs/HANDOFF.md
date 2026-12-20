@@ -1,6 +1,6 @@
 # FluxUI Handoff — PR #37 修复项实机复测（Wi-Fi / Cloud / Ops / Cores / Test Hook）
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `chore/handoff-reverify-pr37` (based on `main` @ `ab938386`, includes PR #37 @ `1ef9f7fd`)
 - **Spec / Checklist**: `docs/ACCEPTANCE_CHECKLIST.md`
 - **Review / Merge Owner**: `Gemini-Web` (PR merged only after explicit user approval)
@@ -43,18 +43,22 @@
 
 ## Re-verification Report (Antigravity)
 
-- **测试固件 / CI Run**: (待填写)
+- **测试固件 / CI Run**: `main` @ `ab9383860309d7a3b35c6bb5a97229f5f9a45e9a`（含 PR #37 @ `1ef9f7fd`），GitHub Actions Run `50571412753`，SHA256 `24162463a1262f4031c7d6b494929585ab2a26b69fa27779144bfa87a876dfc4`（通过 `tools/adb-update.ps1 -RunId 50571412753 -NoReboot` 部署至 `pocket-ais-baseos`，未本地交叉编译，未写入 `/dev/mmcblk0`）。
 - **复测汇总表**:
 
 | 编号 | 复测项 | 方式 | 结果 | 关键输出 / 截屏核验 |
 | --- | --- | --- | --- | --- |
-| R1 | `/api/cloud/profiles` (`linksave` v0.0.9) | API | `PENDING` | |
-| R2 | `/api/ops/health` | API | `PENDING` | |
-| R3 | `/api/cores` (`emmc_cores`) | API | `PENDING` | |
-| R4 | `/api/system/hardware` 实时调频 + 亮度热重载 | API + sysfs | `PENDING` | |
-| R5 | `FLUXUI_TEST_HOOK=1` 抓屏 + 按键注入 | API + 截屏 | `PENDING` | |
-| R6 | 底栏 `L2/R2` 键帽完整显示 | 截屏 | `PENDING` | |
-| R7 | Wi-Fi 开关 / 扫描 / SSID 列表（BaseOS 链路） | UI + 截屏 + sysfs | `PENDING` | |
-| R8 | 蓝牙页固件不支持提示 | UI + 截屏 | `PENDING` | |
+| R1 | `/api/cloud/profiles` (`linksave` v0.0.9) | API | `PASS` | HTTP 200；`linksave_cli.installed=true`，`bin_path="/mnt/sdcard/Frontends/fluxui/bin/linksave"`，`version="0.0.9"`，解析出 20 项 `features`（注：实际 JSON 字段名为 `linksave_cli`）。 |
+| R2 | `/api/ops/health` | API | `PASS` | HTTP 200；`healthy=true`，`ok=true`，含 `clock`（`rtc_present=true`, `timezone="Asia/Shanghai"`）与 `storage`（`status="healthy"`, `device="/dev/mmcblk1p4"`, `fs_type="vfat"`, `write_probe_ok=true`）。 |
+| R3 | `/api/cores` (`emmc_cores`) | API | `PASS` | HTTP 200；`emmc_cores` 返回 **119** 个 `/run/emmc-sys/usr/lib/libretro/*_libretro.so` 核心。 |
+| R4 | `/api/system/hardware` 实时调频 + 亮度热重载 | API + sysfs | `PASS` | `POST` `{"perf_profile":"performance","brightness_pct":80}` 后，`scaling_governor` 从 `powersave`→`performance`（`408000`→`2016000` kHz），GPU devfreq 从 `simple_ondemand`→`performance`（`300`→`900` MHz），背光从 `128`→`204`；恢复 `balanced` + `50` 后回落为 `powersave` / `408000` / `simple_ondemand` / `128`。 |
+| R5 | `FLUXUI_TEST_HOOK=1` 抓屏 + 按键注入 | API + 截屏 | `PASS` | 普通模式 `GET /api/debug/screenshot` 返回 HTTP 404；启用 `FLUXUI_TEST_HOOK=1` 后返回 1024×768 PNG（`reverify_home.png`, 243,992 B），`POST /api/debug/input` 单键与批量 `actions` 注入正常响应。测完已恢复无 `FLUXUI_TEST_HOOK` 启动（`TEST_HOOK_ABSENT`）。 |
+| R6 | 底栏 `L2/R2` 键帽完整显示 | 截屏 | `PASS` | 本地核验 `verify_frames/reverify_home.png`：底栏完整显示 `L2/R2 跳转`，无截断。 |
+| R7 | Wi-Fi 开关 / 扫描 / SSID 列表（BaseOS 链路） | UI + 截屏 + sysfs | `PASS` | 初始关闭态 `wlan0` DOWN（`reverify_wifi_01.png`）；按 `A` 开启后 `rfkill0/soft=0`、`wlan0` UP，扫出 **7 个真实 SSID**（`CMCC-t9P4-5G`, `luckydog`, `luckydog_5G`, `CMCC-t9P4`, `CMCC-sJ29-5G-FAST`, `CMCC-sJ29-5G-FAST_5G_EXT`, `CU_s28X`，见 `reverify_wifi_02_on.png`）；再按 `A` 关闭后 `rfkill0/soft=1`、`wlan0` DOWN（`reverify_wifi_03_off.png`）；重新开启后恢复 `rfkill0/soft=0`、`wlan0` UP。 |
+| R8 | 蓝牙页固件不支持提示 | UI + 截屏 | `PASS` | 本地核验 `verify_frames/reverify_bt_01.png` 与 `reverify_bt_02_pressed.png`：右上角显示 `当前固件未启用蓝牙`，`蓝牙电源` 行显示 `当前固件不支持`；按 `A` 后底部提示 `当前固件未安装蓝牙驱动/BlueZ，暂不支持蓝牙`，无崩溃。 |
 
-- **遗留 / 新发现问题**: (待填写)
+- **遗留 / 新发现问题**:
+  1. **（轻微/体验）热重载唤醒延迟**：`POST /api/system/hardware` 触发 `reload_seq` 后，约 2s 时 sysfs 尚未变化，需等空闲主循环周期唤醒（数秒内）才完成调频与亮度写入；后续可考虑通过 `eventfd`/管道或缩短空闲等待以即时生效。
+  2. **（轻微/视觉）Wi-Fi 列表加密图标缺字**：`verify_frames/reverify_wifi_02_on.png` 中 SSID 左侧锁形图标在 `/usr/share/baseos/boot-cjk.ttc` 中缺失，渲染为方框豆腐块；建议改用矢量小锁或 ASCII/已存在字形。
+  3. **（轻微/外观）蓝牙页左下角残留提示**：刚从 Wi-Fi 开启态切入蓝牙页时，底部 toast 短暂残留 `Wi-Fi 已开启`，按 `A` 后被蓝牙不支持提示覆盖，属正常 toast 超时行为但可按需在切页时清空。
+  4. **（环境说明）**：本地未提交的 `tools/adb-update.ps1`、`adb-update.ps1` 与 `verify_frames/` 均未纳入本次提交。
