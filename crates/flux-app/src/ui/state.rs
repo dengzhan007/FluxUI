@@ -1,5 +1,6 @@
 //! UI application state, category tabs, non-blocking LED pulse state machine,
-//! folder browse projection, cross-platform search, and deterministic snapshot library builder.
+//! folder browse projection, cross-platform search, START quick modal, manual cloud sync
+//! overlay, and deterministic snapshot library builder.
 
 use super::details::GameDetailState;
 use super::guide::GuideReaderState;
@@ -19,6 +20,7 @@ use flux_mod::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +206,99 @@ pub struct DiscSelectState {
     pub selected_idx: usize,
 }
 
+/// linkSlot-aligned `START` quick modal on the main screen:
+/// switches core, switches cloud sync profile/method, toggles sync scope, or triggers manual sync (`A` / `Y`).
+#[derive(Debug, Clone)]
+pub struct StartQuickModalState {
+    pub platform: PlatformDef,
+    pub game: Option<GameEntry>,
+    /// 0 = 当前核心, 1 = 云存档方式, 2 = 云同步内容, 3 = 立即手动云同步
+    pub selected_idx: usize,
+}
+
+impl StartQuickModalState {
+    pub const ITEM_COUNT: usize = 4;
+
+    pub fn new(platform: PlatformDef, game: Option<GameEntry>) -> Self {
+        Self {
+            platform,
+            game,
+            selected_idx: 0,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected_idx = if self.selected_idx == 0 {
+            Self::ITEM_COUNT - 1
+        } else {
+            self.selected_idx - 1
+        };
+    }
+
+    pub fn move_down(&mut self) {
+        self.selected_idx = (self.selected_idx + 1) % Self::ITEM_COUNT;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudSyncStage {
+    Running,
+    Done(String),
+    Error(String),
+}
+
+/// Non-blocking handheld manual cloud sync progress & result overlay.
+pub struct CloudSyncOverlayState {
+    pub platform_id: String,
+    pub platform_name: String,
+    pub game_title: Option<String>,
+    pub profile_label: String,
+    pub sync_states: bool,
+    pub started_at: Instant,
+    pub stage: CloudSyncStage,
+    rx: Option<Receiver<Result<flux_cloud::SyncSummary, String>>>,
+}
+
+impl CloudSyncOverlayState {
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = self.rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(sum)) => {
+                let mut msg = format!(
+                    "同步完成：上传 {} · 下载 {} · 跳过 {}",
+                    sum.uploaded, sum.downloaded, sum.skipped
+                );
+                if sum.conflicts > 0 {
+                    msg.push_str(&format!(" · 冲突备份 {}", sum.conflicts));
+                }
+                if !sum.errors.is_empty() {
+                    msg.push_str(&format!(" · {} 项警告", sum.errors.len()));
+                }
+                self.stage = CloudSyncStage::Done(msg);
+                self.rx = None;
+                true
+            }
+            Ok(Err(err)) => {
+                self.stage = CloudSyncStage::Error(err);
+                self.rx = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.stage = CloudSyncStage::Error("云同步后台线程意外中断".to_string());
+                self.rx = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.stage, CloudSyncStage::Running)
+    }
+}
+
 /// Non-blocking 70ms brightness pulse when switching between platforms sharing an LED color.
 pub struct LedPulseState {
     last_led: String,
@@ -276,6 +371,10 @@ pub struct AppState {
     pub grid_idx: usize,
     pub sys_menu: SysMenuState,
     pub power_menu: PowerMenuState,
+    pub start_modal: Option<StartQuickModalState>,
+    pub cloud_sync_overlay: Option<CloudSyncOverlayState>,
+    pub cloud_config: flux_cloud::CloudSyncConfig,
+    pub y_hold_progress: f32,
     pub info_modal: Option<(String, Vec<String>)>,
     pub system_volume: u8,
     pub volume_osd: Option<(u8, Instant)>,
@@ -427,6 +526,9 @@ impl AppState {
             .as_deref()
             .map(PlayStatsStore::load)
             .unwrap_or_default();
+        let mut cloud_config =
+            flux_cloud::CloudSyncConfig::load(&flux_cloud::default_cloud_config_path());
+        cloud_config.ensure_profiles();
         let theme_idx = user_prefs
             .theme_id
             .as_deref()
@@ -455,6 +557,10 @@ impl AppState {
             grid_idx: 0,
             sys_menu: SysMenuState::default(),
             power_menu: PowerMenuState::default(),
+            start_modal: None,
+            cloud_sync_overlay: None,
+            cloud_config,
+            y_hold_progress: 0.0,
             info_modal: None,
             system_volume,
             volume_osd: None,
@@ -582,6 +688,9 @@ impl AppState {
             });
         }
 
+        let mut cloud_config = flux_cloud::CloudSyncConfig::default();
+        cloud_config.ensure_profiles();
+
         let mut s = Self {
             catalog,
             libraries,
@@ -599,6 +708,10 @@ impl AppState {
             grid_idx: 0,
             sys_menu: SysMenuState::default(),
             power_menu: PowerMenuState::default(),
+            start_modal: None,
+            cloud_sync_overlay: None,
+            cloud_config,
+            y_hold_progress: 0.0,
             info_modal: None,
             system_volume: 85,
             volume_osd: None,
@@ -641,6 +754,145 @@ impl AppState {
         };
         s.refresh_wallpaper();
         s
+    }
+
+    pub fn reload_cloud_config(&mut self) {
+        let mut cfg = flux_cloud::CloudSyncConfig::load(&flux_cloud::default_cloud_config_path());
+        cfg.ensure_profiles();
+        self.cloud_config = cfg;
+    }
+
+    pub fn cloud_profile_label(&self) -> String {
+        if !self.cloud_config.enabled {
+            return "已关闭".to_string();
+        }
+        if let Some(p) = self.cloud_config.active_profile() {
+            let prov = if p.provider.eq_ignore_ascii_case("linksave") {
+                "LinkSave"
+            } else {
+                "WebDAV"
+            };
+            let name = if p.name.trim().is_empty() {
+                prov
+            } else {
+                p.name.trim()
+            };
+            if p.endpoint.trim().is_empty() {
+                format!("{name} (未填地址)")
+            } else {
+                format!("{name} ({prov})")
+            }
+        } else {
+            "未配置 (Web 端添加)".to_string()
+        }
+    }
+
+    pub fn cloud_sync_content_label(&self) -> &'static str {
+        if self.cloud_config.sync_states {
+            "电池 + 即时存档"
+        } else {
+            "仅电池存档"
+        }
+    }
+
+    pub fn cycle_cloud_profile(&mut self, dir: i8) -> String {
+        self.cloud_config.ensure_profiles();
+        let mut options: Vec<Option<String>> = vec![None]; // None = disabled
+        for p in &self.cloud_config.profiles {
+            options.push(Some(p.id.clone()));
+        }
+        let cur_idx = if !self.cloud_config.enabled {
+            0
+        } else {
+            options
+                .iter()
+                .position(|opt| opt.as_deref() == Some(self.cloud_config.active_profile_id.as_str()))
+                .unwrap_or(0)
+        };
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        match &options[next_idx] {
+            None => {
+                self.cloud_config.enabled = false;
+            }
+            Some(id) => {
+                self.cloud_config.enabled = true;
+                let _ = self.cloud_config.activate_profile(id);
+            }
+        }
+        if self.user_prefs_path.is_some() {
+            let _ = self.cloud_config.save(&flux_cloud::default_cloud_config_path());
+        }
+        self.cloud_profile_label()
+    }
+
+    pub fn toggle_cloud_sync_states(&mut self) -> &'static str {
+        self.cloud_config.sync_states = !self.cloud_config.sync_states;
+        if self.user_prefs_path.is_some() {
+            let _ = self.cloud_config.save(&flux_cloud::default_cloud_config_path());
+        }
+        self.cloud_sync_content_label()
+    }
+
+    pub fn start_manual_cloud_sync(
+        &mut self,
+        platform: &PlatformDef,
+        game_title: Option<String>,
+        saves_root: PathBuf,
+    ) -> Result<(), String> {
+        if self.user_prefs_path.is_some() {
+            self.reload_cloud_config();
+        }
+        if !self.cloud_config.enabled {
+            return Err("云存档未启用，请先在 START 菜单或网络设置选择同步方式".to_string());
+        }
+        let active = self.cloud_config.active_profile();
+        let endpoint_ok = active.is_some_and(|p| !p.endpoint.trim().is_empty())
+            || !self.cloud_config.endpoint.trim().is_empty();
+        if !endpoint_ok {
+            return Err("未配置云端地址，请先在 Web 管理页填写 WebDAV / LinkSave 地址".to_string());
+        }
+
+        let cfg = self.cloud_config.clone();
+        let games_dir = self.games_dir.clone();
+        let platform_id = platform.id.clone();
+        let platform_name = platform.name.clone();
+        let profile_label = self.cloud_profile_label();
+        let sync_states = cfg.sync_states;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pid_bg = platform_id.clone();
+        std::thread::Builder::new()
+            .name("flux-cloud-manual".into())
+            .spawn(move || {
+                let res = flux_cloud::sync_platform_with_games(
+                    &cfg,
+                    &saves_root,
+                    Some(&games_dir),
+                    &pid_bg,
+                    flux_cloud::SyncDirection::Both,
+                );
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("无法启动云同步线程: {e}"))?;
+
+        self.cloud_sync_overlay = Some(CloudSyncOverlayState {
+            platform_id,
+            platform_name,
+            game_title,
+            profile_label,
+            sync_states,
+            started_at: Instant::now(),
+            stage: CloudSyncStage::Running,
+            rx: Some(rx),
+        });
+        Ok(())
     }
 
     pub fn reset_marquee(&mut self) {
@@ -1609,6 +1861,7 @@ impl AppState {
         if let Some(path) = &self.play_stats_path {
             self.play_stats = PlayStatsStore::load(path);
         }
+        self.reload_cloud_config();
         let tabs = self.visible_tabs();
         if self.cat_idx >= tabs.len() {
             self.cat_idx = 0;
@@ -1794,6 +2047,47 @@ mod tests {
     fn test_catalog() -> PlatformCatalog {
         PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
             .expect("valid platforms.toml")
+    }
+
+    #[test]
+    fn start_quick_modal_wraps_four_items_and_cycles_cloud_profiles() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.cloud_config.profiles = vec![
+            flux_cloud::CloudProfile {
+                id: "dav".into(),
+                name: "坚果云".into(),
+                provider: "webdav".into(),
+                endpoint: "https://dav.jianguoyun.com/dav/saves".into(),
+                ..flux_cloud::CloudProfile::default()
+            },
+            flux_cloud::CloudProfile {
+                id: "ls".into(),
+                name: "LinkSave".into(),
+                provider: "linksave".into(),
+                endpoint: "https://ls.example.com".into(),
+                ..flux_cloud::CloudProfile::default()
+            },
+        ];
+        state.cloud_config.enabled = false;
+        assert_eq!(state.cloud_profile_label(), "已关闭");
+        assert_eq!(state.cloud_sync_content_label(), "仅电池存档");
+
+        assert_eq!(state.cycle_cloud_profile(1), "坚果云 (WebDAV)");
+        assert!(state.cloud_config.enabled);
+        assert_eq!(state.cycle_cloud_profile(1), "LinkSave (LinkSave)");
+        assert_eq!(state.cycle_cloud_profile(1), "已关闭");
+        assert!(!state.cloud_config.enabled);
+
+        assert_eq!(state.toggle_cloud_sync_states(), "电池 + 即时存档");
+        assert_eq!(state.toggle_cloud_sync_states(), "仅电池存档");
+
+        let gba = state.catalog.platforms[0].clone();
+        let mut m = StartQuickModalState::new(gba, None);
+        assert_eq!(m.selected_idx, 0);
+        m.move_up();
+        assert_eq!(m.selected_idx, 3);
+        m.move_down();
+        assert_eq!(m.selected_idx, 0);
     }
 
     #[test]
