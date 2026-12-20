@@ -294,4 +294,297 @@
     mount();
   }
 })();
+
+(function initCustomSfxPanel() {
+  const EVENTS = [
+    { key: 'tick', label: '列表移动 (Tick)', desc: '上下/左右翻选菜单项' },
+    { key: 'confirm', label: '确认进入 (Confirm)', desc: '按下 A 键确认选项' },
+    { key: 'back', label: '返回上级 (Back)', desc: '按下 B 键取消或返回' },
+    { key: 'toggle', label: '开关切换 (Toggle)', desc: '切换设置项开关状态' },
+    { key: 'cart_insert', label: '卡带插槽 (Cart Insert)', desc: '卡带类平台启动动画音效' },
+    { key: 'arcade_coin', label: '街机投币 (Arcade Coin)', desc: '街机类平台启动投币音效' },
+    { key: 'disc_spin', label: '光盘旋转 (Disc Spin)', desc: '光盘类平台启动读盘音效' }
+  ];
+
+  const MAX_WAV_BYTES = 2 * 1024 * 1024;
+  let audioCtx = null;
+
+  function playPresetPreview(preset, kind) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+      const tone = (freq, start, dur, type, gainVal) => {
+        const osc = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        osc.type = type || 'sine';
+        osc.frequency.setValueAtTime(freq, now + start);
+        g.gain.setValueAtTime(0.001, now + start);
+        g.gain.linearRampToValueAtTime(gainVal || 0.22, now + start + 0.005);
+        g.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
+        osc.connect(g);
+        g.connect(audioCtx.destination);
+        osc.start(now + start);
+        osc.stop(now + start + dur + 0.01);
+      };
+      if (kind === 'cart_insert') {
+        tone(175, 0.06, 0.08, 'triangle', 0.30);
+        tone(1550, 0.06, 0.04, 'sine', 0.16);
+        tone(2400, 0.09, 0.035, 'sine', 0.14);
+        return;
+      }
+      if (kind === 'arcade_coin') {
+        tone(2860, 0, 0.09, 'sine', 0.22);
+        tone(3120, 0.036, 0.12, 'sine', 0.20);
+        return;
+      }
+      if (kind === 'disc_spin') {
+        tone(180, 0, 0.16, 'sine', 0.18);
+        tone(1120, 0.06, 0.08, 'sine', 0.10);
+        return;
+      }
+      if (preset === 'retro_chip') {
+        if (kind === 'tick') { tone(1318.5, 0, 0.014, 'square', 0.12); tone(1568, 0.014, 0.016, 'square', 0.12); }
+        else if (kind === 'confirm') { tone(523.25, 0, 0.045, 'square', 0.14); tone(659.25, 0.045, 0.045, 'square', 0.14); tone(783.99, 0.09, 0.05, 'square', 0.14); }
+        else if (kind === 'back') { tone(587.33, 0, 0.048, 'square', 0.13); tone(392, 0.048, 0.055, 'square', 0.13); }
+        else { tone(660, 0, 0.035, 'square', 0.13); tone(990, 0.03, 0.035, 'square', 0.13); }
+      } else if (preset === 'soft_minimal') {
+        if (kind === 'tick') { tone(740, 0, 0.032, 'sine', 0.18); }
+        else if (kind === 'confirm') { tone(440, 0, 0.08, 'sine', 0.20); tone(659.25, 0.042, 0.10, 'sine', 0.22); }
+        else if (kind === 'back') { tone(523.25, 0, 0.06, 'sine', 0.18); tone(392, 0.036, 0.075, 'sine', 0.20); }
+        else { tone(523.25, 0, 0.075, 'sine', 0.20); }
+      } else {
+        if (kind === 'tick') { tone(1180, 0, 0.024, 'triangle', 0.22); }
+        else if (kind === 'confirm') { tone(523.25, 0, 0.06, 'sine', 0.22); tone(659.25, 0.05, 0.08, 'sine', 0.24); }
+        else if (kind === 'back') { tone(659.25, 0, 0.05, 'sine', 0.20); tone(493.88, 0.032, 0.065, 'sine', 0.22); }
+        else { tone(587.33, 0, 0.085, 'sine', 0.22); }
+      }
+    } catch (_) {}
+  }
+
+  async function ensureSoundsDir() {
+    await fetch('/api/ops/fs/mkdir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root: 'sdcard', path: '', name: 'Sounds' })
+    }).catch(() => {});
+  }
+
+  async function uploadSoundFile(filename, data) {
+    await ensureSoundsDir();
+    const res = await fetch('/api/ops/fs/upload', {
+      method: 'POST',
+      headers: {
+        'X-Fs-Root': 'sdcard',
+        'X-Fs-Dir': 'Sounds',
+        'X-Filename': filename
+      },
+      body: data
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(txt || ('HTTP ' + res.status));
+    }
+    return res.json();
+  }
+
+  function mount() {
+    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    if (!container || document.getElementById('flux-sfx-card')) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-sfx-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:16px;">自定义界面音效 (UI SFX)</h3>
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">切换内置音效预设，或为任意界面动作上传自定义 WAV（保存至 <code>/mnt/sdcard/Sounds/</code>，1 秒内热更新至掌机）。</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <select id="sfx-preset-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-size:13px;">
+            <option value="crisp_wood">木质轻击 (默认)</option>
+            <option value="retro_chip">复古芯片 (8-bit)</option>
+            <option value="soft_minimal">柔和极简 (水滴)</option>
+          </select>
+          <button id="sfx-preset-save" type="button" style="padding:8px 14px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">应用预设</button>
+        </div>
+      </div>
+      <div id="sfx-status-msg" style="font-size:12px;margin-bottom:10px;min-height:16px;opacity:.85;"></div>
+      <div id="sfx-events-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+    `;
+
+    const accentCard = document.getElementById('flux-accent-card');
+    if (accentCard && accentCard.parentNode === container) {
+      container.insertBefore(card, accentCard.nextSibling);
+    } else {
+      container.insertBefore(card, container.firstChild);
+    }
+
+    const presetSel = card.querySelector('#sfx-preset-sel');
+    const presetSave = card.querySelector('#sfx-preset-save');
+    const statusMsg = card.querySelector('#sfx-status-msg');
+    const listBox = card.querySelector('#sfx-events-list');
+
+    let customFiles = {};
+
+    function renderRows() {
+      listBox.innerHTML = '';
+      EVENTS.forEach(ev => {
+        const fname = ev.key + '.wav';
+        const info = customFiles[fname] || null;
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.03);';
+
+        const left = document.createElement('div');
+        left.style.cssText = 'min-width:190px;flex:1;';
+        const badge = info
+          ? `<span style="margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(16,185,129,.22);color:#6EE7B7;">自定义 WAV (${Math.max(1, Math.round(info.size_bytes / 1024))} KB)</span>`
+          : `<span style="margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.08);opacity:.78;">内置预设</span>`;
+        left.innerHTML = `<div style="font-size:13px;font-weight:600;">${ev.label}${badge}</div><div style="font-size:11px;opacity:.65;margin-top:2px;">${ev.desc} · 文件名 <code>${fname}</code></div>`;
+
+        const right = document.createElement('div');
+        right.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+
+        const playBtn = document.createElement('button');
+        playBtn.type = 'button';
+        playBtn.textContent = '试听';
+        playBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:inherit;font-size:12px;cursor:pointer;';
+        playBtn.addEventListener('click', async () => {
+          if (info) {
+            try {
+              const r = await fetch(`/api/ops/fs/download?root=sdcard&path=${encodeURIComponent('Sounds/' + fname)}&t=${Date.now()}`);
+              if (r.ok) {
+                const buf = await r.arrayBuffer();
+                const blob = new Blob([buf], { type: 'audio/wav' });
+                const url = URL.createObjectURL(blob);
+                const audio = new Audio(url);
+                audio.onended = () => URL.revokeObjectURL(url);
+                await audio.play();
+                return;
+              }
+            } catch (_) {}
+          }
+          playPresetPreview(presetSel.value, ev.key);
+        });
+
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = '.wav,audio/wav';
+        fileInput.style.display = 'none';
+        fileInput.addEventListener('change', async () => {
+          const f = fileInput.files && fileInput.files[0];
+          fileInput.value = '';
+          if (!f) return;
+          if (f.size > MAX_WAV_BYTES) {
+            statusMsg.textContent = `上传失败：${f.name} 超过 2 MB 限制。`;
+            return;
+          }
+          const buf = await f.arrayBuffer();
+          const u8 = new Uint8Array(buf);
+          const isWav = u8.length >= 12
+            && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46
+            && u8[8] === 0x57 && u8[9] === 0x41 && u8[10] === 0x56 && u8[11] === 0x45;
+          if (!isWav) {
+            statusMsg.textContent = '仅支持标准 RIFF/WAVE (.wav) 音频文件。';
+            return;
+          }
+          statusMsg.textContent = `正在上传 ${fname}...`;
+          try {
+            await uploadSoundFile(fname, buf);
+            statusMsg.textContent = `已上传 ${fname} 并将在 1 秒内热更新至掌机。`;
+            await refresh();
+          } catch (e) {
+            statusMsg.textContent = '上传失败: ' + e.message;
+          }
+        });
+
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.textContent = info ? '替换 WAV' : '上传 WAV';
+        upBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(56,189,248,.45);background:rgba(56,189,248,.14);color:inherit;font-size:12px;cursor:pointer;';
+        upBtn.addEventListener('click', () => fileInput.click());
+
+        right.appendChild(playBtn);
+        right.appendChild(upBtn);
+        right.appendChild(fileInput);
+
+        if (info) {
+          const rstBtn = document.createElement('button');
+          rstBtn.type = 'button';
+          rstBtn.textContent = '恢复默认';
+          rstBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(244,63,94,.45);background:rgba(244,63,94,.14);color:inherit;font-size:12px;cursor:pointer;';
+          rstBtn.addEventListener('click', async () => {
+            statusMsg.textContent = `正在移除 ${fname}...`;
+            try {
+              const res = await fetch('/api/ops/fs', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ root: 'sdcard', path: 'Sounds/' + fname })
+              });
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              statusMsg.textContent = `已恢复 ${ev.label} 为内置预设。`;
+              await refresh();
+            } catch (e) {
+              statusMsg.textContent = '恢复失败: ' + e.message;
+            }
+          });
+          right.appendChild(rstBtn);
+        }
+
+        row.appendChild(left);
+        row.appendChild(right);
+        listBox.appendChild(row);
+      });
+    }
+
+    presetSave.addEventListener('click', async () => {
+      const val = presetSel.value || 'crisp_wood';
+      statusMsg.textContent = '正在应用音效预设...';
+      try {
+        await uploadSoundFile('preset.txt', new TextEncoder().encode(val + '\n'));
+        statusMsg.textContent = '音效预设已保存并将在 1 秒内热更新至掌机。';
+        playPresetPreview(val, 'confirm');
+      } catch (e) {
+        statusMsg.textContent = '保存预设失败: ' + e.message;
+      }
+    });
+
+    async function refresh() {
+      customFiles = {};
+      try {
+        const listRes = await fetch('/api/ops/fs/list?root=sdcard&path=Sounds');
+        if (listRes.ok) {
+          const data = await listRes.json();
+          (data.entries || []).forEach(it => {
+            if (it && !it.is_dir && it.name) {
+              customFiles[it.name.toLowerCase()] = it;
+            }
+          });
+        }
+      } catch (_) {}
+      try {
+        const pRes = await fetch('/api/ops/fs/download?root=sdcard&path=Sounds/preset.txt&t=' + Date.now());
+        if (pRes.ok) {
+          const txt = (await pRes.text()).trim().toLowerCase();
+          if (txt === 'retro_chip' || txt === 'soft_minimal' || txt === 'crisp_wood') {
+            presetSel.value = txt;
+          }
+        }
+      } catch (_) {}
+      renderRows();
+    }
+
+    refresh();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
 </script>
