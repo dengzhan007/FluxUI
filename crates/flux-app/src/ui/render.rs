@@ -1,19 +1,20 @@
 //! Editorial Dark / Paper magazine renderer, persistent status cluster, keycap bar,
-//! 6-category linkSlot settings menu, 3-item power modal, platform grid, folder browse view,
+//! bottom-right suspended game pill, 6-category linkSlot settings menu with left-side vector
+//! icons, 3-item power modal, platform grid with CC0 console icons, folder browse view,
 //! and cross-platform search / Wi-Fi OSK overlays.
 
 use super::menu::{PowerAction, SysCategory, SysMenuItem};
 use super::network::NetworkSnapshot;
-use super::silhouettes::{render_platform_media_badge, render_tactile_media};
+use super::silhouettes::{render_framed_cover, render_platform_media_badge, render_tactile_media};
 use super::state::{
     AppState, BgCache, BrowseItem, CategoryTab, DiscSelectState, NetworkPage, SearchFocus,
     SearchModalState, visible_window,
 };
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
-use flux_core::{MediaType, format_play_duration};
+use flux_core::{MediaType, PlatformDef, format_play_duration};
 use flux_libretro::AspectMode;
-use flux_mod::{AnimationSpeed, BrowseMode, ThemeScheme, ThemeVariant};
+use flux_mod::{AnimationSpeed, BrowseMode, CoverPresentation, ThemeScheme, ThemeVariant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
     render_frame_with_net(canvas, state, sys, None);
@@ -57,7 +58,7 @@ pub fn render_frame_with_net(
         (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
     );
 
-    // 1. Cached static gradient canvas + optional wallpaper with 3-layer protective scrim
+    // 1. Cached static gradient canvas + wallpaper (custom, per-platform, or built-in default)
     let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
     let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
         c.theme_idx == state.theme_idx
@@ -162,9 +163,9 @@ pub fn render_frame_with_net(
     let content_y = 66;
     let content_h = 632;
 
-    // Semi-transparent protective container cards when a custom wallpaper is active
+    // Semi-transparent glass protective container cards over wallpaper
     if state.wallpaper_image.is_some() {
-        let panel_bg = with_alpha(card_bg, 206);
+        let panel_bg = with_alpha(card_bg, 196);
         canvas.fill_round_rect(
             left_x - 10,
             content_y - 4,
@@ -261,30 +262,8 @@ pub fn render_frame_with_net(
             &idx_badge,
         );
 
-        // Sub-header row: platform metadata + global suspended game pill (visible across all tabs)
         let sub_y = content_y + 48;
-        let sub_max_w = if let Some(susp) = state.suspended_game.as_ref() {
-            let pill_sz = theme.scaled_font(18);
-            let suffix = " · HOME 秒回";
-            let suffix_w = canvas.measure_text(pill_sz, suffix);
-            let max_pill_w = (left_w * 56 / 100).clamp(180, 300);
-            let title_avail = (max_pill_w - 30 - suffix_w).max(52);
-            let tw = canvas.measure_text(pill_sz, &susp.game_title).min(title_avail);
-            let pill_w = (tw + suffix_w + 30).min(max_pill_w);
-            let pill_h = 30;
-            let px = left_x + left_w - pill_w;
-            let py = sub_y - 3;
-            canvas.fill_round_rect(px, py, pill_w, pill_h, 15, with_alpha(surface, 236));
-            canvas.stroke_round_rect(px, py, pill_w, pill_h, 15, with_alpha(green_live, 190));
-            canvas.fill_circle(px + 13, py + pill_h / 2, 4, green_live);
-            let ty = py + (pill_h - pill_sz as i32) / 2;
-            canvas.draw_text_ellipsis(px + 22, ty, pill_sz, txt_main, title_avail, &susp.game_title);
-            canvas.draw_text(px + 22 + tw, ty, pill_sz, green_live, suffix_w + 4, suffix);
-            (left_w - pill_w - 10).max(80)
-        } else {
-            left_w
-        };
-        canvas.draw_text_ellipsis(left_x, sub_y, sub_sz, txt_subtle, sub_max_w, &sub);
+        canvas.draw_text_ellipsis(left_x, sub_y, sub_sz, txt_subtle, left_w, &sub);
         canvas.fill_rect(left_x, content_y + 82, left_w, 1, with_alpha(divider, 135));
 
         // Main Game List: 6 rows at 84px height, 34px selected / 28px unselected
@@ -508,22 +487,45 @@ pub fn render_frame_with_net(
 
                     if let Some(ptr) = cover_ptr {
                         let img = unsafe { &*ptr };
-                        let sw = (stage_w - 20) as f32 / img.width.max(1) as f32;
-                        let sh = (stage_h - 16) as f32 / img.height.max(1) as f32;
-                        let sc = sw.min(sh);
-                        let dw = ((img.width as f32 * sc) as i32).max(1);
-                        let dh = ((img.height as f32 * sc) as i32).max(1);
-                        let ox = stage_x + (stage_w - dw) / 2;
-                        let oy = stage_y + (stage_h - dh) / 2;
-                        canvas.draw_drop_shadow(ox, oy, dw, dh, 10, theme.shadow_strength);
-                        let (rx, ry, rw, rh) = canvas.draw_image_fit(
-                            img,
-                            stage_x + 10,
-                            stage_y + 8,
-                            stage_w - 20,
-                            stage_h - 16,
-                        );
-                        canvas.stroke_round_rect(rx, ry, rw, rh, 2, hairline);
+                        if state.user_prefs.cover_presentation == CoverPresentation::Framed {
+                            render_framed_cover(
+                                canvas,
+                                &theme,
+                                plat,
+                                &game.title,
+                                Some(img),
+                                0.0,
+                                accent,
+                                card_bg,
+                                surface,
+                                txt_main,
+                                txt_subtle,
+                                hairline,
+                                theme.shadow_strength,
+                                is_light,
+                                stage_x,
+                                stage_y,
+                                stage_w,
+                                stage_h,
+                            );
+                        } else {
+                            let sw = (stage_w - 20) as f32 / img.width.max(1) as f32;
+                            let sh = (stage_h - 16) as f32 / img.height.max(1) as f32;
+                            let sc = sw.min(sh);
+                            let dw = ((img.width as f32 * sc) as i32).max(1);
+                            let dh = ((img.height as f32 * sc) as i32).max(1);
+                            let ox = stage_x + (stage_w - dw) / 2;
+                            let oy = stage_y + (stage_h - dh) / 2;
+                            canvas.draw_drop_shadow(ox, oy, dw, dh, 10, theme.shadow_strength);
+                            let (rx, ry, rw, rh) = canvas.draw_image_fit(
+                                img,
+                                stage_x + 10,
+                                stage_y + 8,
+                                stage_w - 20,
+                                stage_h - 16,
+                            );
+                            canvas.stroke_round_rect(rx, ry, rw, rh, 2, hairline);
+                        }
                     } else {
                         render_tactile_media(
                             canvas,
@@ -682,7 +684,7 @@ pub fn render_frame_with_net(
         let card_info_sz = theme.scaled_font(20);
         canvas.draw_text(cx + 28, cy + 188, card_info_sz, txt_subtle, cw - 56, "1024 × 768 · Mali-G52 GLES2");
         canvas.draw_text(cx + 28, cy + 226, card_info_sz, txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
-        canvas.draw_text(cx + 28, cy + 264, card_info_sz, accent, cw - 56, "支持 Web 强调色与主题扩展");
+        canvas.draw_text(cx + 28, cy + 264, card_info_sz, accent, cw - 56, "支持 Web 强调色与平台壁纸");
     }
 
     if let Some((msg, _)) = &state.status_msg {
@@ -697,11 +699,11 @@ pub fn render_frame_with_net(
         canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 12, toast_sz, txt_main, box_w - 24, msg);
     }
 
-    // 4. Bottom Physical Keycap Bar (y = 708..768)
+    // 4. Bottom Physical Keycap Bar (left) + Fixed-Width Suspended Game Pill (bottom-right)
     if theme.show_key_hints {
         canvas.fill_rect(28, 708, SCREEN_W as i32 - 56, 1, with_alpha(divider, 140));
-        let key_sz = theme.scaled_font(18);
-        let lbl_sz = theme.scaled_font(20);
+        let key_sz = theme.scaled_font(17);
+        let lbl_sz = theme.scaled_font(19);
         let mut kx = 28;
         let ky = 738;
         let a_lbl = match browse_items.get(state.game_idx) {
@@ -721,6 +723,42 @@ pub fn render_frame_with_net(
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "SEL", "收藏", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "核心", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "BACK", "菜单", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+    }
+
+    // Bottom-right fixed-width suspended background game pill (right of keycap bar)
+    if let Some(susp) = state.suspended_game.as_ref() {
+        let pill_w = 272;
+        let pill_h = 40;
+        let px = SCREEN_W as i32 - 28 - pill_w;
+        let py = 718;
+        canvas.fill_round_rect(px, py, pill_w, pill_h, 20, with_alpha(surface, 242));
+        canvas.stroke_round_rect(px, py, pill_w, pill_h, 20, with_alpha(green_live, 215));
+        canvas.fill_circle(px + 16, py + pill_h / 2, 5, green_live);
+
+        let home_sz = theme.scaled_font(17);
+        let home_txt = "HOME";
+        let home_w = canvas.measure_text(home_sz, home_txt) + 14;
+        let home_x = px + pill_w - home_w - 8;
+        canvas.fill_round_rect(home_x, py + 7, home_w, 26, 13, with_alpha(green_live, 42));
+        canvas.draw_text_centered(
+            home_x + home_w / 2,
+            py + 7 + (26 - home_sz as i32) / 2,
+            home_sz,
+            green_live,
+            home_w - 4,
+            home_txt,
+        );
+
+        let title_sz = theme.scaled_font(20);
+        let title_max_w = (home_x - (px + 28) - 8).max(64);
+        canvas.draw_text_ellipsis(
+            px + 28,
+            py + (pill_h - title_sz as i32) / 2,
+            title_sz,
+            txt_main,
+            title_max_w,
+            &susp.game_title,
+        );
     }
 
     // 5. Platform Grid Overlay
@@ -1089,6 +1127,158 @@ fn draw_padlock_icon(canvas: &mut Canvas, x: i32, y: i32, color: u32, bg_col: u3
     canvas.fill_rect(x + 6, y + 9, 1, 3, bg_col);
 }
 
+/// Crisp vector icons for the 6 top-level settings categories.
+fn draw_category_icon(canvas: &mut Canvas, cat: SysCategory, x: i32, y: i32, size: i32, color: u32) {
+    canvas.fill_round_rect(x, y, size, size, 10, with_alpha(color, 30));
+    canvas.stroke_round_rect(x, y, size, size, 10, with_alpha(color, 115));
+    let cx = x + size / 2;
+    let cy = y + size / 2;
+    match cat {
+        SysCategory::Display => {
+            // Monitor bezel + stand
+            canvas.stroke_round_rect(cx - 10, cy - 8, 20, 13, 3, color);
+            canvas.fill_rect(cx - 7, cy - 5, 14, 7, with_alpha(color, 75));
+            canvas.fill_rect(cx - 2, cy + 5, 4, 3, color);
+            canvas.fill_rect(cx - 6, cy + 8, 12, 2, color);
+        }
+        SysCategory::MainUi => {
+            // 2x2 editorial layout tiles
+            canvas.fill_round_rect(cx - 9, cy - 9, 8, 8, 2, color);
+            canvas.fill_round_rect(cx + 1, cy - 9, 8, 8, 2, with_alpha(color, 150));
+            canvas.fill_round_rect(cx - 9, cy + 1, 8, 8, 2, with_alpha(color, 150));
+            canvas.stroke_round_rect(cx + 1, cy + 1, 8, 8, 2, color);
+        }
+        SysCategory::Audio => {
+            // Speaker cone + sound waves
+            canvas.fill_round_rect(cx - 9, cy - 4, 5, 8, 1, color);
+            canvas.fill_round_rect(cx - 5, cy - 7, 5, 14, 2, color);
+            canvas.fill_rect(cx + 3, cy - 4, 2, 8, color);
+            canvas.fill_rect(cx + 7, cy - 7, 2, 14, with_alpha(color, 165));
+        }
+        SysCategory::Controls => {
+            // Gamepad D-pad cross + action dots
+            canvas.stroke_round_rect(cx - 11, cy - 7, 22, 14, 6, color);
+            canvas.fill_rect(cx - 8, cy - 1, 6, 2, color);
+            canvas.fill_rect(cx - 6, cy - 3, 2, 6, color);
+            canvas.fill_circle(cx + 5, cy - 2, 2, color);
+            canvas.fill_circle(cx + 7, cy + 2, 2, color);
+        }
+        SysCategory::Network => {
+            // 3 ascending Wi-Fi signal bars
+            canvas.fill_round_rect(cx - 8, cy + 2, 4, 6, 1, color);
+            canvas.fill_round_rect(cx - 2, cy - 3, 4, 11, 1, color);
+            canvas.fill_round_rect(cx + 4, cy - 8, 4, 16, 1, color);
+        }
+        SysCategory::System => {
+            // 3 horizontal hardware slider bars
+            canvas.fill_rect(cx - 9, cy - 6, 18, 2, with_alpha(color, 150));
+            canvas.fill_circle(cx - 3, cy - 5, 3, color);
+            canvas.fill_rect(cx - 9, cy, 18, 2, with_alpha(color, 150));
+            canvas.fill_circle(cx + 4, cy + 1, 3, color);
+            canvas.fill_rect(cx - 9, cy + 6, 18, 2, with_alpha(color, 150));
+            canvas.fill_circle(cx - 2, cy + 7, 3, color);
+        }
+    }
+}
+
+/// Crisp 26x26 vector icon rendered left of every level-2 settings option label.
+fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: i32, color: u32) {
+    canvas.fill_round_rect(x, y, size, size, 7, with_alpha(color, 26));
+    canvas.stroke_round_rect(x, y, size, size, 7, with_alpha(color, 95));
+    let cx = x + size / 2;
+    let cy = y + size / 2;
+    match item {
+        SysMenuItem::Brightness | SysMenuItem::BlueLight => {
+            canvas.fill_circle(cx, cy, 4, color);
+            canvas.fill_rect(cx - 1, cy - 8, 2, 3, color);
+            canvas.fill_rect(cx - 1, cy + 5, 2, 3, color);
+            canvas.fill_rect(cx - 8, cy - 1, 3, 2, color);
+            canvas.fill_rect(cx + 5, cy - 1, 3, 2, color);
+        }
+        SysMenuItem::AspectRatio | SysMenuItem::BezelOverlay | SysMenuItem::DynamicBezel => {
+            canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
+            canvas.fill_rect(cx - 5, cy - 3, 10, 6, with_alpha(color, 85));
+        }
+        SysMenuItem::ShaderFilter | SysMenuItem::HandheldColor | SysMenuItem::GbPalette => {
+            canvas.fill_circle(cx - 3, cy - 2, 4, with_alpha(color, 210));
+            canvas.fill_circle(cx + 3, cy - 2, 4, with_alpha(color, 130));
+            canvas.fill_circle(cx, cy + 3, 4, with_alpha(color, 175));
+        }
+        SysMenuItem::ThemeSelect | SysMenuItem::AccentMode => {
+            canvas.fill_round_rect(cx - 7, cy - 7, 14, 14, 7, with_alpha(color, 70));
+            canvas.stroke_round_rect(cx - 7, cy - 7, 14, 14, 7, color);
+            canvas.fill_circle(cx, cy, 3, color);
+        }
+        SysMenuItem::Wallpaper | SysMenuItem::WallpaperDim => {
+            canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
+            canvas.fill_circle(cx - 3, cy - 2, 2, color);
+            canvas.fill_rect(cx - 6, cy + 2, 12, 2, with_alpha(color, 180));
+        }
+        SysMenuItem::CoverPresentation => {
+            // Compact cartridge/disc media badge
+            canvas.stroke_round_rect(cx - 6, cy - 7, 12, 14, 2, color);
+            canvas.fill_rect(cx - 4, cy - 4, 8, 6, with_alpha(color, 110));
+            canvas.fill_rect(cx - 3, cy + 4, 6, 2, color);
+        }
+        SysMenuItem::FontScale | SysMenuItem::ListLayout | SysMenuItem::ShowRecentTab => {
+            canvas.fill_rect(cx - 7, cy - 5, 14, 2, color);
+            canvas.fill_rect(cx - 7, cy - 1, 10, 2, with_alpha(color, 190));
+            canvas.fill_rect(cx - 7, cy + 3, 12, 2, with_alpha(color, 150));
+        }
+        SysMenuItem::SystemVolume | SysMenuItem::UiSfx | SysMenuItem::BgmToggle | SysMenuItem::BgmVolume => {
+            canvas.fill_round_rect(cx - 7, cy - 3, 4, 6, 1, color);
+            canvas.fill_round_rect(cx - 4, cy - 5, 4, 10, 1, color);
+            canvas.fill_rect(cx + 2, cy - 3, 2, 6, color);
+            canvas.fill_rect(cx + 5, cy - 5, 2, 10, with_alpha(color, 150));
+        }
+        SysMenuItem::MainControlsHelp
+        | SysMenuItem::FastForwardRate
+        | SysMenuItem::ShowFps
+        | SysMenuItem::AutoSaveLoad
+        | SysMenuItem::HotkeyOverview
+        | SysMenuItem::HotkeyRemap
+        | SysMenuItem::DpadDebounce => {
+            canvas.fill_rect(cx - 7, cy - 1, 8, 2, color);
+            canvas.fill_rect(cx - 4, cy - 4, 2, 8, color);
+            canvas.fill_circle(cx + 4, cy - 2, 2, color);
+            canvas.fill_circle(cx + 6, cy + 2, 2, color);
+        }
+        SysMenuItem::WifiManager | SysMenuItem::NetworkServices => {
+            canvas.fill_rect(cx - 6, cy + 1, 3, 5, color);
+            canvas.fill_rect(cx - 1, cy - 2, 3, 8, color);
+            canvas.fill_rect(cx + 4, cy - 6, 3, 12, color);
+        }
+        SysMenuItem::BluetoothManager => {
+            canvas.fill_rect(cx - 1, cy - 7, 2, 14, color);
+            canvas.fill_rect(cx + 1, cy - 5, 4, 2, color);
+            canvas.fill_rect(cx + 1, cy + 3, 4, 2, color);
+            canvas.fill_rect(cx + 3, cy - 3, 2, 6, with_alpha(color, 180));
+        }
+        SysMenuItem::PowerProfile | SysMenuItem::AutoSleep => {
+            canvas.stroke_circle(cx, cy, 6, color);
+            canvas.fill_rect(cx - 1, cy - 8, 2, 6, color);
+        }
+        SysMenuItem::LedControl => {
+            canvas.stroke_circle(cx, cy, 6, color);
+            canvas.fill_circle(cx, cy, 3, color);
+        }
+        SysMenuItem::ModsManager | SysMenuItem::RescanLibrary => {
+            canvas.fill_round_rect(cx - 7, cy - 5, 6, 3, 1, color);
+            canvas.stroke_round_rect(cx - 7, cy - 3, 14, 10, 2, color);
+        }
+        SysMenuItem::DateTime => {
+            canvas.stroke_circle(cx, cy, 7, color);
+            canvas.fill_rect(cx - 1, cy - 4, 2, 5, color);
+            canvas.fill_rect(cx, cy, 4, 2, color);
+        }
+        SysMenuItem::About => {
+            canvas.stroke_circle(cx, cy, 7, color);
+            canvas.fill_circle(cx, cy - 3, 1, color);
+            canvas.fill_rect(cx - 1, cy - 1, 2, 5, color);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_keycap_hint(
     canvas: &mut Canvas,
@@ -1106,11 +1296,11 @@ fn draw_keycap_hint(
 ) -> i32 {
     let is_accent = cap_bg != neutral_bg;
     let kw = if key.len() <= 1 {
-        32
+        28
     } else {
-        (canvas.measure_text(key_sz, key) + 14).max(44)
+        (canvas.measure_text(key_sz, key) + 10).max(36)
     };
-    let kh = 34;
+    let kh = 32;
     let cap_txt = if is_accent {
         0xFF0A_0D12
     } else if is_light {
@@ -1123,15 +1313,15 @@ fn draw_keycap_hint(
     canvas.draw_text_centered(x + kw / 2, cy - key_sz as i32 / 2 - 1, key_sz, cap_txt, kw - 4, key);
 
     let lw = canvas.measure_text(lbl_sz, label);
-    canvas.draw_text(x + kw + 6, cy - lbl_sz as i32 / 2 - 1, lbl_sz, txt_subtle, lw + 6, label);
-    x + kw + 6 + lw + 12
+    canvas.draw_text(x + kw + 5, cy - lbl_sz as i32 / 2 - 1, lbl_sz, txt_subtle, lw + 4, label);
+    x + kw + 5 + lw + 8
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_platform_grid(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
-    state: &AppState,
+    state: &mut AppState,
     card_bg: u32,
     surface: u32,
     txt_main: u32,
@@ -1155,7 +1345,7 @@ fn render_platform_grid(
     let title_sz = theme.scaled_font(32);
     let hint_sz = theme.scaled_font(21);
     canvas.draw_text(mx + 32, my + 22, title_sz, txt_main, 260, "选择平台");
-    let items = state.grid_platforms();
+    let items: Vec<PlatformDef> = state.grid_platforms().into_iter().cloned().collect();
     let per_page = 12usize;
     let total_pages = items.len().max(1).div_ceil(per_page);
     let cur_page = (state.grid_idx / per_page) + 1;
@@ -1205,28 +1395,36 @@ fn render_platform_grid(
         } else {
             canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, sel_bar);
         }
-        let icon_primary = if selected { sel_bar } else { pcol };
-        let icon_secondary = if selected {
-            with_alpha(sel_bar, 55)
+
+        // Prefer real CC0 console PNG icon from /mnt/sdcard/PlatformIcons/<id>.png, else vector badge
+        if let Some(icon) = state.get_platform_icon(&plat.id) {
+            let icon_cloned = icon.clone();
+            canvas.draw_image_fit(&icon_cloned, cx + card_w - 66, cy + (card_h - 54) / 2, 54, 54);
         } else {
-            card_bg
-        };
-        render_platform_media_badge(
-            canvas,
-            plat.media_type,
-            cx + card_w - 50,
-            cy + (card_h - 36) / 2,
-            36,
-            icon_primary,
-            icon_secondary,
-        );
+            let icon_primary = if selected { sel_bar } else { pcol };
+            let icon_secondary = if selected {
+                with_alpha(sel_bar, 55)
+            } else {
+                card_bg
+            };
+            render_platform_media_badge(
+                canvas,
+                plat.media_type,
+                cx + card_w - 52,
+                cy + (card_h - 38) / 2,
+                38,
+                icon_primary,
+                icon_secondary,
+            );
+        }
+
         let short_name = grid_short_name(&plat.name);
         canvas.draw_text_ellipsis(
             cx + 22,
             cy + 18,
             name_sz,
             if selected { sel_title } else { txt_main },
-            card_w - 78,
+            card_w - 92,
             short_name,
         );
         canvas.draw_text_ellipsis(
@@ -1234,7 +1432,7 @@ fn render_platform_grid(
             cy + 62,
             dir_sz,
             if selected { sel_sub } else { txt_subtle },
-            card_w - 78,
+            card_w - 92,
             &plat.rom_dir,
         );
     }
@@ -1328,6 +1526,9 @@ fn sys_item_value_label(
         SysMenuItem::WallpaperDim => {
             let pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
             format!("◀  {}%  ▶", pct)
+        }
+        SysMenuItem::CoverPresentation => {
+            format!("◀  {}  ▶", state.cover_presentation_label())
         }
         SysMenuItem::FontScale => format!("◀  {}  ▶", state.font_scale_label()),
         SysMenuItem::ListLayout => format!("◀  {}  ▶", state.user_prefs.browse_mode.label()),
@@ -1464,14 +1665,14 @@ fn render_system_menu(
     let mw = 952;
     let mh = 676;
     canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 238));
     canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
 
     let hint_sz = theme.scaled_font(19);
     let bt_available = net.map(|n| n.bt_available).unwrap_or(true);
 
     if let Some(cat) = state.sys_menu.active_category {
-        // Level 2: Category items
+        // Level 2: Category items with left-side vector icons
         let items = SysMenuItem::items_for_category(cat, bt_available);
         let vis_rows = 7usize;
         let row_h = 78;
@@ -1496,13 +1697,16 @@ fn render_system_menu(
             }
             let lcol = if selected { txt_main } else { txt_subtle };
             let vcol = if selected { accent } else { txt_subtle };
+            let icon_col = if selected { accent } else { txt_subtle };
+            draw_item_icon(canvas, item, mx + 44, ry + (row_h - 8 - 28) / 2, 28, icon_col);
+
             let val = sys_item_value_label(state, theme, net, item);
             if let Some(grp) = item.group_header() {
-                canvas.draw_text(mx + 48, ry + 8, grp_sz, accent, 260, grp);
-                canvas.draw_text_ellipsis(mx + 48, ry + 34, lbl_sz, lcol, 420, item.label());
+                canvas.draw_text(mx + 84, ry + 8, grp_sz, accent, 260, grp);
+                canvas.draw_text_ellipsis(mx + 84, ry + 34, lbl_sz, lcol, 390, item.label());
             } else {
                 let ty = ry + (row_h - 8 - lbl_sz as i32) / 2;
-                canvas.draw_text_ellipsis(mx + 48, ty, lbl_sz, lcol, 420, item.label());
+                canvas.draw_text_ellipsis(mx + 84, ty, lbl_sz, lcol, 390, item.label());
             }
             let vw = canvas.measure_text(val_sz, &val).min(380);
             let vy = ry + (row_h - 8 - val_sz as i32) / 2;
@@ -1530,7 +1734,7 @@ fn render_system_menu(
             "[◀▶ / A] 调整或确认   ·   [B] 返回分类   ·   [BACK] 关闭设置",
         );
     } else {
-        // Level 1: 6 top-level categories (1 page, zero scroll)
+        // Level 1: 6 top-level categories with left-side vector icons (1 page, zero scroll)
         let row_h = 92;
         let start_y = my + 24;
         let cat_sz = theme.scaled_font(28);
@@ -1547,8 +1751,9 @@ fn render_system_menu(
             }
             let lcol = if selected { txt_main } else { txt_subtle };
             let scol = if selected { accent } else { txt_subtle };
-            canvas.draw_text(mx + 50, ry + 14, cat_sz, lcol, 360, cat.title());
-            canvas.draw_text_ellipsis(mx + 50, ry + 48, sub_sz, txt_subtle, mw - 180, cat.subtitle());
+            draw_category_icon(canvas, *cat, mx + 46, ry + (row_h - 10 - 38) / 2, 38, scol);
+            canvas.draw_text(mx + 98, ry + 14, cat_sz, lcol, 360, cat.title());
+            canvas.draw_text_ellipsis(mx + 98, ry + 48, sub_sz, txt_subtle, mw - 230, cat.subtitle());
             let count = SysMenuItem::items_for_category(*cat, bt_available).len();
             let badge = format!("{count} 项  ›");
             let bw = canvas.measure_text(chev_sz, &badge);
