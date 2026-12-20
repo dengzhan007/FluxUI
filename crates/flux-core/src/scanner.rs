@@ -334,6 +334,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             wayland: false,
             save_rule: None,
+            perf_profile: None,
         };
 
         let games = scan_platform(&ps1, &root);
@@ -374,6 +375,7 @@ mod tests {
             env: BTreeMap::new(),
             wayland: false,
             save_rule: None,
+            perf_profile: None,
         };
 
         let games = scan_platform(&ports, &root);
