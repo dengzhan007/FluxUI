@@ -328,8 +328,12 @@ impl Canvas {
             return false;
         };
 
+        // Match exact em-pixel scaling (`scale_factor = size / units_per_em`, identical to
+        // CSS/FreeType/fontdue) without `pt_to_px_scale`'s 96/72 DPI magnification.
         let px_scale = chosen
-            .pt_to_px_scale(size as f32)
+            .units_per_em()
+            .filter(|&upm| upm > 0.0)
+            .map(|upm| PxScale::from((size as f32) * chosen.height_unscaled() / upm))
             .unwrap_or_else(|| PxScale::from(size as f32));
         let scaled = chosen.as_scaled(px_scale);
         let gid = chosen.glyph_id(ch);
