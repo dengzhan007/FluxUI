@@ -41,7 +41,7 @@ use launch_fx::{
     launch_duration_ms, render_disc_spin_frame, render_launch_fx, render_launch_fx_fast,
 };
 use menu::{PowerAction, SysMenuItem};
-use network::{NetworkCommand, NetworkManager};
+use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
 use render::{render_frame, render_frame_with_net};
 use state::{
     ActiveGameRow, AppState, BrowseItem, CloudSyncStage, DiscSelectState, LedPulseState,
@@ -58,6 +58,26 @@ use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_c
 /// never auto-run on game launch/exit.
 struct NoopCloudHook;
 impl LaunchHook for NoopCloudHook {}
+
+/// Resolve the live LAN `ip:port` for the Web management UI, returning `None` when offline
+/// or when only a loopback/unroutable address is present.
+pub(crate) fn resolve_web_listen_addr(
+    web_port: Option<u16>,
+    sys: &SystemStatus,
+    net: &NetworkSnapshot,
+) -> Option<String> {
+    let port = web_port?;
+    let ip = net
+        .wifi_ip
+        .as_deref()
+        .filter(|ip| sys.wifi_up && sysinfo::is_usable_lan_ip(ip))
+        .or_else(|| {
+            sys.lan_ip
+                .as_deref()
+                .filter(|ip| sysinfo::is_usable_lan_ip(ip))
+        })?;
+    Some(format!("{ip}:{port}"))
+}
 
 /// Wrap-around upward movement across a `cols`-column platform grid.
 pub(crate) fn grid_move_up(idx: usize, count: usize, cols: usize) -> usize {
@@ -384,14 +404,11 @@ pub fn run_ui(
             net_services: Some(net_services),
             netplay: state.netplay.clone(),
         };
-        let handle = spawn_server(ctx, web_cfg.port);
-        if let Some(ref h) = handle {
-            state.web_listen_addr = Some(h.lan_url.clone());
-        }
-        handle
+        spawn_server(ctx, web_cfg.port)
     } else {
         None
     };
+    let web_port = _web_handle.as_ref().map(|h| h.port);
 
     let mut led_state = LedPulseState::new(&led, state.active_led_color());
     hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
@@ -407,6 +424,7 @@ pub fn run_ui(
         .unwrap()
         .set_display_color(state.display_color_uniforms(None));
     let mut net_mgr = NetworkManager::new();
+    state.web_listen_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
     let mut suspended_session: Option<SuspendedSession> = None;
@@ -580,6 +598,11 @@ pub fn run_ui(
         }
 
         if sys.refresh_if_needed() {
+            dirty_frames = dirty_frames.max(2);
+        }
+        let next_web_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
+        if state.web_listen_addr != next_web_addr {
+            state.web_listen_addr = next_web_addr;
             dirty_frames = dirty_frames.max(2);
         }
 
@@ -1768,11 +1791,11 @@ pub fn run_ui(
                                         .snapshot
                                         .wifi_ip
                                         .as_deref()
+                                        .filter(|ip| sys.wifi_up && sysinfo::is_usable_lan_ip(ip))
                                         .or_else(|| {
-                                            state
-                                                .web_listen_addr
+                                            sys.lan_ip
                                                 .as_deref()
-                                                .and_then(|s| s.split(':').next())
+                                                .filter(|ip| sysinfo::is_usable_lan_ip(ip))
                                         })
                                         .unwrap_or("未联网");
                                     let (smb_on, ftp_port, ftp_on, ssh_on) =
@@ -1792,7 +1815,7 @@ pub fn run_ui(
                                         .web_listen_addr
                                         .as_deref()
                                         .map(|a| format!("http://{a}"))
-                                        .unwrap_or_else(|| "http://<设备IP>:8080".to_string());
+                                        .unwrap_or_else(|| "未联网（连接 Wi-Fi 后自动启用）".to_string());
                                     state.info_modal = Some((
                                         "网络服务 (Web / SMB / FTP / SSH)".to_string(),
                                         vec![
@@ -1884,7 +1907,13 @@ pub fn run_ui(
                                         .web_listen_addr
                                         .as_deref()
                                         .map(|a| format!("http://{a}"))
-                                        .unwrap_or_else(|| "未启动".to_string());
+                                        .unwrap_or_else(|| {
+                                            if web_port.is_some() {
+                                                "未联网（连接 Wi-Fi 后可用）".to_string()
+                                            } else {
+                                                "未启动".to_string()
+                                            }
+                                        });
                                     state.info_modal = Some((
                                         "关于 FluxUI".to_string(),
                                         vec![
@@ -2912,8 +2941,41 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
 
 #[cfg(test)]
 mod tests {
-    use super::{grid_move_down, grid_move_up, parse_debug_input_action, should_wake_on_power_unplug};
+    use super::{
+        NetworkSnapshot, SystemStatus, grid_move_down, grid_move_up, parse_debug_input_action,
+        resolve_web_listen_addr, should_wake_on_power_unplug,
+    };
     use crate::sdl2::InputAction;
+
+    #[test]
+    fn resolve_web_listen_addr_hides_ip_when_offline_or_loopback() {
+        let mut sys = SystemStatus::snapshot_mock();
+        let mut net = NetworkSnapshot::default();
+        assert_eq!(
+            resolve_web_listen_addr(Some(8080), &sys, &net).as_deref(),
+            Some("192.168.1.88:8080")
+        );
+
+        // Wi-Fi IP takes precedence when Wi-Fi is up
+        net.wifi_ip = Some("10.0.0.15".to_string());
+        assert_eq!(
+            resolve_web_listen_addr(Some(8080), &sys, &net).as_deref(),
+            Some("10.0.0.15:8080")
+        );
+
+        // When offline, stale wifi_ip and loopback must not be surfaced
+        sys.wifi_up = false;
+        sys.lan_ip = None;
+        assert_eq!(resolve_web_listen_addr(Some(8080), &sys, &net), None);
+
+        sys.lan_ip = Some("127.0.0.1".to_string());
+        assert_eq!(resolve_web_listen_addr(Some(8080), &sys, &net), None);
+
+        // Disabled web server never reports an address
+        sys.wifi_up = true;
+        sys.lan_ip = Some("192.168.1.88".to_string());
+        assert_eq!(resolve_web_listen_addr(None, &sys, &net), None);
+    }
 
     #[test]
     fn platform_grid_wraps_cleanly_vertically_on_ragged_last_row() {
