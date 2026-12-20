@@ -6,6 +6,49 @@ use super::{InputAction, SystemButtons};
 use flux_mod::DpadDebounceTier;
 use std::time::{Duration, Instant};
 
+/// Tracks physical `KEY_POWER` hold duration to distinguish:
+/// - Short press (`< 900ms` on release) -> `InputAction::PowerButton` (S3 deep sleep)
+/// - Long press (`>= 900ms` while held) -> `InputAction::PowerLongPress` (Power Menu)
+#[derive(Debug, Clone, Default)]
+pub struct PowerButtonTracker {
+    down_at: Option<Instant>,
+    long_fired: bool,
+}
+
+impl PowerButtonTracker {
+    pub const LONG_PRESS_MS: u64 = 900;
+
+    pub fn on_press(&mut self, now: Instant) {
+        if self.down_at.is_none() {
+            self.down_at = Some(now);
+            self.long_fired = false;
+        }
+    }
+
+    /// Call on key release. Emits `InputAction::PowerButton` only if long-press has not fired.
+    pub fn on_release(&mut self, now: Instant) -> Option<InputAction> {
+        let t0 = self.down_at.take()?;
+        let was_long = self.long_fired;
+        self.long_fired = false;
+        if !was_long && now.duration_since(t0) < Duration::from_millis(Self::LONG_PRESS_MS) {
+            Some(InputAction::PowerButton)
+        } else {
+            None
+        }
+    }
+
+    /// Poll each frame while held; fires `InputAction::PowerLongPress` once at `>= 900ms`.
+    pub fn poll(&mut self, now: Instant) -> Option<InputAction> {
+        let t0 = self.down_at?;
+        if !self.long_fired && now.duration_since(t0) >= Duration::from_millis(Self::LONG_PRESS_MS)
+        {
+            self.long_fired = true;
+            return Some(InputAction::PowerLongPress);
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DpadDir {
     Up = 0,
@@ -223,7 +266,7 @@ mod linux_impl {
         hat_y: i8,
         held: HeldButtons,
         dpad_filter: super::DpadDebounceFilter,
-        power_down_at: Option<std::time::Instant>,
+        power_tracker: super::PowerButtonTracker,
     }
 
     impl EvdevDevice {
@@ -342,7 +385,7 @@ mod linux_impl {
                     hat_y: 0,
                     held: HeldButtons::default(),
                     dpad_filter: super::DpadDebounceFilter::default(),
-                    power_down_at: None,
+                    power_tracker: super::PowerButtonTracker::default(),
                 });
             }
             devs
@@ -428,14 +471,10 @@ mod linux_impl {
                             BTN_THUMBR => self.held.r3 = down,
                             KEY_POWER => {
                                 if ev.value == 1 {
-                                    self.power_down_at = Some(now);
+                                    self.power_tracker.on_press(now);
                                 } else if ev.value == 0 {
-                                    if let Some(t) = self.power_down_at.take() {
-                                        if now.duration_since(t)
-                                            < std::time::Duration::from_millis(1200)
-                                        {
-                                            out.push(InputAction::PowerButton);
-                                        }
+                                    if let Some(act) = self.power_tracker.on_release(now) {
+                                        out.push(act);
                                     }
                                 }
                             }
@@ -444,8 +483,9 @@ mod linux_impl {
                         if ev.value == 1 || ev.value == 2 {
                             match ev.code {
                                 BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
-                                BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
-                                    out.push(InputAction::Back)
+                                BTN_SOUTH if ev.value == 1 => out.push(InputAction::Back),
+                                BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
+                                    out.push(InputAction::Menu)
                                 }
                                 BTN_MODE if ev.value == 1 => out.push(InputAction::Home),
                                 BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
@@ -583,6 +623,9 @@ mod linux_impl {
                     },
                     _ => {}
                 }
+            }
+            if let Some(act) = self.power_tracker.poll(now) {
+                out.push(act);
             }
         }
 
@@ -902,6 +945,31 @@ impl ExternalExitTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_button_short_press_emits_sleep_and_long_press_emits_menu_once() {
+        let mut tr = PowerButtonTracker::default();
+        let t0 = Instant::now();
+
+        // Short press (< 900ms) -> PowerButton on release
+        tr.on_press(t0);
+        assert_eq!(tr.poll(t0 + Duration::from_millis(400)), None);
+        assert_eq!(
+            tr.on_release(t0 + Duration::from_millis(450)),
+            Some(InputAction::PowerButton)
+        );
+
+        // Long press (>= 900ms) -> PowerLongPress once while held, None on release
+        let t1 = t0 + Duration::from_millis(1000);
+        tr.on_press(t1);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(899)), None);
+        assert_eq!(
+            tr.poll(t1 + Duration::from_millis(900)),
+            Some(InputAction::PowerLongPress)
+        );
+        assert_eq!(tr.poll(t1 + Duration::from_millis(1200)), None);
+        assert_eq!(tr.on_release(t1 + Duration::from_millis(1300)), None);
+    }
 
     #[test]
     fn dpad_debounce_off_is_passthrough() {
