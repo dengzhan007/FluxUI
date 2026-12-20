@@ -1378,7 +1378,7 @@ pub fn run_ui(
                                     let cur = AspectMode::from_str_lossy(
                                         state.user_prefs.effective_aspect_mode_str(&active_plat_id),
                                     );
-                                    let next = cur.cycle(dir as i32);
+                                    let next = cur.cycle(dir);
                                     state.user_prefs.aspect_mode = next.as_str().to_string();
                                     state.user_prefs.platform_aspect.remove(&active_plat_id);
                                     state.save_user_prefs();
@@ -1388,7 +1388,7 @@ pub fn run_ui(
                                     let next = state
                                         .user_prefs
                                         .effective_video_filter(&active_plat_id)
-                                        .cycle(dir as i32);
+                                        .cycle(dir);
                                     state.user_prefs.video_filter = next;
                                     state.user_prefs.platform_filters.remove(&active_plat_id);
                                     state.save_user_prefs();
