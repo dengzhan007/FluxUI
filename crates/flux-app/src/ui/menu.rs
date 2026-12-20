@@ -42,7 +42,7 @@ impl SysCategory {
     pub fn subtitle(self) -> &'static str {
         match self {
             SysCategory::Display => "亮度 · 滤镜 · 校色 · 边框 · 主题与壁纸",
-            SysCategory::MainUi => "字号 · 列表模式 · 音量与音效 · 按键说明",
+            SysCategory::MainUi => "字号 · 封面样式 · 列表模式 · 音量与音效",
             SysCategory::Game => "快进倍率 · FPS 显示 · 自动读档与保存",
             SysCategory::Controls => "快捷键一览 · 按键映射 · 十字键防抖",
             SysCategory::Network => "Wi-Fi · Web/SMB/FTP/SSH · 蓝牙",
@@ -78,6 +78,7 @@ pub enum SysMenuItem {
 
     // 2. 主界面 (MainUi)
     FontScale,
+    CoverPresentation,
     ListLayout,
     ShowRecentTab,
     SystemVolume,
@@ -128,6 +129,7 @@ impl SysMenuItem {
             Self::WallpaperDim => "壁纸暗化遮罩",
 
             Self::FontScale => "界面字号",
+            Self::CoverPresentation => "封面展示样式",
             Self::ListLayout => "列表浏览模式",
             Self::ShowRecentTab => "显示最近游玩",
             Self::SystemVolume => "系统音量",
@@ -191,6 +193,7 @@ impl SysMenuItem {
             ],
             SysCategory::MainUi => vec![
                 Self::FontScale,
+                Self::CoverPresentation,
                 Self::ListLayout,
                 Self::ShowRecentTab,
                 Self::SystemVolume,
