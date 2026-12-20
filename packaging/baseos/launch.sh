@@ -22,8 +22,21 @@ fi
 export FLUXUI_GAMES_DIR="${FLUXUI_GAMES_DIR:-$DEFAULT_GAMES_DIR}"
 export FLUXUI_SAVES_DIR="${BASEOS_SAVES_DIR:-/mnt/sdcard/Saves}"
 export FLUXUI_BIOS_DIR="${BASEOS_BIOS_DIR:-/mnt/sdcard/Bios}"
-export FLUXUI_INSTANCE_DIR="${BASEOS_INSTANCE_DIR:-/mnt/sdcard/.baseos/instances/fluxui--pocket-ais}"
+export FLUXUI_INSTANCE_DIR="${FLUXUI_INSTANCE_DIR:-/mnt/sdcard/.baseos/instances/fluxui--pocket-ais}"
 export FLUXUI_LED_SOCKET="${FLUXUI_LED_SOCKET:-/run/baseos-led.sock}"
+
+# Seed bundled dArkOS 4:3 handheld bezels into /mnt/sdcard/Bezels without overwriting user overrides.
+if [ -d "$PKG_DIR/assets/bezels" ]; then
+  if mkdir -p /mnt/sdcard/Bezels 2>/dev/null; then
+    for bz in "$PKG_DIR/assets/bezels/"*.png; do
+      [ -f "$bz" ] || continue
+      base="$(basename "$bz")"
+      [ -f "/mnt/sdcard/Bezels/$base" ] || cp "$bz" "/mnt/sdcard/Bezels/$base" 2>/dev/null || true
+    done
+  elif [ -z "${FLUXUI_BEZELS_DIR:-}" ]; then
+    export FLUXUI_BEZELS_DIR="$PKG_DIR/assets/bezels"
+  fi
+fi
 
 cleanup() {
   if [ -x /usr/sbin/baseos-led ]; then
@@ -44,11 +57,11 @@ if command -v killall >/dev/null 2>&1; then
   killall -KILL fluxui >/dev/null 2>&1 || true
 elif command -v pidof >/dev/null 2>&1; then
   for pid in $(pidof fluxui 2>/dev/null || true); do
-    kill -TERM "$pid" 2>/dev/null || true
+    kill -TERM "$pid" >/dev/null 2>&1 || true
   done
   sleep 0.2 2>/dev/null || sleep 1
   for pid in $(pidof fluxui 2>/dev/null || true); do
-    kill -KILL "$pid" 2>/dev/null || true
+    kill -KILL "$pid" >/dev/null 2>&1 || true
   done
 fi
 
