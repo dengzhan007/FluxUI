@@ -3,7 +3,7 @@
 //! - System & emulator log discovery, tail preview, ZIP bundle export, and safe truncation
 //! - Scoped online file manager with strict path-traversal & symlink-escape protection
 //! - System clock (SNTP + timezone) & TF card storage health / fsck self-healing
-//! - PortMaster online installation & GUI adaptation (1024x768 4:3, CJK/English typography, unified A/B mapping)
+//! - PortMaster online/offline/upload installation & GUI adaptation (1024x768 4:3, CJK, unified A/B)
 
 #[path = "syshealth.rs"]
 pub mod syshealth;
@@ -25,6 +25,7 @@ pub const MAX_OTA_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OTA_ENTRIES: usize = 512;
 const MAX_OTA_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_LOG_FILE_ZIP_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_PORTMASTER_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PORTMASTER_ZIP_ENTRIES: usize = 8192;
 const MAX_PORTMASTER_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -34,6 +35,8 @@ pub struct PortMasterInstallResult {
     pub launcher_script: String,
     pub files_extracted: usize,
     pub source_url: String,
+    pub source_mode: String,
+    pub online_error: Option<String>,
     pub adaptation: flux_core::PortMasterApplyReport,
 }
 
@@ -321,11 +324,50 @@ pub fn extract_portmaster_zip(
     Ok((pm_dir, launcher_dst, extracted))
 }
 
+fn resolve_sd_ports_dir(games_dir: &Path) -> PathBuf {
+    flux_core::detect_portmaster_dirs(Some(games_dir))
+        .into_iter()
+        .find(|p| !p.starts_with("/run/emmc-storage"))
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| flux_core::preferred_portmaster_ports_dir(games_dir))
+}
+
+fn install_portmaster_from_zip(
+    zip_path: &Path,
+    games_dir: &Path,
+    user_prefs_path: &Path,
+    source_url: String,
+    source_mode: &str,
+    online_error: Option<String>,
+) -> Result<PortMasterInstallResult, String> {
+    let ports_dir = resolve_sd_ports_dir(games_dir);
+    let (pm_dir, launcher_script, files_extracted) =
+        extract_portmaster_zip(zip_path, &ports_dir)?;
+    let cfg_path = flux_core::PortMasterConfig::path_for_prefs(user_prefs_path);
+    let cfg = flux_core::PortMasterConfig::load(&cfg_path);
+    let adaptation = flux_core::apply_portmaster_adaptation_in(&cfg, Some(games_dir));
+    Ok(PortMasterInstallResult {
+        install_dir: pm_dir.to_string_lossy().into_owned(),
+        launcher_script: launcher_script.to_string_lossy().into_owned(),
+        files_extracted,
+        source_url,
+        source_mode: source_mode.to_string(),
+        online_error,
+        adaptation,
+    })
+}
+
 fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
     let dest_str = dest.to_string_lossy().into_owned();
     let curl_res = Command::new("curl")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--speed-limit",
+            "10240",
+            "--speed-time",
+            "20",
             "--max-time",
             "180",
             "-H",
@@ -337,69 +379,90 @@ fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
         .output();
 
     match curl_res {
-        Ok(out) if out.status.success() && dest.is_file() => return Ok(()),
+        Ok(out) if out.status.success() && dest.is_file() => Ok(()),
         Ok(out) => {
+            let _ = fs::remove_file(dest);
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let wget_res = Command::new("wget")
-                .args(["-q", "-T", "180", "-O", &dest_str, url])
-                .output();
-            if let Ok(wout) = wget_res {
-                if wout.status.success() && dest.is_file() {
-                    return Ok(());
-                }
-            }
-            return Err(if stderr.is_empty() {
-                format!("下载 PortMaster 失败（curl 退出码 {}），请确认设备已连接网络", out.status)
+            Err(if stderr.is_empty() {
+                format!("下载 PortMaster 失败（curl 退出码 {}），可尝试配置镜像或改用离线包", out.status)
             } else {
                 format!("下载 PortMaster 失败：{stderr}")
-            });
+            })
         }
         Err(curl_err) => {
             let wget_res = Command::new("wget")
-                .args(["-q", "-T", "180", "-O", &dest_str, url])
+                .args(["-q", "-T", "20", "--tries=2", "-O", &dest_str, url])
                 .output();
             match wget_res {
-                Ok(wout) if wout.status.success() && dest.is_file() => return Ok(()),
+                Ok(wout) if wout.status.success() && dest.is_file() => Ok(()),
                 Ok(wout) => {
-                    return Err(format!(
-                        "下载 PortMaster 失败（wget 退出码 {}）",
+                    let _ = fs::remove_file(dest);
+                    Err(format!(
+                        "下载 PortMaster 失败（wget 退出码 {}），可尝试配置镜像或改用离线包",
                         wout.status
-                    ));
+                    ))
                 }
-                Err(_) => {
-                    return Err(format!(
-                        "无法调用 curl/wget 下载 PortMaster：{curl_err}"
-                    ));
-                }
+                Err(_) => Err(format!("无法调用 curl/wget 下载 PortMaster：{curl_err}")),
             }
         }
     }
 }
 
-/// Downloads the official `PortMaster.zip` release onto the SD card, extracts it cleanly,
-/// and applies Pocket AIS 1024x768 4:3 + unified A/B adaptation.
+/// Installs PortMaster onto the SD card from the built-in eMMC offline `PortMaster.zip` snapshot.
+pub fn install_portmaster_offline(
+    games_dir: &Path,
+    user_prefs_path: &Path,
+    online_error: Option<String>,
+) -> Result<PortMasterInstallResult, String> {
+    let mut zip_opt = flux_core::detect_offline_portmaster_zip();
+    if zip_opt.is_none() && Path::new(flux_core::launcher::EMMC_BRIDGE_BIN).is_file() {
+        let _ = Command::new(flux_core::launcher::EMMC_BRIDGE_BIN)
+            .arg("mount")
+            .status();
+        zip_opt = flux_core::detect_offline_portmaster_zip();
+    }
+    let Some(zip_path) = zip_opt else {
+        return Err("未检测到 eMMC 内置 PortMaster.zip 离线包".to_string());
+    };
+    let mode = if online_error.is_some() {
+        "offline_fallback"
+    } else {
+        "offline"
+    };
+    install_portmaster_from_zip(
+        &zip_path,
+        games_dir,
+        user_prefs_path,
+        zip_path.to_string_lossy().into_owned(),
+        mode,
+        online_error,
+    )
+}
+
+/// Downloads `PortMaster.zip` (official or user mirror/custom URL) onto the SD card,
+/// extracts it cleanly, and applies Pocket AIS adaptation. Optionally falls back to the
+/// built-in eMMC offline snapshot when online download fails.
 pub fn install_portmaster_online(
     games_dir: &Path,
     user_prefs_path: &Path,
-    custom_url: Option<&str>,
+    custom_source: Option<&str>,
+    fallback_offline: bool,
 ) -> Result<PortMasterInstallResult, String> {
-    let source_url = match custom_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(u) => {
-            if !u.starts_with("https://") && !u.starts_with("http://") {
-                return Err("下载地址必须以 https:// 或 http:// 开头".to_string());
-            }
-            u.to_string()
-        }
-        None => flux_core::PORTMASTER_RELEASE_ZIP_URL.to_string(),
-    };
+    let cfg_path = flux_core::PortMasterConfig::path_for_prefs(user_prefs_path);
+    let mut cfg = flux_core::PortMasterConfig::load(&cfg_path);
 
-    // Reuse an existing SD card Ports directory if PortMaster is already installed there;
-    // otherwise install into `<games_dir>/Ports` (or existing `ports` casing).
-    let ports_dir = flux_core::detect_portmaster_dirs(Some(games_dir))
-        .into_iter()
-        .find(|p| !p.starts_with("/run/emmc-storage"))
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| flux_core::preferred_portmaster_ports_dir(games_dir));
+    let effective_source = match custom_source {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let resolved = flux_core::resolve_portmaster_download_url(Some(trimmed))?;
+            if cfg.download_source != trimmed {
+                cfg.download_source = trimmed.to_string();
+                let _ = cfg.save(&cfg_path);
+            }
+            resolved
+        }
+        None => flux_core::resolve_portmaster_download_url(Some(&cfg.download_source))?,
+    };
 
     let tmp_zip = std::env::temp_dir().join(format!(
         "fluxui_portmaster_{}.zip",
@@ -409,24 +472,30 @@ pub fn install_portmaster_online(
             .unwrap_or(0)
     ));
 
-    let res = (|| -> Result<PortMasterInstallResult, String> {
-        download_file_to(&source_url, &tmp_zip)?;
-        let (pm_dir, launcher_script, files_extracted) =
-            extract_portmaster_zip(&tmp_zip, &ports_dir)?;
-        let cfg_path = flux_core::PortMasterConfig::path_for_prefs(user_prefs_path);
-        let cfg = flux_core::PortMasterConfig::load(&cfg_path);
-        let adaptation = flux_core::apply_portmaster_adaptation_in(&cfg, Some(games_dir));
-        Ok(PortMasterInstallResult {
-            install_dir: pm_dir.to_string_lossy().into_owned(),
-            launcher_script: launcher_script.to_string_lossy().into_owned(),
-            files_extracted,
-            source_url,
-            adaptation,
-        })
+    let online_res = (|| -> Result<PortMasterInstallResult, String> {
+        download_file_to(&effective_source, &tmp_zip)?;
+        install_portmaster_from_zip(
+            &tmp_zip,
+            games_dir,
+            user_prefs_path,
+            effective_source.clone(),
+            "online",
+            None,
+        )
     })();
 
     let _ = fs::remove_file(&tmp_zip);
-    res
+
+    match online_res {
+        Ok(res) => Ok(res),
+        Err(err) if fallback_offline => {
+            match install_portmaster_offline(games_dir, user_prefs_path, Some(err.clone())) {
+                Ok(res) => Ok(res),
+                Err(off_err) => Err(format!("{err}；离线兜底亦不可用：{off_err}")),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Validate and apply an uploaded `fluxui-pocket-ais.zip` OTA package into `pkg_dir`.
@@ -1205,7 +1274,7 @@ pub(crate) fn handle_ops_request(
             }
         }
 
-        // ---- PortMaster Online Install & GUI Adaptation (1024x768 4:3, CJK, A/B) ----
+        // ---- PortMaster Online/Offline/Upload Install & GUI Adaptation ----
         (Method::Get, "/api/ops/portmaster") => {
             let cfg_path = flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
             let cfg = flux_core::PortMasterConfig::load(&cfg_path);
@@ -1222,9 +1291,16 @@ pub(crate) fn handle_ops_request(
                 line_height_scale: Option<f32>,
                 use_pocket_ais_theme: Option<bool>,
                 color_scheme: Option<String>,
+                download_source: Option<String>,
             }
             match read_json_body::<PmPatch>(&mut req) {
                 Ok(p) => {
+                    if let Some(ref src) = p.download_source {
+                        if let Err(e) = flux_core::resolve_portmaster_download_url(Some(src)) {
+                            let _ = req.respond(err_resp(400, &e));
+                            return;
+                        }
+                    }
                     let cfg_path =
                         flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
                     let mut cfg = flux_core::PortMasterConfig::load(&cfg_path);
@@ -1248,6 +1324,9 @@ pub(crate) fn handle_ops_request(
                     }
                     if let Some(v) = p.color_scheme {
                         cfg.color_scheme = v;
+                    }
+                    if let Some(v) = p.download_source {
+                        cfg.download_source = v;
                     }
                     let cfg = cfg.sanitized();
                     if let Err(e) = cfg.save(&cfg_path) {
@@ -1294,18 +1373,32 @@ pub(crate) fn handle_ops_request(
             #[derive(Default, Deserialize)]
             struct InstallReq {
                 url: Option<String>,
+                source: Option<String>,
+                mode: Option<String>,
+                #[serde(default)]
+                fallback_offline: bool,
             }
             let body_req = read_json_body::<InstallReq>(&mut req).unwrap_or_default();
-            match install_portmaster_online(
-                &ctx.games_dir,
-                &ctx.user_prefs_path,
-                body_req.url.as_deref(),
-            ) {
+            let is_offline = body_req
+                .mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("offline"));
+            let custom_src = body_req.source.as_deref().or(body_req.url.as_deref());
+            let res = if is_offline {
+                install_portmaster_offline(&ctx.games_dir, &ctx.user_prefs_path, None)
+            } else {
+                install_portmaster_online(
+                    &ctx.games_dir,
+                    &ctx.user_prefs_path,
+                    custom_src,
+                    body_req.fallback_offline,
+                )
+            };
+            let cfg_path = flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
+            let cfg = flux_core::PortMasterConfig::load(&cfg_path);
+            match res {
                 Ok(install) => {
                     ctx.reload_seq.fetch_add(1, Ordering::Release);
-                    let cfg_path =
-                        flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
-                    let cfg = flux_core::PortMasterConfig::load(&cfg_path);
                     let st = flux_core::inspect_portmaster_status_in(&cfg, Some(&ctx.games_dir));
                     json_resp(
                         200,
@@ -1316,8 +1409,76 @@ pub(crate) fn handle_ops_request(
                         }),
                     )
                 }
-                Err(e) => err_resp(502, &e),
+                Err(e) => {
+                    let st = flux_core::inspect_portmaster_status_in(&cfg, Some(&ctx.games_dir));
+                    json_resp(
+                        502,
+                        json!({
+                            "ok": false,
+                            "error": e,
+                            "offline_available": st.offline_available,
+                        }),
+                    )
+                }
             }
+        }
+        (Method::Post, "/api/ops/portmaster/upload") => {
+            let raw_name = header_val_ops(&req, "X-Filename")
+                .unwrap_or_else(|| "PortMaster.zip".to_string());
+            let tmp_zip = std::env::temp_dir().join(format!(
+                "fluxui_pm_upload_{}.zip",
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let write_res = (|| -> Result<u64, String> {
+                let file = File::create(&tmp_zip)
+                    .map_err(|e| format!("create tmp PortMaster zip failed: {e}"))?;
+                let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                let mut limited = req.as_reader().take(MAX_PORTMASTER_ZIP_BYTES + 1);
+                let written = std::io::copy(&mut limited, &mut writer)
+                    .map_err(|e| format!("stream copy failed: {e}"))?;
+                writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                if written == 0 {
+                    return Err("上传的文件为空".to_string());
+                }
+                if written > MAX_PORTMASTER_ZIP_BYTES {
+                    return Err("PortMaster.zip 超过 128 MiB 限制".to_string());
+                }
+                Ok(written)
+            })();
+            let out = match write_res {
+                Ok(_) => match install_portmaster_from_zip(
+                    &tmp_zip,
+                    &ctx.games_dir,
+                    &ctx.user_prefs_path,
+                    raw_name,
+                    "upload",
+                    None,
+                ) {
+                    Ok(install) => {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        let cfg_path =
+                            flux_core::PortMasterConfig::path_for_prefs(&ctx.user_prefs_path);
+                        let cfg = flux_core::PortMasterConfig::load(&cfg_path);
+                        let st =
+                            flux_core::inspect_portmaster_status_in(&cfg, Some(&ctx.games_dir));
+                        json_resp(
+                            200,
+                            json!({
+                                "ok": true,
+                                "install": install,
+                                "status": st,
+                            }),
+                        )
+                    }
+                    Err(e) => err_resp(400, &e),
+                },
+                Err(e) => err_resp(400, &e),
+            };
+            let _ = fs::remove_file(&tmp_zip);
+            out
         }
 
         // ---- System Clock (SNTP + Timezone) ----
@@ -1710,6 +1871,20 @@ mod tests {
         zw.finish().unwrap();
     }
 
+    fn make_zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in files {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cur.into_inner()
+    }
+
     fn http_call_raw(
         port: u16,
         method: &str,
@@ -1938,7 +2113,7 @@ mod tests {
         let body = String::from_utf8_lossy(&raw);
         assert!(body.contains("0.9.9-ops"));
 
-        // 1b. PortMaster GUI adaptation status, config update & apply
+        // 1b. PortMaster GUI adaptation status, config update, apply & local zip upload
         let (code, raw) = http_call_raw(port, "GET", "/api/ops/portmaster", &[], &[]);
         assert_eq!(code, 200);
         let pm: serde_json::Value = serde_json::from_slice(&raw).unwrap();
@@ -1951,13 +2126,17 @@ mod tests {
             "POST",
             "/api/ops/portmaster/config",
             &[("Content-Type", "application/json")],
-            br#"{"swap_ab":true,"font_scale":1.65,"color_scheme":"Day","language":"en_US"}"#,
+            br#"{"swap_ab":true,"font_scale":1.65,"color_scheme":"Day","language":"en_US","download_source":"https://mirror.example.com/"}"#,
         );
         assert_eq!(code, 200);
         let pm2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(pm2["status"]["config"]["swap_ab"], true);
         assert_eq!(pm2["status"]["config"]["color_scheme"], "Day");
         assert_eq!(pm2["status"]["config"]["language"], "en_US");
+        assert_eq!(
+            pm2["status"]["config"]["download_source"],
+            "https://mirror.example.com/"
+        );
         assert!(pm2["status"]["sdl_gamecontrollerconfig"]
             .as_str()
             .unwrap()
@@ -1965,6 +2144,33 @@ mod tests {
 
         let (code, _) = http_call_raw(port, "POST", "/api/ops/portmaster/apply", &[], &[]);
         assert_eq!(code, 200);
+
+        let pm_zip = make_zip_bytes(&[
+            ("PortMaster/control.txt", b"# control\n"),
+            ("PortMaster/PortMaster.sh", b"#!/bin/bash\necho pm\n"),
+            ("PortMaster/device_info.txt", b"RESOLUTION=$(sdl_resolution.aarch64)\n"),
+        ]);
+        let (code, raw) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/portmaster/upload",
+            &[("X-Filename", "PortMaster.zip")],
+            &pm_zip,
+        );
+        assert_eq!(code, 200);
+        let pm_up: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(pm_up["ok"], true);
+        assert_eq!(pm_up["install"]["source_mode"], "upload");
+        assert_eq!(pm_up["status"]["installed"], true);
+
+        let (code, _) = http_call_raw(
+            port,
+            "POST",
+            "/api/ops/portmaster/upload",
+            &[("X-Filename", "broken.zip")],
+            b"not-a-zip",
+        );
+        assert_eq!(code, 400);
 
         // 2. Clock status & config update
         let (code, raw) = http_call_raw(port, "GET", "/api/ops/clock", &[], &[]);
