@@ -126,7 +126,8 @@ fn normalize_virtual_path(cwd: &str, arg: &str) -> String {
         format!("{cwd}/{arg}")
     };
     let mut parts: Vec<&str> = Vec::new();
-    for seg in base.replace('\\', "/").split('/') {
+    let normalized = base.replace('\\', "/");
+    for seg in normalized.split('/') {
         match seg {
             "" | "." => {}
             ".." => {

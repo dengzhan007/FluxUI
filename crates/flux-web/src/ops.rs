@@ -1609,6 +1609,7 @@ mod tests {
             suspended_game: Arc::new(Mutex::new(None)),
             debug_screenshot: None,
             debug_input_tx: None,
+            net_services: None,
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn server");
