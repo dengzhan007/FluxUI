@@ -746,12 +746,19 @@ mod tests {
         PlatformDef {
             id: "gba".into(),
             name: "Game Boy Advance".into(),
-            short_name: "GBA".into(),
+            category: flux_core::PlatformCategory::Handheld,
+            media_type: flux_core::MediaType::Cart,
+            theme_color: "#3b82f6".into(),
+            led_color: "blue".into(),
             rom_dir: "GBA".into(),
             extensions: vec!["gba".into()],
+            runner: flux_core::RunnerKind::Retroarch,
             core: "mgba_libretro.so".into(),
-            led_color: "blue".into(),
-            ..PlatformDef::default()
+            args: vec![],
+            env: BTreeMap::new(),
+            wayland: false,
+            save_rule: None,
+            perf_profile: None,
         }
     }
 
