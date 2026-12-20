@@ -607,69 +607,28 @@ impl AppState {
         format!("{s:.2}× ({tag})")
     }
 
+    /// Resolve active user custom font path:
+    /// 1. `user_prefs.font_file == Some("default")` => force built-in / theme font (`None`).
+    /// 2. `user_prefs.font_file == Some(name)` => load from `fonts_dir` (or absolute path) if present.
+    /// 3. `None` (or configured file missing) => auto-load the first discovered font in `fonts_dir`
+    ///    (LinkSlot-style drop-in folder auto-loading).
     pub fn resolve_user_font_path(&self) -> Option<PathBuf> {
-        let spec = self.user_prefs.font_file.as_deref()?.trim();
-        if spec.is_empty() {
-            return None;
-        }
-        let p = Path::new(spec);
-        if p.is_absolute() && p.is_file() {
-            Some(p.to_path_buf())
-        } else {
-            let joined = self.fonts_dir.join(spec);
-            joined.is_file().then_some(joined)
-        }
-    }
-
-    pub fn cycle_font_selection(&mut self, dir: i8) -> String {
-        self.fonts = discover_fonts(&self.fonts_dir);
-        let total = self.fonts.len() + 1;
-        let cur_idx = self
-            .user_prefs
-            .font_file
-            .as_deref()
-            .and_then(|cur| {
-                self.fonts.iter().position(|p| {
-                    p.file_name().and_then(|n| n.to_str()) == Some(cur)
-                        || p.to_string_lossy() == cur
-                })
-            })
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let next_idx = if dir < 0 {
-            if cur_idx == 0 {
-                total - 1
-            } else {
-                cur_idx - 1
+        if let Some(spec) = self.user_prefs.font_file.as_deref().map(str::trim) {
+            if spec.eq_ignore_ascii_case("default") {
+                return None;
             }
-        } else {
-            (cur_idx + 1) % total
-        };
-        self.user_prefs.font_file = if next_idx == 0 {
-            None
-        } else {
-            self.fonts[next_idx - 1]
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_string())
-        };
-        self.save_user_prefs();
-        self.font_label()
-    }
-
-    pub fn cycle_font(&mut self, dir: i8, canvas: &mut Canvas) -> String {
-        let lbl = self.cycle_font_selection(dir);
-        self.apply_theme_assets(canvas);
-        lbl
-    }
-
-    pub fn font_label(&self) -> String {
-        self.user_prefs
-            .font_file
-            .as_deref()
-            .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
-            .unwrap_or("默认")
-            .to_string()
+            if !spec.is_empty() {
+                let p = Path::new(spec);
+                if p.is_absolute() && p.is_file() {
+                    return Some(p.to_path_buf());
+                }
+                let joined = self.fonts_dir.join(spec);
+                if joined.is_file() {
+                    return Some(joined);
+                }
+            }
+        }
+        self.fonts.iter().find(|p| p.is_file()).cloned()
     }
 
     pub fn toggle_ui_sfx(&mut self) {
@@ -1796,30 +1755,30 @@ mod tests {
     }
 
     #[test]
-    fn custom_font_resolution_and_cycling() {
+    fn custom_font_resolution_and_auto_load() {
         let dir = std::env::temp_dir().join(format!("fluxui_state_fonts_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("HarmonyOS.ttf"), b"\x00\x01\x00\x00").unwrap();
-        std::fs::write(dir.join("MiSans.otf"), b"OTTO").unwrap();
 
         let mut state = AppState::new_for_snapshot(test_catalog());
         state.fonts_dir = dir.clone();
 
-        assert_eq!(state.font_label(), "默认");
+        // 1. Empty folder -> built-in default
         assert!(state.resolve_user_font_path().is_none());
 
-        assert_eq!(state.cycle_font_selection(1), "HarmonyOS.ttf");
+        // 2. Drop-in folder auto-load (LinkSlot style) when user_prefs.font_file is None
+        std::fs::write(dir.join("HarmonyOS.ttf"), b"\x00\x01\x00\x00").unwrap();
+        std::fs::write(dir.join("MiSans.otf"), b"OTTO").unwrap();
+        state.fonts = discover_fonts(&dir);
         assert_eq!(state.resolve_user_font_path(), Some(dir.join("HarmonyOS.ttf")));
 
-        assert_eq!(state.cycle_font_selection(1), "MiSans.otf");
+        // 3. Explicit selection from Web UI overrides auto-load
+        state.user_prefs.font_file = Some("MiSans.otf".into());
         assert_eq!(state.resolve_user_font_path(), Some(dir.join("MiSans.otf")));
 
-        assert_eq!(state.cycle_font_selection(1), "默认");
+        // 4. Explicit "default" forces built-in Noto even when custom fonts exist
+        state.user_prefs.font_file = Some("default".into());
         assert!(state.resolve_user_font_path().is_none());
-
-        // Reverse wrap
-        assert_eq!(state.cycle_font_selection(-1), "MiSans.otf");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
