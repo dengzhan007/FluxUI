@@ -45,7 +45,7 @@ impl SysCategory {
             SysCategory::MainUi => "字号 · 封面样式 · 列表模式 · 音量与音效",
             SysCategory::Game => "快进倍率 · FPS 显示 · 自动读档与保存",
             SysCategory::Controls => "快捷键一览 · 按键映射 · 十字键防抖",
-            SysCategory::Network => "Wi-Fi · Web/SMB/FTP/SSH · 蓝牙",
+            SysCategory::Network => "Wi-Fi · 云存档方式 · Web/SMB/FTP/SSH · 蓝牙",
             SysCategory::System => "性能 · 息屏 · 灯效 · Mod · 扫描 · 关于",
         }
     }
@@ -99,6 +99,8 @@ pub enum SysMenuItem {
 
     // 5. 网络 (Network)
     WifiManager,
+    CloudSyncProfile,
+    CloudSyncContent,
     NetworkServices,
     BluetoothManager,
 
@@ -147,6 +149,8 @@ impl SysMenuItem {
             Self::DpadDebounce => "十字键防抖",
 
             Self::WifiManager => "Wi-Fi 网络",
+            Self::CloudSyncProfile => "云存档方式",
+            Self::CloudSyncContent => "云同步内容",
             Self::NetworkServices => "网络服务 (Web/SMB/FTP/SSH)",
             Self::BluetoothManager => "蓝牙设备",
 
@@ -170,6 +174,9 @@ impl SysMenuItem {
             Self::FontScale => Some("外观与显示"),
             Self::SystemVolume => Some("声音与音效"),
             Self::MainControlsHelp => Some("主界面按键"),
+            Self::WifiManager => Some("无线连接"),
+            Self::CloudSyncProfile => Some("云存档 (手动同步)"),
+            Self::NetworkServices => Some("共享与外部设备"),
             _ => None,
         }
     }
@@ -207,7 +214,12 @@ impl SysMenuItem {
                 vec![Self::HotkeyOverview, Self::HotkeyRemap, Self::DpadDebounce]
             }
             SysCategory::Network => {
-                let mut v = vec![Self::WifiManager, Self::NetworkServices];
+                let mut v = vec![
+                    Self::WifiManager,
+                    Self::CloudSyncProfile,
+                    Self::CloudSyncContent,
+                    Self::NetworkServices,
+                ];
                 if bt_available {
                     v.push(Self::BluetoothManager);
                 }
@@ -449,7 +461,9 @@ mod tests {
         let without_bt = SysMenuItem::items_for_category(SysCategory::Network, false);
         assert!(with_bt.contains(&SysMenuItem::BluetoothManager));
         assert!(!without_bt.contains(&SysMenuItem::BluetoothManager));
-        assert_eq!(without_bt.len(), 2);
+        assert!(without_bt.contains(&SysMenuItem::CloudSyncProfile));
+        assert!(without_bt.contains(&SysMenuItem::CloudSyncContent));
+        assert_eq!(without_bt.len(), 4);
     }
 
     #[test]
