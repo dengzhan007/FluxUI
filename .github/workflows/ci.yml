@@ -52,16 +52,41 @@ jobs:
           test -n "$LS_BIN"
           cp "$LS_BIN" target/linksave-aarch64
           chmod 0755 target/linksave-aarch64
+      - name: Fetch bundled open-source fonts (Noto Sans CJK SC + Symbols 2 + Emoji)
+        run: |
+          set -euo pipefail
+          mkdir -p target/fonts
+          curl -fsSL -o target/fonts/NotoSansCJKsc-Regular.otf \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf"
+          curl -fsSL -o target/fonts/NotoSansSymbols2-Regular.ttf \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf"
+          curl -fsSL -o target/fonts/NotoEmoji-Regular.ttf \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf"
+          curl -fsSL -o target/fonts/OFL-Noto.txt \
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/LICENSE"
+          for f in target/fonts/NotoSansCJKsc-Regular.otf target/fonts/NotoSansSymbols2-Regular.ttf target/fonts/NotoEmoji-Regular.ttf; do
+            test -s "$f"
+            MAGIC="$(od -An -tx1 -N4 "$f" | tr -d ' \n')"
+            case "$MAGIC" in
+              4f54544f|00010000|74746366) ;;
+              *) echo "Invalid font header for $f: $MAGIC" >&2; exit 1 ;;
+            esac
+          done
+          ls -lh target/fonts
       - name: Stage BaseOS frontend package
         run: |
           STAGE=dist/fluxui
-          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/config" "$STAGE/profiles"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/config" "$STAGE/profiles" "$STAGE/assets/fonts"
           cp target/aarch64-unknown-linux-gnu/device/fluxui "$STAGE/bin/fluxui"
           chmod 0755 "$STAGE/bin/fluxui"
           cp target/linksave-aarch64 "$STAGE/bin/linksave"
           chmod 0755 "$STAGE/bin/linksave"
           cp target/librkcrypto.so "$STAGE/lib/librkcrypto.so"
           chmod 0755 "$STAGE/lib/librkcrypto.so"
+          cp target/fonts/NotoSansCJKsc-Regular.otf "$STAGE/assets/fonts/"
+          cp target/fonts/NotoSansSymbols2-Regular.ttf "$STAGE/assets/fonts/"
+          cp target/fonts/NotoEmoji-Regular.ttf "$STAGE/assets/fonts/"
+          cp target/fonts/OFL-Noto.txt "$STAGE/assets/fonts/"
           cp config/platforms.toml "$STAGE/config/platforms.toml"
           cp packaging/baseos/baseos-frontend.conf "$STAGE/baseos-frontend.conf"
           cp packaging/baseos/profiles/pocket-ais.conf "$STAGE/profiles/pocket-ais.conf"
