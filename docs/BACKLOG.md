@@ -73,7 +73,7 @@
 > **明确不做（Out of Scope）**：在线刮削器（Scraper）、成就系统（全局 / 单游戏 / RetroAchievements）、Web 端浏览器游玩。
 
 ### M15：Fast-Resume 续玩闭环 + 局域网文件共享与 SSH
-- [ ] **Fast-Resume（开机直进上次游戏）**：
+- [x] **Fast-Resume（开机直进上次游戏）**：
   - 安全关机/重启（含游戏内关机）前自动保存当前状态并写入 `fast_resume.toml`，下次开机**不显示恢复提示，直接进入上次游戏**（需换游戏时由用户手动退出）；
   - **崩溃防死循环熔断**：进入恢复前写入 `fast_resume.attempting` 标记，正常运行数秒或正常退出后清除；若因坏档导致崩溃重启，下次开机检测到残留标记自动跳过恢复回到主界面（不占用 BaseOS 开机 `L1`/`R1` 前端选择键）；
   - **全核心分级适配**：
@@ -81,29 +81,29 @@
     - 外置 RetroArch：启动覆盖配置开启 `savestate_auto_save` + `savestate_auto_load`，关机前优雅退出落盘 `.state.auto`，开机直拉恢复画面；
     - 独立模拟器（PPSSPP / DuckStation / DraStic / Flycast）：按 Pocket AIS 预装版本实测能力对接自动即时存档，不支持外部触发存盘的自动降级为开机直进该游戏；
     - PortMaster 等无即时存档程序：关机前优雅退出落盘游戏存档，开机跳过主界面直接拉起（Fast-Launch）。
-- [ ] **退出自动存档 + 长按 A 从头开**：
+- [x] **退出自动存档 + 长按 A 从头开**：
   - 全局与分平台可配置「进入时自动读档」「退出时自动存盘」，退出写入独立 `resume.state` + 缩略图（不覆盖手动槽位）；
   - 主界面**短按 A** 按配置续玩，**长按 A（~0.5s）** 强制跳过自动读档从头开始游戏。
-- [ ] **SMB / FTP 文件共享与 SSH 服务（默认 `root` / `root`）**：
+- [x] **SMB / FTP 文件共享与 SSH 服务（默认 `root` / `root`）**：
   - **默认策略**：**SMB 默认开启**、**FTP 默认开启**、**SSH 默认关闭**，默认用户名和密码统一为 **`root` / `root`**，共享路径指向 `/mnt/sdcard`（屏蔽敏感配置目录）；
   - **界面分工**：三个独立开关统一放在 **Web 管理端**（保持掌机 27 行 START 菜单简洁）；掌机系统内仅保留只读状态展示（本机局域网 IP、SMB / FTP / SSH 当前启停状态与端口、默认用户名密码 `root` / `root`）。
 
 ### M16：Web 合集导入/导出 + `.fxp` 扩展包 + Lua 5.4 Mod 沙箱
-- [ ] **Web 合集导入 / 导出（Collection ZIP）**：
+- [x] **Web 合集导入 / 导出（Collection ZIP）**：
   - 按平台打包导出带 `fluxui-collection.json` 清单的 ZIP（含 ROM、封面、TXT/MP4 简介、攻略、金手指，默认不含存档防覆盖）；
   - Web 端支持 8 MB 分片上传导入，按 ROM SHA-256 自动去重。
-- [ ] **`.fxp` 扩展包（FluxUI Pack）**：
+- [x] **`.fxp` 扩展包（FluxUI Pack）**：
   - 统一扩展名为 **`.fxp`**（包名 `fluxui-pack-<id>-v<version>.fxp`），ZIP 容器 + 根目录 `pack.json`（逐文件 `size` / `sha256` 校验、路径白名单、`installed.json` 安装记录）；
   - 支持 `kind = "core"`（可选核心）、`kind = "platform"`（平台 + DAT + BIOS，不覆盖用户已有 BIOS）与 `kind = "theme"`（主题包）；Web 端支持上传/批量安装与一键卸载（卸载不碰 ROM、存档与用户配置）。
-- [ ] **Lua 5.4 脚本 Mod 沙箱**：
+- [x] **Lua 5.4 脚本 Mod 沙箱**：
   - 在 `flux-mod` 引入内嵌 Lua 5.4 运行时（`mlua` vendored），支持 `action.json` + `main.lua` 钩子（`after_boot`、`before/after_upload`、`before/after_download`、`after_sync`、`manual` 手动动作卡片）；
   - 配套 `mod_permissions.toml` 细粒度权限授权表（默认隔离文件系统，仅按授权开放受限 API）与 Web 端权限管理页。
 
 ### M17：局域网联机（LAN Netplay）
-- [ ] **直启核心局域网联机（同 Wi-Fi 优先）**：
-  - 在 `flux-libretro` 实现创建主机 / 局域网 UDP 广播发现加入 / 2P–4P 房间座位管理，按 ROM SHA-256 校验同卡一致性；
+- [x] **直启核心局域网联机（同 Wi-Fi 优先）**：
+  - 在 `flux-libretro` 实现创建主机 / 局域网 UDP 广播发现加入 / 2P–4P 多设备房间座位管理，按 ROM SHA-256 校验同卡一致性；
   - 支持锁步同步、断线短时宽限、主机换卡通知，联机期间自动禁用金手指与云同步；
-  - 优先覆盖 FC / SFC / MD / GBA（mGBA 电缆 & gpSP netpacket），后续视 Pocket AIS `aic8800_fdrv` 驱动 AP 模式实测能力决定是否补齐专用热点直连。
+  - 优先覆盖 FC / SFC / MD / GBA（mGBA 电缆 & gpSP netpacket）；已实测 Pocket AIS `aic8800_fdrv` 驱动原生支持 STA + AP 并发（镜像未预装 `hostapd`/`dnsmasq`，专用热点直连留作后续可选评估）。
 
 ## 里程碑路线图
 
@@ -119,6 +119,6 @@
 - **M12（已合入 `main`）**：实机 20/21 核心平台全链路打通与稳帧压测、Wayland 沙箱与 `HOME`/`BACK` 热键闭环。
 - **M13（已合入 `main` @ `ffc3b1bf`）**：GLES2 `Scanline`/`LcdGrid` 着色器修复、单 Pass 动态环境光反射边框与持久化开关、eMMC 24 个经典扩展平台补齐。
 - **M14（已合入 `main` @ `735818f0` / PR #36–#46）**：BusyBox BaseOS Wi-Fi 后端与加密矢量锁、内置 OFL Noto 三字体回退链、TF 卡 `/mnt/sdcard/Fonts/` 自动加载 + Web 自定义字体热重载、`ab_glyph` 懒加载与精确 em 像素换算（冷启动 ~26s → `~2s`，`VmRSS` ~729 MB → `~81.4 MB`）全量实机验收通过。
-- **M15（规划中）**：Fast-Resume 无提示开机直进 + 退出自动存档/长按 A 从头开 + Web 开关 SMB/FTP（默认开）/SSH（默认关，统一 `root`/`root`）。
-- **M16（规划中）**：Web 合集导入/导出 + `.fxp` 扩展包（FluxUI Pack）+ Lua 5.4 脚本 Mod 沙箱。
-- **M17（规划中）**：直启核心局域网联机（LAN Netplay）。
+- **M15（已合入 `main` @ `a055d93` / PR #48–#51）**：Fast-Resume 无提示开机直进 + 退出自动存档/长按 A 从头开 + Web 开关 SMB/FTP（默认开）/SSH（默认关，统一 `root`/`root`）+ 4 档 RK3562 CPU/GPU OPP 与标定 PWM 风扇温控闭环。
+- **M16（已合入 `main` @ `e74d926` / PR #52）**：Web 合集导入/导出（8 MiB 分片 + SHA-256 去重）+ `.fxp` 扩展包（FluxUI Pack）+ Lua 5.4 脚本 Mod 沙箱。
+- **M17（已合入 `main` @ `4f380ad` / PR #53）**：直启核心多设备局域网联机（LAN Netplay，UDP 发现 / TCP 2P–4P 房间 / SHA-256 校验 / 锁步同步 / 宽限重连 / GBA Netpacket）。
