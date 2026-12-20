@@ -1,0 +1,408 @@
+//! PWM fan hardware discovery, thermal telemetry, and background curve controller.
+//!
+//! Verified Pocket AIS hardware layout:
+//! - Fan hwmon: `/sys/class/hwmon/hwmon5 -> ../../devices/platform/pwm-fan/hwmon/hwmon5`
+//!   (`pwm1` accepts `0..=255`; `0` lets the kernel gate `fan-vcc`, optional `fan1_input` RPM)
+//! - SoC thermal: `/sys/class/thermal/thermal_zone0` (`type = soc-thermal`, `temp` in millidegrees C)
+//! - Battery thermal: `/sys/class/thermal/thermal_zone1` (`type = battery`, `temp` in millidegrees C)
+
+use flux_mod::{FanCurvePoint, FanMode, FanPrefs, UserPrefs};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+pub fn default_hwmon_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_HWMON_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/class/hwmon"))
+}
+
+pub fn default_thermal_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_THERMAL_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/class/thermal"))
+}
+
+pub fn pct_to_pwm(pct: u8) -> u8 {
+    let clamped = pct.min(100) as u16;
+    ((clamped * 255 + 50) / 100) as u8
+}
+
+pub fn pwm_to_pct(pwm: u8) -> u8 {
+    (((pwm as u16) * 100 + 127) / 255).min(100) as u8
+}
+
+/// Discover the Linux `pwm-fan` hwmon node containing `pwm1`.
+pub fn discover_fan_hwmon(hwmon_root: &Path) -> Option<PathBuf> {
+    let Ok(entries) = fs::read_dir(hwmon_root) else {
+        return None;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("pwm1").exists())
+        .collect();
+    dirs.sort();
+
+    for dir in &dirs {
+        let name_matches = fs::read_to_string(dir.join("name"))
+            .map(|s| s.trim().to_ascii_lowercase().contains("fan"))
+            .unwrap_or(false);
+        let link_matches = fs::read_link(dir)
+            .ok()
+            .or_else(|| fs::canonicalize(dir).ok())
+            .map(|p| p.to_string_lossy().to_ascii_lowercase().contains("pwm-fan"))
+            .unwrap_or(false);
+        if name_matches || link_matches {
+            return Some(dir.clone());
+        }
+    }
+    dirs.into_iter().next()
+}
+
+/// Read `(soc_temp_c, battery_temp_c)` from Linux thermal zones (millidegrees C -> °C).
+pub fn read_thermal_temps(thermal_root: &Path) -> (Option<f32>, Option<f32>) {
+    let Ok(entries) = fs::read_dir(thermal_root) else {
+        return (None, None);
+    };
+    let mut zones: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("thermal_zone"))
+        })
+        .collect();
+    zones.sort();
+
+    let mut soc_exact: Option<f32> = None;
+    let mut soc_fuzzy: Option<f32> = None;
+    let mut first_temp: Option<f32> = None;
+    let mut battery: Option<f32> = None;
+
+    for zone in zones {
+        let Ok(raw_temp) = fs::read_to_string(zone.join("temp")) else {
+            continue;
+        };
+        let Ok(milli_c) = raw_temp.trim().parse::<i32>() else {
+            continue;
+        };
+        let temp_c = (milli_c as f32 / 100.0).round() / 10.0;
+        if first_temp.is_none() {
+            first_temp = Some(temp_c);
+        }
+        let ztype = fs::read_to_string(zone.join("type"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if ztype == "soc-thermal" {
+            soc_exact = Some(temp_c);
+        } else if soc_fuzzy.is_none() && (ztype.contains("soc") || ztype.contains("cpu")) {
+            soc_fuzzy = Some(temp_c);
+        } else if battery.is_none() && (ztype == "battery" || ztype.contains("bat")) {
+            battery = Some(temp_c);
+        }
+    }
+
+    (soc_exact.or(soc_fuzzy).or(first_temp), battery)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FanSnapshot {
+    pub available: bool,
+    pub hwmon_name: Option<String>,
+    pub hwmon_path: Option<String>,
+    pub soc_temp_c: Option<f32>,
+    pub battery_temp_c: Option<f32>,
+    pub target_duty_pct: u8,
+    pub pwm_raw: Option<u8>,
+    pub duty_pct: Option<u8>,
+    pub rpm: Option<u32>,
+    pub prefs: FanPrefs,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FanPatch {
+    pub mode: Option<FanMode>,
+    pub fixed_pct: Option<u8>,
+    pub curve: Option<Vec<FanCurvePoint>>,
+}
+
+impl FanPatch {
+    pub fn apply_to(&self, prefs: &mut FanPrefs) {
+        if let Some(m) = self.mode {
+            prefs.mode = m;
+        }
+        if let Some(pct) = self.fixed_pct {
+            prefs.fixed_pct = pct.min(100);
+        }
+        if let Some(ref curve) = self.curve {
+            if !curve.is_empty() {
+                prefs.curve = curve.clone();
+            }
+        }
+        *prefs = prefs.clamped();
+    }
+}
+
+fn read_hwmon_metrics(dir: &Path) -> (Option<String>, Option<u8>, Option<u8>, Option<u32>) {
+    let hwmon_name = fs::read_to_string(dir.join("name"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pwm_raw = fs::read_to_string(dir.join("pwm1"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .map(|v| v.min(255) as u8);
+    let duty_pct = pwm_raw.map(pwm_to_pct);
+    let rpm = fs::read_to_string(dir.join("fan1_input"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    (hwmon_name, pwm_raw, duty_pct, rpm)
+}
+
+/// Read current fan telemetry and preferences without writing sysfs.
+pub fn read_fan_snapshot_in(
+    prefs: &FanPrefs,
+    hwmon_root: &Path,
+    thermal_root: &Path,
+) -> FanSnapshot {
+    let clean = prefs.clamped();
+    let (soc_temp_c, battery_temp_c) = read_thermal_temps(thermal_root);
+    let target_duty_pct = clean.evaluate_duty_pct(soc_temp_c);
+    if let Some(dir) = discover_fan_hwmon(hwmon_root) {
+        let (hwmon_name, pwm_raw, duty_pct, rpm) = read_hwmon_metrics(&dir);
+        FanSnapshot {
+            available: true,
+            hwmon_name,
+            hwmon_path: Some(dir.to_string_lossy().into_owned()),
+            soc_temp_c,
+            battery_temp_c,
+            target_duty_pct,
+            pwm_raw,
+            duty_pct,
+            rpm,
+            prefs: clean,
+            error: None,
+        }
+    } else {
+        FanSnapshot {
+            available: false,
+            hwmon_name: None,
+            hwmon_path: None,
+            soc_temp_c,
+            battery_temp_c,
+            target_duty_pct,
+            pwm_raw: None,
+            duty_pct: None,
+            rpm: None,
+            prefs: clean,
+            error: None,
+        }
+    }
+}
+
+/// Evaluate and apply `prefs` to the discovered `pwm-fan` `pwm1` sysfs node.
+/// When `last_written_pwm` is provided, duplicate writes with the same PWM value are skipped.
+pub fn apply_fan_prefs_in(
+    prefs: &FanPrefs,
+    hwmon_root: &Path,
+    thermal_root: &Path,
+    last_written_pwm: Option<&mut Option<u8>>,
+) -> FanSnapshot {
+    let clean = prefs.clamped();
+    let (soc_temp_c, battery_temp_c) = read_thermal_temps(thermal_root);
+    let target_duty_pct = clean.evaluate_duty_pct(soc_temp_c);
+    let target_pwm = pct_to_pwm(target_duty_pct);
+
+    let Some(dir) = discover_fan_hwmon(hwmon_root) else {
+        return FanSnapshot {
+            available: false,
+            hwmon_name: None,
+            hwmon_path: None,
+            soc_temp_c,
+            battery_temp_c,
+            target_duty_pct,
+            pwm_raw: None,
+            duty_pct: None,
+            rpm: None,
+            prefs: clean,
+            error: None,
+        };
+    };
+
+    let should_write = match &last_written_pwm {
+        Some(prev) => **prev != Some(target_pwm),
+        None => true,
+    };
+
+    let mut error = None;
+    if should_write {
+        let pwm_path = dir.join("pwm1");
+        if let Err(e) = fs::write(&pwm_path, target_pwm.to_string()) {
+            error = Some(format!("write {} failed: {e}", pwm_path.display()));
+        } else if let Some(prev) = last_written_pwm {
+            *prev = Some(target_pwm);
+        }
+    }
+
+    let (hwmon_name, pwm_raw, duty_pct, rpm) = read_hwmon_metrics(&dir);
+    FanSnapshot {
+        available: true,
+        hwmon_name,
+        hwmon_path: Some(dir.to_string_lossy().into_owned()),
+        soc_temp_c,
+        battery_temp_c,
+        target_duty_pct,
+        pwm_raw,
+        duty_pct,
+        rpm,
+        prefs: clean,
+        error,
+    }
+}
+
+pub fn read_fan_snapshot(prefs: &FanPrefs) -> FanSnapshot {
+    read_fan_snapshot_in(prefs, &default_hwmon_dir(), &default_thermal_dir())
+}
+
+pub fn apply_fan_prefs(prefs: &FanPrefs) -> FanSnapshot {
+    apply_fan_prefs_in(prefs, &default_hwmon_dir(), &default_thermal_dir(), None)
+}
+
+/// Spawn a lightweight background thread that updates `pwm1` every 2 seconds according to
+/// `user.toml`'s `[fan]` config and live SoC temperature. Exits immediately if no `pwm-fan`
+/// hwmon node is present (e.g. on desktop/CI hosts).
+pub fn spawn_fan_controller(
+    prefs_path: PathBuf,
+    stop: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    let hwmon_root = default_hwmon_dir();
+    if discover_fan_hwmon(&hwmon_root).is_none() {
+        return None;
+    }
+    let thermal_root = default_thermal_dir();
+    thread::Builder::new()
+        .name("fluxui-fan-ctrl".into())
+        .spawn(move || {
+            let mut last_pwm: Option<u8> = None;
+            while !stop.load(Ordering::Acquire) {
+                let prefs = UserPrefs::load(&prefs_path).fan.clamped();
+                let _ = apply_fan_prefs_in(&prefs, &hwmon_root, &thermal_root, Some(&mut last_pwm));
+                for _ in 0..10 {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        })
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_mock_sysfs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("fluxui_fan_test_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let hwmon = root.join("hwmon");
+        let thermal = root.join("thermal");
+        fs::create_dir_all(hwmon.join("hwmon0")).unwrap();
+        fs::write(hwmon.join("hwmon0/name"), "soc_thermal\n").unwrap();
+
+        fs::create_dir_all(hwmon.join("hwmon5")).unwrap();
+        fs::write(hwmon.join("hwmon5/name"), "pwmfan\n").unwrap();
+        fs::write(hwmon.join("hwmon5/pwm1"), "0\n").unwrap();
+        fs::write(hwmon.join("hwmon5/fan1_input"), "3200\n").unwrap();
+
+        fs::create_dir_all(thermal.join("thermal_zone0")).unwrap();
+        fs::write(thermal.join("thermal_zone0/type"), "soc-thermal\n").unwrap();
+        fs::write(thermal.join("thermal_zone0/temp"), "65000\n").unwrap();
+
+        fs::create_dir_all(thermal.join("thermal_zone1")).unwrap();
+        fs::write(thermal.join("thermal_zone1/type"), "battery\n").unwrap();
+        fs::write(thermal.join("thermal_zone1/temp"), "28500\n").unwrap();
+
+        (root, hwmon, thermal)
+    }
+
+    #[test]
+    fn pwm_pct_conversion_roundtrips_cleanly() {
+        assert_eq!(pct_to_pwm(0), 0);
+        assert_eq!(pct_to_pwm(50), 128);
+        assert_eq!(pct_to_pwm(100), 255);
+        assert_eq!(pwm_to_pct(0), 0);
+        assert_eq!(pwm_to_pct(128), 50);
+        assert_eq!(pwm_to_pct(255), 100);
+    }
+
+    #[test]
+    fn discovers_pwmfan_and_applies_modes_and_custom_curve() {
+        let (root, hwmon, thermal) = setup_mock_sysfs("apply");
+
+        let found = discover_fan_hwmon(&hwmon).expect("should find hwmon5");
+        assert_eq!(found.file_name().and_then(|s| s.to_str()), Some("hwmon5"));
+
+        let (soc, bat) = read_thermal_temps(&thermal);
+        assert_eq!(soc, Some(65.0));
+        assert_eq!(bat, Some(28.5));
+
+        // Default Auto at 65°C -> 65% -> pwm1 = 166
+        let mut last_pwm = None;
+        let snap = apply_fan_prefs_in(&FanPrefs::default(), &hwmon, &thermal, Some(&mut last_pwm));
+        assert!(snap.available);
+        assert_eq!(snap.hwmon_name.as_deref(), Some("pwmfan"));
+        assert_eq!(snap.target_duty_pct, 65);
+        assert_eq!(snap.pwm_raw, Some(pct_to_pwm(65)));
+        assert_eq!(snap.duty_pct, Some(65));
+        assert_eq!(snap.rpm, Some(3200));
+        assert!(snap.error.is_none());
+
+        // Off mode -> pwm1 = 0
+        let off = FanPrefs {
+            mode: FanMode::Off,
+            ..FanPrefs::default()
+        };
+        let snap = apply_fan_prefs_in(&off, &hwmon, &thermal, Some(&mut last_pwm));
+        assert_eq!(snap.target_duty_pct, 0);
+        assert_eq!(snap.pwm_raw, Some(0));
+        assert_eq!(fs::read_to_string(hwmon.join("hwmon5/pwm1")).unwrap().trim(), "0");
+
+        // Custom fixed 80% -> pwm1 = 204
+        let fixed = FanPrefs {
+            mode: FanMode::CustomFixed,
+            fixed_pct: 80,
+            ..FanPrefs::default()
+        };
+        let snap = apply_fan_prefs_in(&fixed, &hwmon, &thermal, Some(&mut last_pwm));
+        assert_eq!(snap.target_duty_pct, 80);
+        assert_eq!(snap.pwm_raw, Some(204));
+
+        // Custom curve at 65°C between (60, 40) and (70, 80) -> 60% -> pwm1 = 153
+        let custom = FanPrefs {
+            mode: FanMode::CustomCurve,
+            fixed_pct: 50,
+            curve: vec![
+                FanCurvePoint { temp_c: 40, duty_pct: 0 },
+                FanCurvePoint { temp_c: 60, duty_pct: 40 },
+                FanCurvePoint { temp_c: 70, duty_pct: 80 },
+                FanCurvePoint { temp_c: 80, duty_pct: 100 },
+            ],
+        };
+        let snap = apply_fan_prefs_in(&custom, &hwmon, &thermal, Some(&mut last_pwm));
+        assert_eq!(snap.target_duty_pct, 60);
+        assert_eq!(snap.pwm_raw, Some(153));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
