@@ -1,14 +1,15 @@
 //! Editorial Dark / Paper magazine renderer, persistent status cluster, keycap bar,
 //! bottom-right suspended game pill, 6-category linkSlot settings menu with left-side vector
-//! icons, 3-item power modal, platform grid with CC0 console icons, folder browse view,
-//! and cross-platform search / Wi-Fi OSK overlays.
+//! icons, START quick modal (core + cloud sync), manual cloud sync overlay, 3-item power modal,
+//! platform grid with CC0 console icons, folder browse view, and search / Wi-Fi OSK overlays.
 
 use super::menu::{PowerAction, SysCategory, SysMenuItem};
 use super::network::NetworkSnapshot;
 use super::silhouettes::{render_framed_cover, render_platform_media_badge, render_tactile_media};
 use super::state::{
-    AppState, BgCache, BrowseItem, CategoryTab, DiscSelectState, NetworkPage, SearchFocus,
-    SearchModalState, visible_window,
+    AppState, BgCache, BrowseItem, CategoryTab, CloudSyncOverlayState, CloudSyncStage,
+    DiscSelectState, NetworkPage, SearchFocus, SearchModalState, StartQuickModalState,
+    visible_window,
 };
 use super::sysinfo::SystemStatus;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
@@ -659,8 +660,8 @@ pub fn render_frame_with_net(
         canvas.draw_text_ellipsis(left_x + 16, content_y + 135, path_sz, txt_main, pw - 24, &path_str);
 
         let tip_sz = theme.scaled_font(20);
-        canvas.draw_text(left_x, content_y + 196, tip_sz, txt_subtle, left_w, "•  按 Y 浏览全部平台");
-        canvas.draw_text(left_x, content_y + 234, tip_sz, txt_subtle, left_w, "•  按 X 打开全库即时搜索");
+        canvas.draw_text(left_x, content_y + 196, tip_sz, txt_subtle, left_w, "•  短按 Y 浏览平台 · 长按 Y 手动云同步");
+        canvas.draw_text(left_x, content_y + 234, tip_sz, txt_subtle, left_w, "•  按 START 切换核心与云存档方式");
         canvas.draw_text(left_x, content_y + 272, tip_sz, txt_subtle, left_w, "•  按 BACK 打开系统设置菜单");
 
         let cx = right_x + 24;
@@ -690,13 +691,50 @@ pub fn render_frame_with_net(
     if let Some((msg, _)) = &state.status_msg {
         let toast_sz = theme.scaled_font(20);
         let tw = canvas.measure_text(toast_sz, msg);
-        let box_w = (tw + 48).clamp(220, 640);
+        let box_w = (tw + 48).clamp(220, 680);
         let bx = (SCREEN_W as i32 - box_w) / 2;
         let by = 648;
         canvas.draw_drop_shadow(bx, by, box_w, 46, 12, theme.shadow_strength);
         canvas.fill_round_rect(bx, by, box_w, 46, 12, card_bg);
         canvas.stroke_round_rect(bx, by, box_w, 46, 12, with_alpha(accent, 190));
         canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 12, toast_sz, txt_main, box_w - 24, msg);
+    }
+
+    // Long-press Y hold progress pill on main screen
+    if state.y_hold_progress > 0.08
+        && !state.sys_menu.open
+        && !state.power_menu.open
+        && !state.show_grid
+        && state.start_modal.is_none()
+        && state.cloud_sync_overlay.is_none()
+        && state.search_modal.is_none()
+        && state.game_detail.is_none()
+        && state.guide_reader.is_none()
+        && state.disc_select.is_none()
+        && state.info_modal.is_none()
+        && state.network_page == NetworkPage::None
+    {
+        let bw = 340;
+        let bh = 54;
+        let bx = (SCREEN_W as i32 - bw) / 2;
+        let by = 636;
+        canvas.draw_drop_shadow(bx, by, bw, bh, 14, theme.shadow_strength);
+        canvas.fill_round_rect(bx, by, bw, bh, 14, with_alpha(card_bg, 244));
+        canvas.stroke_round_rect(bx, by, bw, bh, 14, with_alpha(accent, 210));
+        canvas.draw_text_centered(
+            SCREEN_W as i32 / 2,
+            by + 8,
+            theme.scaled_font(18),
+            txt_main,
+            bw - 24,
+            "继续按住 Y 触发手动云同步",
+        );
+        let track_x = bx + 20;
+        let track_y = by + 36;
+        let track_w = bw - 40;
+        canvas.fill_round_rect(track_x, track_y, track_w, 7, 3, surface);
+        let fill_w = ((track_w as f32 * state.y_hold_progress.clamp(0.0, 1.0)) as i32).max(6);
+        canvas.fill_round_rect(track_x, track_y, fill_w, 7, 3, accent);
     }
 
     // 4. Bottom Physical Keycap Bar (left) + Fixed-Width Suspended Game Pill (bottom-right)
@@ -721,7 +759,7 @@ pub fn render_frame_with_net(
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "搜索", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "SEL", "收藏", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "核心", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+        kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "核心/云", badge_bg, is_light, badge_bg, hairline, txt_subtle);
         let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "BACK", "菜单", badge_bg, is_light, badge_bg, hairline, txt_subtle);
     }
 
@@ -865,6 +903,24 @@ pub fn render_frame_with_net(
         );
     }
 
+    // 7.2. START Quick Modal (Core + Cloud Sync Profile/Content + Manual Sync)
+    if let Some(sm) = state.start_modal.as_ref() {
+        render_start_quick_modal(
+            canvas,
+            &theme,
+            state,
+            sm,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+            is_light,
+        );
+    }
+
     // 7.5. Game Detail Modal (TXT synopsis + looping MP4 preview + guide entry)
     if state.game_detail.is_some() {
         super::details::render_game_detail_modal(canvas, &theme, state, accent);
@@ -873,6 +929,23 @@ pub fn render_frame_with_net(
     // 7.6. Guide Reader Overlay (TXT / EPUB, layered above Game Detail)
     if let Some(reader) = state.guide_reader.as_mut() {
         super::guide::render_guide_reader(canvas, &theme, reader, accent);
+    }
+
+    // 7.7. Manual Cloud Sync Progress / Result Overlay
+    if let Some(overlay) = state.cloud_sync_overlay.as_ref() {
+        render_cloud_sync_overlay(
+            canvas,
+            &theme,
+            overlay,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+            is_light,
+        );
     }
 
     // 7.8. Long-Press Power Menu Modal (topmost interactive modal)
@@ -904,6 +977,210 @@ pub fn render_frame_with_net(
             accent,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_start_quick_modal(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &AppState,
+    sm: &StartQuickModalState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 680;
+    let mh = 424;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, 18, with_alpha(card_bg, 248));
+    canvas.stroke_round_rect(mx, my, mw, mh, 18, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let badge_sz = theme.scaled_font(18);
+    let plat_tag = sm.platform.id.to_uppercase();
+    let bw = canvas.measure_text(badge_sz, &plat_tag) + 20;
+    canvas.fill_round_rect(mx + mw - 28 - bw, my + 22, bw, 30, 10, with_alpha(accent, 42));
+    canvas.stroke_round_rect(mx + mw - 28 - bw, my + 22, bw, 30, 10, with_alpha(accent, 190));
+    canvas.draw_text_centered(
+        mx + mw - 28 - bw / 2,
+        my + 27,
+        badge_sz,
+        accent,
+        bw - 6,
+        &plat_tag,
+    );
+
+    let header = sm
+        .game
+        .as_ref()
+        .map(|g| g.title.as_str())
+        .unwrap_or(sm.platform.name.as_str());
+    canvas.draw_text_ellipsis(mx + 28, my + 22, title_sz, txt_main, mw - 72 - bw, header);
+    canvas.fill_rect(mx + 26, my + 66, mw - 52, 1, with_alpha(divider, 160));
+
+    let core_val = if let Some(g) = sm.game.as_ref() {
+        format!("◀  {}  ▶", state.game_core_override_label(&sm.platform, &g.rom_path))
+    } else {
+        format!("◀  {}  ▶", state.active_core_label(&sm.platform))
+    };
+    let cloud_profile_val = format!("◀  {}  ▶", state.cloud_profile_label());
+    let cloud_content_val = format!("◀  {}  ▶", state.cloud_sync_content_label());
+    let rows: [(&str, String); 4] = [
+        ("当前核心", core_val),
+        ("云存档方式", cloud_profile_val),
+        ("云同步内容", cloud_content_val),
+        ("立即手动云同步", "A / Y 立即同步 ›".to_string()),
+    ];
+
+    let row_h = 68;
+    let start_y = my + 82;
+    let lbl_sz = theme.scaled_font(23);
+    let val_sz = theme.scaled_font(20);
+    for (idx, (label, val)) in rows.iter().enumerate() {
+        let ry = start_y + idx as i32 * row_h;
+        let sel = idx == sm.selected_idx;
+        if sel {
+            canvas.fill_round_rect(mx + 22, ry, mw - 44, row_h - 8, 12, surface);
+            canvas.stroke_round_rect(mx + 22, ry, mw - 44, row_h - 8, 12, with_alpha(accent, 170));
+            canvas.fill_round_rect(mx + 28, ry + 11, 5, row_h - 30, 3, accent);
+        }
+        let lcol = if sel { txt_main } else { txt_subtle };
+        let vcol = if sel { accent } else { txt_subtle };
+        let ly = ry + (row_h - 8 - lbl_sz as i32) / 2;
+        let vy = ry + (row_h - 8 - val_sz as i32) / 2;
+        canvas.draw_text(mx + 44, ly, lbl_sz, lcol, 220, label);
+        let vw = canvas.measure_text(val_sz, val).min(360);
+        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 360, val);
+    }
+
+    canvas.fill_rect(mx + 26, my + mh - 52, mw - 52, 1, with_alpha(divider, 150));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 36,
+        theme.scaled_font(18),
+        txt_subtle,
+        mw - 52,
+        "[◀▶] 切换   ·   [A / Y] 立即云同步   ·   [B / START] 关闭",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cloud_sync_overlay(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    ov: &CloudSyncOverlayState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 640;
+    let mh = 310;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, 18, with_alpha(card_bg, 248));
+    canvas.stroke_round_rect(mx, my, mw, mh, 18, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let sub_sz = theme.scaled_font(20);
+    let body_sz = theme.scaled_font(21);
+    let hint_sz = theme.scaled_font(18);
+    let green_ok = 0xFF22_C55E;
+    let red_err = 0xFFEF_4444;
+
+    canvas.draw_text(mx + 28, my + 22, title_sz, txt_main, 260, "手动云存档同步");
+    let pw = canvas.measure_text(hint_sz, &ov.profile_label).min(280);
+    canvas.draw_text_ellipsis(
+        mx + mw - 28 - pw,
+        my + 26,
+        hint_sz,
+        accent,
+        280,
+        &ov.profile_label,
+    );
+    canvas.fill_rect(mx + 26, my + 64, mw - 52, 1, with_alpha(divider, 160));
+
+    let scope_txt = if ov.sync_states {
+        "电池 + 即时存档"
+    } else {
+        "仅电池存档"
+    };
+    let target_line = match ov.game_title.as_deref() {
+        Some(gt) => format!("{} ({}) · {}", ov.platform_name, ov.platform_id.to_uppercase(), gt),
+        None => format!("{} ({})", ov.platform_name, ov.platform_id.to_uppercase()),
+    };
+    canvas.draw_text_ellipsis(mx + 28, my + 82, sub_sz, txt_main, mw - 56, &target_line);
+    canvas.draw_text_ellipsis(
+        mx + 28,
+        my + 112,
+        hint_sz,
+        txt_subtle,
+        mw - 56,
+        &format!("同步范围：{scope_txt}（SHA-256 双向比对）"),
+    );
+
+    let box_y = my + 150;
+    let box_h = 84;
+    canvas.fill_round_rect(mx + 28, box_y, mw - 56, box_h, 12, surface);
+    match &ov.stage {
+        CloudSyncStage::Running => {
+            canvas.stroke_round_rect(mx + 28, box_y, mw - 56, box_h, 12, with_alpha(accent, 180));
+            let elapsed = ov.started_at.elapsed().as_secs();
+            let msg = format!("正在连接云端并校验/传输存档... ({elapsed}s)");
+            canvas.draw_text_ellipsis(mx + 44, box_y + 16, body_sz, txt_main, mw - 88, &msg);
+
+            // Smooth indeterminate progress bar
+            let bar_x = mx + 44;
+            let bar_y = box_y + 56;
+            let bar_w = mw - 88;
+            canvas.fill_round_rect(bar_x, bar_y, bar_w, 8, 4, with_alpha(txt_subtle, 60));
+            let t = (ov.started_at.elapsed().as_secs_f32() * 0.75) % 1.0;
+            let seg_w = bar_w / 3;
+            let seg_x = bar_x + ((bar_w - seg_w) as f32 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos())) as i32;
+            canvas.fill_round_rect(seg_x, bar_y, seg_w, 8, 4, accent);
+        }
+        CloudSyncStage::Done(msg) => {
+            canvas.stroke_round_rect(mx + 28, box_y, mw - 56, box_h, 12, with_alpha(green_ok, 210));
+            canvas.draw_text_ellipsis(mx + 44, box_y + 28, body_sz, green_ok, mw - 88, msg);
+        }
+        CloudSyncStage::Error(err) => {
+            canvas.stroke_round_rect(mx + 28, box_y, mw - 56, box_h, 12, with_alpha(red_err, 210));
+            canvas.draw_text_ellipsis(
+                mx + 44,
+                box_y + 28,
+                body_sz,
+                red_err,
+                mw - 88,
+                &format!("同步失败：{err}"),
+            );
+        }
+    }
+
+    canvas.fill_rect(mx + 26, my + mh - 50, mw - 52, 1, with_alpha(divider, 150));
+    let foot = if ov.is_running() {
+        "[B] 隐藏到后台继续同步"
+    } else {
+        "[A / B] 关闭"
+    };
+    canvas.draw_text_centered(mx + mw / 2, my + mh - 35, hint_sz, txt_subtle, mw - 52, foot);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1248,6 +1525,12 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx - 1, cy - 2, 3, 8, color);
             canvas.fill_rect(cx + 4, cy - 6, 3, 12, color);
         }
+        SysMenuItem::CloudSyncProfile | SysMenuItem::CloudSyncContent => {
+            // Minimal cloud silhouette
+            canvas.fill_circle(cx - 3, cy, 4, with_alpha(color, 180));
+            canvas.fill_circle(cx + 2, cy - 2, 5, color);
+            canvas.fill_round_rect(cx - 7, cy, 14, 5, 2, color);
+        }
         SysMenuItem::BluetoothManager => {
             canvas.fill_rect(cx - 1, cy - 7, 2, 14, color);
             canvas.fill_rect(cx + 1, cy - 5, 4, 2, color);
@@ -1586,6 +1869,8 @@ fn sys_item_value_label(
                 "A 进入管理 ›".into()
             }
         }
+        SysMenuItem::CloudSyncProfile => format!("◀  {}  ▶", state.cloud_profile_label()),
+        SysMenuItem::CloudSyncContent => format!("◀  {}  ▶", state.cloud_sync_content_label()),
         SysMenuItem::NetworkServices => {
             if let Some(addr) = state.web_listen_addr.as_deref() {
                 format!("http://{addr} ›")
