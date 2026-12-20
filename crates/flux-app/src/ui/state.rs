@@ -13,9 +13,9 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    AccentColorMode, BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme,
-    UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
-    discover_fonts, discover_themes, discover_wallpapers,
+    AccentColorMode, BrowseMode, CoverPresentation, DiscoveredCoreMod, LedColorSource, LoadedTheme,
+    ThemeScheme, UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir,
+    discover_core_mods, discover_fonts, discover_themes, discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -288,12 +288,15 @@ pub struct AppState {
     pub disc_select: Option<DiscSelectState>,
     pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
+    pub platform_icons_dir: PathBuf,
+    pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
     pub fonts_dir: PathBuf,
     pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
     pub wallpapers: Vec<PathBuf>,
+    pub active_wallpaper_key: Option<String>,
     pub wallpaper_image: Option<DecodedImage>,
     pub wallpaper_dominant_rgb: Option<(u8, u8, u8)>,
     pub wallpaper_led_color: Option<&'static str>,
@@ -398,6 +401,12 @@ impl WifiOskState {
     }
 }
 
+pub fn default_platform_icons_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_PLATFORM_ICONS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/PlatformIcons"))
+}
+
 impl AppState {
     pub fn new(catalog: PlatformCatalog, games_dir: PathBuf) -> Self {
         let libraries = scan_library(&catalog, &games_dir);
@@ -428,6 +437,7 @@ impl AppState {
         let fonts = discover_fonts(&fonts_dir);
         let wallpapers_dir = default_wallpapers_dir();
         let wallpapers = discover_wallpapers(&wallpapers_dir);
+        let platform_icons_dir = default_platform_icons_dir();
         let mut s = Self {
             catalog,
             libraries,
@@ -457,12 +467,15 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            platform_icons_dir,
+            platform_icon_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
             fonts_dir,
             fonts,
             wallpapers_dir,
             wallpapers,
+            active_wallpaper_key: None,
             wallpaper_image: None,
             wallpaper_dominant_rgb: None,
             wallpaper_led_color: None,
@@ -569,7 +582,7 @@ impl AppState {
             });
         }
 
-        Self {
+        let mut s = Self {
             catalog,
             libraries,
             games_dir: PathBuf::from("/mnt/sdcard/Games"),
@@ -598,12 +611,15 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            platform_icons_dir: PathBuf::from("/mnt/sdcard/PlatformIcons"),
+            platform_icon_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
             fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
             wallpapers: Vec::new(),
+            active_wallpaper_key: None,
             wallpaper_image: None,
             wallpaper_dominant_rgb: None,
             wallpaper_led_color: None,
@@ -622,7 +638,9 @@ impl AppState {
             cover_fade: 1.0,
             marquee_start: Instant::now(),
             marquee_active: false,
-        }
+        };
+        s.refresh_wallpaper();
+        s
     }
 
     pub fn reset_marquee(&mut self) {
@@ -724,6 +742,9 @@ impl AppState {
                     self.active_platform_color().0.to_string()
                 }
             }
+            AccentColorMode::FollowLed => {
+                flux_led::led_preset_hex(self.active_led_color()).to_string()
+            }
             AccentColorMode::FollowPlatform => self.active_platform_color().0.to_string(),
         }
     }
@@ -745,7 +766,17 @@ impl AppState {
             }
             AccentColorMode::FollowPlatform => "跟随平台".to_string(),
             AccentColorMode::FollowWallpaper => "跟随壁纸主色".to_string(),
+            AccentColorMode::FollowLed => "跟随摇杆灯".to_string(),
         }
+    }
+
+    pub fn toggle_cover_presentation(&mut self) {
+        self.user_prefs.cover_presentation = self.user_prefs.cover_presentation.toggle();
+        self.save_user_prefs();
+    }
+
+    pub fn cover_presentation_label(&self) -> &'static str {
+        self.user_prefs.cover_presentation.label()
     }
 
     pub fn adjust_wallpaper_dim(&mut self, delta: f32) {
@@ -1442,29 +1473,36 @@ impl AppState {
         self.active_platform_color().1
     }
 
-    pub fn refresh_wallpaper(&mut self) {
-        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
-        let resolved = self.user_prefs.wallpaper.as_deref().and_then(|spec| {
-            let p = Path::new(spec);
-            if p.is_absolute() && p.is_file() {
+    fn active_wallpaper_spec(&self) -> Option<String> {
+        let plat_id = self.active_library().map(|l| l.platform.id.as_str());
+        self.user_prefs
+            .effective_wallpaper_for(plat_id)
+            .map(str::to_string)
+    }
+
+    fn load_wallpaper_for_spec(&mut self, spec: Option<&str>) {
+        let custom_img = spec.and_then(|s| {
+            let p = Path::new(s);
+            let resolved = if p.is_absolute() && p.is_file() {
                 Some(p.to_path_buf())
             } else {
-                let joined = self.wallpapers_dir.join(spec);
+                let joined = self.wallpapers_dir.join(s);
                 joined.is_file().then_some(joined)
-            }
+            };
+            resolved.and_then(|path| load_image(&path))
         });
-        if let Some(path) = resolved {
-            if let Some(img) = load_image(&path) {
-                let rgb = extract_dominant_color(&img);
-                let led = nearest_led_color(rgb.0, rgb.1, rgb.2);
-                self.wallpaper_image = Some(img);
-                self.wallpaper_dominant_rgb = Some(rgb);
-                self.wallpaper_led_color = Some(led);
-            } else {
-                self.wallpaper_image = None;
-                self.wallpaper_dominant_rgb = None;
-                self.wallpaper_led_color = None;
-            }
+
+        // Fall back to the embedded dark obsidian + cyan/violet light-ribbon wallpaper
+        // whenever no custom or per-platform wallpaper is configured.
+        let effective_img =
+            custom_img.or_else(|| super::default_wallpaper::default_wallpaper_image().cloned());
+
+        if let Some(img) = effective_img {
+            let rgb = extract_dominant_color(&img);
+            let led = nearest_led_color(rgb.0, rgb.1, rgb.2);
+            self.wallpaper_image = Some(img);
+            self.wallpaper_dominant_rgb = Some(rgb);
+            self.wallpaper_led_color = Some(led);
         } else {
             self.wallpaper_image = None;
             self.wallpaper_dominant_rgb = None;
@@ -1472,6 +1510,23 @@ impl AppState {
         }
         self.wallpaper_version = self.wallpaper_version.wrapping_add(1);
         self.bg_cache = None;
+    }
+
+    pub fn refresh_wallpaper(&mut self) {
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        let spec = self.active_wallpaper_spec();
+        self.active_wallpaper_key = spec.clone();
+        self.load_wallpaper_for_spec(spec.as_deref());
+    }
+
+    /// Switch active wallpaper immediately if the newly selected platform has a distinct
+    /// per-platform wallpaper binding (or returns to global/built-in default).
+    pub fn sync_wallpaper_for_active_platform(&mut self) {
+        let spec = self.active_wallpaper_spec();
+        if spec != self.active_wallpaper_key {
+            self.active_wallpaper_key = spec.clone();
+            self.load_wallpaper_for_spec(spec.as_deref());
+        }
     }
 
     pub fn cycle_wallpaper(&mut self, dir: i8) -> String {
@@ -1511,11 +1566,23 @@ impl AppState {
     }
 
     pub fn wallpaper_label(&self) -> String {
+        let plat_id = self.active_library().map(|l| l.platform.id.as_str());
+        if let Some(pid) = plat_id {
+            if let Some(wp) = self.user_prefs.platform_wallpapers.get(pid) {
+                if !wp.trim().is_empty() {
+                    let name = Path::new(wp)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(wp);
+                    return format!("{name} (平台专属)");
+                }
+            }
+        }
         self.user_prefs
             .wallpaper
             .as_deref()
             .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
-            .unwrap_or("默认")
+            .unwrap_or("内置深空光带")
             .to_string()
     }
 
@@ -1547,6 +1614,7 @@ impl AppState {
             self.cat_idx = 0;
         }
         self.cover_cache.clear();
+        self.platform_icon_cache.clear();
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -1588,6 +1656,7 @@ impl AppState {
                 let glen = self.active_browse_items().len();
                 self.game_idx = if glen == 0 { 0 } else { self.game_idx.min(glen - 1) };
             }
+            self.sync_wallpaper_for_active_platform();
         }
         self.bg_cache = None;
     }
@@ -1597,6 +1666,31 @@ impl AppState {
             self.cover_cache.insert(path.to_path_buf(), load_image(path));
         }
         self.cover_cache.get(path).and_then(|o| o.as_ref())
+    }
+
+    /// Load optional CC0 / real console PNG icon for the `Y` platform selector grid from
+    /// `/mnt/sdcard/PlatformIcons/<id>.png` (or `<pkg_dir>/assets/platform_icons/<id>.png`).
+    pub fn get_platform_icon(&mut self, platform_id: &str) -> Option<&DecodedImage> {
+        let key = platform_id.trim().to_ascii_lowercase();
+        if !self.platform_icon_cache.contains_key(&key) {
+            let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let upper = key.to_uppercase();
+            let candidates = [
+                self.platform_icons_dir.join(format!("{key}.png")),
+                self.platform_icons_dir.join(format!("{upper}.png")),
+                self.platform_icons_dir.join(format!("{key}.jpg")),
+                pkg_dir.join("assets/platform_icons").join(format!("{key}.png")),
+                PathBuf::from(format!("assets/platform_icons/{key}.png")),
+            ];
+            let decoded = candidates
+                .iter()
+                .find(|p| p.is_file())
+                .and_then(|p| load_image(p));
+            self.platform_icon_cache.insert(key.clone(), decoded);
+        }
+        self.platform_icon_cache.get(&key).and_then(|o| o.as_ref())
     }
 }
 
@@ -1725,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_accent_honors_custom_and_wallpaper_modes() {
+    fn resolved_accent_honors_custom_wallpaper_and_follow_led_modes() {
         let mut state = AppState::new_for_snapshot(test_catalog());
         state.user_prefs.accent_mode = AccentColorMode::Custom;
         state.user_prefs.accent_color = Some("#FF6B9D".into());
@@ -1734,6 +1828,20 @@ mod tests {
         state.user_prefs.accent_mode = AccentColorMode::FollowWallpaper;
         state.wallpaper_dominant_rgb = Some((0x22, 0xC5, 0x5E));
         assert_eq!(state.resolved_accent_hex(), "#22C55E");
+
+        state.user_prefs.accent_mode = AccentColorMode::FollowLed;
+        assert_eq!(
+            state.resolved_accent_hex(),
+            flux_led::led_preset_hex(state.active_led_color())
+        );
+        assert_eq!(state.accent_mode_label(), "跟随摇杆灯");
+    }
+
+    #[test]
+    fn default_wallpaper_loads_automatically_when_no_custom_set() {
+        let state = AppState::new_for_snapshot(test_catalog());
+        assert!(state.wallpaper_image.is_some());
+        assert_eq!(state.wallpaper_label(), "内置深空光带");
     }
 
     #[test]
