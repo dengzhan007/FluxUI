@@ -1,6 +1,6 @@
 # FluxUI Handoff — M17 实现与实机验收（直启核心多设备局域网联机 LAN Netplay）
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `feat/m17-lan-netplay` (based on `main` @ `e74d92655c66bfa8f80c7735288935e02ad3f5c2`)
 - **Spec / Backlog**: `docs/BACKLOG.md`（M17 章节）
 - **Review / Merge Owner**: `Gemini-Web`（PR 仅在用户明确批准后合并）
@@ -143,9 +143,31 @@
 
 ## Implementation & Verification Report (Antigravity)
 
-> 待 Antigravity 完成实现、CI 构建与 Pocket AIS 实机验收后回填：
-> - **CI Run / Commit**:
-> - **测试设备**: `pocket-ais-baseos`
-> - **验收汇总表（M17-1 ~ M17-4 + CI + Cleanup）**:
-> - **`aic8800_fdrv` AP 模式探测结论**:
-> - **异常 / 备注**:
+- **CI Run / Commit**: Run [`50601370464`](https://github.com/dengzhan007/FluxUI/actions/runs/50601370464) / Commit `3bc9e8d`（含 `3e3d8d8` M17 主体实现、`438a7e0` `flux-web` match arm 返回修复、`3bc9e8d` `ops.rs` 单测字段补齐）
+- **部署产物 SHA-256**: `b89eb20dc14a11c9803d72172aa2dbf2ceca6db9c85319fffe8a049b86b2ee6a`（`tools/adb-update.ps1 -RunId 50601370464 -NoReboot`）
+- **测试设备**: `pocket-ais-baseos`
+- **实现摘要**:
+  - `crates/flux-libretro/src/ffi.rs` & `core.rs`: 扩展 `CallbackContext.inputs: [JoypadState; 4]`（`input_state_cb` 按 `port < 4` 路由），保留 `run_frame()` 兼容并新增 `run_frame_netplay()`、`set_controller_port_device()`；补齐 `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE`（78）及 `RetroNetpacketCallback` / `send_cb` / `poll_receive_cb` 与封装方法。
+  - `crates/flux-libretro/src/netplay.rs`: 新增 UDP 广播发现（`55435`，`SO_REUSEADDR`、`4s` TTL 过期）、TCP 房间协议（`55436`，4B 大端长度前缀 + `FrameReader` 流式分帧缓存、32 MiB 上限、`TCP_NODELAY`）、`rom_sha256` + `core_name` 严格校验、2P–4P 座位分配、`lz4_flex` `StateSync`、逐帧锁步 `InputFrame`/`FrameBundle` + 可选 FNV-1a 校验摘要、断线宽限窗口（默认 `5s`，支持重连恢复原座位及超时释放）、`HostRomSwap` 广播、GBA `Netpacket` 广播/单播中继、`NetplayGuardrails` 与 `NetplayManager`。
+  - `crates/flux-web/src/lib.rs` & `assets/index.html`: 新增 `GET /api/netplay/status`、`GET /api/netplay/rooms`、`POST /api/netplay/host`、`POST /api/netplay/join`、`POST /api/netplay/swap`、`POST /api/netplay/stop`；在 `/api/cloud/sync` 接入 `cloud_sync_disabled` 护栏（返回 HTTP `409`）；Web 页新增「局域网联机（LAN Netplay）」管理卡片。
+  - `crates/flux-app/src/ui/{state,mod,ingame}.rs`: 共享 `NetplayManager`；联机期间强制禁用金手指（`reset_cheats`）、禁用快进/倒带、阻止客机写入本地 SRAM，并对接 `run_frame_netplay` / `poll_netpacket`。
+- **验收汇总表（M17-1 ~ M17-4 + CI + Cleanup）**:
+
+| 项目 | 状态 | 实测结果 |
+|---|---|---|
+| **Host 单测（`flux-libretro`）** | PASS | 本地 `23/23` 通过、零警告（含 UDP 发现过期、SHA-256/满员校验、锁步+lz4 `StateSync`、宽限重连与超时+`HostRomSwap`、Netpacket 广播/单播中继、护栏启停） |
+| **GitHub Actions CI** | PASS | Run `50601370464` 双绿：`Host Check & Test` (44s) + `Build Pocket AIS (aarch64)` (1m39s) |
+| **M17-1（建房 + UDP 发现 + 护栏）** | PASS | `POST /api/netplay/host` 返回 `hosting`, `cheats_disabled=true`, `cloud_sync_disabled=true`；`POST /api/cloud/sync` 被拦截返回 `409`；`GET /api/netplay/rooms` 成功捕获 UDP 广播房间 |
+| **M17-2（同卡校验 + 2P 锁步 + 宽限 + 换卡 + 关房）** | PASS | 错卡返回 `join_rejected` (`rom_mismatch`)；同卡分配 `seat=1` 并接收 `input_frame`；断开进入 `grace_wait`，宽限期内同 `client_id` 重连恢复 `seat=1`；`POST /api/netplay/swap` 返回 `200 ok=true`；超时后 `peer_grace_expired:seat=1` 释放座位回到 1 人；`POST /api/netplay/stop` 返回 `idle` 且护栏全部恢复 `false` |
+| **M17-3（GBA 核心 Netpacket 探测）** | PASS | `/run/emmc-sys/usr/lib/libretro/gpsp_libretro.so`（689,136 bytes）与 `mgba_libretro.so`（2,536,536 bytes）均存在；TF 卡 `/mnt/sdcard/Cores/` 无覆盖副本；FFI 回调注册已由 `unix` 单测覆盖 |
+| **M17-4（`aic8800_fdrv` AP 模式只读探测）** | PASS | 仅执行只读 `lsmod` / `iw list`，未修改任何系统网络配置（结论见下） |
+| **Cleanup** | PASS | 测试房间已关闭、端口已释放、`adb forward --remove-all` 已执行、`fluxui` 正常运行 |
+
+- **`aic8800_fdrv` AP 模式探测结论（只读实测）**:
+  - 已加载驱动：`aic8800_fdrv` (`536576`)、`aic8800_bsp` (`98304`)。
+  - `iw list` 支持的接口模式：`managed`、**`AP`**、`AP/VLAN`、`monitor`、`mesh point`、`P2P-client`、`P2P-GO`、`P2P-device`；同时支持 `AP-side u-APSD` 与 `HE Iftypes: managed, AP`（Wi-Fi 6 AP）。
+  - 并发组合 `valid interface combinations`: `#{ managed, mesh point } <= 1, #{ AP } <= 1, #{ P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1, total <= 4, #channels <= 3`（硬件/驱动原生支持 **STA + AP 并发**）。
+  - 镜像内未预装 `hostapd` / `dnsmasq` / `udhcpd`（`which` 无输出），后续若做热点直连需评估内置/随包用户态 AP/DHCP 方案。
+- **异常 / 备注**:
+  - 菜单态（未进入游戏直启主循环）仅通过 Web API 建房时，`NetplayHost::poll()` 当前由 API（如 `GET /api/netplay/status`）按需驱动；后续可在 `NetplayManager::start_host()` 增加轻量后台轮询线程（如 20ms tick），使菜单态 TCP 握手与宽限超时无需外部轮询即可即时响应。
+  - 本地 Windows GNU 工具链缺少 `gcc.exe` 编译 `ring`（`flux-cloud` 依赖），故完整 workspace 测试由 Linux CI Run `50601370464` 全量验证通过；本地已完成 `flux-libretro` 23/23 单测与 `Pocket AIS` 实机全链路验收。
