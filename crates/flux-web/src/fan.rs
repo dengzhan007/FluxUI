@@ -245,10 +245,12 @@ fn read_hwmon_metrics(dir: &Path) -> (Option<String>, Option<u8>, Option<u8>, Op
     (hwmon_name, pwm_raw, duty_pct, rpm)
 }
 
-/// Read current fan telemetry and resolved target for `user` without writing sysfs.
-pub fn read_fan_snapshot_for_user_in(
+/// Read current fan telemetry and resolved target for `user` with an optional Mod/custom-platform
+/// `perf_profile` hint without writing sysfs.
+pub fn read_fan_snapshot_for_user_with_hint_in(
     user: &UserPrefs,
     active_platform: Option<&str>,
+    platform_default_perf: Option<PerfProfile>,
     hwmon_root: &Path,
     thermal_root: &Path,
 ) -> FanSnapshot {
@@ -259,8 +261,12 @@ pub fn read_fan_snapshot_for_user_in(
     if let Some(dir) = discover_fan_hwmon(hwmon_root) {
         let (hwmon_name, pwm_raw, duty_pct, rpm) = read_hwmon_metrics(&dir);
         let was_running = pwm_raw.unwrap_or(0) > 0;
-        let (target_duty_pct, target) =
-            user.evaluate_fan_for_with_hysteresis(active_platform, soc_temp_c, was_running);
+        let (target_duty_pct, target) = user.evaluate_fan_for_with_hint(
+            active_platform,
+            platform_default_perf,
+            soc_temp_c,
+            was_running,
+        );
         FanSnapshot {
             available: true,
             hwmon_name,
@@ -282,8 +288,12 @@ pub fn read_fan_snapshot_for_user_in(
             error: None,
         }
     } else {
-        let (target_duty_pct, target) =
-            user.evaluate_fan_for_with_hysteresis(active_platform, soc_temp_c, false);
+        let (target_duty_pct, target) = user.evaluate_fan_for_with_hint(
+            active_platform,
+            platform_default_perf,
+            soc_temp_c,
+            false,
+        );
         FanSnapshot {
             available: false,
             hwmon_name: None,
@@ -307,11 +317,23 @@ pub fn read_fan_snapshot_for_user_in(
     }
 }
 
-/// Evaluate and apply `user` fan preferences (including `FollowPerf`, per-platform overrides,
-/// PWM deadband clamping, and stop/start hysteresis) to the discovered `pwm-fan` `pwm1` sysfs node.
-pub fn apply_fan_for_user_in_with_state(
+/// Read current fan telemetry and resolved target for `user` without writing sysfs.
+pub fn read_fan_snapshot_for_user_in(
     user: &UserPrefs,
     active_platform: Option<&str>,
+    hwmon_root: &Path,
+    thermal_root: &Path,
+) -> FanSnapshot {
+    read_fan_snapshot_for_user_with_hint_in(user, active_platform, None, hwmon_root, thermal_root)
+}
+
+/// Evaluate and apply `user` fan preferences (including `FollowPerf`, per-platform overrides,
+/// Mod/custom-platform `perf_profile` hints, PWM deadband clamping, and stop/start hysteresis)
+/// to the discovered `pwm-fan` `pwm1` sysfs node.
+pub fn apply_fan_for_user_with_hint_in_with_state(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
+    platform_default_perf: Option<PerfProfile>,
     hwmon_root: &Path,
     thermal_root: &Path,
     last_written_pwm: Option<&mut Option<u8>>,
@@ -320,8 +342,12 @@ pub fn apply_fan_for_user_in_with_state(
     let clean = user.fan.clamped();
     let (soc_temp_c, battery_temp_c) = read_thermal_temps(thermal_root);
     let was_running = fan_running.as_deref().copied().unwrap_or(false);
-    let (target_duty_pct, target) =
-        user.evaluate_fan_for_with_hysteresis(active_platform, soc_temp_c, was_running);
+    let (target_duty_pct, target) = user.evaluate_fan_for_with_hint(
+        active_platform,
+        platform_default_perf,
+        soc_temp_c,
+        was_running,
+    );
     if let Some(running) = fan_running {
         *running = target_duty_pct > 0;
     }
@@ -389,6 +415,27 @@ pub fn apply_fan_for_user_in_with_state(
     }
 }
 
+/// Evaluate and apply `user` fan preferences (including `FollowPerf`, per-platform overrides,
+/// PWM deadband clamping, and stop/start hysteresis) to the discovered `pwm-fan` `pwm1` sysfs node.
+pub fn apply_fan_for_user_in_with_state(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
+    hwmon_root: &Path,
+    thermal_root: &Path,
+    last_written_pwm: Option<&mut Option<u8>>,
+    fan_running: Option<&mut bool>,
+) -> FanSnapshot {
+    apply_fan_for_user_with_hint_in_with_state(
+        user,
+        active_platform,
+        None,
+        hwmon_root,
+        thermal_root,
+        last_written_pwm,
+        fan_running,
+    )
+}
+
 /// Evaluate and apply `user` fan preferences without persistent hysteresis state.
 pub fn apply_fan_for_user_in(
     user: &UserPrefs,
@@ -407,26 +454,45 @@ pub fn apply_fan_for_user_in(
     )
 }
 
-pub fn read_fan_snapshot_for_user(
+pub fn read_fan_snapshot_for_user_with_hint(
     user: &UserPrefs,
     active_platform: Option<&str>,
+    platform_default_perf: Option<PerfProfile>,
 ) -> FanSnapshot {
-    read_fan_snapshot_for_user_in(
+    read_fan_snapshot_for_user_with_hint_in(
         user,
         active_platform,
+        platform_default_perf,
         &default_hwmon_dir(),
         &default_thermal_dir(),
     )
 }
 
-pub fn apply_fan_for_user(user: &UserPrefs, active_platform: Option<&str>) -> FanSnapshot {
-    apply_fan_for_user_in(
+pub fn read_fan_snapshot_for_user(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
+) -> FanSnapshot {
+    read_fan_snapshot_for_user_with_hint(user, active_platform, None)
+}
+
+pub fn apply_fan_for_user_with_hint(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
+    platform_default_perf: Option<PerfProfile>,
+) -> FanSnapshot {
+    apply_fan_for_user_with_hint_in_with_state(
         user,
         active_platform,
+        platform_default_perf,
         &default_hwmon_dir(),
         &default_thermal_dir(),
         None,
+        None,
     )
+}
+
+pub fn apply_fan_for_user(user: &UserPrefs, active_platform: Option<&str>) -> FanSnapshot {
+    apply_fan_for_user_with_hint(user, active_platform, None)
 }
 
 /// Read current fan telemetry and preferences without writing sysfs (global default context).
@@ -464,12 +530,16 @@ pub fn apply_fan_prefs(prefs: &FanPrefs) -> FanSnapshot {
     apply_fan_prefs_in(prefs, &default_hwmon_dir(), &default_thermal_dir(), None)
 }
 
+pub type PlatformPerfHintLookup = Arc<dyn Fn(&str) -> Option<PerfProfile> + Send + Sync>;
+
 /// Spawn a lightweight background thread that updates `pwm1` every 2 seconds according to
-/// `user.toml`'s `[fan]` config, active in-game platform, effective `PerfProfile`, hysteresis state,
-/// and live SoC temperature. Exits immediately if no `pwm-fan` hwmon node is present (e.g. on desktop/CI hosts).
-pub fn spawn_fan_controller(
+/// `user.toml`'s `[fan]` config, active in-game platform, optional Mod/custom-platform
+/// `perf_profile` hint, effective `PerfProfile`, hysteresis state, and live SoC temperature.
+/// Exits immediately if no `pwm-fan` hwmon node is present (e.g. on desktop/CI hosts).
+pub fn spawn_fan_controller_with_hint(
     prefs_path: PathBuf,
     active_platform: Arc<Mutex<Option<String>>>,
+    hint_lookup: Option<PlatformPerfHintLookup>,
     stop: Arc<AtomicBool>,
 ) -> Option<thread::JoinHandle<()>> {
     let hwmon_root = default_hwmon_dir();
@@ -485,9 +555,13 @@ pub fn spawn_fan_controller(
             while !stop.load(Ordering::Acquire) {
                 let user = UserPrefs::load(&prefs_path);
                 let plat = active_platform.lock().ok().and_then(|g| g.clone());
-                let _ = apply_fan_for_user_in_with_state(
+                let hint = plat
+                    .as_deref()
+                    .and_then(|pid| hint_lookup.as_ref().and_then(|f| f(pid)));
+                let _ = apply_fan_for_user_with_hint_in_with_state(
                     &user,
                     plat.as_deref(),
+                    hint,
                     &hwmon_root,
                     &thermal_root,
                     Some(&mut last_pwm),
@@ -502,6 +576,14 @@ pub fn spawn_fan_controller(
             }
         })
         .ok()
+}
+
+pub fn spawn_fan_controller(
+    prefs_path: PathBuf,
+    active_platform: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    spawn_fan_controller_with_hint(prefs_path, active_platform, None, stop)
 }
 
 #[cfg(test)]
@@ -666,6 +748,22 @@ mod tests {
         assert_eq!(snap_max.effective_perf_profile, PerfProfile::Max);
         assert_eq!(snap_max.effective_selector, "turbo");
         assert_eq!(snap_max.target_duty_pct, 100);
+
+        // Mod-added platform hint under Balanced -> FollowPerf resolves to Turbo for "psv"
+        user.perf_profile = PerfProfile::Balanced;
+        let snap_mod = apply_fan_for_user_with_hint_in_with_state(
+            &user,
+            Some("psv"),
+            Some(PerfProfile::Max),
+            &hwmon,
+            &thermal,
+            None,
+            None,
+        );
+        assert_eq!(snap_mod.effective_perf_profile, PerfProfile::Max);
+        assert_eq!(snap_mod.effective_selector, "turbo");
+        assert_eq!(snap_mod.effective_source, "follow_perf");
+        assert_eq!(snap_mod.target_duty_pct, 100);
 
         let _ = fs::remove_dir_all(&root);
     }
