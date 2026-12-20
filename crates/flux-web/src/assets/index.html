@@ -196,6 +196,28 @@ th{color:var(--muted);font-weight:600}
       </div>
     </div>
     <div class="card">
+      <h2>界面字体管理（TF 卡即放即用 / 无线上传）
+        <span class="badge overlay" id="font-active-badge">默认 (Noto Sans CJK)</span>
+      </h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:12px">
+        将任意 <code>.ttf</code> / <code>.otf</code> / <code>.ttc</code> 字体放入 <code id="font-dir-lbl">/mnt/sdcard/Fonts</code> 即可自动生效（无需在掌机菜单设置），也可直接在此无线上传、切换或恢复默认；缺失的符号与 Emoji 仍自动回退至内置字体。
+      </div>
+      <div class="row" style="gap:10px;margin-bottom:14px">
+        <div style="flex:1;min-width:220px">
+          <input type="file" id="font-file" accept=".ttf,.otf,.ttc">
+        </div>
+        <button class="btn-primary" onclick="uploadFont()">上传并立即启用</button>
+        <button onclick="selectFont('')">自动加载目录首字体</button>
+        <button onclick="selectFont('default')">恢复内置默认</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>字体文件</th><th>大小</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="fonts-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
       <h2>平台 Core Mod 选择</h2>
       <div id="core-mods-list" class="form-grid"></div>
     </div>
@@ -794,10 +816,10 @@ async function api(url,opt){
 }
 
 async function refreshAll(){
-  const [st,prefs,wps,themes,cores,plats,hw,dc]=await Promise.all([
+  const [st,prefs,wps,themes,cores,plats,hw,dc,fonts]=await Promise.all([
     api('/api/status'),api('/api/prefs'),api('/api/wallpapers'),
     api('/api/themes'),api('/api/cores'),api('/api/platforms'),
-    api('/api/system/hardware'),api('/api/system/display')
+    api('/api/system/hardware'),api('/api/system/display'),api('/api/fonts')
   ]);
   gPrefs=prefs;gCores=cores;gPlatforms=plats.platforms||[];
   document.getElementById('st-url').textContent=st.lan_url;
@@ -813,9 +835,84 @@ async function refreshAll(){
   renderWallpapers(wps.wallpapers||[]);
   renderHotkeys(prefs.hotkeys||{});
   renderThemesAndCores(themes.themes||[],cores);
+  renderFonts(fonts);
   renderPlatforms(gPlatforms,cores.emmc_cores||[]);
   renderHardware(hw);
   renderDisplayColor(dc);
+}
+
+function renderFonts(d){
+  if(!d)return;
+  if(d.fonts_dir)document.getElementById('font-dir-lbl').textContent=d.fonts_dir;
+  const badge=document.getElementById('font-active-badge');
+  if(d.mode==='default'){
+    badge.textContent='强制内置默认 (Noto Sans CJK)';
+  }else if(d.active){
+    badge.textContent=(d.mode==='auto'?'自动加载: ':'当前启用: ')+d.active;
+  }else{
+    badge.textContent='默认 (Noto Sans CJK · 目录暂无自定义字体)';
+  }
+  const list=d.fonts||[];
+  const tb=document.getElementById('fonts-tbody');
+  if(!list.length){
+    tb.innerHTML='<tr><td colspan="4" style="color:var(--muted);text-align:center">暂无自定义字体（上传或直接拷贝 .ttf/.otf/.ttc 到 Fonts 目录即可自动生效）</td></tr>';
+    return;
+  }
+  tb.innerHTML=list.map(f=>`<tr>
+    <td><strong>${esc(f.name)}</strong></td>
+    <td>${esc(fmtBytes(f.size))}</td>
+    <td>${f.active?'<span class="badge ok">生效中</span>':'<span class="badge">备用</span>'}</td>
+    <td class="row" style="gap:6px">
+      ${f.active?'':`<button class="btn-sm btn-primary" onclick='selectFont(${JSON.stringify(f.name)})'>启用</button>`}
+      <button class="btn-sm btn-danger" onclick='deleteFont(${JSON.stringify(f.name)})'>删除</button>
+    </td>
+  </tr>`).join('');
+}
+
+async function uploadFont(){
+  const inp=document.getElementById('font-file');
+  if(!inp.files.length)return toast('请先选择 .ttf / .otf / .ttc 字体文件');
+  const f=inp.files[0];
+  try{
+    const res=await api('/api/fonts/upload',{
+      method:'POST',
+      headers:{'Content-Type':'application/octet-stream','X-Filename':encodeURIComponent(f.name)},
+      body:f
+    });
+    inp.value='';
+    toast(`已上传并启用字体: ${res.name}`);
+    await refreshAll();
+  }catch(e){
+    toast('字体上传失败: '+e.message);
+  }
+}
+
+async function selectFont(name){
+  try{
+    await api('/api/fonts/select',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:name||''})
+    });
+    const msg=name==='default'
+      ?'已恢复内置默认字体 (Noto Sans CJK)'
+      :(name?`已切换字体: ${name}`:'已切换为目录自动加载模式');
+    toast(msg);
+    await refreshAll();
+  }catch(e){
+    toast('切换字体失败: '+e.message);
+  }
+}
+
+async function deleteFont(name){
+  if(!confirm(`确认删除字体文件 ${name} ？`))return;
+  try{
+    await api('/api/fonts/'+encodeURIComponent(name),{method:'DELETE'});
+    toast(`已删除字体 ${name}`);
+    await refreshAll();
+  }catch(e){
+    toast('删除字体失败: '+e.message);
+  }
 }
 
 function renderDisplayColor(dc){
