@@ -1,6 +1,6 @@
 # FluxUI Handoff — PR #50 实机自动化验收（4 档 RK3562 OPP + PWM 死区/迟滞/Turbo 风扇 + Mod `PlatformDef.perf_profile`）
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `docs/handoff-perf-fan-verify` (based on `main` @ `aceb3c99b07b9e05725e3eedb890e2105c43bb44`)
 - **Verified Target Build**: 用户已将 `main` 最新构建（含 [PR #50](https://github.com/dengzhan007/FluxUI/pull/50) `aceb3c99`）写入 Pocket AIS 掌机，**本次无需重新部署，直接基于掌机当前版本运行自动化实机验收**。
 - **Review / Merge Owner**: `Gemini-Web`（Antigravity 完成实机验收并在文末回填报告后，将 `Active Owner` 改回 `Gemini-Web` 并推送至本分支）
@@ -115,18 +115,21 @@
 
 > 请 Antigravity 完成上述自动化测试后，在下方回填结果，将顶部 `Active Owner` 改回 `Gemini-Web`，提交并推送到 `docs/handoff-perf-fan-verify` 分支，即可交接回 `Gemini-Web`。
 
-- **测试设备 / 固件版本**: `<待填写>`
-- **测试脚本位置（仅本地，不提交临时日志）**: `<待填写>`
+- **测试设备 / 固件版本**: `pocket-ais-baseos` / Linux `5.10.226` (`aarch64`) #81 SMP Tue Dec 15 15:00:59 CST 2026 / `fluxui` v0.1.0 (MD5: `b5a869ebc5d7ba7d0811aac452ba2cfc`, size: 8,166,824 bytes, `main @ aceb3c99`)
+- **测试脚本位置（仅本地，不提交临时日志）**: `<ArtifactDir>/scratch/verify_perf_fan.ps1`（未入库）
 - **验收汇总表**:
 
 | 编号 | 验收项 | 结果 (`PASS`/`FAIL`) | 关键实测数据（频率 / PWM / RPM / API 摘要） |
 | --- | --- | --- | --- |
-| T1 | 进程与 Web API 健康检查 | | |
-| T2 | 4 档 RK3562 CPU/GPU OPP 实机切换 | | |
-| T3 | PWM 死区钳位（>=16%）与 Off / Fixed / Turbo | | |
-| T4 | 迟滞 `hysteresis_c` 默认值、持久化与越界钳位 | | |
-| T5 | `FollowPerf` 联动 + 自定义预设增删 | | |
-| T6 | Mod `PlatformDef.perf_profile` 持久化与前端控件 | | |
-| Cleanup | 现场配置与硬件状态完整还原 | | |
+| T1 | 进程与 Web API 健康检查 | `PASS` | `pid=300`, `ver=0.1.0`, `platforms=46`, `games=26`; `/api/system/fan` `200`, `available=true`, `hwmon_name=pwmfan`, `min_spin_duty_pct=16`, `builtin_curves=auto/balanced/performance/quiet/turbo`, `soc_temp_c=41.2°C`, `battery_temp_c=18.8°C`, `rpm=0`, `pwm=0`（初值读数曾见 `1628 RPM / pwm=41`） |
+| T2 | 4 档 RK3562 CPU/GPU OPP 实机切换 | `PASS` | 唤醒退出 soft sleep 后 4 档全部命中：`power_save`=`schedutil 408000..1008000` / `simple_ondemand 300..400MHz`；`balanced`(菜单回落)=`schedutil 408000..1008000` / `simple_ondemand 300..400MHz`（API `perf_profile=balanced`）；`performance`=`schedutil 1008000..1800000` / `simple_ondemand 500..800MHz`；`max`=`performance 2016000..2016000` / `performance 900..900MHz` |
+| T3 | PWM 死区钳位（>=16%）与 Off / Fixed / Turbo | `PASS` | `off`: `pwm1=0, rpm=0, target=0%`; `fixed_pct=8` 钳位: `target=16%, pwm1=41, rpm=4294`（3s 时仍处于 kickstart 降速瞬态余波，PWM 已稳态钳至 41）; `fixed_pct=50`: `target=50%, pwm1=128, rpm=5314`; `turbo`: `sel=turbo, soc=40.6°C, target=59% (exp 59%), pwm1=150 (exp ~150), rpm=5952` |
+| T4 | 迟滞 `hysteresis_c` 默认值、持久化与越界钳位 | `PASS` | `reset` -> `hysteresis_c=4`; 写入 `6` -> `6`; 写入 `25` -> 安全钳位至 `10` |
+| T5 | `FollowPerf` 联动 + 自定义预设增删 | `PASS` | `power_save` -> `src=follow_perf, prof=power_save, sel=preset:test_verify_quiet, target=25%, pwm1=64, rpm=2398`; `max` -> `prof=max, sel=turbo, target=59%, pwm1=150, rpm=5804`; 删除预设后无残留且 `perf_map.power_save` 回退为 `quiet` |
+| T6 | Mod `PlatformDef.perf_profile` 持久化与前端控件 | `PASS` | 使用合法枚举 `category="disc_console"`：`POST /api/platforms` 创建成功，`GET /api/platforms`（外层为 `{platforms:[...]}`）返回 `perf_profile="performance", source="overlay"`；`GET /` HTML 含 `pl-perf`；置 `null` 更新后 `perf_profile` 已清空；`DELETE` 后平台移除且 `custom.toml` 自动删除 |
+| Cleanup | 现场配置与硬件状态完整还原 | `PASS` | `/mnt/sdcard/Config/platforms.d` 为空；`user.toml` 已恢复 `perf_profile="balanced"`、`fan.mode="auto"`、`hysteresis_c=4`、`custom_presets=0`；CPU `schedutil 408000..1008000`、风扇 `pwm1=0 / rpm=0`；已移除临时 `adb forward tcp:8080` |
 
-- **异常 / 备注**: `<无或附具体日志/API 响应>`
+- **异常 / 备注**:
+  1. **T2 首轮命中软休眠（非 Bug）**：实机在 USB 供电下已超时进入 `soft sleep`（`backlight/brightness=0`，`/tmp/fluxui.log` 记录 `FluxUI sleep: charging/USB power detected, using soft sleep to keep ADB connected`），此时 `PerfContext::Sleep` 按预期锁定 `powersave 408000..408000` / `300MHz`。通过 `KEY_POWER` 唤醒至 `bl=128` 后重跑 T2，4 档全部一次通过。
+  2. **T6 Handoff 文档示例字段偏差（非代码 Bug）**：本交接单示例 payload 写了 `"category": "console"`，而 `crates/flux-core/src/platform.rs` 中 `PlatformCategory` 实际枚举为 `handheld` / `cart_console` / `disc_console` / `arcade_ports`，且 `GET /api/platforms` 返回体为 `{"platforms": [...]}`。改用 `"disc_console"` 后 T6 全项通过。
+  3. **T3 `fixed_pct=8` 转速瞬态**：等待 3s 后 `hwmon5/pwm1` 已钳位在 `41`（16%），`fan1_input=4294 RPM` 偏高系 kickstart 高速启动后的降速余波，未影响死区钳位判定。
