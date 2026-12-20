@@ -62,6 +62,12 @@ pub struct PlatformDef {
     pub wayland: bool,
     #[serde(default)]
     pub save_rule: Option<PlatformSaveRule>,
+    /// Optional Mod/custom-platform recommended performance profile
+    /// (`"power_save"` / `"balanced"` / `"performance"` / `"max"`).
+    /// Takes precedence over built-in `default_platform_perf` when global perf is `Balanced`,
+    /// while remaining overridable by user `user.toml` `platform_perf[id]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf_profile: Option<String>,
 }
 
 fn default_led_color() -> String {
@@ -316,6 +322,7 @@ rom_dir = "PICO8"
 extensions = ["p8", "png"]
 runner = "emmc_bridge"
 core = "/usr/bin/pico8"
+perf_profile = "power_save"
 "##,
         )
         .unwrap();
@@ -331,7 +338,9 @@ core = "/usr/bin/pico8"
         assert_eq!(gba.runner, RunnerKind::Direct);
         assert_eq!(gba.args, vec!["--fullscreen", "{rom}"]);
         assert_eq!(gba.env.get("SDL_VIDEODRIVER").map(String::as_str), Some("kmsdrm"));
-        assert!(catalog.by_id("pico8").is_some());
+        assert_eq!(gba.perf_profile, None);
+        let pico8 = catalog.by_id("pico8").unwrap();
+        assert_eq!(pico8.perf_profile.as_deref(), Some("power_save"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -268,9 +268,10 @@ th{color:var(--muted);font-weight:600}
         <div>
           <label>RK3562 性能模式</label>
           <select id="hw-perf">
-            <option value="power_save">省电 (PowerSave)</option>
-            <option value="balanced">均衡 (Balanced)</option>
-            <option value="performance">性能 (Performance)</option>
+            <option value="power_save">省电 (PowerSave · 1.0G / 400M)</option>
+            <option value="balanced">均衡 (Balanced · 1.4G / 600M)</option>
+            <option value="performance">性能 (Performance · 1.8G / 800M)</option>
+            <option value="max">满血 (Max · 2.0G / 900M 锁频)</option>
           </select>
         </div>
         <div>
@@ -347,15 +348,20 @@ th{color:var(--muted);font-weight:600}
           <label>全局风扇模式</label>
           <select id="fan-mode" onchange="toggleFanModeUi()">
             <option value="auto">自动温控（默认）</option>
-            <option value="follow_perf">跟随性能模式（按省电/均衡/性能自动匹配）</option>
+            <option value="follow_perf">跟随性能模式（按省电/均衡/性能/满血 4 档自动匹配）</option>
             <option value="quiet">静音模式（50°C 起转 · 低噪）</option>
             <option value="balanced">均衡模式（45°C 起转 · 75°C 满速）</option>
             <option value="performance">强冷模式（40°C 起转 · 70°C 满速）</option>
+            <option value="turbo">疾风模式（35°C 起转 · 65°C 满速）</option>
             <option value="off">关闭风扇（0% 停转）</option>
             <option value="custom_fixed">临时自定义固定转速</option>
             <option value="custom_curve">临时自定义温控曲线</option>
             <optgroup id="fan-mode-presets-group" label="已保存的自定义模式"></optgroup>
           </select>
+        </div>
+        <div>
+          <label>停转迟滞回差 (<strong id="fan-hyst-val">4°C</strong> · 防反复启停脉冲)</label>
+          <input type="range" id="fan-hyst" min="0" max="10" step="1" value="4" oninput="document.getElementById('fan-hyst-val').textContent=this.value+'°C'">
         </div>
         <div id="fan-fixed-wrap" style="display:none">
           <label>临时固定 PWM 占空比 (<strong id="fan-fixed-val">50%</strong>)</label>
@@ -365,7 +371,7 @@ th{color:var(--muted);font-weight:600}
       <div id="fan-preset-hint" style="font-size:12px;color:var(--muted);margin-top:10px"></div>
       <div id="fan-curve-wrap" style="display:none;margin-top:12px">
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
-          临时 4 段温控点（按 SoC 温度线性插值；0% 时自动切断 <code>fan-vcc</code> 供电，温度范围 30–95°C）：
+          临时 4 段温控点（按 SoC 温度线性插值；1–15% 死区自动抬升至 16% 稳定起转，0% 时切断 <code>fan-vcc</code> 供电，温度范围 30–95°C）：
         </div>
         <div style="overflow-x:auto">
           <table>
@@ -397,6 +403,10 @@ th{color:var(--muted);font-weight:600}
           <div>
             <label>性能模式 (Performance) 对应风扇</label>
             <select id="fan-pm-performance"></select>
+          </div>
+          <div>
+            <label>满血模式 (Max) 对应风扇</label>
+            <select id="fan-pm-max"></select>
           </div>
         </div>
         <div class="row" style="margin-top:10px;gap:8px">
@@ -637,6 +647,15 @@ th{color:var(--muted);font-weight:600}
         </div>
         <div><label>核心 / 可执行路径</label><input type="text" id="pl-core" placeholder="mgba_libretro.so"></div>
         <div><label>eMMC 已探测核心快速填入</label><select id="emmc-cores" onchange="if(this.value)document.getElementById('pl-core').value=this.value"><option value="">-- 选择已探测核心 --</option></select></div>
+        <div><label>推荐性能模式（可选 · Mod 平台默认）</label>
+          <select id="pl-perf">
+            <option value="">自动匹配（默认）</option>
+            <option value="power_save">省电 (PowerSave · 1.0G / 400M)</option>
+            <option value="balanced">均衡 (Balanced · 1.4G / 600M)</option>
+            <option value="performance">性能 (Performance · 1.8G / 800M)</option>
+            <option value="max">满血 (Max · 2.0G / 900M)</option>
+          </select>
+        </div>
         <div><label>主题色 (#RRGGBB)</label><input type="text" id="pl-color" value="#38BDF8"></div>
         <div><label>摇杆灯预设色</label>
           <select id="pl-led">
@@ -1228,20 +1247,21 @@ async function saveHardware(){
 
 const FAN_PRESET_HINTS={
   auto:'自动温控（默认均衡曲线）：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',
-  follow_perf:'跟随性能模式：根据当前 RK3562 性能档位（省电/均衡/性能）自动套用下方映射的风扇模式',
+  follow_perf:'跟随性能模式：根据当前 RK3562 性能档位（省电/均衡/性能/满血）自动套用下方映射的风扇模式',
   quiet:'静音曲线：50°C→0% · 60°C→25% · 70°C→55% · 80°C→100%',
   balanced:'均衡曲线：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',
   performance:'强冷曲线：40°C→25% · 50°C→55% · 60°C→80% · 70°C→100%',
+  turbo:'疾风曲线：35°C→45% · 45°C→70% · 55°C→90% · 65°C→100%（匹配满血 2.0G/900M）',
   off:'关闭风扇：强制输出 PWM 0%，由内核自动切断 fan-vcc 供电（高负载请留意 SoC 温度）',
-  custom_fixed:'临时固定转速：风扇恒定维持下方设定的 PWM 占空比（如需多套复用请在下方保存为自定义模式）',
+  custom_fixed:'临时固定转速：风扇恒定维持下方设定的 PWM 占空比（1–15% 死区自动抬升至 16% 稳定起转）',
   custom_curve:''
 };
 const FAN_BUILTIN_LABELS={
   auto:'自动温控',follow_perf:'跟随性能模式',quiet:'静音模式',
-  balanced:'均衡模式',performance:'强冷模式',off:'关闭风扇',
+  balanced:'均衡模式',performance:'强冷模式',turbo:'疾风模式',off:'关闭风扇',
   custom_fixed:'临时固定转速',custom_curve:'临时温控曲线'
 };
-const PERF_LABELS={power_save:'省电',balanced:'均衡',performance:'性能'};
+const PERF_LABELS={power_save:'省电',balanced:'均衡',performance:'性能',max:'满血'};
 const DEFAULT_FAN_CURVE=[
   {temp_c:45,duty_pct:0},
   {temp_c:55,duty_pct:35},
@@ -1271,6 +1291,7 @@ function buildFanSelectorOptions(includeFollowPerf,presets){
     ['quiet','静音模式'],
     ['balanced','均衡模式'],
     ['performance','强冷模式'],
+    ['turbo','疾风模式'],
     ['off','关闭风扇'],
     ['custom_fixed','临时固定转速'],
     ['custom_curve','临时温控曲线']
@@ -1467,7 +1488,7 @@ function renderFan(f,syncInputs){
   document.getElementById('fan-bat-badge').textContent=batTxt;
   document.getElementById('fan-duty-badge').textContent=`PWM ${shownDuty??'--'}%${rpmPart}`;
   const perfLbl=PERF_LABELS[f.effective_perf_profile]||f.effective_perf_profile||'均衡';
-  const srcTag=f.effective_source==='platform'&&f.active_platform
+  const srcTag=(f.effective_source==='platform_override'||f.effective_source==='platform')&&f.active_platform
     ?`平台·${f.active_platform.toUpperCase()}`
     :(f.effective_source==='follow_perf'?`跟随性能·${perfLbl}`:'全局');
   document.getElementById('fan-eff-badge').textContent=`生效: ${f.effective_label||'自动温控'} (${srcTag})`;
@@ -1496,6 +1517,9 @@ function renderFan(f,syncInputs){
     grp.innerHTML=presets.map(p=>`<option value="preset:${esc(p.id)}">${esc(p.name)} (${p.kind==='fixed'?`固定 ${p.fixed_pct}%`:'曲线'})</option>`).join('');
     const activeVal=f.prefs.active_preset_id?`preset:${f.prefs.active_preset_id}`:(f.prefs.mode||'auto');
     document.getElementById('fan-mode').value=activeVal;
+    const hyst=f.prefs.hysteresis_c??4;
+    document.getElementById('fan-hyst').value=hyst;
+    document.getElementById('fan-hyst-val').textContent=hyst+'°C';
     const fp=f.prefs.fixed_pct??50;
     document.getElementById('fan-fixed').value=fp;
     document.getElementById('fan-fixed-val').textContent=fp+'%';
@@ -1503,10 +1527,10 @@ function renderFan(f,syncInputs){
     toggleFanModeUi();
 
     const pmOpts=buildFanSelectorOptions(false,presets);
-    const pm=f.prefs.perf_map||{power_save:'quiet',balanced:'balanced',performance:'performance'};
-    ['power_save','balanced','performance'].forEach(k=>{
+    const pm=f.prefs.perf_map||{power_save:'quiet',balanced:'balanced',performance:'performance',max:'turbo'};
+    ['power_save','balanced','performance','max'].forEach(k=>{
       const el=document.getElementById(`fan-pm-${k}`);
-      if(el){el.innerHTML=pmOpts;el.value=pm[k]||'balanced';}
+      if(el){el.innerHTML=pmOpts;el.value=pm[k]||(k==='max'?'turbo':'balanced');}
     });
 
     const platModeEl=document.getElementById('fan-plat-mode');
@@ -1536,10 +1560,11 @@ async function refreshFanStatus(syncInputs){
 async function saveFanConfig(){
   const sel=document.getElementById('fan-mode').value;
   const fixed_pct=Number(document.getElementById('fan-fixed').value);
+  const hysteresis_c=Number(document.getElementById('fan-hyst').value);
   const curve=readCurveRows('fan-c');
   const payload=sel.startsWith('preset:')
-    ?{active_preset_id:sel.slice(7),fixed_pct,curve}
-    :{mode:sel,clear_active_preset:true,fixed_pct,curve};
+    ?{active_preset_id:sel.slice(7),fixed_pct,hysteresis_c,curve}
+    :{mode:sel,clear_active_preset:true,fixed_pct,hysteresis_c,curve};
   try{
     const f=await api('/api/system/fan',{
       method:'POST',
@@ -1557,7 +1582,8 @@ async function saveFanPerfMap(enableFollow){
   const perf_map={
     power_save:document.getElementById('fan-pm-power_save').value,
     balanced:document.getElementById('fan-pm-balanced').value,
-    performance:document.getElementById('fan-pm-performance').value
+    performance:document.getElementById('fan-pm-performance').value,
+    max:document.getElementById('fan-pm-max').value
   };
   const payload=enableFollow
     ?{mode:'follow_perf',clear_active_preset:true,perf_map}
@@ -1874,7 +1900,7 @@ function renderPlatforms(list,emmc){
   document.getElementById('emmc-cores').innerHTML='<option value="">-- 选择已探测核心 ('+emmc.length+') --</option>'+
     emmc.map(c=>`<option value="${c}">${c}</option>`).join('');
   document.getElementById('pl-tbody').innerHTML=list.map(p=>`<tr>
-    <td><strong>${p.id}</strong></td><td>${p.name}</td><td>${p.runner}</td>
+    <td><strong>${p.id}</strong></td><td>${p.name}</td><td>${p.runner}${p.perf_profile?` <span class="badge">${esc(PERF_LABELS[p.perf_profile]||p.perf_profile)}</span>`:''}</td>
     <td style="font-family:monospace;font-size:12px">${p.core}</td>
     <td><span class="badge ${p.source==='overlay'?'overlay':''}">${p.source}</span></td>
     <td>${p.source==='overlay'?`<button class="btn-sm btn-danger" onclick="deletePlatform('${p.id}')">删除覆盖</button>`:''}</td>
@@ -1889,6 +1915,7 @@ async function savePlatform(){
     if(idx>0)env[line.slice(0,idx).trim()]=line.slice(idx+1).trim();
   }
   const args=document.getElementById('pl-args').value.trim()?document.getElementById('pl-args').value.trim().split(/\s+/):[];
+  const perf_profile=document.getElementById('pl-perf').value||null;
   const payload={
     id:document.getElementById('pl-id').value.trim(),
     name:document.getElementById('pl-name').value.trim(),
@@ -1900,7 +1927,8 @@ async function savePlatform(){
     extensions:document.getElementById('pl-ext').value.split(',').map(s=>s.trim()).filter(Boolean),
     runner:document.getElementById('pl-runner').value,
     core:document.getElementById('pl-core').value.trim(),
-    args,env
+    args,env,
+    ...(perf_profile?{perf_profile}:{})
   };
   await api('/api/platforms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   toast(`已保存平台 ${payload.id}`);

@@ -8,8 +8,9 @@
 
 pub mod fan;
 pub use fan::{
-    FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap, FanPrefs,
-    MAX_CUSTOM_FAN_PRESETS, ResolvedFanTarget, clamp_fan_curve, default_fan_curve,
+    DEFAULT_FAN_HYSTERESIS_C, FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap,
+    FanPrefs, MAX_CUSTOM_FAN_PRESETS, MAX_FAN_HYSTERESIS_C, MIN_FAN_SPIN_DUTY_PCT,
+    ResolvedFanTarget, clamp_fan_curve, clamp_spin_duty, default_fan_curve,
 };
 pub use flux_libretro::VideoFilter;
 use serde::{Deserialize, Serialize};
@@ -1653,19 +1654,31 @@ pub enum PerfProfile {
     #[default]
     Balanced,
     Performance,
+    Max,
 }
 
 impl PerfProfile {
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "power_save" | "powersave" => Some(Self::PowerSave),
+            "balanced" => Some(Self::Balanced),
+            "performance" | "perf" => Some(Self::Performance),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::PowerSave => "省电",
             Self::Balanced => "均衡",
             Self::Performance => "性能",
+            Self::Max => "满血",
         }
     }
 
     pub fn cycle(self, dir: i8) -> Self {
-        let all = [Self::PowerSave, Self::Balanced, Self::Performance];
+        let all = [Self::PowerSave, Self::Balanced, Self::Performance, Self::Max];
         let idx = all.iter().position(|&p| p == self).unwrap_or(1);
         let next = if dir < 0 {
             if idx == 0 { all.len() - 1 } else { idx - 1 }
@@ -1838,7 +1851,11 @@ impl Default for UserPrefs {
 /// and the user has not set a manual `user_prefs.platform_perf[platform_id]` override.
 pub fn default_platform_perf(platform_id: &str) -> PerfProfile {
     match platform_id.trim().to_ascii_lowercase().as_str() {
-        "psp" | "dc" | "ss" | "n64" | "nds" => PerfProfile::Performance,
+        "psp" | "dc" | "ss" | "saturn" | "n64" | "naomi" | "atomiswave" | "ps2" | "3ds" | "gc"
+        | "wii" => PerfProfile::Performance,
+        "gb" | "gbc" | "gba" | "fc" | "nes" | "md" | "genesis" | "pce" | "gg" | "sms" | "ngp"
+        | "ngpc" | "ws" | "wsc" | "lynx" | "atari2600" | "atari7800" | "coleco" | "msx"
+        | "poke" | "pico8" | "tic80" | "supervision" => PerfProfile::PowerSave,
         _ => PerfProfile::Balanced,
     }
 }
@@ -1900,15 +1917,76 @@ impl UserPrefs {
         self.led_brightness.clamp(1, 4)
     }
 
-    pub fn effective_perf_profile(&self, platform_id: &str) -> PerfProfile {
+    /// Resolve effective performance profile for `platform_id` with an optional Mod/custom-platform
+    /// default hint (`PlatformDef.perf_profile`):
+    /// 1. User per-platform override (`user.toml` `platform_perf[platform_id]`)
+    /// 2. Mod/custom platform declared `perf_profile` (when global `perf_profile == Balanced`)
+    /// 3. Built-in `default_platform_perf(platform_id)` (when global `perf_profile == Balanced`)
+    /// 4. Global `perf_profile` (or `Balanced` fallback)
+    pub fn effective_perf_profile_with_hint(
+        &self,
+        platform_id: &str,
+        platform_default: Option<PerfProfile>,
+    ) -> PerfProfile {
         if let Some(&override_prof) = self.platform_perf.get(platform_id) {
             return override_prof;
         }
+        let lower = platform_id.trim().to_ascii_lowercase();
+        if lower != platform_id {
+            if let Some(&override_prof) = self.platform_perf.get(&lower) {
+                return override_prof;
+            }
+        }
         if self.perf_profile == PerfProfile::Balanced {
-            default_platform_perf(platform_id)
+            platform_default.unwrap_or_else(|| default_platform_perf(platform_id))
         } else {
             self.perf_profile
         }
+    }
+
+    pub fn effective_perf_profile(&self, platform_id: &str) -> PerfProfile {
+        self.effective_perf_profile_with_hint(platform_id, None)
+    }
+
+    /// Resolve and evaluate target PWM fan duty (`0..=100`) with stop-spin hysteresis and optional
+    /// Mod/custom-platform `perf_profile` hint.
+    /// When in menu under global `Balanced`, resolves effective perf to `PowerSave` to match `hwctrl`.
+    pub fn evaluate_fan_for_with_hint(
+        &self,
+        active_platform: Option<&str>,
+        platform_default_perf: Option<PerfProfile>,
+        soc_temp_c: Option<f32>,
+        was_running: bool,
+    ) -> (u8, ResolvedFanTarget) {
+        let eff_perf = match active_platform {
+            Some(pid) if !pid.trim().is_empty() => {
+                self.effective_perf_profile_with_hint(pid, platform_default_perf)
+            }
+            _ => {
+                if self.perf_profile == PerfProfile::Balanced {
+                    PerfProfile::PowerSave
+                } else {
+                    self.perf_profile
+                }
+            }
+        };
+        self.fan.evaluate_duty_pct_for_with_hysteresis(
+            active_platform,
+            eff_perf,
+            soc_temp_c,
+            was_running,
+        )
+    }
+
+    /// Resolve and evaluate target PWM fan duty (`0..=100`) with stop-spin hysteresis for the
+    /// current context (`active_platform = Some(id)` while in-game, `None` while in FluxUI menu).
+    pub fn evaluate_fan_for_with_hysteresis(
+        &self,
+        active_platform: Option<&str>,
+        soc_temp_c: Option<f32>,
+        was_running: bool,
+    ) -> (u8, ResolvedFanTarget) {
+        self.evaluate_fan_for_with_hint(active_platform, None, soc_temp_c, was_running)
     }
 
     /// Resolve and evaluate target PWM fan duty (`0..=100`) for the current context
@@ -1918,12 +1996,7 @@ impl UserPrefs {
         active_platform: Option<&str>,
         soc_temp_c: Option<f32>,
     ) -> (u8, ResolvedFanTarget) {
-        let eff_perf = match active_platform {
-            Some(pid) if !pid.trim().is_empty() => self.effective_perf_profile(pid),
-            _ => self.perf_profile,
-        };
-        self.fan
-            .evaluate_duty_pct_for(active_platform, eff_perf, soc_temp_c)
+        self.evaluate_fan_for_with_hysteresis(active_platform, soc_temp_c, false)
     }
 
     pub fn clamp_fast_forward_speed(speed: u8) -> u8 {
@@ -2551,25 +2624,67 @@ priority = 200
 
     #[test]
     fn default_platform_perf_and_override_precedence() {
-        for id in ["psp", "dc", "ss", "n64", "nds"] {
+        for id in ["psp", "dc", "ss", "n64"] {
             assert_eq!(default_platform_perf(id), PerfProfile::Performance, "{id}");
         }
-        for id in ["gb", "gbc", "gba", "fc", "sfc", "md", "segacd", "ps1", "ports"] {
+        for id in ["gb", "gbc", "gba", "fc", "md", "pce"] {
+            assert_eq!(default_platform_perf(id), PerfProfile::PowerSave, "{id}");
+        }
+        for id in ["sfc", "ps1", "nds", "segacd", "ports"] {
             assert_eq!(default_platform_perf(id), PerfProfile::Balanced, "{id}");
         }
+
+        assert_eq!(PerfProfile::from_str_opt("power_save"), Some(PerfProfile::PowerSave));
+        assert_eq!(PerfProfile::from_str_opt("BALANCED"), Some(PerfProfile::Balanced));
+        assert_eq!(PerfProfile::from_str_opt("performance"), Some(PerfProfile::Performance));
+        assert_eq!(PerfProfile::from_str_opt("max"), Some(PerfProfile::Max));
+        assert_eq!(PerfProfile::from_str_opt("unknown"), None);
+
+        assert_eq!(PerfProfile::PowerSave.cycle(1), PerfProfile::Balanced);
+        assert_eq!(PerfProfile::Performance.cycle(1), PerfProfile::Max);
+        assert_eq!(PerfProfile::Max.cycle(1), PerfProfile::PowerSave);
+        assert_eq!(PerfProfile::PowerSave.cycle(-1), PerfProfile::Max);
+        assert_eq!(PerfProfile::Max.label(), "满血");
 
         let mut prefs = UserPrefs::default();
         assert_eq!(prefs.perf_profile, PerfProfile::Balanced);
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Performance);
-        assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Balanced);
+        assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::PowerSave);
+        assert_eq!(prefs.effective_perf_profile("ps1"), PerfProfile::Balanced);
+
+        // Mod-added platform hint overrides built-in fallback under Balanced
+        assert_eq!(prefs.effective_perf_profile_with_hint("psv", None), PerfProfile::Balanced);
+        assert_eq!(
+            prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
+            PerfProfile::Max
+        );
+        let (_, psv_target) =
+            prefs.evaluate_fan_for_with_hint(Some("psv"), Some(PerfProfile::Max), Some(55.0), false);
+        assert_eq!(psv_target.effective_perf, PerfProfile::Max);
+
+        // User per-platform override still takes precedence over Mod hint
+        prefs.platform_perf.insert("psv".into(), PerfProfile::Performance);
+        assert_eq!(
+            prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
+            PerfProfile::Performance
+        );
+        prefs.platform_perf.remove("psv");
+
+        // Menu under Balanced resolves fan effective perf to PowerSave
+        let (_, menu_target) = prefs.evaluate_fan_for(None, Some(45.0));
+        assert_eq!(menu_target.effective_perf, PerfProfile::PowerSave);
 
         prefs.platform_perf.insert("dc".into(), PerfProfile::Balanced);
-        prefs.platform_perf.insert("gba".into(), PerfProfile::Performance);
+        prefs.platform_perf.insert("gba".into(), PerfProfile::Max);
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Balanced);
-        assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Performance);
+        assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Max);
 
         prefs.platform_perf.clear();
         prefs.perf_profile = PerfProfile::PowerSave;
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::PowerSave);
+        assert_eq!(
+            prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
+            PerfProfile::PowerSave
+        );
     }
 }

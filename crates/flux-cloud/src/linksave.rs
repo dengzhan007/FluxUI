@@ -503,6 +503,7 @@ pub fn write_fluxui_profile(
             },
             "sav": {
                 "scope": "none",
+                "layout": "plain",
                 "local": "{saves}/{platform}/{game}.srm",
                 "cloud": "{platform}/{sha}/sav"
             }
@@ -868,6 +869,7 @@ pub fn resolve_conflict_via_linksave(
         env: std::collections::BTreeMap::new(),
         wayland: false,
         save_rule: None,
+        perf_profile: None,
     };
     let (root, profile_path) =
         write_fluxui_profile(&data_dir, saves_root, games_dir, &[synthetic_plat])?;
@@ -994,6 +996,7 @@ mod tests {
             env: BTreeMap::new(),
             wayland: false,
             save_rule: None,
+            perf_profile: None,
         };
         let (common_root, prof_path) = write_fluxui_profile(&data_dir, &saves, &games, &[gba]).unwrap();
         assert_eq!(common_root, fs::canonicalize(&root).unwrap());

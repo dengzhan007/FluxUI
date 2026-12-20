@@ -392,6 +392,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 wayland: false,
                 save_rule: None,
+                perf_profile: None,
             };
             for p in [-0.2, 0.0, 0.55, 1.0, 1.5] {
                 render_launch_fx(&mut canvas, &theme, &plat, "测试游戏", None, p);

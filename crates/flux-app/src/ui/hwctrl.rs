@@ -1,6 +1,7 @@
 //! Hardware control helpers for Pocket AIS (RK3562):
 //! - PWM backlight discovery, 5..=100% mapping, and 0-off for sleep
-//! - RK3562 `cpufreq` & Mali-G52 `devfreq` governor switching (`PowerSave` / `Balanced` / `Performance`)
+//! - RK3562 `cpufreq` & Mali-G52 `devfreq` 4-tier OPP scaling (`PowerSave` / `Balanced` / `Performance` / `Max`)
+//!   plus dedicated ultra-low-power `Sleep` state (`powersave` min OPP)
 //! - Linux S3 Suspend-to-RAM (`mem` / `deep`) ultra-low-power standby with graceful fallback
 //! - Power supply / charging detection so idle auto-sleep preserves USB/ADB while charging
 //! - CPU/GPU frequency & governor status reader for Web UI
@@ -10,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-static LAST_APPLIED_PROFILE: Mutex<Option<PerfProfile>> = Mutex::new(None);
+/// `(profile, is_sleep)` cache so dedicated `Sleep` (`powersave` min OPP) never collides with `PowerSave`.
+static LAST_APPLIED_STATE: Mutex<Option<(PerfProfile, bool)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerfContext {
@@ -21,15 +23,32 @@ pub enum PerfContext {
     Sleep,
 }
 
-const CPU_BALANCED_FLOOR_KHZ: u64 = 1_200_000;
-const GPU_BALANCED_FLOOR_HZ: u64 = 400_000_000;
+// Verified Pocket AIS (RK3562) OPP bounds:
+// CPU policy0: 408 / 600 / 816 / 1008 / 1200 / 1416 / 1608 / 1800 / 2016 MHz
+// GPU Mali-G52: 300 / 400 / 500 / 600 / 700 / 800 / 900 MHz
+const CPU_POWERSAVE_MAX_KHZ: u64 = 1_008_000;
+const CPU_BALANCED_MIN_KHZ: u64 = 600_000;
+const CPU_BALANCED_MAX_KHZ: u64 = 1_416_000;
+const CPU_PERFORMANCE_MIN_KHZ: u64 = 1_008_000;
+const CPU_PERFORMANCE_MAX_KHZ: u64 = 1_800_000;
+
+const GPU_POWERSAVE_MAX_HZ: u64 = 400_000_000;
+const GPU_BALANCED_MIN_HZ: u64 = 300_000_000;
+const GPU_BALANCED_MAX_HZ: u64 = 600_000_000;
+const GPU_PERFORMANCE_MIN_HZ: u64 = 500_000_000;
+const GPU_PERFORMANCE_MAX_HZ: u64 = 800_000_000;
 
 /// Resolve the effective CPU/GPU performance profile for the current context,
-/// optionally consulting `flux_mod::default_platform_perf` when in-game without an override.
-pub fn resolve_effective_perf_profile_for_platform(
+/// consulting in priority order:
+/// 1. User per-platform override (`platform_override`)
+/// 2. Mod / custom platform declared default (`platform_default`, when global is `Balanced`)
+/// 3. Built-in platform heuristic (`flux_mod::default_platform_perf`, when global is `Balanced`)
+/// 4. Global profile fallback
+pub fn resolve_effective_perf_profile_with_hint(
     global: PerfProfile,
     platform_override: Option<PerfProfile>,
     platform_id: Option<&str>,
+    platform_default: Option<PerfProfile>,
     context: PerfContext,
 ) -> PerfProfile {
     match context {
@@ -45,15 +64,26 @@ pub fn resolve_effective_perf_profile_for_platform(
             if let Some(ov) = platform_override {
                 ov
             } else if global == PerfProfile::Balanced {
-                platform_id
-                    .map(flux_mod::default_platform_perf)
+                platform_default
+                    .or_else(|| platform_id.map(flux_mod::default_platform_perf))
                     .unwrap_or(PerfProfile::Balanced)
             } else {
                 global
             }
         }
-        PerfContext::FastForward => PerfProfile::Performance,
+        PerfContext::FastForward => PerfProfile::Max,
     }
+}
+
+/// Resolve the effective CPU/GPU performance profile for the current context,
+/// optionally consulting `flux_mod::default_platform_perf` when in-game without an override.
+pub fn resolve_effective_perf_profile_for_platform(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    platform_id: Option<&str>,
+    context: PerfContext,
+) -> PerfProfile {
+    resolve_effective_perf_profile_with_hint(global, platform_override, platform_id, None, context)
 }
 
 /// Resolve the effective CPU performance profile for the current context.
@@ -294,12 +324,7 @@ pub fn discover_cpufreq_policies_in(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn choose_governor(profile: PerfProfile, available: &str) -> &'static str {
-    let prefs: &[&str] = match profile {
-        PerfProfile::PowerSave => &["powersave", "schedutil", "ondemand", "conservative"],
-        PerfProfile::Balanced => &["schedutil", "ondemand", "interactive", "powersave"],
-        PerfProfile::Performance => &["performance", "schedutil", "ondemand"],
-    };
+fn pick_governor(prefs: &[&'static str], available: &str) -> &'static str {
     let avail: Vec<&str> = available.split_whitespace().collect();
     if avail.is_empty() {
         return prefs[0];
@@ -310,6 +335,20 @@ pub fn choose_governor(profile: PerfProfile, available: &str) -> &'static str {
         }
     }
     prefs[0]
+}
+
+pub fn choose_governor(profile: PerfProfile, available: &str) -> &'static str {
+    let prefs: &[&'static str] = match profile {
+        PerfProfile::PowerSave | PerfProfile::Balanced | PerfProfile::Performance => {
+            &["schedutil", "ondemand", "interactive", "powersave"]
+        }
+        PerfProfile::Max => &["performance", "schedutil", "ondemand"],
+    };
+    pick_governor(prefs, available)
+}
+
+pub fn choose_sleep_governor(available: &str) -> &'static str {
+    pick_governor(&["powersave", "schedutil", "ondemand", "conservative"], available)
 }
 
 pub fn parse_opp_frequencies(raw: &str) -> Vec<u64> {
@@ -331,6 +370,17 @@ pub fn nearest_opp_at_or_above(opps: &[u64], target: u64) -> Option<u64> {
         .copied()
         .find(|&f| f >= target)
         .or_else(|| opps.last().copied())
+}
+
+pub fn nearest_opp_at_or_below(opps: &[u64], target: u64) -> Option<u64> {
+    if opps.is_empty() {
+        return None;
+    }
+    opps.iter()
+        .rev()
+        .copied()
+        .find(|&f| f <= target)
+        .or_else(|| opps.first().copied())
 }
 
 #[allow(dead_code)]
@@ -367,21 +417,17 @@ pub fn discover_gpu_devfreq_in(root: &Path) -> Option<PathBuf> {
 }
 
 pub fn choose_gpu_governor(profile: PerfProfile, available: &str) -> &'static str {
-    let prefs: &[&str] = match profile {
-        PerfProfile::PowerSave => &["simple_ondemand", "powersave", "dmc_ondemand"],
-        PerfProfile::Balanced => &["simple_ondemand", "dmc_ondemand", "powersave"],
-        PerfProfile::Performance => &["performance", "simple_ondemand"],
-    };
-    let avail: Vec<&str> = available.split_whitespace().collect();
-    if avail.is_empty() {
-        return prefs[0];
-    }
-    for &cand in prefs {
-        if avail.contains(&cand) {
-            return cand;
+    let prefs: &[&'static str] = match profile {
+        PerfProfile::PowerSave | PerfProfile::Balanced | PerfProfile::Performance => {
+            &["simple_ondemand", "dmc_ondemand", "powersave"]
         }
-    }
-    prefs[0]
+        PerfProfile::Max => &["performance", "simple_ondemand"],
+    };
+    pick_governor(prefs, available)
+}
+
+pub fn choose_gpu_sleep_governor(available: &str) -> &'static str {
+    pick_governor(&["powersave", "simple_ondemand", "dmc_ondemand"], available)
 }
 
 fn write_freq_bounds(
@@ -407,18 +453,49 @@ pub fn apply_perf_profile_in(root: &Path, profile: PerfProfile) -> usize {
         let opps = parse_opp_frequencies(&opps_raw);
         if let (Some(&min_opp), Some(&max_opp)) = (opps.first(), opps.last()) {
             let (target_min, target_max) = match profile {
-                PerfProfile::PowerSave => (min_opp, max_opp),
-                PerfProfile::Balanced => (
-                    nearest_opp_at_or_above(&opps, CPU_BALANCED_FLOOR_KHZ).unwrap_or(min_opp),
-                    max_opp,
+                PerfProfile::PowerSave => (
+                    min_opp,
+                    nearest_opp_at_or_below(&opps, CPU_POWERSAVE_MAX_KHZ).unwrap_or(max_opp),
                 ),
-                PerfProfile::Performance => (max_opp, max_opp),
+                PerfProfile::Balanced => (
+                    nearest_opp_at_or_above(&opps, CPU_BALANCED_MIN_KHZ).unwrap_or(min_opp),
+                    nearest_opp_at_or_below(&opps, CPU_BALANCED_MAX_KHZ).unwrap_or(max_opp),
+                ),
+                PerfProfile::Performance => (
+                    nearest_opp_at_or_above(&opps, CPU_PERFORMANCE_MIN_KHZ).unwrap_or(min_opp),
+                    nearest_opp_at_or_below(&opps, CPU_PERFORMANCE_MAX_KHZ).unwrap_or(max_opp),
+                ),
+                PerfProfile::Max => (max_opp, max_opp),
             };
+            let safe_max = target_max.max(target_min);
             write_freq_bounds(
                 &pol.join("scaling_min_freq"),
                 &pol.join("scaling_max_freq"),
                 target_min,
-                target_max,
+                safe_max,
+            );
+        }
+        if fs::write(pol.join("scaling_governor"), format!("{gov}\n")).is_ok() {
+            applied += 1;
+        }
+    }
+    applied
+}
+
+pub fn apply_sleep_profile_in(root: &Path) -> usize {
+    let policies = discover_cpufreq_policies_in(root);
+    let mut applied = 0;
+    for pol in policies {
+        let avail = fs::read_to_string(pol.join("scaling_available_governors")).unwrap_or_default();
+        let gov = choose_sleep_governor(&avail);
+        let opps_raw = fs::read_to_string(pol.join("scaling_available_frequencies")).unwrap_or_default();
+        let opps = parse_opp_frequencies(&opps_raw);
+        if let Some(&min_opp) = opps.first() {
+            write_freq_bounds(
+                &pol.join("scaling_min_freq"),
+                &pol.join("scaling_max_freq"),
+                min_opp,
+                min_opp,
             );
         }
         if fs::write(pol.join("scaling_governor"), format!("{gov}\n")).is_ok() {
@@ -438,32 +515,72 @@ pub fn apply_gpu_perf_profile_in(root: &Path, profile: PerfProfile) -> bool {
     let opps = parse_opp_frequencies(&opps_raw);
     if let (Some(&min_opp), Some(&max_opp)) = (opps.first(), opps.last()) {
         let (target_min, target_max) = match profile {
-            PerfProfile::PowerSave => (min_opp, max_opp),
-            PerfProfile::Balanced => (
-                nearest_opp_at_or_above(&opps, GPU_BALANCED_FLOOR_HZ).unwrap_or(min_opp),
-                max_opp,
+            PerfProfile::PowerSave => (
+                min_opp,
+                nearest_opp_at_or_below(&opps, GPU_POWERSAVE_MAX_HZ).unwrap_or(max_opp),
             ),
-            PerfProfile::Performance => (max_opp, max_opp),
+            PerfProfile::Balanced => (
+                nearest_opp_at_or_above(&opps, GPU_BALANCED_MIN_HZ).unwrap_or(min_opp),
+                nearest_opp_at_or_below(&opps, GPU_BALANCED_MAX_HZ).unwrap_or(max_opp),
+            ),
+            PerfProfile::Performance => (
+                nearest_opp_at_or_above(&opps, GPU_PERFORMANCE_MIN_HZ).unwrap_or(min_opp),
+                nearest_opp_at_or_below(&opps, GPU_PERFORMANCE_MAX_HZ).unwrap_or(max_opp),
+            ),
+            PerfProfile::Max => (max_opp, max_opp),
         };
+        let safe_max = target_max.max(target_min);
         write_freq_bounds(
             &gpu_dir.join("min_freq"),
             &gpu_dir.join("max_freq"),
             target_min,
-            target_max,
+            safe_max,
         );
     }
     fs::write(gpu_dir.join("governor"), format!("{gov}\n")).is_ok()
 }
 
-pub fn apply_perf_profile(profile: PerfProfile) -> usize {
-    let mut guard = LAST_APPLIED_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard == Some(profile) {
+pub fn apply_gpu_sleep_profile_in(root: &Path) -> bool {
+    let Some(gpu_dir) = discover_gpu_devfreq_in(root) else {
+        return false;
+    };
+    let avail = fs::read_to_string(gpu_dir.join("available_governors")).unwrap_or_default();
+    let gov = choose_gpu_sleep_governor(&avail);
+    let opps_raw = fs::read_to_string(gpu_dir.join("available_frequencies")).unwrap_or_default();
+    let opps = parse_opp_frequencies(&opps_raw);
+    if let Some(&min_opp) = opps.first() {
+        write_freq_bounds(
+            &gpu_dir.join("min_freq"),
+            &gpu_dir.join("max_freq"),
+            min_opp,
+            min_opp,
+        );
+    }
+    fs::write(gpu_dir.join("governor"), format!("{gov}\n")).is_ok()
+}
+
+fn apply_perf_state(profile: PerfProfile, is_sleep: bool) -> usize {
+    let mut guard = LAST_APPLIED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (profile, is_sleep);
+    if *guard == Some(key) {
         return 0;
     }
-    let applied = apply_perf_profile_in(&cpufreq_root(), profile);
-    let _ = apply_gpu_perf_profile_in(&devfreq_root(), profile);
-    *guard = Some(profile);
+    let applied = if is_sleep {
+        let n = apply_sleep_profile_in(&cpufreq_root());
+        let _ = apply_gpu_sleep_profile_in(&devfreq_root());
+        n
+    } else {
+        let n = apply_perf_profile_in(&cpufreq_root(), profile);
+        let _ = apply_gpu_perf_profile_in(&devfreq_root(), profile);
+        n
+    };
+    *guard = Some(key);
     applied
+}
+
+#[allow(dead_code)]
+pub fn apply_perf_profile(profile: PerfProfile) -> usize {
+    apply_perf_state(profile, false)
 }
 
 pub fn apply_perf_profile_for_context(
@@ -472,22 +589,34 @@ pub fn apply_perf_profile_for_context(
     context: PerfContext,
 ) -> usize {
     let target = resolve_effective_perf_profile(global, platform_override, context);
-    apply_perf_profile(target)
+    apply_perf_state(target, context == PerfContext::Sleep)
 }
 
+pub fn apply_perf_profile_for_platform_with_hint(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    platform_default: Option<PerfProfile>,
+    platform_id: &str,
+    context: PerfContext,
+) -> usize {
+    let target = resolve_effective_perf_profile_with_hint(
+        global,
+        platform_override,
+        Some(platform_id),
+        platform_default,
+        context,
+    );
+    apply_perf_state(target, context == PerfContext::Sleep)
+}
+
+#[allow(dead_code)]
 pub fn apply_perf_profile_for_platform(
     global: PerfProfile,
     platform_override: Option<PerfProfile>,
     platform_id: &str,
     context: PerfContext,
 ) -> usize {
-    let target = resolve_effective_perf_profile_for_platform(
-        global,
-        platform_override,
-        Some(platform_id),
-        context,
-    );
-    apply_perf_profile(target)
+    apply_perf_profile_for_platform_with_hint(global, platform_override, None, platform_id, context)
 }
 
 #[allow(dead_code)]
@@ -586,7 +715,7 @@ mod tests {
         fs::write(pol0.join("scaling_governor"), "schedutil\n").unwrap();
         fs::write(pol0.join("scaling_cur_freq"), "1416000\n").unwrap();
 
-        // PowerSave without powersave governor falls back to schedutil
+        // PowerSave prefers schedutil (OPP-capped), not powersave deadlock
         assert_eq!(apply_perf_profile_in(&root, PerfProfile::PowerSave), 1);
         assert_eq!(
             fs::read_to_string(pol0.join("scaling_governor"))
@@ -595,7 +724,8 @@ mod tests {
             "schedutil"
         );
 
-        assert_eq!(apply_perf_profile_in(&root, PerfProfile::Performance), 1);
+        // Max locks to performance
+        assert_eq!(apply_perf_profile_in(&root, PerfProfile::Max), 1);
         assert_eq!(
             fs::read_to_string(pol0.join("scaling_governor"))
                 .unwrap()
@@ -603,8 +733,17 @@ mod tests {
             "performance"
         );
 
+        // Sleep falls back to schedutil when powersave is absent
+        assert_eq!(apply_sleep_profile_in(&root), 1);
+        assert_eq!(
+            fs::read_to_string(pol0.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "schedutil"
+        );
+
         let (gov, mhz) = read_cpu_freq_info_in(&root);
-        assert_eq!(gov, "performance");
+        assert_eq!(gov, "schedutil");
         assert_eq!(mhz, Some(1416));
 
         let _ = fs::remove_dir_all(&root);
@@ -612,7 +751,7 @@ mod tests {
 
     #[test]
     fn resolve_effective_perf_profile_covers_all_five_contexts() {
-        // Balanced global: Menu/Paused/Sleep drop to PowerSave; InGame uses Balanced or override; FastForward -> Performance
+        // Balanced global: Menu/Paused/Sleep drop to PowerSave; InGame uses Balanced or override; FastForward -> Max
         assert_eq!(
             resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Menu),
             PerfProfile::PowerSave
@@ -639,7 +778,7 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::FastForward),
-            PerfProfile::Performance
+            PerfProfile::Max
         );
 
         // User-locked Performance: Menu/Paused stay Performance, Sleep still PowerSave
@@ -679,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_cpu_opp_and_gpu_devfreq_scaling() {
+    fn dynamic_cpu_opp_and_gpu_devfreq_four_tier_and_sleep_scaling() {
         let root = make_tmp_dir("opp_gpu");
         let pol0 = root.join("cpufreq/policy0");
         let gpu = root.join("devfreq/ff320000.gpu");
@@ -716,32 +855,58 @@ mod tests {
         fs::write(gpu.join("max_freq"), "900000000\n").unwrap();
         fs::write(gpu.join("cur_freq"), "300000000\n").unwrap();
 
-        // Balanced: CPU schedutil with 1200 MHz floor, GPU simple_ondemand with 400 MHz floor
-        assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::Balanced), 1);
-        assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::Balanced));
-        assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "1200000");
-        assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "2016000");
-        assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "400000000");
-        assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "simple_ondemand");
-
-        // Performance: CPU 2016 MHz + GPU 900 MHz locked
-        assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::Performance), 1);
-        assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::Performance));
-        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "performance");
-        assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "2016000");
-        assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "performance");
-        assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "900000000");
-
-        // PowerSave: CPU 408 MHz floor + GPU 300 MHz floor
+        // 1. PowerSave: CPU schedutil 408–1008 MHz, GPU simple_ondemand 300–400 MHz
         assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::PowerSave), 1);
         assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::PowerSave));
-        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "powersave");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "schedutil");
         assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "408000");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "1008000");
         assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "simple_ondemand");
         assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "300000000");
+        assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "400000000");
+
+        // 2. Balanced: CPU schedutil 600–1416 MHz, GPU simple_ondemand 300–600 MHz
+        assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::Balanced), 1);
+        assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::Balanced));
+        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "schedutil");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "600000");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "1416000");
+        assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "simple_ondemand");
+        assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "300000000");
+        assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "600000000");
+
+        // 3. Performance: CPU schedutil 1008–1800 MHz, GPU simple_ondemand 500–800 MHz
+        assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::Performance), 1);
+        assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::Performance));
+        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "schedutil");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "1008000");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "1800000");
+        assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "simple_ondemand");
+        assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "500000000");
+        assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "800000000");
+
+        // 4. Max: CPU performance 2016 MHz locked, GPU performance 900 MHz locked
+        assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::Max), 1);
+        assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::Max));
+        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "performance");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "2016000");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "2016000");
+        assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "performance");
+        assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "900000000");
+        assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "900000000");
+
+        // 5. Dedicated Sleep: CPU powersave 408 MHz locked, GPU powersave 300 MHz locked
+        assert_eq!(apply_sleep_profile_in(&pol0), 1);
+        assert!(apply_gpu_sleep_profile_in(&root.join("devfreq")));
+        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "powersave");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "408000");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "408000");
+        assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "powersave");
+        assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "300000000");
+        assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "300000000");
 
         let (gpu_gov, gpu_mhz) = read_gpu_freq_info_in(&root.join("devfreq"));
-        assert_eq!(gpu_gov, "simple_ondemand");
+        assert_eq!(gpu_gov, "powersave");
         assert_eq!(gpu_mhz, Some(300));
 
         // Platform default perf resolution
@@ -753,6 +918,15 @@ mod tests {
                 PerfContext::InGame
             ),
             PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile_for_platform(
+                PerfProfile::Balanced,
+                None,
+                Some("gba"),
+                PerfContext::InGame
+            ),
+            PerfProfile::PowerSave
         );
         assert_eq!(
             resolve_effective_perf_profile_for_platform(
@@ -769,6 +943,29 @@ mod tests {
                 None,
                 Some("dc"),
                 PerfContext::Menu
+            ),
+            PerfProfile::PowerSave
+        );
+
+        // Mod-declared default perf_profile hint beats built-in Balanced fallback,
+        // while user per-platform override still takes top priority.
+        assert_eq!(
+            resolve_effective_perf_profile_with_hint(
+                PerfProfile::Balanced,
+                None,
+                Some("saturn_mod"),
+                Some(PerfProfile::Performance),
+                PerfContext::InGame
+            ),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile_with_hint(
+                PerfProfile::Balanced,
+                Some(PerfProfile::PowerSave),
+                Some("saturn_mod"),
+                Some(PerfProfile::Max),
+                PerfContext::InGame
             ),
             PerfProfile::PowerSave
         );

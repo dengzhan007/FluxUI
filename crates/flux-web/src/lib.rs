@@ -182,9 +182,24 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
             });
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let fan_join = fan::spawn_fan_controller(
+    let base_plat_bg = ctx.base_platforms_path.clone();
+    let overlay_dir_bg = ctx.platforms_overlay_dir.clone();
+    let mods_roots_bg = ctx.mods_roots.clone();
+    let hint_lookup: fan::PlatformPerfHintLookup = Arc::new(move |pid: &str| {
+        let mut overlays = vec![overlay_dir_bg.clone()];
+        overlays.extend(mods_roots_bg.iter().cloned());
+        let catalog = PlatformCatalog::load_with_overlays(&base_plat_bg, &overlays).ok()?;
+        catalog
+            .platforms
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(pid))
+            .and_then(|p| p.perf_profile.as_deref())
+            .and_then(PerfProfile::from_str_opt)
+    });
+    let fan_join = fan::spawn_fan_controller_with_hint(
         ctx.user_prefs_path.clone(),
         Arc::clone(&ctx.active_platform),
+        Some(hint_lookup),
         Arc::clone(&stop),
     );
     let stop_bg = Arc::clone(&stop);
@@ -594,6 +609,23 @@ fn load_effective_catalog(ctx: &WebServerContext) -> Result<PlatformCatalog, Str
     PlatformCatalog::load_with_overlays(&ctx.base_platforms_path, &overlays)
 }
 
+fn active_platform_perf_hint(
+    ctx: &WebServerContext,
+    active_platform: Option<&str>,
+) -> Option<PerfProfile> {
+    let pid = active_platform?.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    let catalog = load_effective_catalog(ctx).ok()?;
+    catalog
+        .platforms
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(pid))
+        .and_then(|p| p.perf_profile.as_deref())
+        .and_then(PerfProfile::from_str_opt)
+}
+
 #[derive(Debug, Default, Serialize)]
 struct RenameSyncSummary {
     renamed_covers: usize,
@@ -860,7 +892,9 @@ fn handle_request(
         (Method::Get, "/api/system/fan") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
             let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
-            let snap = fan::read_fan_snapshot_for_user(&prefs, active_plat.as_deref());
+            let hint = active_platform_perf_hint(ctx, active_plat.as_deref());
+            let snap =
+                fan::read_fan_snapshot_for_user_with_hint(&prefs, active_plat.as_deref(), hint);
             json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
         }
         (Method::Post, "/api/system/fan") => match read_body_limited(&mut req, 64 * 1024) {
@@ -873,7 +907,12 @@ fn handle_request(
                     } else {
                         ctx.reload_seq.fetch_add(1, Ordering::Release);
                         let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
-                        let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                        let hint = active_platform_perf_hint(ctx, active_plat.as_deref());
+                        let snap = fan::apply_fan_for_user_with_hint(
+                            &prefs,
+                            active_plat.as_deref(),
+                            hint,
+                        );
                         json_response(
                             200,
                             serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
@@ -906,7 +945,12 @@ fn handle_request(
                                 ctx.reload_seq.fetch_add(1, Ordering::Release);
                                 let active_plat =
                                     ctx.active_platform.lock().ok().and_then(|g| g.clone());
-                                let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                                let hint = active_platform_perf_hint(ctx, active_plat.as_deref());
+                                let snap = fan::apply_fan_for_user_with_hint(
+                                    &prefs,
+                                    active_plat.as_deref(),
+                                    hint,
+                                );
                                 json_response(
                                     200,
                                     json!({
@@ -934,7 +978,8 @@ fn handle_request(
             } else {
                 ctx.reload_seq.fetch_add(1, Ordering::Release);
                 let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
-                let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                let hint = active_platform_perf_hint(ctx, active_plat.as_deref());
+                let snap = fan::apply_fan_for_user_with_hint(&prefs, active_plat.as_deref(), hint);
                 json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
             }
         }
@@ -946,7 +991,8 @@ fn handle_request(
             } else {
                 ctx.reload_seq.fetch_add(1, Ordering::Release);
                 let active_plat = ctx.active_platform.lock().ok().and_then(|g| g.clone());
-                let snap = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                let hint = active_platform_perf_hint(ctx, active_plat.as_deref());
+                let snap = fan::apply_fan_for_user_with_hint(&prefs, active_plat.as_deref(), hint);
                 json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
             }
         }
@@ -1070,7 +1116,12 @@ fn handle_request(
                         if patch.perf_profile.is_some() {
                             let active_plat =
                                 ctx.active_platform.lock().ok().and_then(|g| g.clone());
-                            let _ = fan::apply_fan_for_user(&prefs, active_plat.as_deref());
+                            let hint = active_platform_perf_hint(ctx, active_plat.as_deref());
+                            let _ = fan::apply_fan_for_user_with_hint(
+                                &prefs,
+                                active_plat.as_deref(),
+                                hint,
+                            );
                         }
                         json_response(200, hardware_json(&prefs))
                     }
