@@ -9,7 +9,7 @@
 //!    7-screen 4:3 two-pane layout tuned for 1024x768 with `font-scale`, `line-height-scale`,
 //!    Noto Sans CJK / system CJK fallback `font-override`, Night/Day schemes, and localized labels.
 //! 4. Non-destructive `config/config.json` sync preserving all user-managed PortMaster settings.
-//! 5. Installation detection, runtime inventory, and preferred SD-card target resolution.
+//! 5. Installation detection, runtime inventory, custom mirror/URL resolution, and eMMC offline fallback.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -23,6 +23,12 @@ pub const RK3562_JOYSTICK_GUID: &str = "1900a4dd726b333536322d6a6f797300";
 /// Official PortMaster GUI release archive (downloaded on-demand from Web management UI).
 pub const PORTMASTER_RELEASE_ZIP_URL: &str =
     "https://github.com/PortsMaster/PortMaster-GUI/releases/latest/download/PortMaster.zip";
+
+/// Candidate paths for the built-in BaseOS eMMC offline `PortMaster.zip` snapshot.
+pub const EMMC_OFFLINE_PORTMASTER_ZIP_CANDIDATES: &[&str] = &[
+    "/run/emmc-sys/usr/config/PortMaster/release/PortMaster.zip",
+    "/usr/config/PortMaster/release/PortMaster.zip",
+];
 
 /// Default candidate PortMaster installation directories on Pocket AIS / BaseOS.
 pub const DEFAULT_PORTMASTER_DIRS: &[&str] = &[
@@ -71,6 +77,9 @@ pub struct PortMasterConfig {
     pub use_pocket_ais_theme: bool,
     /// Color scheme for `fluxui_pocket_ais` (`"Night"` or `"Day"`).
     pub color_scheme: String,
+    /// Optional custom download source: empty = official GitHub direct URL; full `.zip` URL =
+    /// download directly; otherwise treated as a mirror prefix prepended to the official URL.
+    pub download_source: String,
 }
 
 impl Default for PortMasterConfig {
@@ -83,6 +92,7 @@ impl Default for PortMasterConfig {
             line_height_scale: 1.18,
             use_pocket_ais_theme: true,
             color_scheme: "Night".to_string(),
+            download_source: String::new(),
         }
     }
 }
@@ -129,6 +139,8 @@ impl PortMasterConfig {
             "Day" | "day" => "Day".to_string(),
             _ => "Night".to_string(),
         };
+
+        self.download_source = self.download_source.trim().to_string();
         self
     }
 
@@ -180,7 +192,50 @@ pub struct PortMasterStatus {
     pub ab_mapping_label: String,
     pub sdl_gamecontrollerconfig: String,
     pub release_zip_url: &'static str,
+    pub offline_zip_path: Option<String>,
+    pub offline_available: bool,
     pub supported_languages: Vec<(&'static str, &'static str)>,
+}
+
+/// Resolves an optional user-supplied PortMaster download source into a concrete HTTP(S) URL.
+///
+/// - Empty / `None` -> official GitHub release URL (`PORTMASTER_RELEASE_ZIP_URL`).
+/// - Direct `.zip` URL (ends with `.zip` or contains `.zip?`) -> used verbatim.
+/// - Mirror prefix (e.g. `https://mirror.example.com/` or `https://mirror.example.com`) ->
+///   prepended in front of `PORTMASTER_RELEASE_ZIP_URL`.
+pub fn resolve_portmaster_download_url(source: Option<&str>) -> Result<String, String> {
+    let Some(trimmed) = source.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(PORTMASTER_RELEASE_ZIP_URL.to_string());
+    };
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("下载地址或镜像前缀必须以 https:// 或 http:// 开头".to_string());
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return Err("下载地址不能包含空格".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".zip") || lower.contains(".zip?") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!(
+            "{}/{}",
+            trimmed.trim_end_matches('/'),
+            PORTMASTER_RELEASE_ZIP_URL
+        ))
+    }
+}
+
+/// Detects an offline `PortMaster.zip` from an explicit list of candidate paths.
+pub fn detect_offline_portmaster_zip_in(candidates: &[&str]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// Detects the built-in eMMC offline `PortMaster.zip` snapshot if currently visible on disk.
+pub fn detect_offline_portmaster_zip() -> Option<PathBuf> {
+    detect_offline_portmaster_zip_in(EMMC_OFFLINE_PORTMASTER_ZIP_CANDIDATES)
 }
 
 /// Returns `true` when `dir` looks like a real PortMaster installation rather than an empty folder.
@@ -1014,6 +1069,10 @@ pub fn inspect_portmaster_status_in(
     }
     runtimes.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
 
+    let offline_zip = detect_offline_portmaster_zip();
+    let offline_available = offline_zip.is_some()
+        || Path::new(crate::launcher::EMMC_BRIDGE_BIN).is_file();
+
     PortMasterStatus {
         installed: !detected_dirs.is_empty(),
         ab_mapping_label: ab_mapping_label(clean.swap_ab).to_string(),
@@ -1023,6 +1082,8 @@ pub fn inspect_portmaster_status_in(
         runtimes,
         theme_installed,
         release_zip_url: PORTMASTER_RELEASE_ZIP_URL,
+        offline_zip_path: offline_zip.map(|p| p.to_string_lossy().into_owned()),
+        offline_available,
         supported_languages: SUPPORTED_LANGUAGES.to_vec(),
     }
 }
@@ -1171,6 +1232,32 @@ unset SCRIPT_DIR
     }
 
     #[test]
+    fn resolves_official_direct_zip_and_mirror_prefix_urls() {
+        assert_eq!(
+            resolve_portmaster_download_url(None).unwrap(),
+            PORTMASTER_RELEASE_ZIP_URL
+        );
+        assert_eq!(
+            resolve_portmaster_download_url(Some("   ")).unwrap(),
+            PORTMASTER_RELEASE_ZIP_URL
+        );
+        assert_eq!(
+            resolve_portmaster_download_url(Some("http://192.168.1.10/PortMaster.zip")).unwrap(),
+            "http://192.168.1.10/PortMaster.zip"
+        );
+        assert_eq!(
+            resolve_portmaster_download_url(Some("https://mirror.example.com/")).unwrap(),
+            format!("https://mirror.example.com/{PORTMASTER_RELEASE_ZIP_URL}")
+        );
+        assert_eq!(
+            resolve_portmaster_download_url(Some("https://mirror.example.com")).unwrap(),
+            format!("https://mirror.example.com/{PORTMASTER_RELEASE_ZIP_URL}")
+        );
+        assert!(resolve_portmaster_download_url(Some("ftp://bad.host/PortMaster.zip")).is_err());
+        assert!(resolve_portmaster_download_url(Some("https://bad host/PortMaster.zip")).is_err());
+    }
+
+    #[test]
     fn detects_portmaster_installation_and_runtimes_under_games_dir() {
         let root = std::env::temp_dir().join(format!("fluxui_pm_detect_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1214,6 +1301,7 @@ unset SCRIPT_DIR
             line_height_scale: 0.2,
             use_pocket_ais_theme: true,
             color_scheme: "unknown".to_string(),
+            download_source: "  https://mirror.example.com/  ".to_string(),
         };
         cfg.save(&path).unwrap();
         let loaded = PortMasterConfig::load(&path);
@@ -1222,6 +1310,7 @@ unset SCRIPT_DIR
         assert!((loaded.font_scale - 2.2).abs() < 0.01);
         assert!((loaded.line_height_scale - 1.0).abs() < 0.01);
         assert_eq!(loaded.color_scheme, "Night");
+        assert_eq!(loaded.download_source, "https://mirror.example.com/");
 
         let _ = fs::remove_dir_all(&root);
     }
