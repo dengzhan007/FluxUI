@@ -598,18 +598,22 @@ pub fn run_ui(
             AnimationSpeed::Full => 0.14,
         };
         let mut animating = false;
+        let mut cloud_sfx: Option<SfxKind> = None;
         if let Some(ov) = state.cloud_sync_overlay.as_mut() {
             if ov.poll() {
                 dirty_frames = dirty_frames.max(2);
                 match &ov.stage {
-                    CloudSyncStage::Done(_) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
-                    CloudSyncStage::Error(_) => trigger_sfx(&state, &mut audio, SfxKind::Back),
+                    CloudSyncStage::Done(_) => cloud_sfx = Some(SfxKind::Confirm),
+                    CloudSyncStage::Error(_) => cloud_sfx = Some(SfxKind::Back),
                     CloudSyncStage::Running => {}
                 }
             }
             if ov.is_running() {
                 animating = true;
             }
+        }
+        if let Some(kind) = cloud_sfx {
+            trigger_sfx(&state, &mut audio, kind);
         }
         let y_prog = if !state.sys_menu.open
             && !state.power_menu.open
