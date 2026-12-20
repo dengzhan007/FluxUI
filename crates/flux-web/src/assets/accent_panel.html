@@ -714,4 +714,97 @@
     mount();
   }
 })();
+
+(function initPortMasterOnlineInstaller() {
+  function mount() {
+    const pmMsg = document.getElementById('pm-msg');
+    if (!pmMsg || document.getElementById('flux-pm-installer-bar')) return;
+
+    const bar = document.createElement('div');
+    bar.id = 'flux-pm-installer-bar';
+    bar.style.cssText = 'margin:12px 0 8px;padding:12px 14px;border-radius:10px;border:1px solid rgba(56,189,248,.28);background:rgba(56,189,248,.07);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;';
+    bar.innerHTML = `
+      <div style="flex:1;min-width:220px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;">PortMaster 在线安装 / 更新</strong>
+          <span id="pm-install-state-badge" style="padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.10);">检测中...</span>
+        </div>
+        <div id="pm-install-runtimes" style="font-size:12px;opacity:.76;margin-top:4px;">从 GitHub 官方仓库按需下载最新 PortMaster.zip（约 24 MB）并自动适配 Pocket AIS，不占用 FluxUI 安装包体积。</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button id="pm-online-install-btn" type="button" style="padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">一键在线安装 PortMaster</button>
+      </div>
+    `;
+    pmMsg.parentNode.insertBefore(bar, pmMsg);
+
+    const badge = bar.querySelector('#pm-install-state-badge');
+    const rtInfo = bar.querySelector('#pm-install-runtimes');
+    const installBtn = bar.querySelector('#pm-online-install-btn');
+
+    async function refreshInstallState() {
+      try {
+        const res = await fetch('/api/ops/portmaster');
+        if (!res.ok) return;
+        const st = await res.json();
+        const installed = !!st.installed;
+        const runtimes = Array.isArray(st.runtimes) ? st.runtimes : [];
+        if (installed) {
+          badge.textContent = '已安装';
+          badge.style.background = 'rgba(16,185,129,.22)';
+          badge.style.color = '#6EE7B7';
+          installBtn.textContent = '在线更新 / 修复 PortMaster';
+          const rtText = runtimes.length
+            ? `已安装运行库 (${runtimes.length})：${runtimes.join('、')}`
+            : '当前尚未下载游戏运行库（可在掌机 PortMaster 内按需自动下载）。';
+          rtInfo.textContent = rtText;
+        } else {
+          badge.textContent = '未安装';
+          badge.style.background = 'rgba(245,158,11,.22)';
+          badge.style.color = '#FCD34D';
+          installBtn.textContent = '一键在线安装 PortMaster';
+          rtInfo.textContent = '当前 TF 卡未检测到 PortMaster。点击右侧按钮即可在线下载官方最新版并自动适配 Pocket AIS（1024×768 与按键）。';
+        }
+      } catch (_) {}
+    }
+
+    installBtn.addEventListener('click', async () => {
+      const origLabel = installBtn.textContent;
+      installBtn.disabled = true;
+      installBtn.style.opacity = '.65';
+      installBtn.textContent = '正在下载并安装...';
+      pmMsg.textContent = '正在从 GitHub 下载官方 PortMaster.zip（约 24 MB）并自动适配 Pocket AIS，请保持网络畅通...';
+      try {
+        const res = await fetch('/api/ops/portmaster/install', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || ('HTTP ' + res.status));
+        }
+        const info = data.install || {};
+        pmMsg.textContent = `安装完成！已解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并自动完成 Pocket AIS 适配，掌机游戏列表已热刷新。`;
+        if (typeof window.loadPortMasterStatus === 'function') {
+          await window.loadPortMasterStatus();
+        }
+        await refreshInstallState();
+      } catch (e) {
+        pmMsg.textContent = '在线安装失败：' + (e && e.message ? e.message : e);
+        installBtn.textContent = origLabel;
+      } finally {
+        installBtn.disabled = false;
+        installBtn.style.opacity = '1';
+      }
+    });
+
+    refreshInstallState();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
 </script>
