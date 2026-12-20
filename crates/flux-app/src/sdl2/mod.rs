@@ -228,7 +228,8 @@ pub enum InputAction {
     Back,           // B (BTN_SOUTH)
     Menu,           // BACK / FN (BTN_TRIGGER_HAPPY1 | KEY_BACK, keyboard M)
     Home,           // HOME (BTN_MODE)
-    PlatformMenu,   // Y
+    PlatformMenu,   // Short-press Y (< 1000ms)
+    CloudSync,      // Long-press Y (>= 1000ms)
     ToggleFavorite, // SELECT / F
     ToggleTheme,    // X / T
     PrevCat,        // L1
@@ -666,6 +667,13 @@ impl SdlVideo {
         self.evdevs.iter().any(EvdevDevice::a_held)
     }
 
+    pub fn y_hold_progress(&self) -> f32 {
+        self.evdevs
+            .iter()
+            .map(EvdevDevice::y_hold_progress)
+            .fold(0.0f32, f32::max)
+    }
+
     pub fn poll_actions(&mut self, axis_state: &mut (i8, i8)) -> Vec<InputAction> {
         let mut actions = Vec::new();
         let use_evdev = !self.evdevs.is_empty();
@@ -1043,6 +1051,14 @@ impl SdlVideo {
         _color: DisplayColorUniforms,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    pub fn is_a_held(&self) -> bool {
+        false
+    }
+
+    pub fn y_hold_progress(&self) -> f32 {
+        0.0
     }
 
     pub fn poll_actions(&mut self, _axis_state: &mut (i8, i8)) -> Vec<InputAction> {
