@@ -867,12 +867,12 @@ pub fn run_ingame_loop(
                                     if !state.netplay.guardrails().guest_sram_write_blocked {
                                         let _ = core.save_sram(&sram_path);
                                     }
-                                    let bin = if selected == PowerAction::Reboot {
-                                        BASEOS_REBOOT_BIN
+                                    let (primary, fallback) = if selected == PowerAction::Reboot {
+                                        (BASEOS_REBOOT_BIN, "reboot")
                                     } else {
-                                        BASEOS_POWEROFF_BIN
+                                        (BASEOS_POWEROFF_BIN, "poweroff")
                                     };
-                                    match exec_power_command(bin) {
+                                    match exec_power_command(primary, fallback) {
                                         Ok(()) => {
                                             persist_sram_and_finish(core, audio, state, &sram_path);
                                             return Ok(InGameExit::Exited);
@@ -1162,7 +1162,8 @@ pub fn run_ingame_loop(
                                             }
                                         }
                                     }
-                                    InputAction::QuickAction => {
+                                    // Physical X button: overwrite save state in selected slot
+                                    InputAction::ToggleTheme => {
                                         let slot_path = rom_save_state_path(
                                             &saves_root,
                                             &platform.id,
@@ -1197,7 +1198,8 @@ pub fn run_ingame_loop(
                                         }
                                         pause_dirty = 2;
                                     }
-                                    InputAction::Favorite => {
+                                    // Physical Y button: delete save state in selected slot
+                                    InputAction::PlatformMenu => {
                                         let slot_path = rom_save_state_path(
                                             &saves_root,
                                             &platform.id,
@@ -1420,7 +1422,8 @@ pub fn run_ingame_loop(
                                         close_pause_and_resume = true;
                                         break;
                                     }
-                                    InputAction::QuickAction => {
+                                    // Physical X button: jump to 16-button remap & hotkey editor
+                                    InputAction::ToggleTheme => {
                                         trigger_sfx(state, audio, SfxKind::Confirm);
                                         let has_override =
                                             state.user_prefs.game_controls.contains_key(&rom_key);
@@ -2472,9 +2475,12 @@ fn render_pause_menu(
         NetplayState::Hosting => format!("主机中 · {} 人 ▶", netplay.seats.len().max(1)),
         NetplayState::Connected => {
             let p = netplay.local_seat.map(|s| s + 1).unwrap_or(2);
-            format!("已联机 · P{p} · {}ms ▶", netplay.rtt_ms)
+            let rtt = netplay
+                .rtt_ms
+                .map(|r| format!("{r}ms"))
+                .unwrap_or_else(|| "--".to_string());
+            format!("已联机 · P{p} · {rtt} ▶")
         }
-        NetplayState::Connecting => "连接中... ▶".to_string(),
         _ => "局域网联机 · A 进入 ▶".to_string(),
     };
 
@@ -2813,13 +2819,15 @@ fn render_netplay_submenu(
         ),
         NetplayState::Connected => {
             let p = status.local_seat.map(|s| s + 1).unwrap_or(2);
+            let rtt = status
+                .rtt_ms
+                .map(|r| format!("{r}ms"))
+                .unwrap_or_else(|| "--".to_string());
             format!(
-                "状态：已加入房间 · 席位 P{p} · RTT {}ms · {} 人",
-                status.rtt_ms,
+                "状态：已加入房间 · 席位 P{p} · RTT {rtt} · {} 人",
                 status.seats.len().max(1)
             )
         }
-        NetplayState::Connecting => "状态：正在连接局域网主机...".to_string(),
         _ => "状态：未联机 · 同一 Wi-Fi / 热点下可自动发现房间".to_string(),
     };
     canvas.draw_text_ellipsis(mx + 30, my + 56, sub_sz, accent, mw - 60, &status_line);
@@ -2861,14 +2869,14 @@ fn render_netplay_submenu(
             status.frame
         );
         canvas.draw_text_ellipsis(mx + 34, info_y, sub_sz, txt_main, mw - 68, &room_info);
-        if let Some(ev) = &status.last_event {
+        if !status.last_event.is_empty() {
             canvas.draw_text_ellipsis(
                 mx + 34,
                 info_y + 36,
                 val_sz,
                 txt_subtle,
                 mw - 68,
-                &format!("最近事件：{ev}"),
+                &format!("最近事件：{}", status.last_event),
             );
         }
     } else {
@@ -2974,11 +2982,14 @@ fn render_hotkey_overview_submenu(
                 format_hotkey_trigger(&cfg.slot_next, mods)
             ),
         ),
-        ("按住快进 / 锁定快进", format!(
-            "{} / {}",
-            format_hotkey_trigger(&cfg.fast_forward_hold, mods),
-            format_hotkey_trigger(&cfg.fast_forward, mods)
-        )),
+        (
+            "按住快进 / 锁定快进",
+            format!(
+                "{} / {}",
+                format_hotkey_trigger(&cfg.fast_forward_hold, mods),
+                format_hotkey_trigger(&cfg.fast_forward, mods)
+            ),
+        ),
         ("按住时光回溯", format_hotkey_trigger(&cfg.rewind, mods)),
         ("切换画面比例", format_hotkey_trigger(&cfg.aspect_cycle, mods)),
         ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
