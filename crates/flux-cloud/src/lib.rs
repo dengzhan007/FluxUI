@@ -2052,6 +2052,7 @@ mod tests {
             env: BTreeMap::new(),
             wayland: false,
             save_rule: None,
+            perf_profile: None,
         }
     }
 
