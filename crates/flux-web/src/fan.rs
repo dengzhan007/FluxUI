@@ -3,12 +3,14 @@
 //! Verified Pocket AIS hardware layout:
 //! - Fan hwmon: `/sys/class/hwmon/hwmon5 -> ../../devices/platform/pwm-fan/hwmon/hwmon5`
 //!   (`pwm1` accepts `0..=255`; `0` lets the kernel gate `fan-vcc`, optional `fan1_input` RPM)
+//!   - Hardware deadband: `pwm1 <= 20` is `0 RPM`; lowest stable controllable RPM is `pwm1 >= 40`
+//!     (~16% duty, ~1540 RPM), and `0 -> non-zero` triggers a brief hardware kickstart pulse.
 //! - SoC thermal: `/sys/class/thermal/thermal_zone0` (`type = soc-thermal`, `temp` in millidegrees C)
 //! - Battery thermal: `/sys/class/thermal/thermal_zone1` (`type = battery`, `temp` in millidegrees C)
 
 use flux_mod::{
-    FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap, FanPrefs, PerfProfile,
-    UserPrefs,
+    FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap, FanPrefs,
+    MIN_FAN_SPIN_DUTY_PCT, PerfProfile, UserPrefs,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -49,6 +51,7 @@ pub fn builtin_curves_map() -> BTreeMap<String, Vec<FanCurvePoint>> {
         FanMode::Quiet,
         FanMode::Balanced,
         FanMode::Performance,
+        FanMode::Turbo,
     ] {
         map.insert(
             mode.as_str().to_string(),
@@ -142,6 +145,7 @@ pub struct FanSnapshot {
     pub soc_temp_c: Option<f32>,
     pub battery_temp_c: Option<f32>,
     pub target_duty_pct: u8,
+    pub min_spin_duty_pct: u8,
     pub pwm_raw: Option<u8>,
     pub duty_pct: Option<u8>,
     pub rpm: Option<u32>,
@@ -163,6 +167,7 @@ pub struct FanPatch {
     #[serde(default)]
     pub clear_active_preset: Option<bool>,
     pub fixed_pct: Option<u8>,
+    pub hysteresis_c: Option<u8>,
     pub curve: Option<Vec<FanCurvePoint>>,
     pub custom_presets: Option<Vec<FanCustomPreset>>,
     pub perf_map: Option<FanPerfMap>,
@@ -193,6 +198,9 @@ impl FanPatch {
         }
         if let Some(pct) = self.fixed_pct {
             prefs.fixed_pct = pct.min(100);
+        }
+        if let Some(h) = self.hysteresis_c {
+            prefs.hysteresis_c = h;
         }
         if let Some(ref curve) = self.curve {
             if !curve.is_empty() {
@@ -246,11 +254,13 @@ pub fn read_fan_snapshot_for_user_in(
 ) -> FanSnapshot {
     let clean = user.fan.clamped();
     let (soc_temp_c, battery_temp_c) = read_thermal_temps(thermal_root);
-    let (target_duty_pct, target) = user.evaluate_fan_for(active_platform, soc_temp_c);
     let builtin_curves = builtin_curves_map();
 
     if let Some(dir) = discover_fan_hwmon(hwmon_root) {
         let (hwmon_name, pwm_raw, duty_pct, rpm) = read_hwmon_metrics(&dir);
+        let was_running = pwm_raw.unwrap_or(0) > 0;
+        let (target_duty_pct, target) =
+            user.evaluate_fan_for_with_hysteresis(active_platform, soc_temp_c, was_running);
         FanSnapshot {
             available: true,
             hwmon_name,
@@ -258,6 +268,7 @@ pub fn read_fan_snapshot_for_user_in(
             soc_temp_c,
             battery_temp_c,
             target_duty_pct,
+            min_spin_duty_pct: MIN_FAN_SPIN_DUTY_PCT,
             pwm_raw,
             duty_pct,
             rpm,
@@ -271,6 +282,8 @@ pub fn read_fan_snapshot_for_user_in(
             error: None,
         }
     } else {
+        let (target_duty_pct, target) =
+            user.evaluate_fan_for_with_hysteresis(active_platform, soc_temp_c, false);
         FanSnapshot {
             available: false,
             hwmon_name: None,
@@ -278,6 +291,7 @@ pub fn read_fan_snapshot_for_user_in(
             soc_temp_c,
             battery_temp_c,
             target_duty_pct,
+            min_spin_duty_pct: MIN_FAN_SPIN_DUTY_PCT,
             pwm_raw: None,
             duty_pct: None,
             rpm: None,
@@ -293,18 +307,24 @@ pub fn read_fan_snapshot_for_user_in(
     }
 }
 
-/// Evaluate and apply `user` fan preferences (including `FollowPerf` and per-platform overrides)
-/// to the discovered `pwm-fan` `pwm1` sysfs node.
-pub fn apply_fan_for_user_in(
+/// Evaluate and apply `user` fan preferences (including `FollowPerf`, per-platform overrides,
+/// PWM deadband clamping, and stop/start hysteresis) to the discovered `pwm-fan` `pwm1` sysfs node.
+pub fn apply_fan_for_user_in_with_state(
     user: &UserPrefs,
     active_platform: Option<&str>,
     hwmon_root: &Path,
     thermal_root: &Path,
     last_written_pwm: Option<&mut Option<u8>>,
+    fan_running: Option<&mut bool>,
 ) -> FanSnapshot {
     let clean = user.fan.clamped();
     let (soc_temp_c, battery_temp_c) = read_thermal_temps(thermal_root);
-    let (target_duty_pct, target) = user.evaluate_fan_for(active_platform, soc_temp_c);
+    let was_running = fan_running.as_deref().copied().unwrap_or(false);
+    let (target_duty_pct, target) =
+        user.evaluate_fan_for_with_hysteresis(active_platform, soc_temp_c, was_running);
+    if let Some(running) = fan_running {
+        *running = target_duty_pct > 0;
+    }
     let target_pwm = pct_to_pwm(target_duty_pct);
     let builtin_curves = builtin_curves_map();
 
@@ -316,6 +336,7 @@ pub fn apply_fan_for_user_in(
             soc_temp_c,
             battery_temp_c,
             target_duty_pct,
+            min_spin_duty_pct: MIN_FAN_SPIN_DUTY_PCT,
             pwm_raw: None,
             duty_pct: None,
             rpm: None,
@@ -353,6 +374,7 @@ pub fn apply_fan_for_user_in(
         soc_temp_c,
         battery_temp_c,
         target_duty_pct,
+        min_spin_duty_pct: MIN_FAN_SPIN_DUTY_PCT,
         pwm_raw,
         duty_pct,
         rpm,
@@ -365,6 +387,24 @@ pub fn apply_fan_for_user_in(
         prefs: clean,
         error,
     }
+}
+
+/// Evaluate and apply `user` fan preferences without persistent hysteresis state.
+pub fn apply_fan_for_user_in(
+    user: &UserPrefs,
+    active_platform: Option<&str>,
+    hwmon_root: &Path,
+    thermal_root: &Path,
+    last_written_pwm: Option<&mut Option<u8>>,
+) -> FanSnapshot {
+    apply_fan_for_user_in_with_state(
+        user,
+        active_platform,
+        hwmon_root,
+        thermal_root,
+        last_written_pwm,
+        None,
+    )
 }
 
 pub fn read_fan_snapshot_for_user(
@@ -425,8 +465,8 @@ pub fn apply_fan_prefs(prefs: &FanPrefs) -> FanSnapshot {
 }
 
 /// Spawn a lightweight background thread that updates `pwm1` every 2 seconds according to
-/// `user.toml`'s `[fan]` config, active in-game platform, effective `PerfProfile`, and live SoC
-/// temperature. Exits immediately if no `pwm-fan` hwmon node is present (e.g. on desktop/CI hosts).
+/// `user.toml`'s `[fan]` config, active in-game platform, effective `PerfProfile`, hysteresis state,
+/// and live SoC temperature. Exits immediately if no `pwm-fan` hwmon node is present (e.g. on desktop/CI hosts).
 pub fn spawn_fan_controller(
     prefs_path: PathBuf,
     active_platform: Arc<Mutex<Option<String>>>,
@@ -441,15 +481,17 @@ pub fn spawn_fan_controller(
         .name("fluxui-fan-ctrl".into())
         .spawn(move || {
             let mut last_pwm: Option<u8> = None;
+            let mut fan_running = false;
             while !stop.load(Ordering::Acquire) {
                 let user = UserPrefs::load(&prefs_path);
                 let plat = active_platform.lock().ok().and_then(|g| g.clone());
-                let _ = apply_fan_for_user_in(
+                let _ = apply_fan_for_user_in_with_state(
                     &user,
                     plat.as_deref(),
                     &hwmon_root,
                     &thermal_root,
                     Some(&mut last_pwm),
+                    Some(&mut fan_running),
                 );
                 for _ in 0..10 {
                     if stop.load(Ordering::Acquire) {
@@ -517,6 +559,8 @@ mod tests {
         let snap = apply_fan_prefs_in(&FanPrefs::default(), &hwmon, &thermal, Some(&mut last_pwm));
         assert!(snap.available);
         assert_eq!(snap.hwmon_name.as_deref(), Some("pwmfan"));
+        assert_eq!(snap.min_spin_duty_pct, MIN_FAN_SPIN_DUTY_PCT);
+        assert!(snap.builtin_curves.contains_key("turbo"));
         assert_eq!(snap.target_duty_pct, 65);
         assert_eq!(snap.pwm_raw, Some(pct_to_pwm(65)));
         assert_eq!(snap.duty_pct, Some(65));
@@ -607,6 +651,7 @@ mod tests {
         assert_eq!(snap_menu.effective_source, "follow_perf");
         assert_eq!(snap_menu.effective_perf_profile, PerfProfile::PowerSave);
         assert!(snap_menu.builtin_curves.contains_key("quiet"));
+        assert!(snap_menu.builtin_curves.contains_key("turbo"));
 
         // In PSP game -> platform override "performance" at 65°C -> 90%
         let snap_psp = apply_fan_for_user_in(&user, Some("psp"), &hwmon, &thermal, None);
@@ -614,6 +659,76 @@ mod tests {
         assert_eq!(snap_psp.effective_selector, "performance");
         assert_eq!(snap_psp.effective_source, "platform_override");
         assert_eq!(snap_psp.active_platform.as_deref(), Some("psp"));
+
+        // Max perf profile -> FollowPerf resolves to Turbo (65°C -> 100%)
+        user.perf_profile = PerfProfile::Max;
+        let snap_max = apply_fan_for_user_in(&user, None, &hwmon, &thermal, None);
+        assert_eq!(snap_max.effective_perf_profile, PerfProfile::Max);
+        assert_eq!(snap_max.effective_selector, "turbo");
+        assert_eq!(snap_max.target_duty_pct, 100);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hysteresis_prevents_spin_chatter_around_start_threshold() {
+        let (root, hwmon, thermal) = setup_mock_sysfs("hyst");
+        let mut user = UserPrefs::default();
+        user.fan.mode = FanMode::Balanced; // 45°C -> 0%, 55°C -> 35%, default hyst = 4°C
+        let mut last_pwm = None;
+        let mut fan_running = false;
+
+        // 1. 43°C while stopped -> stays 0%
+        fs::write(thermal.join("thermal_zone0/temp"), "43000\n").unwrap();
+        let s1 = apply_fan_for_user_in_with_state(
+            &user,
+            None,
+            &hwmon,
+            &thermal,
+            Some(&mut last_pwm),
+            Some(&mut fan_running),
+        );
+        assert_eq!(s1.target_duty_pct, 0);
+        assert!(!fan_running);
+
+        // 2. Rise to 50°C -> spins up (> 0%), fan_running becomes true
+        fs::write(thermal.join("thermal_zone0/temp"), "50000\n").unwrap();
+        let s2 = apply_fan_for_user_in_with_state(
+            &user,
+            None,
+            &hwmon,
+            &thermal,
+            Some(&mut last_pwm),
+            Some(&mut fan_running),
+        );
+        assert!(s2.target_duty_pct >= MIN_FAN_SPIN_DUTY_PCT);
+        assert!(fan_running);
+
+        // 3. Drop to 43°C (>= 45 - 4 = 41°C) -> stays at MIN_FAN_SPIN_DUTY_PCT (16%)
+        fs::write(thermal.join("thermal_zone0/temp"), "43000\n").unwrap();
+        let s3 = apply_fan_for_user_in_with_state(
+            &user,
+            None,
+            &hwmon,
+            &thermal,
+            Some(&mut last_pwm),
+            Some(&mut fan_running),
+        );
+        assert_eq!(s3.target_duty_pct, MIN_FAN_SPIN_DUTY_PCT);
+        assert!(fan_running);
+
+        // 4. Drop to 40°C (< 41°C) -> stops cleanly
+        fs::write(thermal.join("thermal_zone0/temp"), "40000\n").unwrap();
+        let s4 = apply_fan_for_user_in_with_state(
+            &user,
+            None,
+            &hwmon,
+            &thermal,
+            Some(&mut last_pwm),
+            Some(&mut fan_running),
+        );
+        assert_eq!(s4.target_duty_pct, 0);
+        assert!(!fan_running);
 
         let _ = fs::remove_dir_all(&root);
     }
