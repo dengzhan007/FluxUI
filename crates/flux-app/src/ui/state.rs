@@ -13,9 +13,9 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    AccentColorMode, BrowseMode, CoverPresentation, DiscoveredCoreMod, LedColorSource, LoadedTheme,
-    ThemeScheme, UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir,
-    discover_core_mods, discover_fonts, discover_themes, discover_wallpapers,
+    AccentColorMode, BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme,
+    UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
+    discover_fonts, discover_themes, discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -1495,7 +1495,7 @@ impl AppState {
         // Fall back to the embedded dark obsidian + cyan/violet light-ribbon wallpaper
         // whenever no custom or per-platform wallpaper is configured.
         let effective_img =
-            custom_img.or_else(|| super::default_wallpaper::default_wallpaper_image().cloned());
+            custom_img.or_else(super::default_wallpaper::default_wallpaper_image);
 
         if let Some(img) = effective_img {
             let rgb = extract_dominant_color(&img);
