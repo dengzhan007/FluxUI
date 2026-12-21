@@ -10,6 +10,21 @@ pub const CHROOT_RETROARCH_APPEND_CFG: &str = "/tmp/fluxui-ra.cfg";
 pub const CHROOT_LIBRETRO_DIR: &str = "/usr/lib/libretro";
 pub const CHROOT_WAYLAND_RUN_SCRIPT: &str = "/storage/.config/fluxui/flux-wayland-run.sh";
 pub const HOST_WAYLAND_RUN_SCRIPT: &str = "/run/emmc-storage/.config/fluxui/flux-wayland-run.sh";
+pub const HOST_WAYLAND_BEZEL_RAW: &str = "/run/emmc-sys/tmp/flux-bezel.rgba";
+pub const HOST_WAYLAND_BEZEL_HIDE: &str = "/run/emmc-sys/tmp/flux-bezel.hide";
+pub const CHROOT_WAYLAND_BEZEL_RAW: &str = "/tmp/flux-bezel.rgba";
+pub const CHROOT_WAYLAND_BEZEL_HOOK: &str = "/tmp/mali-wayland/libflux_bezel_hook.so";
+
+/// Detected transparent viewport hole inside a Wayland bezel image (`1024×768`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaylandBezelHole {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub canvas_w: usize,
+    pub canvas_h: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchCommand {
@@ -257,6 +272,10 @@ pub struct RetroarchAutoStateOpts {
     pub auto_load: bool,
     /// Optional chroot path to a RetroArch overlay `.cfg` (e.g. `/storage/bezels/gba/classic.cfg`).
     pub overlay_path: Option<String>,
+    /// Optional host-side staged `FXBZ` raw RGBA bezel file for the Wayland EGL `LD_PRELOAD` hook.
+    pub wayland_bezel_raw: Option<PathBuf>,
+    /// Optional transparent viewport hole of the prepared Wayland bezel for auto-alignment (e.g. PPSSPP).
+    pub wayland_bezel_hole: Option<WaylandBezelHole>,
 }
 
 impl Default for RetroarchAutoStateOpts {
@@ -265,6 +284,8 @@ impl Default for RetroarchAutoStateOpts {
             auto_save: true,
             auto_load: true,
             overlay_path: None,
+            wayland_bezel_raw: None,
+            wayland_bezel_hole: None,
         }
     }
 }
@@ -456,6 +477,131 @@ pub fn patch_ppsspp_controls_ini(raw: &str) -> String {
     out
 }
 
+/// Upsert key/value pairs inside a specific `[Section]` of an INI file (creating the section if absent).
+fn upsert_ini_section_keys(raw: &str, section: &str, pairs: &[(&str, String)]) -> String {
+    let target_header = format!("[{section}]");
+    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+    let mut in_section = false;
+    let mut section_found = false;
+    let mut section_end = lines.len();
+    let mut seen = vec![false; pairs.len()];
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section {
+                section_end = idx;
+                in_section = false;
+            }
+            if trimmed.eq_ignore_ascii_case(&target_header) {
+                in_section = true;
+                section_found = true;
+            }
+            continue;
+        }
+        if in_section {
+            if let Some((lhs, _)) = trimmed.split_once('=') {
+                let key = lhs.trim();
+                if let Some(pidx) = pairs.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    *line = format!("{} = {}", pairs[pidx].0, pairs[pidx].1);
+                    seen[pidx] = true;
+                }
+            }
+        }
+    }
+
+    let missing: Vec<String> = pairs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !seen[*i])
+        .map(|(_, (k, v))| format!("{k} = {v}"))
+        .collect();
+
+    if !missing.is_empty() {
+        if section_found {
+            let mut insert_at = section_end;
+            while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+            }
+            for (offset, item) in missing.into_iter().enumerate() {
+                lines.insert(insert_at + offset, item);
+            }
+        } else {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(target_header);
+            lines.extend(missing);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Compute PPSSPP `[Graphics]` display offset & scale so PSP's 480×272 (16:9) viewport
+/// lands cleanly inside the detected transparent hole of a 4:3 bezel.
+pub fn compute_ppsspp_bezel_layout(hole: WaylandBezelHole) -> (f32, f32, f32) {
+    let cw = hole.canvas_w.max(1) as f32;
+    let ch = hole.canvas_h.max(1) as f32;
+    let psp_ar = 480.0f32 / 272.0f32;
+    let (base_w, base_h) = if cw / ch <= psp_ar {
+        (cw, cw / psp_ar)
+    } else {
+        (ch * psp_ar, ch)
+    };
+    let scale = ((hole.w as f32 / base_w).min(hole.h as f32 / base_h)).clamp(0.25, 1.0);
+    let rw = base_w * scale;
+    let rh = base_h * scale;
+    let cx = hole.x as f32 + hole.w as f32 * 0.5;
+    let cy = hole.y as f32 + hole.h as f32 * 0.5;
+    let rem_x = (cw - rw).max(0.0);
+    let rem_y = (ch - rh).max(0.0);
+    let offset_x = if rem_x > 1.0 {
+        ((cx - rw * 0.5) / rem_x).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let offset_y = if rem_y > 1.0 {
+        ((cy - rh * 0.5) / rem_y).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (offset_x, offset_y, scale)
+}
+
+/// Patch PPSSPP `ppsspp.ini` `[Graphics]` section to align with a Wayland bezel transparent hole.
+pub fn patch_ppsspp_graphics_bezel_ini(raw: &str, hole: WaylandBezelHole) -> String {
+    let (ox, oy, scale) = compute_ppsspp_bezel_layout(hole);
+    upsert_ini_section_keys(
+        raw,
+        "Graphics",
+        &[
+            ("DisplayOffsetX", format!("{ox:.6}")),
+            ("DisplayOffsetY", format!("{oy:.6}")),
+            ("DisplayScale", format!("{scale:.6}")),
+            ("DisplayStretch", "False".to_string()),
+        ],
+    )
+}
+
+/// Restore PPSSPP `ppsspp.ini` `[Graphics]` display offset & scale back to centered defaults
+/// when the Wayland bezel overlay is turned off.
+pub fn reset_ppsspp_graphics_bezel_ini(raw: &str) -> String {
+    upsert_ini_section_keys(
+        raw,
+        "Graphics",
+        &[
+            ("DisplayOffsetX", "0.500000".to_string()),
+            ("DisplayOffsetY", "0.500000".to_string()),
+            ("DisplayScale", "1.000000".to_string()),
+        ],
+    )
+}
+
 pub fn patch_portmaster_device_info(raw: &str) -> String {
     crate::portmaster::patch_device_info(raw)
 }
@@ -602,6 +748,10 @@ if [ \"${FLUX_WAYLAND_INNER:-0}\" = \"1\" ]; then
   if [ -d /tmp/mali-wayland ]; then
     export LD_LIBRARY_PATH=\"/tmp/mali-wayland${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"
   fi
+  if [ -f /tmp/flux-bezel.rgba ] && [ -f /tmp/mali-wayland/libflux_bezel_hook.so ]; then
+    export FLUX_BEZEL_RAW=\"/tmp/flux-bezel.rgba\"
+    export LD_PRELOAD=\"/tmp/mali-wayland/libflux_bezel_hook.so\"
+  fi
   export SDL_VIDEODRIVER=wayland
   export SDL_AUDIODRIVER=alsa
   export AUDIODEV=plughw:0,0
@@ -636,7 +786,7 @@ cleanup() {
     wait \"$WESTON_PID\" 2>/dev/null || :
   fi
   killall -15 weston seatd 2>/dev/null || :
-  rm -f /run/seatd.sock
+  rm -f /run/seatd.sock /tmp/flux-bezel.hide
 }
 trap cleanup EXIT INT TERM
 export FLUX_WAYLAND_INNER=1
@@ -703,23 +853,40 @@ pub fn execute_launch_plan(plan: &LaunchPlan, hook: &dyn LaunchHook) -> Result<i
     execute_launch_plan_cancellable(plan, hook, None)
 }
 
-fn resolve_rkcrypto_stub_from(
+fn resolve_bundled_lib_from(
+    lib_name: &str,
     package_dir: Option<&Path>,
     exe_path: Option<&Path>,
     fallback_path: &Path,
 ) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
     if let Some(pkg) = package_dir {
-        candidates.push(pkg.join("lib").join("librkcrypto.so"));
+        candidates.push(pkg.join("lib").join(lib_name));
     }
     if let Some(exe_dir) = exe_path.and_then(|p| p.parent()) {
         if let Some(parent) = exe_dir.parent() {
-            candidates.push(parent.join("lib").join("librkcrypto.so"));
+            candidates.push(parent.join("lib").join(lib_name));
         }
-        candidates.push(exe_dir.join("librkcrypto.so"));
+        candidates.push(exe_dir.join(lib_name));
     }
     candidates.push(fallback_path.to_path_buf());
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_rkcrypto_stub_from(
+    package_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    fallback_path: &Path,
+) -> Option<PathBuf> {
+    resolve_bundled_lib_from("librkcrypto.so", package_dir, exe_path, fallback_path)
+}
+
+fn resolve_bezel_hook_from(
+    package_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    fallback_path: &Path,
+) -> Option<PathBuf> {
+    resolve_bundled_lib_from("libflux_bezel_hook.so", package_dir, exe_path, fallback_path)
 }
 
 fn copy_file_if_changed(src: &Path, dst: &Path) {
@@ -812,6 +979,24 @@ pub fn execute_launch_plan_cancellable_with_opts(
                     }
                 }
             }
+            let bezel_hook_src = resolve_bezel_hook_from(
+                pkg_dir.as_deref(),
+                exe_path.as_deref(),
+                Path::new("/mnt/sdcard/Frontends/fluxui/lib/libflux_bezel_hook.so"),
+            );
+            if let Some(src_hook) = bezel_hook_src {
+                copy_file_if_changed(&src_hook, &mali_dir.join("libflux_bezel_hook.so"));
+            }
+            let _ = std::fs::remove_file(HOST_WAYLAND_BEZEL_HIDE);
+            if let Some(raw_src) = auto_state_opts.wayland_bezel_raw.as_deref() {
+                if raw_src.is_file() {
+                    let _ = std::fs::copy(raw_src, HOST_WAYLAND_BEZEL_RAW);
+                } else {
+                    let _ = std::fs::remove_file(HOST_WAYLAND_BEZEL_RAW);
+                }
+            } else {
+                let _ = std::fs::remove_file(HOST_WAYLAND_BEZEL_RAW);
+            }
             let host_sr = Path::new("/usr/lib/aarch64-linux-gnu/libsamplerate.so.0.2.2");
             if host_sr.is_file() {
                 let dst_sr = mali_dir.join("libsamplerate.so.0");
@@ -841,7 +1026,7 @@ pub fn execute_launch_plan_cancellable_with_opts(
             }
             let _ = std::fs::write(
                 CHROOT_RETROARCH_APPEND_CFG,
-                build_chroot_retroarch_cfg_with_opts(&plan.platform_id, auto_state_opts),
+                build_chroot_retroarch_cfg_with_opts(&plan.platform_id, auto_state_opts.clone()),
             );
         }
         if plan.platform_id == "dc" {
@@ -1053,6 +1238,29 @@ pub fn execute_launch_plan_cancellable_with_opts(
                 if patched != raw {
                     let _ = std::fs::write(&controls_ini, patched);
                 }
+            }
+            let ppsspp_ini = dst.join("PSP/SYSTEM/ppsspp.ini");
+            let align_marker = dst.join("PSP/SYSTEM/.flux-bezel-aligned");
+            if auto_state_opts.wayland_bezel_raw.is_some() {
+                if let Some(hole) = auto_state_opts.wayland_bezel_hole {
+                    if let Some(parent) = ppsspp_ini.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let raw = std::fs::read_to_string(&ppsspp_ini).unwrap_or_default();
+                    let patched = patch_ppsspp_graphics_bezel_ini(&raw, hole);
+                    if patched != raw {
+                        let _ = std::fs::write(&ppsspp_ini, patched);
+                    }
+                    let _ = std::fs::write(&align_marker, "1\n");
+                }
+            } else if align_marker.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&ppsspp_ini) {
+                    let restored = reset_ppsspp_graphics_bezel_ini(&raw);
+                    if restored != raw {
+                        let _ = std::fs::write(&ppsspp_ini, restored);
+                    }
+                }
+                let _ = std::fs::remove_file(&align_marker);
             }
         }
         if plan.platform_id == "ports" {
@@ -1414,6 +1622,8 @@ mod tests {
         assert!(script.contains("AUDIODEV=plughw:0,0"));
         assert!(script.contains("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1"));
         assert!(script.contains("LIBDECOR_PLUGIN_DIR=/nonexistent"));
+        assert!(script.contains("FLUX_BEZEL_RAW=\"/tmp/flux-bezel.rgba\""));
+        assert!(script.contains("LD_PRELOAD=\"/tmp/mali-wayland/libflux_bezel_hook.so\""));
         assert!(script.contains("trap cleanup EXIT INT TERM"));
     }
 
@@ -1490,7 +1700,50 @@ mod tests {
     }
 
     #[test]
-    fn resolves_rkcrypto_stub_path_by_priority() {
+    fn computes_and_patches_ppsspp_bezel_layout_and_resets_cleanly() {
+        // Standard centered 16:9 hole on 1024x768 (1024x580 centered at y=94)
+        let centered_hole = WaylandBezelHole {
+            x: 0,
+            y: 94,
+            w: 1024,
+            h: 580,
+            canvas_w: 1024,
+            canvas_h: 768,
+        };
+        let (ox, oy, sc) = compute_ppsspp_bezel_layout(centered_hole);
+        assert!((ox - 0.5).abs() < 0.01);
+        assert!((oy - 0.5).abs() < 0.01);
+        assert!((sc - 1.0).abs() < 0.01);
+
+        // Top-shifted bezel with bottom chin (y=20, w=960, h=544)
+        let top_hole = WaylandBezelHole {
+            x: 32,
+            y: 20,
+            w: 960,
+            h: 544,
+            canvas_w: 1024,
+            canvas_h: 768,
+        };
+        let (ox2, oy2, sc2) = compute_ppsspp_bezel_layout(top_hole);
+        assert!((ox2 - 0.5).abs() < 0.01);
+        assert!(oy2 < 0.15, "expected top-aligned offset_y, got {oy2}");
+        assert!((sc2 - 0.9375).abs() < 0.01);
+
+        let raw = "[General]\nFirstRun = False\n\n[Graphics]\nDisplayStretch = True\nDisplayOffsetY = 0.500000\n\n[Sound]\nEnable = True\n";
+        let patched = patch_ppsspp_graphics_bezel_ini(raw, top_hole);
+        assert!(patched.contains("DisplayStretch = False"));
+        assert!(patched.contains(&format!("DisplayOffsetY = {oy2:.6}")));
+        assert!(patched.contains(&format!("DisplayScale = {sc2:.6}")));
+        assert!(patched.contains("[Sound]\nEnable = True"));
+
+        let restored = reset_ppsspp_graphics_bezel_ini(&patched);
+        assert!(restored.contains("DisplayOffsetX = 0.500000"));
+        assert!(restored.contains("DisplayOffsetY = 0.500000"));
+        assert!(restored.contains("DisplayScale = 1.000000"));
+    }
+
+    #[test]
+    fn resolves_rkcrypto_stub_and_bezel_hook_paths_by_priority() {
         let tmp = std::env::temp_dir().join("fluxui_test_rkcrypto_stub");
         let _ = std::fs::remove_dir_all(&tmp);
         let pkg_lib = tmp.join("pkg").join("lib");
@@ -1521,6 +1774,17 @@ mod tests {
         assert_eq!(
             resolve_rkcrypto_stub_from(Some(&tmp.join("pkg")), Some(&exe_path), &fallback),
             Some(pkg_stub)
+        );
+
+        let pkg_hook = pkg_lib.join("libflux_bezel_hook.so");
+        std::fs::write(&pkg_hook, b"hook").unwrap();
+        assert_eq!(
+            resolve_bezel_hook_from(
+                Some(&tmp.join("pkg")),
+                Some(&exe_path),
+                &tmp.join("fallback/libflux_bezel_hook.so")
+            ),
+            Some(pkg_hook)
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1571,6 +1835,7 @@ mod tests {
                 auto_save: true,
                 auto_load: false,
                 overlay_path: Some("/storage/bezels/gba/sp.cfg".into()),
+                ..Default::default()
             },
         );
         assert!(skip.contains("savestate_auto_save = \"true\""));
@@ -1584,6 +1849,7 @@ mod tests {
                 auto_save: false,
                 auto_load: false,
                 overlay_path: None,
+                ..Default::default()
             },
         );
         assert!(off.contains("savestate_auto_save = \"false\""));
