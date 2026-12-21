@@ -507,9 +507,44 @@ pub fn default_platform_icons_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/PlatformIcons"))
 }
 
+/// Auto-create `<cheats_root>/<platform_id>` and `<bezels_root>/<platform_id>`
+/// for every platform that has at least one scanned game, so users immediately
+/// see where to drop custom `.cht` cheats and `.png` bezels on the TF card.
+/// Guards on root or parent directory existence so host tests do not pollute `/mnt/sdcard`.
+pub fn ensure_platform_media_dirs(
+    cheats_root: &Path,
+    bezels_root: &Path,
+    libraries: &[PlatformLibrary],
+) {
+    let can_create = |root: &Path| {
+        root.is_dir() || root.parent().is_some_and(|p| p.is_dir())
+    };
+    let allow_cheats = can_create(cheats_root);
+    let allow_bezels = can_create(bezels_root);
+    if !allow_cheats && !allow_bezels {
+        return;
+    }
+    for lib in libraries {
+        if lib.games.is_empty() {
+            continue;
+        }
+        if allow_cheats {
+            let _ = std::fs::create_dir_all(cheats_root.join(&lib.platform.id));
+        }
+        if allow_bezels {
+            let _ = std::fs::create_dir_all(bezels_root.join(&lib.platform.id));
+        }
+    }
+}
+
 impl AppState {
     pub fn new(catalog: PlatformCatalog, games_dir: PathBuf) -> Self {
         let libraries = scan_library(&catalog, &games_dir);
+        ensure_platform_media_dirs(
+            &flux_libretro::default_cheats_dir(),
+            &super::ingame::default_bezels_dir(),
+            &libraries,
+        );
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -1265,6 +1300,69 @@ impl AppState {
         Some(next_label)
     }
 
+    fn active_platform_id(&self) -> Option<String> {
+        if let Some(lib) = self.active_library() {
+            return Some(lib.platform.id.clone());
+        }
+        self.active_selected_row().map(|r| r.platform.id)
+    }
+
+    /// Display label for the currently selected platform's bezel preference.
+    pub fn active_platform_bezel_label(&self) -> String {
+        let Some(pid) = self.active_platform_id() else {
+            return "自动".to_string();
+        };
+        match self.user_prefs.effective_platform_bezel(&pid) {
+            None => "自动".to_string(),
+            Some("off") => "关闭".to_string(),
+            Some(fname) => fname
+                .strip_suffix(".png")
+                .or_else(|| fname.strip_suffix(".PNG"))
+                .unwrap_or(fname)
+                .to_string(),
+        }
+    }
+
+    /// Cycle bezel selection for the active platform: 自动 -> 关闭 -> each `.png` in `Bezels/<platform_id>/`.
+    pub fn cycle_platform_bezel(&mut self, dir: i8) -> String {
+        let Some(pid) = self.active_platform_id() else {
+            return "自动".to_string();
+        };
+        let mut options: Vec<Option<String>> = vec![None, Some("off".to_string())];
+        for fname in super::ingame::discover_platform_bezels(
+            &super::ingame::default_bezels_dir(),
+            &pid,
+        ) {
+            options.push(Some(fname));
+        }
+        let cur = self.user_prefs.effective_platform_bezel(&pid);
+        let cur_idx = options
+            .iter()
+            .position(|o| o.as_deref() == cur)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        match &options[next_idx] {
+            None => {
+                self.user_prefs.platform_bezels.remove(&pid);
+            }
+            Some(val) => {
+                self.user_prefs
+                    .platform_bezels
+                    .insert(pid.clone(), val.clone());
+            }
+        }
+        self.save_user_prefs();
+        self.active_platform_bezel_label()
+    }
+
     pub fn adjust_brightness(&mut self, delta: i8) {
         let cur = self.user_prefs.effective_brightness_pct() as i16;
         let next = (cur + delta as i16).clamp(5, 100) as u8;
@@ -1899,6 +1997,11 @@ impl AppState {
         if let Ok(new_catalog) = PlatformCatalog::load_with_overlays(base_platforms_path, &overlays) {
             self.catalog = new_catalog;
             self.libraries = scan_library(&self.catalog, &self.games_dir);
+            ensure_platform_media_dirs(
+                &flux_libretro::default_cheats_dir(),
+                &super::ingame::default_bezels_dir(),
+                &self.libraries,
+            );
             let flen = self.filtered_platform_count();
             if flen == 0 {
                 self.platform_idx = 0;
@@ -2065,6 +2168,47 @@ mod tests {
     fn test_catalog() -> PlatformCatalog {
         PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
             .expect("valid platforms.toml")
+    }
+
+    #[test]
+    fn ensure_platform_media_dirs_creates_cheats_and_bezels_for_non_empty_platforms() {
+        let base = std::env::temp_dir().join(format!(
+            "fluxui_media_dirs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cheats_root = base.join("Cheats");
+        let bezels_root = base.join("Bezels");
+
+        let catalog = test_catalog();
+        let gba = catalog.platforms.iter().find(|p| p.id == "gba").unwrap().clone();
+        let nes = catalog.platforms.iter().find(|p| p.id == "nes").unwrap().clone();
+        let libs = vec![
+            PlatformLibrary {
+                platform: gba,
+                games: vec![GameEntry {
+                    id: "gba-1".into(),
+                    title: "Test".into(),
+                    rom_path: PathBuf::from("/mnt/sdcard/Games/GBA/Test.gba"),
+                    cover_path: None,
+                    disc_paths: vec![],
+                }],
+            },
+            PlatformLibrary {
+                platform: nes,
+                games: vec![],
+            },
+        ];
+
+        ensure_platform_media_dirs(&cheats_root, &bezels_root, &libs);
+
+        assert!(cheats_root.join("gba").is_dir());
+        assert!(bezels_root.join("gba").is_dir());
+        assert!(!cheats_root.join("nes").exists());
+        assert!(!bezels_root.join("nes").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
