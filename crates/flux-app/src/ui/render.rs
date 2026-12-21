@@ -2982,10 +2982,10 @@ fn render_cloud_sync_overlay(
     let box_h = 84;
     canvas.fill_round_rect(mx + 28, box_y, mw - 56, box_h, 12, surface);
     match &ov.stage {
-        CloudSyncStage::Running => {
+        CloudSyncStage::Running(status) => {
             canvas.stroke_round_rect(mx + 28, box_y, mw - 56, box_h, 12, with_alpha(accent, 180));
             let elapsed = ov.started_at.elapsed().as_secs();
-            let msg = format!("正在连接云端并校验/传输存档... ({elapsed}s)");
+            let msg = format!("{status} ({elapsed}s)");
             canvas.draw_text_ellipsis(mx + 44, box_y + 16, body_sz, txt_main, mw - 88, &msg);
 
             // Smooth indeterminate progress bar
