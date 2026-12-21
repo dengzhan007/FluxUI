@@ -2693,7 +2693,6 @@ fn render_layout_game_list_carousel(
     let center_h = ((h as f32) * 0.90).round() as i32;
     let center_w = ((center_h as f32) * 0.78).round().min((w as f32) * 0.36) as i32;
     let center_x = x + (w - center_w) / 2;
-    let center_y = y + (h - center_h) / 2;
 
     let unsel_sz = theme.scaled_font(el.effective_font_size(18));
     let sel_sz = theme.scaled_font(el.selected_font_size.unwrap_or_else(|| el.effective_font_size(18) + 4));
@@ -4781,12 +4780,11 @@ mod tests {
         let catalog = PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
             .expect("valid platforms.toml");
         let state = AppState::new_for_snapshot(catalog);
-        let sys = SystemStatus {
-            time_str: "14:30".into(),
-            battery_pct: Some(88),
-            charging: false,
-            wifi_up: true,
-        };
+        let mut sys = SystemStatus::snapshot_mock();
+        sys.time_str = "14:30".into();
+        sys.battery_pct = Some(88);
+        sys.charging = false;
+        sys.wifi_up = true;
         let items = state.active_browse_items();
         let ctx = build_layout_template_ctx(&state, state.theme(), &sys, &items);
         let rendered = expand_layout_template(
@@ -4804,12 +4802,7 @@ mod tests {
             .expect("valid platforms.toml");
         let mut state = AppState::new_for_snapshot(catalog);
         let mut canvas = Canvas::new();
-        let sys = SystemStatus {
-            time_str: "20:45".into(),
-            battery_pct: Some(72),
-            charging: true,
-            wifi_up: true,
-        };
+        let sys = SystemStatus::snapshot_mock();
 
         // Switch to built-in Cover Gallery declarative theme (index 2)
         state.theme_idx = 2;
