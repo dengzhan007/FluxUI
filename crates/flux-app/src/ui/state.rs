@@ -389,6 +389,7 @@ pub struct AppState {
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub platform_icons_dir: PathBuf,
     pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
+    pub theme_asset_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
     pub fonts_dir: PathBuf,
@@ -575,6 +576,7 @@ impl AppState {
             cover_cache: HashMap::new(),
             platform_icons_dir,
             platform_icon_cache: HashMap::new(),
+            theme_asset_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
             fonts_dir,
@@ -610,6 +612,7 @@ impl AppState {
         let themes = vec![
             LoadedTheme::builtin(ThemeScheme::editorial_dark()),
             LoadedTheme::builtin(ThemeScheme::editorial_paper()),
+            LoadedTheme::builtin(ThemeScheme::cover_gallery()),
         ];
 
         let pick = |id: &str| -> Option<PlatformDef> {
@@ -726,6 +729,7 @@ impl AppState {
             cover_cache: HashMap::new(),
             platform_icons_dir: PathBuf::from("/mnt/sdcard/PlatformIcons"),
             platform_icon_cache: HashMap::new(),
+            theme_asset_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
@@ -1379,6 +1383,7 @@ impl AppState {
         self.bg_image = loaded
             .resolved_background_path()
             .and_then(|p| load_png(&p));
+        self.theme_asset_cache.clear();
         self.bg_cache = None;
     }
 
@@ -1865,6 +1870,7 @@ impl AppState {
         }
         self.cover_cache.clear();
         self.platform_icon_cache.clear();
+        self.theme_asset_cache.clear();
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -1916,6 +1922,16 @@ impl AppState {
             self.cover_cache.insert(path.to_path_buf(), load_image(path));
         }
         self.cover_cache.get(path).and_then(|o| o.as_ref())
+    }
+
+    /// Load and cache an arbitrary PNG/JPG asset relative to the active theme directory.
+    pub fn get_theme_asset(&mut self, rel: &str) -> Option<&DecodedImage> {
+        let path = self.themes.get(self.theme_idx)?.resolve_asset_path(rel)?;
+        if !self.theme_asset_cache.contains_key(&path) {
+            self.theme_asset_cache
+                .insert(path.clone(), load_image(&path));
+        }
+        self.theme_asset_cache.get(&path).and_then(|o| o.as_ref())
     }
 
     /// Load optional CC0 / real console PNG icon for the `Y` platform selector grid from
@@ -2026,7 +2042,12 @@ pub fn visible_window(total: usize, selected: usize, visible: usize) -> (usize, 
 }
 
 pub fn visible_selected_row(state: &AppState) -> usize {
-    let visible = state.theme().visible_rows.clamp(4, 6);
+    let visible = state
+        .theme()
+        .layout
+        .as_ref()
+        .and_then(|l| l.primary_list_window_size())
+        .unwrap_or_else(|| state.theme().visible_rows.clamp(4, 6));
     let total = state.active_browse_items().len();
     if total > 0 {
         let (start, _) = visible_window(total, state.game_idx, visible);
