@@ -823,6 +823,7 @@ pub fn run_ui(
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                         match chosen {
                             PowerAction::Reboot => {
+                                state.remember_nav_state();
                                 clear_fast_resume(&default_fast_resume_dir());
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -838,6 +839,7 @@ pub fn run_ui(
                                 return Ok(());
                             }
                             PowerAction::PowerOff => {
+                                state.remember_nav_state();
                                 clear_fast_resume(&default_fast_resume_dir());
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -2016,6 +2018,7 @@ pub fn run_ui(
                             }
                         }
                         state.show_grid = false;
+                        state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
@@ -2154,6 +2157,7 @@ pub fn run_ui(
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.remember_nav_state();
                     state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
@@ -2170,6 +2174,7 @@ pub fn run_ui(
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.remember_nav_state();
                     state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
@@ -2189,6 +2194,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
@@ -2205,6 +2211,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
@@ -2329,6 +2336,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.remember_nav_state();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         state.set_toast("已显示全部平台");
