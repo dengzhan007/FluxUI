@@ -9,7 +9,9 @@ pub enum PlatformCategory {
     Handheld,
     CartConsole,
     DiscConsole,
-    ArcadePorts,
+    #[serde(alias = "arcade_ports")]
+    Arcade,
+    Ports,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -219,6 +221,8 @@ mod tests {
         assert!(nds.wayland);
         assert_eq!(nds.core, "/storage/.config/drastic/flux-launch.sh");
         let psp = catalog.by_id("psp").expect("psp present");
+        assert_eq!(psp.category, PlatformCategory::Handheld);
+        assert_eq!(psp.media_type, MediaType::Disc);
         assert_eq!(psp.runner, RunnerKind::EmmcBridge);
         assert!(psp.wayland);
 
@@ -234,12 +238,45 @@ mod tests {
         }
         assert_eq!(psp.args, vec!["--pause-menu-exit", "{chroot_rom}"]);
         let ports = catalog.by_id("ports").expect("ports present");
+        assert_eq!(ports.category, PlatformCategory::Ports);
         assert_eq!(ports.runner, RunnerKind::EmmcBridge);
         assert!(ports.wayland);
         assert_eq!(ports.core, "/bin/bash");
         assert_eq!(ports.args, vec!["{chroot_rom}"]);
+
+        // Scheme A split: pure arcade vs ports/computers/fantasy consoles
+        for id in ["fbneo", "mame", "neogeo", "cps1", "cps2", "cps3", "naomi"] {
+            let plat = catalog.by_id(id).unwrap_or_else(|| panic!("{id} present"));
+            assert_eq!(plat.category, PlatformCategory::Arcade, "{id}");
+        }
+        for id in ["ports", "flash", "pico8", "msx", "dos", "scummvm"] {
+            let plat = catalog.by_id(id).unwrap_or_else(|| panic!("{id} present"));
+            assert_eq!(plat.category, PlatformCategory::Ports, "{id}");
+        }
+
         let gba = catalog.by_id("gba").expect("gba present");
         assert_eq!(gba.media_type, MediaType::Cart);
+    }
+
+    #[test]
+    fn deserializes_legacy_arcade_ports_category_as_arcade() {
+        let legacy = r##"
+[[platforms]]
+id = "custom_arcade"
+name = "Custom Arcade"
+category = "arcade_ports"
+media_type = "arcade"
+theme_color = "#F39C12"
+rom_dir = "ARCADE"
+extensions = ["zip"]
+runner = "retroarch"
+core = "fbneo_libretro.so"
+"##;
+        let catalog = PlatformCatalog::from_toml_str(legacy).expect("legacy arcade_ports alias");
+        assert_eq!(
+            catalog.by_id("custom_arcade").unwrap().category,
+            PlatformCategory::Arcade
+        );
     }
 
     #[test]
@@ -314,7 +351,7 @@ SDL_VIDEODRIVER = "kmsdrm"
 [[platforms]]
 id = "pico8"
 name = "PICO-8"
-category = "handheld"
+category = "ports"
 media_type = "cart"
 theme_color = "#EF4444"
 led_color = "red"
@@ -340,6 +377,7 @@ perf_profile = "power_save"
         assert_eq!(gba.env.get("SDL_VIDEODRIVER").map(String::as_str), Some("kmsdrm"));
         assert_eq!(gba.perf_profile, None);
         let pico8 = catalog.by_id("pico8").unwrap();
+        assert_eq!(pico8.category, PlatformCategory::Ports);
         assert_eq!(pico8.perf_profile.as_deref(), Some("power_save"));
 
         let _ = fs::remove_dir_all(&root);
