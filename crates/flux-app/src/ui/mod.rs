@@ -2781,7 +2781,7 @@ fn launch_game_now_opts(
             &game.rom_path,
             state.user_prefs.effective_platform_bezel(&platform.id),
         )
-        .and_then(|png| flux_core::launcher::ensure_bezel_overlay_cfg(&png).ok())
+        .and_then(|png| flux_core::launcher::ensure_bezel_overlay_cfg(&png))
         .and_then(|cfg| flux_core::launcher::map_host_bezel_to_chroot(&cfg))
     } else {
         None
