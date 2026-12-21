@@ -2183,7 +2183,7 @@ mod tests {
 
         let catalog = test_catalog();
         let gba = catalog.platforms.iter().find(|p| p.id == "gba").unwrap().clone();
-        let nes = catalog.platforms.iter().find(|p| p.id == "nes").unwrap().clone();
+        let ps1 = catalog.platforms.iter().find(|p| p.id == "ps1").unwrap().clone();
         let libs = vec![
             PlatformLibrary {
                 platform: gba,
@@ -2196,7 +2196,7 @@ mod tests {
                 }],
             },
             PlatformLibrary {
-                platform: nes,
+                platform: ps1,
                 games: vec![],
             },
         ];
@@ -2205,8 +2205,8 @@ mod tests {
 
         assert!(cheats_root.join("gba").is_dir());
         assert!(bezels_root.join("gba").is_dir());
-        assert!(!cheats_root.join("nes").exists());
-        assert!(!bezels_root.join("nes").exists());
+        assert!(!cheats_root.join("ps1").exists());
+        assert!(!bezels_root.join("ps1").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
