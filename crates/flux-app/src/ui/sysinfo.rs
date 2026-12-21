@@ -1,6 +1,7 @@
-//! Lightweight system status reader (clock, battery, Wi-Fi).
+//! Lightweight system status reader (clock, battery, Wi-Fi, live LAN IP).
 
 use std::fs;
+use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ pub struct SystemStatus {
     pub battery_pct: Option<u8>,
     pub charging: bool,
     pub wifi_up: bool,
+    pub lan_ip: Option<String>,
     last_refresh: Instant,
 }
 
@@ -24,6 +26,7 @@ impl SystemStatus {
             battery_pct: None,
             charging: false,
             wifi_up: false,
+            lan_ip: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
         };
         s.refresh_if_needed();
@@ -37,6 +40,7 @@ impl SystemStatus {
             battery_pct: Some(86),
             charging: false,
             wifi_up: true,
+            lan_ip: Some("192.168.1.88".to_string()),
             last_refresh: Instant::now(),
         }
     }
@@ -49,14 +53,19 @@ impl SystemStatus {
         let prev_time = self.time_str.clone();
         let prev_bat = self.battery_pct;
         let prev_wifi = self.wifi_up;
+        let prev_lan_ip = self.lan_ip.clone();
 
         self.time_str = read_local_hhmm();
         let (pct, chg) = read_battery();
         self.battery_pct = pct;
         self.charging = chg;
         self.wifi_up = read_wifi_up();
+        self.lan_ip = read_live_lan_ip(self.wifi_up);
 
-        prev_time != self.time_str || prev_bat != self.battery_pct || prev_wifi != self.wifi_up
+        prev_time != self.time_str
+            || prev_bat != self.battery_pct
+            || prev_wifi != self.wifi_up
+            || prev_lan_ip != self.lan_ip
     }
 }
 
@@ -103,22 +112,79 @@ fn read_battery() -> (Option<u8>, bool) {
     (None, false)
 }
 
-fn read_wifi_up() -> bool {
-    for iface in ["wlan0", "wlan1", "wlp1s0"] {
-        let state = format!("/sys/class/net/{iface}/operstate");
-        if let Ok(raw) = fs::read_to_string(&state) {
-            if raw.trim() == "up" {
-                return true;
-            }
+fn is_net_iface_up(iface: &str) -> bool {
+    let state = format!("/sys/class/net/{iface}/operstate");
+    if let Ok(raw) = fs::read_to_string(&state) {
+        if raw.trim() == "up" {
+            return true;
         }
-        let carrier = format!("/sys/class/net/{iface}/carrier");
-        if let Ok(raw) = fs::read_to_string(&carrier) {
-            if raw.trim() == "1" {
-                return true;
-            }
+    }
+    let carrier = format!("/sys/class/net/{iface}/carrier");
+    if let Ok(raw) = fs::read_to_string(&carrier) {
+        if raw.trim() == "1" {
+            return true;
         }
     }
     false
+}
+
+fn read_wifi_up() -> bool {
+    for iface in ["wlan0", "wlan1", "wlp1s0"] {
+        if is_net_iface_up(iface) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_active_wired_or_usb_net() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name == "lo" || name.starts_with("wlan") || name.starts_with("wlp") {
+            continue;
+        }
+        if (name.starts_with("eth")
+            || name.starts_with("usb")
+            || name.starts_with("enp")
+            || name.starts_with("enx")
+            || name.starts_with("rndis"))
+            && is_net_iface_up(&name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true only for routable IPv4 LAN addresses (rejects loopback, unspecified, and link-local).
+pub fn is_usable_lan_ip(raw: &str) -> bool {
+    let Ok(addr) = raw.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    !addr.is_loopback() && !addr.is_unspecified() && !addr.is_link_local()
+}
+
+fn read_live_lan_ip(wifi_up: bool) -> Option<String> {
+    if !wifi_up && !has_active_wired_or_usb_net() {
+        return None;
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    if sock.connect("192.168.1.1:80").is_ok() || sock.connect("8.8.8.8:80").is_ok() {
+        if let Ok(addr) = sock.local_addr() {
+            if let IpAddr::V4(v4) = addr.ip() {
+                let ip = v4.to_string();
+                if is_usable_lan_ip(&ip) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Map perceptual UI volume (0..=100%) to RK817 linear DAC percentage (0..=100%).
@@ -217,5 +283,16 @@ mod tests {
             assert!(cur >= prev);
             prev = cur;
         }
+    }
+
+    #[test]
+    fn usable_lan_ip_rejects_loopback_unspecified_and_link_local() {
+        assert!(!is_usable_lan_ip("127.0.0.1"));
+        assert!(!is_usable_lan_ip("0.0.0.0"));
+        assert!(!is_usable_lan_ip("169.254.12.34"));
+        assert!(!is_usable_lan_ip("not-an-ip"));
+        assert!(is_usable_lan_ip("192.168.1.42"));
+        assert!(is_usable_lan_ip("10.0.0.8"));
+        assert!(is_usable_lan_ip("172.16.5.9"));
     }
 }

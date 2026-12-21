@@ -1,10 +1,14 @@
-//! Libretro pixel format conversion (`RGB565` / `XRGB8888` / `0RGB1555` -> `ARGB8888`)
+//! Libretro pixel format conversion (`RGB565` / `XRGB8888` / `0RGB1555` -> `ARGB8888`),
+//! bezel transparent-hole auto-alignment, viewport vertical alignment (`auto` / `center` / `top`),
 //! and fast nearest-neighbor scaling onto a target `ARGB8888` canvas.
 
 use crate::ffi::{
     RETRO_PIXEL_FORMAT_0RGB1555, RETRO_PIXEL_FORMAT_RGB565, RETRO_PIXEL_FORMAT_XRGB8888,
 };
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +116,164 @@ impl AspectMode {
     }
 }
 
+/// Detected transparent viewport hole inside an `ARGB8888` bezel image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BezelHole {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub canvas_w: usize,
+    pub canvas_h: usize,
+}
+
+/// Vertical/positional alignment policy for non-full-screen game viewports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportAlign {
+    /// Automatically snap to the active bezel's transparent hole center when present; otherwise centered.
+    #[default]
+    Auto,
+    /// Always center vertically and horizontally.
+    Center,
+    /// Shift viewport near the top edge (with `top_px` top margin, leaving a wide chin at the bottom).
+    Top(usize),
+}
+
+impl ViewportAlign {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let s = raw.trim().to_ascii_lowercase();
+        if s == "center" {
+            return Self::Center;
+        }
+        if s == "top" {
+            return Self::Top(16);
+        }
+        if let Some(rest) = s.strip_prefix("top:") {
+            if let Ok(px) = rest.trim().parse::<usize>() {
+                return Self::Top(px.min(200));
+            }
+            return Self::Top(16);
+        }
+        Self::Auto
+    }
+}
+
+struct ViewportAlignState {
+    bezel_hole: Option<BezelHole>,
+    override_align: Option<ViewportAlign>,
+    cached_file_align: ViewportAlign,
+    last_checked: Option<Instant>,
+}
+
+fn viewport_align_state() -> &'static Mutex<ViewportAlignState> {
+    static STATE: OnceLock<Mutex<ViewportAlignState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(ViewportAlignState {
+            bezel_hole: None,
+            override_align: None,
+            cached_file_align: ViewportAlign::Auto,
+            last_checked: None,
+        })
+    })
+}
+
+fn default_bezels_align_file() -> PathBuf {
+    let dir = std::env::var_os("FLUXUI_BEZELS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Bezels"));
+    dir.join("viewport_align.txt")
+}
+
+/// Detect the bounding box of the transparent viewport hole (`alpha < 64`) in an `ARGB8888` bezel.
+pub fn detect_bezel_transparent_hole(
+    bezel: &[u32],
+    width: usize,
+    height: usize,
+) -> Option<BezelHole> {
+    if width < 64 || height < 64 || bezel.len() < width * height {
+        return None;
+    }
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut transparent_count = 0usize;
+
+    for y in 0..height {
+        let row = &bezel[y * width..(y + 1) * width];
+        for (x, &px) in row.iter().enumerate() {
+            let a = (px >> 24) & 0xFF;
+            if a < 64 {
+                transparent_count += 1;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if transparent_count < 64 * 64 || min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    let hw = max_x - min_x + 1;
+    let hh = max_y - min_y + 1;
+    if hw < 64 || hh < 64 || (hw == width && hh == height) {
+        return None;
+    }
+    Some(BezelHole {
+        x: min_x,
+        y: min_y,
+        w: hw,
+        h: hh,
+        canvas_w: width,
+        canvas_h: height,
+    })
+}
+
+/// Register the currently active bezel's transparent hole so `compute_dest_rect` can auto-snap to it.
+pub fn set_active_bezel_hole(hole: Option<BezelHole>) {
+    if let Ok(mut g) = viewport_align_state().lock() {
+        g.bezel_hole = hole;
+    }
+}
+
+/// Explicitly override viewport alignment (useful for tests or programmatic control).
+pub fn set_viewport_align_override(align: Option<ViewportAlign>) {
+    if let Ok(mut g) = viewport_align_state().lock() {
+        g.override_align = align;
+    }
+}
+
+fn current_align_and_hole() -> (ViewportAlign, Option<BezelHole>) {
+    let Ok(mut g) = viewport_align_state().lock() else {
+        return (ViewportAlign::Auto, None);
+    };
+    if let Some(ov) = g.override_align {
+        return (ov, g.bezel_hole);
+    }
+    let should_poll = g
+        .last_checked
+        .map(|t| t.elapsed() >= Duration::from_secs(1))
+        .unwrap_or(true);
+    if should_poll {
+        g.last_checked = Some(Instant::now());
+        g.cached_file_align = std::fs::read_to_string(default_bezels_align_file())
+            .map(|s| ViewportAlign::from_str_lossy(&s))
+            .unwrap_or(ViewportAlign::Auto);
+    }
+    (g.cached_file_align, g.bezel_hole)
+}
+
 #[inline(always)]
 pub fn rgb565_to_argb8888(p: u16) -> u32 {
     let r5 = ((p >> 11) & 0x1F) as u32;
@@ -142,8 +304,7 @@ pub fn xrgb8888_to_argb8888(p: u32) -> u32 {
 /// Convert a strided source frame buffer into tightly-packed `ARGB8888` pixels (`width * height`).
 ///
 /// # Safety
-/// `data` must be valid for reading `height` rows of `pitch` bytes (or at least `width * bpp` bytes
-/// per row starting at `row * pitch`).
+/// `data` must be valid for reading `height` rows of `width` pixels with byte stride `pitch`.
 pub unsafe fn convert_raw_frame_to_argb8888(
     data: *const u8,
     width: usize,
@@ -152,21 +313,16 @@ pub unsafe fn convert_raw_frame_to_argb8888(
     fmt: PixelFormat,
     out: &mut Vec<u32>,
 ) {
-    if data.is_null() || width == 0 || height == 0 {
+    let total = width.saturating_mul(height);
+    out.resize(total, 0xFF00_0000);
+    if data.is_null() || total == 0 {
         return;
     }
-    let bpp = match fmt {
-        PixelFormat::Xrgb8888 => 4,
-        PixelFormat::Rgb565 | PixelFormat::Xrgb1555 => 2,
-    };
-    let row_bytes = width.saturating_mul(bpp);
-    let stride = pitch.max(row_bytes);
-    out.resize(width * height, 0xFF00_0000);
 
     match fmt {
         PixelFormat::Rgb565 => {
             for y in 0..height {
-                let src_row = data.add(y * stride);
+                let src_row = data.add(y * pitch);
                 let dst_row = &mut out[y * width..(y + 1) * width];
                 for (x, dst_px) in dst_row.iter_mut().enumerate() {
                     let raw = std::ptr::read_unaligned(src_row.add(x * 2) as *const u16);
@@ -176,7 +332,7 @@ pub unsafe fn convert_raw_frame_to_argb8888(
         }
         PixelFormat::Xrgb1555 => {
             for y in 0..height {
-                let src_row = data.add(y * stride);
+                let src_row = data.add(y * pitch);
                 let dst_row = &mut out[y * width..(y + 1) * width];
                 for (x, dst_px) in dst_row.iter_mut().enumerate() {
                     let raw = std::ptr::read_unaligned(src_row.add(x * 2) as *const u16);
@@ -186,7 +342,7 @@ pub unsafe fn convert_raw_frame_to_argb8888(
         }
         PixelFormat::Xrgb8888 => {
             for y in 0..height {
-                let src_row = data.add(y * stride);
+                let src_row = data.add(y * pitch);
                 let dst_row = &mut out[y * width..(y + 1) * width];
                 for (x, dst_px) in dst_row.iter_mut().enumerate() {
                     let raw = std::ptr::read_unaligned(src_row.add(x * 4) as *const u32);
@@ -261,20 +417,22 @@ fn compute_aspect_fit_rect(
     (x, y, w, h)
 }
 
-/// Compute destination rectangle `(x, y, w, h)` inside `(dst_w, dst_h)` for the chosen aspect mode.
-pub fn compute_dest_rect(
+/// Compute destination rectangle `(x, y, w, h)` with explicit `align` and optional `bezel_hole`.
+pub fn compute_dest_rect_with_align(
     src_w: usize,
     src_h: usize,
     aspect_ratio: f32,
     dst_w: usize,
     dst_h: usize,
     mode: AspectMode,
+    align: ViewportAlign,
+    bezel_hole: Option<BezelHole>,
 ) -> (usize, usize, usize, usize) {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return (0, 0, 0, 0);
     }
-    match mode {
-        AspectMode::Full => (0, 0, dst_w, dst_h),
+    let (mut x, mut y, w, h) = match mode {
+        AspectMode::Full => return (0, 0, dst_w, dst_h),
         AspectMode::Integer => compute_integer_rect(src_w, src_h, dst_w, dst_h),
         AspectMode::AspectFit => compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h),
         AspectMode::SmartInteger => {
@@ -285,7 +443,41 @@ pub fn compute_dest_rect(
                 compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h)
             }
         }
+    };
+
+    let max_x = dst_w.saturating_sub(w);
+    let max_y = dst_h.saturating_sub(h);
+    match align {
+        ViewportAlign::Center => {}
+        ViewportAlign::Top(top_px) => {
+            y = top_px.min(max_y);
+        }
+        ViewportAlign::Auto => {
+            if let Some(hole) = bezel_hole {
+                if hole.canvas_w == dst_w && hole.canvas_h == dst_h {
+                    let cx = hole.x + hole.w / 2;
+                    let cy = hole.y + hole.h / 2;
+                    x = cx.saturating_sub(w / 2).min(max_x);
+                    y = cy.saturating_sub(h / 2).min(max_y);
+                }
+            }
+        }
     }
+    (x, y, w, h)
+}
+
+/// Compute destination rectangle `(x, y, w, h)` inside `(dst_w, dst_h)` for the chosen aspect mode,
+/// respecting active bezel transparent-hole auto-alignment and user viewport alignment settings.
+pub fn compute_dest_rect(
+    src_w: usize,
+    src_h: usize,
+    aspect_ratio: f32,
+    dst_w: usize,
+    dst_h: usize,
+    mode: AspectMode,
+) -> (usize, usize, usize, usize) {
+    let (align, hole) = current_align_and_hole();
+    compute_dest_rect_with_align(src_w, src_h, aspect_ratio, dst_w, dst_h, mode, align, hole)
 }
 
 #[inline(always)]
@@ -364,7 +556,6 @@ pub fn blit_to_canvas_filtered(
 
     const BLACK: u32 = 0xFF00_0000;
 
-    // Clear top and bottom letterbox bands only (avoid touching the destination rect twice).
     if dy > 0 {
         dst[..dy * dst_w].fill(BLACK);
     }
@@ -373,7 +564,6 @@ pub fn blit_to_canvas_filtered(
         dst[bot_y * dst_w..dst_h * dst_w].fill(BLACK);
     }
 
-    // Precompute source X lookup table in stack memory (zero heap allocation).
     let mut x_map = [0usize; 2048];
     let x_lut: &[usize] = if dw <= x_map.len() {
         for (i, slot) in x_map[..dw].iter_mut().enumerate() {
@@ -392,17 +582,14 @@ pub fn blit_to_canvas_filtered(
     let lcd_scale_y = dh / src_h;
     let lcd_active = filter == VideoFilter::LcdGrid && lcd_scale_x >= 2 && lcd_scale_y >= 2;
 
-    // Precompute sharp-bilinear X blend LUT when active.
     let mut sb_x_idx = [0usize; 2048];
     let mut sb_x_frac = [0u16; 2048];
     let sharp_active = filter == VideoFilter::SharpBilinear && dw <= sb_x_idx.len();
     if sharp_active {
         for col in 0..dw {
-            // Fixed-point 8-bit fractional coordinate
             let fp = (col * src_w * 256) / dw;
             let idx = (fp >> 8).min(src_w - 1);
             let frac = (fp & 0xFF) as u16;
-            // Sharpen: only blend in the outer 25% transition zone to preserve crisp pixel centers
             let sharp_t = if frac > 192 { (frac - 192) * 4 } else { 0 };
             sb_x_idx[col] = idx;
             sb_x_frac[col] = sharp_t.min(256);
@@ -534,26 +721,22 @@ mod tests {
 
     #[test]
     fn converts_rgb565_xrgb8888_and_0rgb1555_accurately() {
-        // Pure red, pure green, pure blue, white, black in RGB565
         assert_eq!(rgb565_to_argb8888(0xF800), 0xFFFF_0000);
         assert_eq!(rgb565_to_argb8888(0x07E0), 0xFF00_FF00);
         assert_eq!(rgb565_to_argb8888(0x001F), 0xFF00_00FF);
         assert_eq!(rgb565_to_argb8888(0xFFFF), 0xFFFF_FFFF);
         assert_eq!(rgb565_to_argb8888(0x0000), 0xFF00_0000);
 
-        // 0RGB1555
         assert_eq!(xrgb1555_to_argb8888(0x7C00), 0xFFFF_0000);
         assert_eq!(xrgb1555_to_argb8888(0x03E0), 0xFF00_FF00);
         assert_eq!(xrgb1555_to_argb8888(0x001F), 0xFF00_00FF);
         assert_eq!(xrgb1555_to_argb8888(0x7FFF), 0xFFFF_FFFF);
 
-        // XRGB8888 forces alpha = 0xFF
         assert_eq!(xrgb8888_to_argb8888(0x0012_3456), 0xFF12_3456);
     }
 
     #[test]
     fn converts_strided_frames_for_all_pixel_formats() {
-        // 2x2 RGB565 with padded pitch = 8 bytes (2 bytes unused per row)
         let mut raw = Vec::new();
         raw.extend_from_slice(&0xF800u16.to_ne_bytes());
         raw.extend_from_slice(&0x07E0u16.to_ne_bytes());
@@ -563,101 +746,102 @@ mod tests {
         raw.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
 
         let mut out = Vec::new();
-        assert!(convert_slice_to_argb8888(
-            &raw,
-            2,
-            2,
-            8,
-            PixelFormat::Rgb565,
-            &mut out
-        ));
+        assert!(convert_slice_to_argb8888(&raw, 2, 2, 8, PixelFormat::Rgb565, &mut out));
         assert_eq!(out, vec![0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF]);
 
-        // 2x1 XRGB8888
         let mut raw32 = Vec::new();
         raw32.extend_from_slice(&0x00AB_CDEFu32.to_ne_bytes());
         raw32.extend_from_slice(&0x0001_0203u32.to_ne_bytes());
-        assert!(convert_slice_to_argb8888(
-            &raw32,
-            2,
-            1,
-            8,
-            PixelFormat::Xrgb8888,
-            &mut out
-        ));
+        assert!(convert_slice_to_argb8888(&raw32, 2, 1, 8, PixelFormat::Xrgb8888, &mut out));
         assert_eq!(out, vec![0xFFAB_CDEF, 0xFF01_0203]);
 
-        // 1x1 0RGB1555
         let raw15 = 0x7C00u16.to_ne_bytes();
-        assert!(convert_slice_to_argb8888(
-            &raw15,
-            1,
-            1,
-            2,
-            PixelFormat::Xrgb1555,
-            &mut out
-        ));
+        assert!(convert_slice_to_argb8888(&raw15, 1, 1, 2, PixelFormat::Xrgb1555, &mut out));
         assert_eq!(out, vec![0xFFFF_0000]);
     }
 
     #[test]
     fn computes_aspect_fit_integer_and_full_rects_for_gba_on_1024x768() {
-        // GBA is 240x160 (3:2 = 1.5)
-        let fit = compute_dest_rect(240, 160, 1.5, 1024, 768, AspectMode::AspectFit);
+        let fit = compute_dest_rect_with_align(240, 160, 1.5, 1024, 768, AspectMode::AspectFit, ViewportAlign::Center, None);
         assert_eq!(fit, (0, 42, 1024, 683));
 
-        let int = compute_dest_rect(240, 160, 1.5, 1024, 768, AspectMode::Integer);
+        let int = compute_dest_rect_with_align(240, 160, 1.5, 1024, 768, AspectMode::Integer, ViewportAlign::Center, None);
         assert_eq!(int, (32, 64, 960, 640));
 
-        let full = compute_dest_rect(240, 160, 1.5, 1024, 768, AspectMode::Full);
+        let full = compute_dest_rect_with_align(240, 160, 1.5, 1024, 768, AspectMode::Full, ViewportAlign::Center, None);
         assert_eq!(full, (0, 0, 1024, 768));
     }
 
     #[test]
+    fn bezel_transparent_hole_detection_and_top_alignment_snap_accurately() {
+        // Synthesize a 1024x768 bezel with a top-shifted GBA 4x transparent hole at (32, 20, 960, 640)
+        let mut bezel = vec![0xFF10_1820u32; 1024 * 768];
+        for y in 20..660 {
+            for x in 32..992 {
+                bezel[y * 1024 + x] = 0x0000_0000;
+            }
+        }
+        let hole = detect_bezel_transparent_hole(&bezel, 1024, 768).expect("hole detected");
+        assert_eq!(hole.x, 32);
+        assert_eq!(hole.y, 20);
+        assert_eq!(hole.w, 960);
+        assert_eq!(hole.h, 640);
+
+        // Auto mode snaps GBA 4x directly into y=20 (leaving 108px chin at bottom)
+        let snapped = compute_dest_rect_with_align(
+            240, 160, 1.5, 1024, 768, AspectMode::Integer, ViewportAlign::Auto, Some(hole),
+        );
+        assert_eq!(snapped, (32, 20, 960, 640));
+
+        // Top(16) mode shifts GBA AspectFit to y=16 (leaving 69px chin at bottom)
+        let top_fit = compute_dest_rect_with_align(
+            240, 160, 1.5, 1024, 768, AspectMode::AspectFit, ViewportAlign::Top(16), None,
+        );
+        assert_eq!(top_fit, (0, 16, 1024, 683));
+
+        // Center mode ignores the off-center hole
+        let centered = compute_dest_rect_with_align(
+            240, 160, 1.5, 1024, 768, AspectMode::Integer, ViewportAlign::Center, Some(hole),
+        );
+        assert_eq!(centered, (32, 64, 960, 640));
+    }
+
+    #[test]
     fn smart_integer_uses_integer_when_coverage_sufficient_and_falls_back_to_aspect_fit() {
-        // GBA 240x160 -> 4x = 960x640 (>= 75% of 1024x768) -> Integer
         assert_eq!(
-            compute_dest_rect(240, 160, 1.5, 1024, 768, AspectMode::SmartInteger),
+            compute_dest_rect_with_align(240, 160, 1.5, 1024, 768, AspectMode::SmartInteger, ViewportAlign::Center, None),
             (32, 64, 960, 640)
         );
-        // GB 160x144 -> 5x = 800x720 (>= 75% height) -> Integer
         assert_eq!(
-            compute_dest_rect(160, 144, 160.0 / 144.0, 1024, 768, AspectMode::SmartInteger),
+            compute_dest_rect_with_align(160, 144, 160.0 / 144.0, 1024, 768, AspectMode::SmartInteger, ViewportAlign::Center, None),
             (112, 24, 800, 720)
         );
-        // SFC 256x224 -> 3x = 768x672 (>= 75% width and height) -> Integer
         assert_eq!(
-            compute_dest_rect(256, 224, 256.0 / 224.0, 1024, 768, AspectMode::SmartInteger),
+            compute_dest_rect_with_align(256, 224, 256.0 / 224.0, 1024, 768, AspectMode::SmartInteger, ViewportAlign::Center, None),
             (128, 48, 768, 672)
         );
-        // CPS3 384x224 -> 2x = 768x448 (height 448 < 576 = 75% of 768, width 768 == 75% of 1024 -> wait: 384*2*4 = 3072 == 1024*3!)
-        // Use 400x224 or 640x480 (scale=1 < 2) to test AspectFit fallback!
         assert_eq!(
-            compute_dest_rect(640, 480, 4.0 / 3.0, 1024, 768, AspectMode::SmartInteger),
+            compute_dest_rect_with_align(640, 480, 4.0 / 3.0, 1024, 768, AspectMode::SmartInteger, ViewportAlign::Center, None),
             (0, 0, 1024, 768)
         );
         assert_eq!(
-            compute_dest_rect(320, 400, 4.0 / 3.0, 1024, 768, AspectMode::SmartInteger),
+            compute_dest_rect_with_align(320, 400, 4.0 / 3.0, 1024, 768, AspectMode::SmartInteger, ViewportAlign::Center, None),
             (0, 0, 1024, 768)
         );
     }
 
     #[test]
     fn blits_with_black_letterbox_and_crisp_nearest_pixels() {
-        let src = vec![0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF]; // 2x2
-        let mut dst = vec![0xFF12_3456; 16 * 12]; // 16x12 canvas
+        let src = vec![0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF];
+        let mut dst = vec![0xFF12_3456; 16 * 12];
 
-        // Integer mode on 16x12 with 2x2 source -> scale 6 -> 12x12 centered at x=2, y=0
         blit_to_canvas(&src, 2, 2, 1.0, &mut dst, 16, 12, AspectMode::Integer);
-        // Left & right pillarbox bars are black
         assert_eq!(dst[0], 0xFF00_0000);
         assert_eq!(dst[1], 0xFF00_0000);
         assert_eq!(dst[14], 0xFF00_0000);
         assert_eq!(dst[15], 0xFF00_0000);
-        // Top-left quadrant of active area is red, top-right is green
         assert_eq!(dst[2], 0xFFFF_0000);
         assert_eq!(dst[8], 0xFF00_FF00);
-        // Bottom-left is blue, bottom-right is white
         assert_eq!(dst[11 * 16 + 2], 0xFF00_00FF);
         assert_eq!(dst[11 * 16 + 13], 0xFFFF_FFFF);
     }
@@ -667,23 +851,19 @@ mod tests {
         let src = vec![0xFFFF_FFFF; 2 * 2];
         let mut dst = vec![0xFF00_0000; 8 * 8];
 
-        // Scanline darkens odd rows
         blit_to_canvas_filtered(&src, 2, 2, 1.0, &mut dst, 8, 8, AspectMode::Full, VideoFilter::Scanline);
         assert_eq!(dst[0], 0xFFFF_FFFF);
         assert!(dst[8] != 0xFFFF_FFFF && dst[8] > 0xFF00_0000);
 
-        // LcdGrid darkens 4x4 cell borders
         blit_to_canvas_filtered(&src, 2, 2, 1.0, &mut dst, 8, 8, AspectMode::Full, VideoFilter::LcdGrid);
         assert_eq!(dst[0], 0xFFFF_FFFF);
         assert!(dst[3] < 0xFFFF_FFFF);
         assert!(dst[3 * 8] < 0xFFFF_FFFF);
 
-        // SharpBilinear with mixed colors
         let mixed = vec![0xFFFF_0000, 0xFF00_00FF, 0xFF00_FF00, 0xFFFF_FFFF];
         blit_to_canvas_filtered(&mixed, 2, 2, 1.0, &mut dst, 8, 8, AspectMode::Full, VideoFilter::SharpBilinear);
         assert_eq!(dst[0], 0xFFFF_0000);
 
-        // Empty/undersized bounds never panic
         let mut tiny = vec![0u32; 2];
         blit_to_canvas_filtered(&[], 0, 0, 1.0, &mut tiny, 2, 1, AspectMode::Full, VideoFilter::SharpBilinear);
     }

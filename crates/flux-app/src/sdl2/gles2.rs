@@ -812,6 +812,7 @@ mod unix_gles2 {
         ) -> Result<(), String> {
             if w <= 0 || h <= 0 || pixels.len() < (w * h) as usize {
                 self.has_bezel = false;
+                flux_libretro::set_active_bezel_hole(None);
                 return Ok(());
             }
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
@@ -842,12 +843,16 @@ mod unix_gles2 {
                     pixels.as_ptr() as *const c_void,
                 );
             }
+            let hole =
+                flux_libretro::detect_bezel_transparent_hole(pixels, w as usize, h as usize);
+            flux_libretro::set_active_bezel_hole(hole);
             self.has_bezel = true;
             Ok(())
         }
 
         pub fn clear_bezel(&mut self) {
             self.has_bezel = false;
+            flux_libretro::set_active_bezel_hole(None);
         }
 
         pub unsafe fn upload_overlay(

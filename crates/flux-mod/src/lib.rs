@@ -1,24 +1,29 @@
-//! Theme `scheme.toml` and Mod manifest (`mod.toml`) loader.
+//! Theme `scheme.toml`, free-layout `layout.toml`, and Mod manifest (`mod.toml`) loader.
 //!
 //! Designed for zero-overhead extensibility:
-//! - Default built-in presets (`Editorial Dark` / `Editorial Paper`) run with zero extra assets.
-//! - Mod authors can ship a lightweight folder (`mod.toml` + `scheme.toml` + optional font/bg PNG)
-//!   to customize palette, surface translucency, typography, layout geometry, and media styling
-//!   without bloating the core runtime.
+//! - Default built-in presets (`Editorial Dark` / `Editorial Paper` / `Cover Gallery`) run with zero extra assets.
+//! - Mod authors can ship a lightweight folder (`mod.toml` + `scheme.toml` + optional `layout.toml` + font/bg/image PNGs)
+//!   to customize palette, surface translucency, typography, full declarative free-layout geometry,
+//!   and media styling without bloating the core runtime.
 
 pub mod fan;
+pub mod layout;
 pub mod lua_sandbox;
-pub use lua_sandbox::{
-    ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
-    ModPermissionEntry, ModPermissionsStore, SandboxRuntimePaths, ScriptActionManifest,
-    ScriptRunResult, discover_script_mods, run_script_hook, trigger_hook_for_enabled_mods,
-};
 pub use fan::{
     DEFAULT_FAN_HYSTERESIS_C, FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap,
     FanPrefs, MAX_CUSTOM_FAN_PRESETS, MAX_FAN_HYSTERESIS_C, MIN_FAN_SPIN_DUTY_PCT,
     ResolvedFanTarget, clamp_fan_curve, clamp_spin_duty, default_fan_curve,
 };
 pub use flux_libretro::VideoFilter;
+pub use layout::{
+    CategoryHighlightStyle, CoverMode, ElementKind, GradientDir, ImageFit, LayoutElement,
+    LayoutRect, ListStyle, SelectionStyle, TextAlign, ThemeLayout, is_safe_theme_asset_rel,
+};
+pub use lua_sandbox::{
+    ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
+    ModPermissionEntry, ModPermissionsStore, SandboxRuntimePaths, ScriptActionManifest,
+    ScriptRunResult, discover_script_mods, run_script_hook, trigger_hook_for_enabled_mods,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -92,6 +97,35 @@ impl SilhouetteStyle {
     }
 }
 
+/// Right-side cover presentation mode: framed on cartridge/disc/cabinet vs. raw cover art.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverPresentation {
+    /// Map cover art onto cartridge label / optical disc surface / arcade CRT frame.
+    #[default]
+    Framed,
+    /// Display raw cover image directly without media frame.
+    Raw,
+}
+
+impl CoverPresentation {
+    pub const ALL: [CoverPresentation; 2] = [Self::Framed, Self::Raw];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Framed => "卡带与光盘",
+            Self::Raw => "原始封面",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Framed => Self::Raw,
+            Self::Raw => Self::Framed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseMode {
@@ -114,6 +148,65 @@ impl BrowseMode {
             Self::Folder => Self::Flat,
         }
     }
+}
+
+/// Accent color source mode for FluxUI highlights, active tabs, and focus bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColorMode {
+    /// Follow the active platform's theme color (default).
+    #[default]
+    FollowPlatform,
+    /// Follow the active joystick LED preset color.
+    FollowLed,
+    /// Use a user-selected custom `#RRGGBB` accent color (configured via Web `:8080`).
+    Custom,
+    /// Follow the dominant color extracted from the active wallpaper.
+    FollowWallpaper,
+}
+
+impl AccentColorMode {
+    pub const ALL: [AccentColorMode; 4] = [
+        Self::FollowPlatform,
+        Self::FollowLed,
+        Self::Custom,
+        Self::FollowWallpaper,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FollowPlatform => "跟随平台色",
+            Self::FollowLed => "跟随摇杆灯",
+            Self::Custom => "自定义强调色",
+            Self::FollowWallpaper => "跟随壁纸主色",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let len = Self::ALL.len() as i32;
+        let next = (idx as i32 + dir as i32).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+/// Normalize a `#RGB` or `#RRGGBB` hex color string into canonical uppercase `#RRGGBB`.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = String::with_capacity(7);
+        out.push('#');
+        for &ch in trimmed.as_bytes() {
+            let c = (ch as char).to_ascii_uppercase();
+            out.push(c);
+            out.push(c);
+        }
+        return Some(out);
+    }
+    if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("#{}", trimmed.to_ascii_uppercase()));
+    }
+    None
 }
 
 /// Global eye-care warm blue-light attenuation filter applied in Mali-G52 GLES2 shaders.
@@ -760,6 +853,10 @@ pub struct ThemeScheme {
     pub background_image: Option<String>,
     pub bgm_file: Option<String>,
     pub ui_sfx: bool,
+
+    // Declarative free-layout engine (`layout.toml` or inline `[layout]` table)
+    pub layout_file: Option<String>,
+    pub layout: Option<ThemeLayout>,
 }
 
 impl ThemeScheme {
@@ -803,6 +900,8 @@ impl ThemeScheme {
             background_image: None,
             bgm_file: None,
             ui_sfx: true,
+            layout_file: None,
+            layout: None,
         }
     }
 
@@ -846,6 +945,20 @@ impl ThemeScheme {
             background_image: None,
             bgm_file: None,
             ui_sfx: true,
+            layout_file: None,
+            layout: None,
+        }
+    }
+
+    /// Built-in showcase theme constructed 100% via the declarative `ThemeLayout` engine:
+    /// horizontal CoverFlow carousel + floating bottom metadata dock.
+    pub fn cover_gallery() -> Self {
+        Self {
+            id: "cover-gallery".into(),
+            name: "封面画廊 (自由排版)".into(),
+            author: "FluxUI".into(),
+            layout: Some(ThemeLayout::cover_gallery_preset()),
+            ..Self::editorial_dark()
         }
     }
 
@@ -921,6 +1034,24 @@ impl LoadedTheme {
         }
     }
 
+    pub fn resolve_asset_path(&self, rel: &str) -> Option<PathBuf> {
+        if !is_safe_theme_asset_rel(rel) {
+            return None;
+        }
+        let dir = self.root_dir.as_ref()?;
+        let candidate = dir.join(rel.trim());
+        if !candidate.is_file() {
+            return None;
+        }
+        if let (Ok(canon_root), Ok(canon_cand)) = (dir.canonicalize(), candidate.canonicalize()) {
+            if !canon_cand.starts_with(&canon_root) {
+                return None;
+            }
+            return Some(canon_cand);
+        }
+        Some(candidate)
+    }
+
     pub fn resolved_font_path(&self) -> Option<PathBuf> {
         let rel = self.scheme.font_file.as_deref()?;
         self.root_dir.as_ref().map(|d| d.join(rel))
@@ -930,6 +1061,33 @@ impl LoadedTheme {
         let rel = self.scheme.background_image.as_deref()?;
         self.root_dir.as_ref().map(|d| d.join(rel))
     }
+}
+
+fn load_theme_with_layout(root_dir: &Path, scheme_path: &Path) -> Option<LoadedTheme> {
+    let mut scheme = ThemeScheme::load_file(scheme_path).ok()?;
+    if scheme.layout.is_none() {
+        let layout_candidate = if let Some(rel) = scheme
+            .layout_file
+            .as_deref()
+            .filter(|r| is_safe_theme_asset_rel(r))
+        {
+            Some(root_dir.join(rel))
+        } else {
+            let sibling = root_dir.join("layout.toml");
+            sibling.is_file().then_some(sibling)
+        };
+        if let Some(layout_path) = layout_candidate {
+            if layout_path.is_file() {
+                if let Ok(layout) = ThemeLayout::load_file(&layout_path) {
+                    scheme.layout = Some(layout);
+                }
+            }
+        }
+    }
+    Some(LoadedTheme {
+        scheme,
+        root_dir: Some(root_dir.to_path_buf()),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1119,11 +1277,13 @@ pub fn discover_mods(mods_root: &Path) -> Vec<DiscoveredMod> {
 }
 
 /// Discover all available themes: built-in presets + standalone `themes/<dir>/scheme.toml`
-/// + enabled Mod theme packs (`mods/<dir>/mod.toml` referencing `scheme_file`).
+/// + enabled Mod theme packs (`mods/<dir>/mod.toml` referencing `scheme_file`),
+/// automatically attaching sibling `layout.toml` or `scheme.layout_file` when present.
 pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme> {
     let mut out = vec![
         LoadedTheme::builtin(ThemeScheme::editorial_dark()),
         LoadedTheme::builtin(ThemeScheme::editorial_paper()),
+        LoadedTheme::builtin(ThemeScheme::cover_gallery()),
     ];
 
     if let Ok(entries) = fs::read_dir(themes_root) {
@@ -1135,17 +1295,11 @@ pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme>
         dirs.sort();
         for dir in dirs {
             let scheme_path = dir.join("scheme.toml");
-            if let Ok(scheme) = ThemeScheme::load_file(&scheme_path) {
-                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == scheme.id) {
-                    *existing = LoadedTheme {
-                        scheme,
-                        root_dir: Some(dir),
-                    };
+            if let Some(loaded) = load_theme_with_layout(&dir, &scheme_path) {
+                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == loaded.scheme.id) {
+                    *existing = loaded;
                 } else {
-                    out.push(LoadedTheme {
-                        scheme,
-                        root_dir: Some(dir),
-                    });
+                    out.push(loaded);
                 }
             }
         }
@@ -1157,17 +1311,11 @@ pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme>
         }
         if let Some(scheme_rel) = &m.manifest.scheme_file {
             let scheme_path = m.root.join(scheme_rel);
-            if let Ok(scheme) = ThemeScheme::load_file(&scheme_path) {
-                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == scheme.id) {
-                    *existing = LoadedTheme {
-                        scheme,
-                        root_dir: Some(m.root),
-                    };
+            if let Some(loaded) = load_theme_with_layout(&m.root, &scheme_path) {
+                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == loaded.scheme.id) {
+                    *existing = loaded;
                 } else {
-                    out.push(LoadedTheme {
-                        scheme,
-                        root_dir: Some(m.root),
-                    });
+                    out.push(loaded);
                 }
             }
         }
@@ -1714,6 +1862,9 @@ pub struct UserPrefs {
     pub font_scale: Option<f32>,
     pub font_file: Option<String>,
     pub silhouette_style: Option<SilhouetteStyle>,
+    /// Right-side cover presentation (`framed` = cartridge/disc/arcade frame, `raw` = raw cover).
+    #[serde(default)]
+    pub cover_presentation: CoverPresentation,
     pub ui_sfx: Option<bool>,
     pub hotkeys: HotkeyConfig,
     pub platform_cores: BTreeMap<String, String>,
@@ -1730,12 +1881,27 @@ pub struct UserPrefs {
     #[serde(default)]
     pub game_controls: BTreeMap<String, ControlProfile>,
     pub wallpaper: Option<String>,
+    /// Optional per-platform wallpaper filename overrides (`platform_id -> wallpaper filename`).
+    #[serde(default)]
+    pub platform_wallpapers: BTreeMap<String, String>,
     pub wallpaper_dim: Option<f32>,
+    /// Accent color source (`follow_platform` / `follow_led` / `custom` / `follow_wallpaper`).
+    #[serde(default)]
+    pub accent_mode: AccentColorMode,
+    /// User-configured custom `#RRGGBB` accent color when `accent_mode == Custom`.
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    /// Whether to show the "最近游玩" tab in the main UI category bar.
+    #[serde(default = "default_enabled")]
+    pub show_recent_tab: bool,
     pub led_color_source: LedColorSource,
     pub video_filter: VideoFilter,
     pub platform_filters: BTreeMap<String, VideoFilter>,
     #[serde(default = "default_enabled")]
     pub bezel_enabled: bool,
+    /// Optional per-platform bezel selection (`platform_id -> "off"` or `.png` filename inside `Bezels/<platform_id>/`).
+    #[serde(default)]
+    pub platform_bezels: BTreeMap<String, String>,
     #[serde(default = "default_enabled")]
     pub reflective_bezel: bool,
     pub show_fps: bool,
@@ -1809,6 +1975,7 @@ impl Default for UserPrefs {
             font_scale: None,
             font_file: None,
             silhouette_style: None,
+            cover_presentation: CoverPresentation::Framed,
             ui_sfx: None,
             hotkeys: HotkeyConfig::default(),
             platform_cores: BTreeMap::new(),
@@ -1816,11 +1983,16 @@ impl Default for UserPrefs {
             global_controls: ControlProfile::default(),
             game_controls: BTreeMap::new(),
             wallpaper: None,
+            platform_wallpapers: BTreeMap::new(),
             wallpaper_dim: None,
+            accent_mode: AccentColorMode::FollowPlatform,
+            accent_color: None,
+            show_recent_tab: true,
             led_color_source: LedColorSource::default(),
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
             bezel_enabled: true,
+            platform_bezels: BTreeMap::new(),
             reflective_bezel: true,
             show_fps: false,
             rewind_mode: RewindMode::Auto,
@@ -1867,12 +2039,42 @@ pub fn default_platform_perf(platform_id: &str) -> PerfProfile {
 }
 
 impl UserPrefs {
-    pub const FONT_SCALE_PRESETS: [f32; 4] = [0.85, 1.00, 1.15, 1.30];
+    pub const FONT_SCALE_PRESETS: [f32; 3] = [0.90, 1.00, 1.12];
     pub const SLEEP_TIMEOUT_PRESETS: [u32; 5] = [0, 60, 180, 300, 600];
     pub const FAST_FORWARD_SPEED_PRESETS: [u8; 4] = [2, 3, 4, 6];
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
-        self.wallpaper_dim.unwrap_or(0.45).clamp(0.0, 0.85)
+        self.wallpaper_dim.unwrap_or(0.62).clamp(0.0, 0.85)
+    }
+
+    /// Resolve effective custom wallpaper spec for `platform_id`:
+    /// `platform_wallpapers[platform_id]` > global `wallpaper` > `None` (built-in default).
+    pub fn effective_wallpaper_for(&self, platform_id: Option<&str>) -> Option<&str> {
+        if let Some(pid) = platform_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(val) = self
+                .platform_wallpapers
+                .get(pid)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val);
+            }
+            for (k, v) in &self.platform_wallpapers {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() && k.trim().eq_ignore_ascii_case(pid) {
+                    return Some(trimmed);
+                }
+            }
+        }
+        self.wallpaper
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn normalized_accent_hex(&self) -> Option<String> {
+        self.accent_color.as_deref().and_then(normalize_hex_color)
     }
 
     pub fn effective_video_filter(&self, platform_id: &str) -> VideoFilter {
@@ -1880,6 +2082,31 @@ impl UserPrefs {
             .get(platform_id)
             .copied()
             .unwrap_or(self.video_filter)
+    }
+
+    /// Resolve per-platform bezel override (`None` = auto, `Some("off")` = disabled for platform,
+    /// `Some("<filename>.png")` = specific bezel file inside `Bezels/<platform_id>/`).
+    pub fn effective_platform_bezel(&self, platform_id: &str) -> Option<&str> {
+        let pid = platform_id.trim();
+        if pid.is_empty() {
+            return None;
+        }
+        if let Some(val) = self
+            .platform_bezels
+            .get(pid)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+        for (k, v) in &self.platform_bezels {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && k.trim().eq_ignore_ascii_case(pid) {
+                return Some(trimmed);
+            }
+        }
+        None
     }
 
     pub fn effective_aspect_mode_str(&self, platform_id: &str) -> &str {
@@ -2092,6 +2319,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discover_themes_loads_external_layout_toml_and_safe_assets() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_theme_layout_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let themes_dir = root.join("themes");
+        let mods_dir = root.join("mods");
+        let custom_dir = themes_dir.join("retro-wall");
+        fs::create_dir_all(custom_dir.join("assets")).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(custom_dir.join("assets/frame.png"), b"\x89PNG").unwrap();
+        fs::write(
+            custom_dir.join("scheme.toml"),
+            r##"
+id = "retro-wall"
+name = "Retro Wall"
+variant = "dark"
+"##,
+        )
+        .unwrap();
+        fs::write(
+            custom_dir.join("layout.toml"),
+            r##"
+version = 1
+base_width = 1024
+base_height = 768
+
+[[elements]]
+type = "game_list"
+rect = [32, 80, 960, 600]
+list_style = "grid"
+columns = 4
+rows = 2
+"##,
+        )
+        .unwrap();
+
+        let themes = discover_themes(&themes_dir, &mods_dir);
+        assert!(themes.iter().any(|t| t.scheme.id == "cover-gallery" && t.scheme.layout.is_some()));
+        let custom = themes
+            .iter()
+            .find(|t| t.scheme.id == "retro-wall")
+            .expect("custom theme discovered");
+        let layout = custom.scheme.layout.as_ref().expect("sibling layout.toml attached");
+        assert_eq!(layout.elements.len(), 1);
+        assert_eq!(layout.elements[0].list_style, ListStyle::Grid);
+        assert!(custom.resolve_asset_path("assets/frame.png").is_some());
+        assert!(custom.resolve_asset_path("../scheme.toml").is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accent_color_mode_hex_normalization_and_wallpaper_dim_default() {
+        let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.accent_mode, AccentColorMode::FollowPlatform);
+        assert_eq!(prefs.accent_color, None);
+        assert_eq!(prefs.cover_presentation, CoverPresentation::Framed);
+        assert_eq!(CoverPresentation::Framed.toggle(), CoverPresentation::Raw);
+        assert!(prefs.show_recent_tab);
+        assert!((prefs.effective_wallpaper_dim() - 0.62).abs() < f32::EPSILON);
+
+        assert_eq!(normalize_hex_color("#38bdf8").as_deref(), Some("#38BDF8"));
+        assert_eq!(normalize_hex_color("f43f5e").as_deref(), Some("#F43F5E"));
+        assert_eq!(normalize_hex_color("#0af").as_deref(), Some("#00AAFF"));
+        assert_eq!(normalize_hex_color("not-a-hex"), None);
+        assert_eq!(normalize_hex_color("#12345"), None);
+
+        prefs.accent_mode = AccentColorMode::Custom;
+        prefs.accent_color = Some(" #10b981 ".into());
+        assert_eq!(prefs.normalized_accent_hex().as_deref(), Some("#10B981"));
+        assert_eq!(AccentColorMode::FollowPlatform.cycle(1), AccentColorMode::FollowLed);
+        assert_eq!(AccentColorMode::FollowLed.cycle(1), AccentColorMode::Custom);
+        assert_eq!(AccentColorMode::Custom.cycle(1), AccentColorMode::FollowWallpaper);
+        assert_eq!(AccentColorMode::FollowWallpaper.cycle(1), AccentColorMode::FollowPlatform);
+
+        prefs.wallpaper = Some("global.jpg".into());
+        prefs.platform_wallpapers.insert("gba".into(), "gba_bg.png".into());
+        assert_eq!(prefs.effective_wallpaper_for(Some("gba")), Some("gba_bg.png"));
+        assert_eq!(prefs.effective_wallpaper_for(Some("GBA")), Some("gba_bg.png"));
+        assert_eq!(prefs.effective_wallpaper_for(Some("ps1")), Some("global.jpg"));
+        assert_eq!(prefs.effective_wallpaper_for(None), Some("global.jpg"));
+
+        prefs.platform_bezels.insert("gba".into(), "sp_dark.png".into());
+        assert_eq!(prefs.effective_platform_bezel("gba"), Some("sp_dark.png"));
+        assert_eq!(prefs.effective_platform_bezel("GBA"), Some("sp_dark.png"));
+        assert_eq!(prefs.effective_platform_bezel("ps1"), None);
+    }
+
+    #[test]
     fn parses_partial_mod_scheme_with_defaults() {
         let raw = r##"
 id = "custom-mint"
@@ -2111,6 +2429,7 @@ list_ratio = 0.44
         assert!(scheme.show_status_bar);
         assert!(scheme.ui_sfx);
         assert!(scheme.bgm_file.is_none());
+        assert!(scheme.layout.is_none());
     }
 
     #[test]
@@ -2200,12 +2519,20 @@ PS1 = "#22D3EE"
         .unwrap();
         fan.platform_modes.insert("psp".into(), "preset:psp-cool".into());
 
+        let mut platform_wallpapers = BTreeMap::new();
+        platform_wallpapers.insert("gba".into(), "gba_neon.jpg".into());
+
         let prefs = UserPrefs {
             theme_id: Some("editorial-paper".into()),
-            font_scale: Some(1.15),
+            font_scale: Some(1.12),
             font_file: Some("HarmonyOS_Sans_SC.ttf".into()),
             silhouette_style: Some(SilhouetteStyle::RetroNeon),
+            cover_presentation: CoverPresentation::Raw,
             ui_sfx: Some(false),
+            accent_mode: AccentColorMode::Custom,
+            accent_color: Some("#F59E0B".into()),
+            platform_wallpapers,
+            show_recent_tab: false,
             browse_mode: BrowseMode::Folder,
             display_color: DisplayColorPrefs {
                 brightness: 5,
@@ -2228,6 +2555,11 @@ PS1 = "#22D3EE"
         assert_eq!(loaded.font_file.as_deref(), Some("HarmonyOS_Sans_SC.ttf"));
         assert_eq!(loaded.browse_mode, BrowseMode::Folder);
         assert_eq!(loaded.silhouette_style, Some(SilhouetteStyle::RetroNeon));
+        assert_eq!(loaded.cover_presentation, CoverPresentation::Raw);
+        assert_eq!(loaded.accent_mode, AccentColorMode::Custom);
+        assert_eq!(loaded.normalized_accent_hex().as_deref(), Some("#F59E0B"));
+        assert_eq!(loaded.effective_wallpaper_for(Some("gba")), Some("gba_neon.jpg"));
+        assert!(!loaded.show_recent_tab);
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
         assert_eq!(loaded.fan.mode, FanMode::CustomCurve);

@@ -6,6 +6,103 @@ use super::{InputAction, SystemButtons};
 use flux_mod::DpadDebounceTier;
 use std::time::{Duration, Instant};
 
+/// Tracks physical `KEY_POWER` hold duration to distinguish:
+/// - Short press (`< 900ms` on release) -> `InputAction::PowerButton` (S3 deep sleep)
+/// - Long press (`>= 900ms` while held) -> `InputAction::PowerLongPress` (Power Menu)
+#[derive(Debug, Clone, Default)]
+pub struct PowerButtonTracker {
+    down_at: Option<Instant>,
+    long_fired: bool,
+}
+
+impl PowerButtonTracker {
+    pub const LONG_PRESS_MS: u64 = 900;
+
+    pub fn on_press(&mut self, now: Instant) {
+        if self.down_at.is_none() {
+            self.down_at = Some(now);
+            self.long_fired = false;
+        }
+    }
+
+    /// Call on key release. Emits `InputAction::PowerButton` only if long-press has not fired.
+    pub fn on_release(&mut self, now: Instant) -> Option<InputAction> {
+        let t0 = self.down_at.take()?;
+        let was_long = self.long_fired;
+        self.long_fired = false;
+        if !was_long && now.duration_since(t0) < Duration::from_millis(Self::LONG_PRESS_MS) {
+            Some(InputAction::PowerButton)
+        } else {
+            None
+        }
+    }
+
+    /// Poll each frame while held; fires `InputAction::PowerLongPress` once at `>= 900ms`.
+    pub fn poll(&mut self, now: Instant) -> Option<InputAction> {
+        let t0 = self.down_at?;
+        if !self.long_fired && now.duration_since(t0) >= Duration::from_millis(Self::LONG_PRESS_MS)
+        {
+            self.long_fired = true;
+            return Some(InputAction::PowerLongPress);
+        }
+        None
+    }
+}
+
+/// Tracks physical `Y` (`BTN_WEST`) hold duration to align with linkSlot:
+/// - Short press (`< 1000ms` on release) -> `InputAction::PlatformMenu` (46-platform grid / modal Y)
+/// - Long press (`>= 1000ms` while held) -> `InputAction::CloudSync` (manual cloud save sync)
+#[derive(Debug, Clone, Default)]
+pub struct YButtonTracker {
+    down_at: Option<Instant>,
+    long_fired: bool,
+}
+
+impl YButtonTracker {
+    pub const LONG_PRESS_MS: u64 = 1000;
+
+    pub fn on_press(&mut self, now: Instant) {
+        if self.down_at.is_none() {
+            self.down_at = Some(now);
+            self.long_fired = false;
+        }
+    }
+
+    /// Call on `BTN_WEST` release. Emits `InputAction::PlatformMenu` if long-press has not fired.
+    pub fn on_release(&mut self, now: Instant) -> Option<InputAction> {
+        let t0 = self.down_at.take()?;
+        let was_long = self.long_fired;
+        self.long_fired = false;
+        if !was_long && now.duration_since(t0) < Duration::from_millis(Self::LONG_PRESS_MS) {
+            Some(InputAction::PlatformMenu)
+        } else {
+            None
+        }
+    }
+
+    /// Poll each frame while held; fires `InputAction::CloudSync` once at `>= 1000ms`.
+    pub fn poll(&mut self, now: Instant) -> Option<InputAction> {
+        let t0 = self.down_at?;
+        if !self.long_fired && now.duration_since(t0) >= Duration::from_millis(Self::LONG_PRESS_MS)
+        {
+            self.long_fired = true;
+            return Some(InputAction::CloudSync);
+        }
+        None
+    }
+
+    /// Normalized `[0.0, 1.0]` hold progress while `Y` is held before long-press fires.
+    pub fn hold_progress(&self, now: Instant) -> f32 {
+        if self.long_fired {
+            return 0.0;
+        }
+        let Some(t0) = self.down_at else {
+            return 0.0;
+        };
+        (now.duration_since(t0).as_millis() as f32 / Self::LONG_PRESS_MS as f32).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DpadDir {
     Up = 0,
@@ -223,7 +320,8 @@ mod linux_impl {
         hat_y: i8,
         held: HeldButtons,
         dpad_filter: super::DpadDebounceFilter,
-        power_down_at: Option<std::time::Instant>,
+        power_tracker: super::PowerButtonTracker,
+        y_tracker: super::YButtonTracker,
     }
 
     impl EvdevDevice {
@@ -342,7 +440,8 @@ mod linux_impl {
                     hat_y: 0,
                     held: HeldButtons::default(),
                     dpad_filter: super::DpadDebounceFilter::default(),
-                    power_down_at: None,
+                    power_tracker: super::PowerButtonTracker::default(),
+                    y_tracker: super::YButtonTracker::default(),
                 });
             }
             devs
@@ -354,6 +453,10 @@ mod linux_impl {
 
         pub fn a_held(&self) -> bool {
             self.held.a
+        }
+
+        pub fn y_hold_progress(&self) -> f32 {
+            self.y_tracker.hold_progress(std::time::Instant::now())
         }
 
         pub fn poll(&mut self, out: &mut Vec<InputAction>) {
@@ -415,7 +518,16 @@ mod linux_impl {
                             BTN_SOUTH => self.held.b = down,
                             BTN_EAST => self.held.a = down,
                             BTN_NORTH => self.held.x = down,
-                            BTN_WEST => self.held.y = down,
+                            BTN_WEST => {
+                                self.held.y = down;
+                                if ev.value == 1 {
+                                    self.y_tracker.on_press(now);
+                                } else if ev.value == 0 {
+                                    if let Some(act) = self.y_tracker.on_release(now) {
+                                        out.push(act);
+                                    }
+                                }
+                            }
                             BTN_TL => self.held.l = down,
                             BTN_TR => self.held.r = down,
                             BTN_TL2 => self.held.l2 = down,
@@ -428,14 +540,10 @@ mod linux_impl {
                             BTN_THUMBR => self.held.r3 = down,
                             KEY_POWER => {
                                 if ev.value == 1 {
-                                    self.power_down_at = Some(now);
+                                    self.power_tracker.on_press(now);
                                 } else if ev.value == 0 {
-                                    if let Some(t) = self.power_down_at.take() {
-                                        if now.duration_since(t)
-                                            < std::time::Duration::from_millis(1200)
-                                        {
-                                            out.push(InputAction::PowerButton);
-                                        }
+                                    if let Some(act) = self.power_tracker.on_release(now) {
+                                        out.push(act);
                                     }
                                 }
                             }
@@ -444,14 +552,12 @@ mod linux_impl {
                         if ev.value == 1 || ev.value == 2 {
                             match ev.code {
                                 BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
-                                BTN_SOUTH | BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
-                                    out.push(InputAction::Back)
+                                BTN_SOUTH if ev.value == 1 => out.push(InputAction::Back),
+                                BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
+                                    out.push(InputAction::Menu)
                                 }
                                 BTN_MODE if ev.value == 1 => out.push(InputAction::Home),
                                 BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
-                                BTN_WEST if ev.value == 1 => {
-                                    out.push(InputAction::PlatformMenu)
-                                }
                                 BTN_SELECT if ev.value == 1 => {
                                     out.push(InputAction::ToggleFavorite)
                                 }
@@ -584,6 +690,12 @@ mod linux_impl {
                     _ => {}
                 }
             }
+            if let Some(act) = self.power_tracker.poll(now) {
+                out.push(act);
+            }
+            if let Some(act) = self.y_tracker.poll(now) {
+                out.push(act);
+            }
         }
 
         /// Merge this evdev device's continuous held button & stick state into `out`.
@@ -700,6 +812,10 @@ impl EvdevDevice {
 
     pub fn a_held(&self) -> bool {
         false
+    }
+
+    pub fn y_hold_progress(&self) -> f32 {
+        0.0
     }
 }
 
@@ -902,6 +1018,59 @@ impl ExternalExitTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_button_short_press_emits_sleep_and_long_press_emits_menu_once() {
+        let mut tr = PowerButtonTracker::default();
+        let t0 = Instant::now();
+
+        // Short press (< 900ms) -> PowerButton on release
+        tr.on_press(t0);
+        assert_eq!(tr.poll(t0 + Duration::from_millis(400)), None);
+        assert_eq!(
+            tr.on_release(t0 + Duration::from_millis(450)),
+            Some(InputAction::PowerButton)
+        );
+
+        // Long press (>= 900ms) -> PowerLongPress once while held, None on release
+        let t1 = t0 + Duration::from_millis(1000);
+        tr.on_press(t1);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(899)), None);
+        assert_eq!(
+            tr.poll(t1 + Duration::from_millis(900)),
+            Some(InputAction::PowerLongPress)
+        );
+        assert_eq!(tr.poll(t1 + Duration::from_millis(1200)), None);
+        assert_eq!(tr.on_release(t1 + Duration::from_millis(1300)), None);
+    }
+
+    #[test]
+    fn y_button_short_press_emits_platform_menu_and_long_press_emits_cloud_sync_once() {
+        let mut tr = YButtonTracker::default();
+        let t0 = Instant::now();
+
+        // Short press (< 1000ms) -> PlatformMenu on release
+        tr.on_press(t0);
+        assert!((tr.hold_progress(t0 + Duration::from_millis(500)) - 0.5).abs() < 0.01);
+        assert_eq!(tr.poll(t0 + Duration::from_millis(500)), None);
+        assert_eq!(
+            tr.on_release(t0 + Duration::from_millis(550)),
+            Some(InputAction::PlatformMenu)
+        );
+        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(600)), 0.0);
+
+        // Long press (>= 1000ms) -> CloudSync once while held, None on release
+        let t1 = t0 + Duration::from_millis(1200);
+        tr.on_press(t1);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(999)), None);
+        assert_eq!(
+            tr.poll(t1 + Duration::from_millis(1000)),
+            Some(InputAction::CloudSync)
+        );
+        assert_eq!(tr.hold_progress(t1 + Duration::from_millis(1100)), 0.0);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(1300)), None);
+        assert_eq!(tr.on_release(t1 + Duration::from_millis(1400)), None);
+    }
 
     #[test]
     fn dpad_debounce_off_is_passthrough() {

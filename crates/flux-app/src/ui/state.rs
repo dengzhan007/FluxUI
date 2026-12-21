@@ -1,8 +1,10 @@
 //! UI application state, category tabs, non-blocking LED pulse state machine,
-//! folder browse projection, cross-platform search, and deterministic snapshot library builder.
+//! folder browse projection, cross-platform search, START quick modal, manual cloud sync
+//! overlay, and deterministic snapshot library builder.
 
 use super::details::GameDetailState;
 use super::guide::GuideReaderState;
+use super::menu::{PowerMenuState, SysMenuState};
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
 use flux_core::{
@@ -12,12 +14,13 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme, UserPrefs,
-    default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
+    AccentColorMode, BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme,
+    UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
     discover_fonts, discover_themes, discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,14 @@ impl CategoryTab {
         CategoryTab::DiscConsole,
         CategoryTab::ArcadePorts,
     ];
+
+    pub fn visible_tabs(show_recent: bool) -> Vec<CategoryTab> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|t| show_recent || *t != CategoryTab::Recent)
+            .collect()
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -95,6 +106,9 @@ pub struct SearchModalState {
     pub osk_col: usize,
     pub focus: SearchFocus,
     pub result_idx: usize,
+    pub upper: bool,
+    pub symbols: bool,
+    pub prev_case_upper: bool,
 }
 
 impl SearchModalState {
@@ -105,17 +119,70 @@ impl SearchModalState {
             osk_col: 0,
             focus: SearchFocus::Keyboard,
             result_idx: 0,
+            upper: false,
+            symbols: false,
+            prev_case_upper: false,
+        }
+    }
+
+    /// `Y` shortcut: toggle lowercase <-> uppercase (exits symbol page if active).
+    pub fn toggle_case(&mut self) {
+        if self.symbols {
+            self.symbols = false;
+            self.upper = !self.prev_case_upper;
+        } else {
+            self.upper = !self.upper;
+        }
+        self.prev_case_upper = self.upper;
+    }
+
+    /// `X` shortcut: toggle letters <-> symbols while remembering prior case.
+    pub fn toggle_symbols(&mut self) {
+        if self.symbols {
+            self.symbols = false;
+            self.upper = self.prev_case_upper;
+        } else {
+            self.prev_case_upper = self.upper;
+            self.symbols = true;
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.symbols {
+            "!@#"
+        } else if self.upper {
+            "ABC"
+        } else {
+            "abc"
         }
     }
 
     pub fn rows(&self) -> [&'static [&'static str]; 5] {
-        [
-            &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-            &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-            &["A", "S", "D", "F", "G", "H", "J", "K", "L"],
-            &["Z", "X", "C", "V", "B", "N", "M"],
-            &["空格", "退格", "清空", "结果"],
-        ]
+        if self.symbols {
+            [
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
+                &["-", "_", "=", "+", "[", "]", "{", "}", "/", "?"],
+                &[".", ",", ":", ";", "'", "\"", "~"],
+                &["空格", "退格", "清空", "结果"],
+            ]
+        } else if self.upper {
+            [
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+                &["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+                &["Z", "X", "C", "V", "B", "N", "M"],
+                &["空格", "退格", "清空", "结果"],
+            ]
+        } else {
+            [
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+                &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+                &["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+                &["z", "x", "c", "v", "b", "n", "m"],
+                &["空格", "退格", "清空", "结果"],
+            ]
+        }
     }
 }
 
@@ -137,6 +204,99 @@ pub struct DiscSelectState {
     pub game: GameEntry,
     pub options: Vec<DiscOption>,
     pub selected_idx: usize,
+}
+
+/// linkSlot-aligned `START` quick modal on the main screen:
+/// switches core, switches cloud sync profile/method, toggles sync scope, or triggers manual sync (`A` / `Y`).
+#[derive(Debug, Clone)]
+pub struct StartQuickModalState {
+    pub platform: PlatformDef,
+    pub game: Option<GameEntry>,
+    /// 0 = 当前核心, 1 = 云存档方式, 2 = 云同步内容, 3 = 立即手动云同步
+    pub selected_idx: usize,
+}
+
+impl StartQuickModalState {
+    pub const ITEM_COUNT: usize = 4;
+
+    pub fn new(platform: PlatformDef, game: Option<GameEntry>) -> Self {
+        Self {
+            platform,
+            game,
+            selected_idx: 0,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected_idx = if self.selected_idx == 0 {
+            Self::ITEM_COUNT - 1
+        } else {
+            self.selected_idx - 1
+        };
+    }
+
+    pub fn move_down(&mut self) {
+        self.selected_idx = (self.selected_idx + 1) % Self::ITEM_COUNT;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudSyncStage {
+    Running,
+    Done(String),
+    Error(String),
+}
+
+/// Non-blocking handheld manual cloud sync progress & result overlay.
+pub struct CloudSyncOverlayState {
+    pub platform_id: String,
+    pub platform_name: String,
+    pub game_title: Option<String>,
+    pub profile_label: String,
+    pub sync_states: bool,
+    pub started_at: Instant,
+    pub stage: CloudSyncStage,
+    rx: Option<Receiver<Result<flux_cloud::SyncSummary, String>>>,
+}
+
+impl CloudSyncOverlayState {
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = self.rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(sum)) => {
+                let mut msg = format!(
+                    "同步完成：上传 {} · 下载 {} · 跳过 {}",
+                    sum.uploaded, sum.downloaded, sum.skipped
+                );
+                if sum.conflicts > 0 {
+                    msg.push_str(&format!(" · 冲突备份 {}", sum.conflicts));
+                }
+                if !sum.errors.is_empty() {
+                    msg.push_str(&format!(" · {} 项警告", sum.errors.len()));
+                }
+                self.stage = CloudSyncStage::Done(msg);
+                self.rx = None;
+                true
+            }
+            Ok(Err(err)) => {
+                self.stage = CloudSyncStage::Error(err);
+                self.rx = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.stage = CloudSyncStage::Error("云同步后台线程意外中断".to_string());
+                self.rx = None;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.stage, CloudSyncStage::Running)
+    }
 }
 
 /// Non-blocking 70ms brightness pulse when switching between platforms sharing an LED color.
@@ -209,8 +369,13 @@ pub struct AppState {
     pub guide_reader: Option<GuideReaderState>,
     pub show_grid: bool,
     pub grid_idx: usize,
-    pub show_sys_menu: bool,
-    pub sys_menu_idx: usize,
+    pub sys_menu: SysMenuState,
+    pub power_menu: PowerMenuState,
+    pub start_modal: Option<StartQuickModalState>,
+    pub cloud_sync_overlay: Option<CloudSyncOverlayState>,
+    pub cloud_config: flux_cloud::CloudSyncConfig,
+    pub y_hold_progress: f32,
+    pub info_modal: Option<(String, Vec<String>)>,
     pub system_volume: u8,
     pub volume_osd: Option<(u8, Instant)>,
     pub user_prefs: UserPrefs,
@@ -222,12 +387,16 @@ pub struct AppState {
     pub disc_select: Option<DiscSelectState>,
     pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
+    pub platform_icons_dir: PathBuf,
+    pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
+    pub theme_asset_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Option<BgCache>,
     pub fonts_dir: PathBuf,
     pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
     pub wallpapers: Vec<PathBuf>,
+    pub active_wallpaper_key: Option<String>,
     pub wallpaper_image: Option<DecodedImage>,
     pub wallpaper_dominant_rgb: Option<(u8, u8, u8)>,
     pub wallpaper_led_color: Option<&'static str>,
@@ -263,7 +432,9 @@ pub struct WifiOskState {
     pub input: String,
     pub row: usize,
     pub col: usize,
+    /// 0 = lowercase, 1 = uppercase, 2 = symbols
     pub page: u8,
+    pub prev_case_upper: bool,
 }
 
 impl WifiOskState {
@@ -274,6 +445,35 @@ impl WifiOskState {
             row: 0,
             col: 0,
             page: 0,
+            prev_case_upper: false,
+        }
+    }
+
+    /// `Y` shortcut: toggle lowercase <-> uppercase (exits symbol page if active).
+    pub fn toggle_case(&mut self) {
+        if self.page == 2 {
+            self.page = if self.prev_case_upper { 0 } else { 1 };
+        } else {
+            self.page = if self.page == 0 { 1 } else { 0 };
+        }
+        self.prev_case_upper = self.page == 1;
+    }
+
+    /// `X` shortcut: toggle symbols page while remembering prior letter case.
+    pub fn toggle_symbols(&mut self) {
+        if self.page == 2 {
+            self.page = if self.prev_case_upper { 1 } else { 0 };
+        } else {
+            self.prev_case_upper = self.page == 1;
+            self.page = 2;
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        match self.page {
+            1 => "ABC",
+            2 => "!@#",
+            _ => "abc",
         }
     }
 
@@ -301,9 +501,50 @@ impl WifiOskState {
     }
 }
 
+pub fn default_platform_icons_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_PLATFORM_ICONS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/PlatformIcons"))
+}
+
+/// Auto-create `<cheats_root>/<platform_id>` and `<bezels_root>/<platform_id>`
+/// for every platform that has at least one scanned game, so users immediately
+/// see where to drop custom `.cht` cheats and `.png` bezels on the TF card.
+/// Guards on root or parent directory existence so host tests do not pollute `/mnt/sdcard`.
+pub fn ensure_platform_media_dirs(
+    cheats_root: &Path,
+    bezels_root: &Path,
+    libraries: &[PlatformLibrary],
+) {
+    let can_create = |root: &Path| {
+        root.is_dir() || root.parent().is_some_and(|p| p.is_dir())
+    };
+    let allow_cheats = can_create(cheats_root);
+    let allow_bezels = can_create(bezels_root);
+    if !allow_cheats && !allow_bezels {
+        return;
+    }
+    for lib in libraries {
+        if lib.games.is_empty() {
+            continue;
+        }
+        if allow_cheats {
+            let _ = std::fs::create_dir_all(cheats_root.join(&lib.platform.id));
+        }
+        if allow_bezels {
+            let _ = std::fs::create_dir_all(bezels_root.join(&lib.platform.id));
+        }
+    }
+}
+
 impl AppState {
     pub fn new(catalog: PlatformCatalog, games_dir: PathBuf) -> Self {
         let libraries = scan_library(&catalog, &games_dir);
+        ensure_platform_media_dirs(
+            &flux_libretro::default_cheats_dir(),
+            &super::ingame::default_bezels_dir(),
+            &libraries,
+        );
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -321,6 +562,9 @@ impl AppState {
             .as_deref()
             .map(PlayStatsStore::load)
             .unwrap_or_default();
+        let mut cloud_config =
+            flux_cloud::CloudSyncConfig::load(&flux_cloud::default_cloud_config_path());
+        cloud_config.ensure_profiles();
         let theme_idx = user_prefs
             .theme_id
             .as_deref()
@@ -331,6 +575,7 @@ impl AppState {
         let fonts = discover_fonts(&fonts_dir);
         let wallpapers_dir = default_wallpapers_dir();
         let wallpapers = discover_wallpapers(&wallpapers_dir);
+        let platform_icons_dir = default_platform_icons_dir();
         let mut s = Self {
             catalog,
             libraries,
@@ -346,8 +591,13 @@ impl AppState {
             guide_reader: None,
             show_grid: false,
             grid_idx: 0,
-            show_sys_menu: false,
-            sys_menu_idx: 0,
+            sys_menu: SysMenuState::default(),
+            power_menu: PowerMenuState::default(),
+            start_modal: None,
+            cloud_sync_overlay: None,
+            cloud_config,
+            y_hold_progress: 0.0,
+            info_modal: None,
             system_volume,
             volume_osd: None,
             user_prefs,
@@ -359,12 +609,16 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            platform_icons_dir,
+            platform_icon_cache: HashMap::new(),
+            theme_asset_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
             fonts_dir,
             fonts,
             wallpapers_dir,
             wallpapers,
+            active_wallpaper_key: None,
             wallpaper_image: None,
             wallpaper_dominant_rgb: None,
             wallpaper_led_color: None,
@@ -393,6 +647,7 @@ impl AppState {
         let themes = vec![
             LoadedTheme::builtin(ThemeScheme::editorial_dark()),
             LoadedTheme::builtin(ThemeScheme::editorial_paper()),
+            LoadedTheme::builtin(ThemeScheme::cover_gallery()),
         ];
 
         let pick = |id: &str| -> Option<PlatformDef> {
@@ -471,7 +726,10 @@ impl AppState {
             });
         }
 
-        Self {
+        let mut cloud_config = flux_cloud::CloudSyncConfig::default();
+        cloud_config.ensure_profiles();
+
+        let mut s = Self {
             catalog,
             libraries,
             games_dir: PathBuf::from("/mnt/sdcard/Games"),
@@ -486,8 +744,13 @@ impl AppState {
             guide_reader: None,
             show_grid: false,
             grid_idx: 0,
-            show_sys_menu: false,
-            sys_menu_idx: 0,
+            sys_menu: SysMenuState::default(),
+            power_menu: PowerMenuState::default(),
+            start_modal: None,
+            cloud_sync_overlay: None,
+            cloud_config,
+            y_hold_progress: 0.0,
+            info_modal: None,
             system_volume: 85,
             volume_osd: None,
             user_prefs: UserPrefs::default(),
@@ -499,12 +762,16 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            platform_icons_dir: PathBuf::from("/mnt/sdcard/PlatformIcons"),
+            platform_icon_cache: HashMap::new(),
+            theme_asset_cache: HashMap::new(),
             bg_image: None,
             bg_cache: None,
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
             fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
             wallpapers: Vec::new(),
+            active_wallpaper_key: None,
             wallpaper_image: None,
             wallpaper_dominant_rgb: None,
             wallpaper_led_color: None,
@@ -523,7 +790,145 @@ impl AppState {
             cover_fade: 1.0,
             marquee_start: Instant::now(),
             marquee_active: false,
+        };
+        s.refresh_wallpaper();
+        s
+    }
+
+    pub fn reload_cloud_config(&mut self) {
+        let mut cfg = flux_cloud::CloudSyncConfig::load(&flux_cloud::default_cloud_config_path());
+        cfg.ensure_profiles();
+        self.cloud_config = cfg;
+    }
+
+    pub fn cloud_profile_label(&self) -> String {
+        if !self.cloud_config.enabled {
+            return "已关闭".to_string();
         }
+        let p = self.cloud_config.active_profile();
+        let prov = if p.provider.eq_ignore_ascii_case("linksave") {
+            "LinkSave"
+        } else {
+            "WebDAV"
+        };
+        let name = if p.name.trim().is_empty() {
+            prov
+        } else {
+            p.name.trim()
+        };
+        if p.endpoint.trim().is_empty() {
+            format!("{name} (未填地址)")
+        } else {
+            format!("{name} ({prov})")
+        }
+    }
+
+    pub fn cloud_sync_content_label(&self) -> &'static str {
+        if self.cloud_config.sync_states {
+            "电池 + 即时存档"
+        } else {
+            "仅电池存档"
+        }
+    }
+
+    pub fn cycle_cloud_profile(&mut self, dir: i8) -> String {
+        self.cloud_config.ensure_profiles();
+        let mut options: Vec<Option<String>> = vec![None]; // None = disabled
+        for p in &self.cloud_config.profiles {
+            options.push(Some(p.id.clone()));
+        }
+        let cur_idx = if !self.cloud_config.enabled {
+            0
+        } else {
+            options
+                .iter()
+                .position(|opt| opt.as_deref() == Some(self.cloud_config.active_profile_id.as_str()))
+                .unwrap_or(0)
+        };
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        match &options[next_idx] {
+            None => {
+                self.cloud_config.enabled = false;
+            }
+            Some(id) => {
+                self.cloud_config.enabled = true;
+                let _ = self.cloud_config.activate_profile(id);
+            }
+        }
+        if self.user_prefs_path.is_some() {
+            let _ = self.cloud_config.save(&flux_cloud::default_cloud_config_path());
+        }
+        self.cloud_profile_label()
+    }
+
+    pub fn toggle_cloud_sync_states(&mut self) -> &'static str {
+        self.cloud_config.sync_states = !self.cloud_config.sync_states;
+        if self.user_prefs_path.is_some() {
+            let _ = self.cloud_config.save(&flux_cloud::default_cloud_config_path());
+        }
+        self.cloud_sync_content_label()
+    }
+
+    pub fn start_manual_cloud_sync(
+        &mut self,
+        platform: &PlatformDef,
+        game_title: Option<String>,
+        saves_root: PathBuf,
+    ) -> Result<(), String> {
+        if self.user_prefs_path.is_some() {
+            self.reload_cloud_config();
+        }
+        if !self.cloud_config.enabled {
+            return Err("云存档未启用，请先在 START 菜单或网络设置选择同步方式".to_string());
+        }
+        let active = self.cloud_config.active_profile();
+        let endpoint_ok = !active.endpoint.trim().is_empty()
+            || !self.cloud_config.endpoint.trim().is_empty();
+        if !endpoint_ok {
+            return Err("未配置云端地址，请先在 Web 管理页填写 WebDAV / LinkSave 地址".to_string());
+        }
+
+        let cfg = self.cloud_config.clone();
+        let games_dir = self.games_dir.clone();
+        let platform_id = platform.id.clone();
+        let platform_name = platform.name.clone();
+        let profile_label = self.cloud_profile_label();
+        let sync_states = cfg.sync_states;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let plat_bg = platform.clone();
+        std::thread::Builder::new()
+            .name("flux-cloud-manual".into())
+            .spawn(move || {
+                let res = flux_cloud::sync_platform_with_games(
+                    &cfg,
+                    &saves_root,
+                    Some(&games_dir),
+                    &plat_bg,
+                    flux_cloud::SyncDirection::Both,
+                );
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("无法启动云同步线程: {e}"))?;
+
+        self.cloud_sync_overlay = Some(CloudSyncOverlayState {
+            platform_id,
+            platform_name,
+            game_title,
+            profile_label,
+            sync_states,
+            started_at: Instant::now(),
+            stage: CloudSyncStage::Running,
+            rx: Some(rx),
+        });
+        Ok(())
     }
 
     pub fn reset_marquee(&mut self) {
@@ -599,18 +1004,86 @@ impl AppState {
             .user_prefs
             .font_scale
             .unwrap_or_else(|| self.theme().clamped_font_scale());
-        let tag = if (s - 0.85).abs() < 0.03 {
+        let tag = if (s - 0.90).abs() < 0.04 {
             "紧凑"
-        } else if (s - 1.00).abs() < 0.03 {
+        } else if (s - 1.00).abs() < 0.04 {
             "标准"
-        } else if (s - 1.15).abs() < 0.03 {
-            "较大"
-        } else if (s - 1.30).abs() < 0.03 {
-            "超大"
+        } else if (s - 1.12).abs() < 0.05 {
+            "宽松"
         } else {
             "自定义"
         };
         format!("{s:.2}× ({tag})")
+    }
+
+    /// Resolve active UI accent color hex (`#RRGGBB`) honoring Web-managed `accent_mode`.
+    pub fn resolved_accent_hex(&self) -> String {
+        match self.user_prefs.accent_mode {
+            AccentColorMode::Custom => self
+                .user_prefs
+                .normalized_accent_hex()
+                .unwrap_or_else(|| self.active_platform_color().0.to_string()),
+            AccentColorMode::FollowWallpaper => {
+                if let Some((r, g, b)) = self.wallpaper_dominant_rgb {
+                    format!("#{r:02X}{g:02X}{b:02X}")
+                } else {
+                    self.active_platform_color().0.to_string()
+                }
+            }
+            AccentColorMode::FollowLed => {
+                flux_led::led_preset_hex(self.active_led_color()).to_string()
+            }
+            AccentColorMode::FollowPlatform => self.active_platform_color().0.to_string(),
+        }
+    }
+
+    pub fn cycle_accent_mode(&mut self, dir: i8) {
+        self.user_prefs.accent_mode = self.user_prefs.accent_mode.cycle(dir);
+        self.bg_cache = None;
+        self.save_user_prefs();
+    }
+
+    pub fn accent_mode_label(&self) -> String {
+        match self.user_prefs.accent_mode {
+            AccentColorMode::Custom => {
+                if let Some(hex) = self.user_prefs.normalized_accent_hex() {
+                    format!("自定义 ({hex})")
+                } else {
+                    "自定义 (Web 选色)".to_string()
+                }
+            }
+            AccentColorMode::FollowPlatform => "跟随平台".to_string(),
+            AccentColorMode::FollowWallpaper => "跟随壁纸主色".to_string(),
+            AccentColorMode::FollowLed => "跟随摇杆灯".to_string(),
+        }
+    }
+
+    pub fn toggle_cover_presentation(&mut self) {
+        self.user_prefs.cover_presentation = self.user_prefs.cover_presentation.toggle();
+        self.save_user_prefs();
+    }
+
+    pub fn cover_presentation_label(&self) -> &'static str {
+        self.user_prefs.cover_presentation.label()
+    }
+
+    pub fn adjust_wallpaper_dim(&mut self, delta: f32) {
+        let cur = self.user_prefs.effective_wallpaper_dim();
+        let next = ((cur + delta) * 100.0).round() / 100.0;
+        self.user_prefs.wallpaper_dim = Some(next.clamp(0.0, 0.85));
+        self.bg_cache = None;
+        self.save_user_prefs();
+    }
+
+    pub fn toggle_show_recent_tab(&mut self) {
+        self.user_prefs.show_recent_tab = !self.user_prefs.show_recent_tab;
+        let tabs = self.visible_tabs();
+        if self.cat_idx >= tabs.len() {
+            self.cat_idx = 0;
+            self.platform_idx = 0;
+            self.game_idx = 0;
+        }
+        self.save_user_prefs();
     }
 
     /// Resolve active user custom font path:
@@ -827,6 +1300,69 @@ impl AppState {
         Some(next_label)
     }
 
+    fn active_platform_id(&self) -> Option<String> {
+        if let Some(lib) = self.active_library() {
+            return Some(lib.platform.id.clone());
+        }
+        self.active_selected_row().map(|r| r.platform.id)
+    }
+
+    /// Display label for the currently selected platform's bezel preference.
+    pub fn active_platform_bezel_label(&self) -> String {
+        let Some(pid) = self.active_platform_id() else {
+            return "自动".to_string();
+        };
+        match self.user_prefs.effective_platform_bezel(&pid) {
+            None => "自动".to_string(),
+            Some("off") => "关闭".to_string(),
+            Some(fname) => fname
+                .strip_suffix(".png")
+                .or_else(|| fname.strip_suffix(".PNG"))
+                .unwrap_or(fname)
+                .to_string(),
+        }
+    }
+
+    /// Cycle bezel selection for the active platform: 自动 -> 关闭 -> each `.png` in `Bezels/<platform_id>/`.
+    pub fn cycle_platform_bezel(&mut self, dir: i8) -> String {
+        let Some(pid) = self.active_platform_id() else {
+            return "自动".to_string();
+        };
+        let mut options: Vec<Option<String>> = vec![None, Some("off".to_string())];
+        for fname in super::ingame::discover_platform_bezels(
+            &super::ingame::default_bezels_dir(),
+            &pid,
+        ) {
+            options.push(Some(fname));
+        }
+        let cur = self.user_prefs.effective_platform_bezel(&pid);
+        let cur_idx = options
+            .iter()
+            .position(|o| o.as_deref() == cur)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        match &options[next_idx] {
+            None => {
+                self.user_prefs.platform_bezels.remove(&pid);
+            }
+            Some(val) => {
+                self.user_prefs
+                    .platform_bezels
+                    .insert(pid.clone(), val.clone());
+            }
+        }
+        self.save_user_prefs();
+        self.active_platform_bezel_label()
+    }
+
     pub fn adjust_brightness(&mut self, delta: i8) {
         let cur = self.user_prefs.effective_brightness_pct() as i16;
         let next = (cur + delta as i16).clamp(5, 100) as u8;
@@ -945,6 +1481,7 @@ impl AppState {
         self.bg_image = loaded
             .resolved_background_path()
             .and_then(|p| load_png(&p));
+        self.theme_asset_cache.clear();
         self.bg_cache = None;
     }
 
@@ -952,8 +1489,13 @@ impl AppState {
         self.status_msg = Some((msg.into(), Instant::now() + Duration::from_millis(1800)));
     }
 
+    pub fn visible_tabs(&self) -> Vec<CategoryTab> {
+        CategoryTab::visible_tabs(self.user_prefs.show_recent_tab)
+    }
+
     pub fn current_category(&self) -> CategoryTab {
-        CategoryTab::ALL[self.cat_idx]
+        let tabs = self.visible_tabs();
+        tabs.get(self.cat_idx).copied().unwrap_or(CategoryTab::All)
     }
 
     pub fn is_virtual_tab(&self) -> bool {
@@ -1176,6 +1718,12 @@ impl AppState {
         }
     }
 
+    pub fn is_suspended_rom(&self, rom_path: &Path) -> bool {
+        self.suspended_game
+            .as_ref()
+            .is_some_and(|s| s.rom_path == rom_path)
+    }
+
     pub fn save_play_stats(&self) {
         if let Some(path) = &self.play_stats_path {
             let _ = self.play_stats.save(path);
@@ -1277,29 +1825,36 @@ impl AppState {
         self.active_platform_color().1
     }
 
-    pub fn refresh_wallpaper(&mut self) {
-        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
-        let resolved = self.user_prefs.wallpaper.as_deref().and_then(|spec| {
-            let p = Path::new(spec);
-            if p.is_absolute() && p.is_file() {
+    fn active_wallpaper_spec(&self) -> Option<String> {
+        let plat_id = self.active_library().map(|l| l.platform.id.as_str());
+        self.user_prefs
+            .effective_wallpaper_for(plat_id)
+            .map(str::to_string)
+    }
+
+    fn load_wallpaper_for_spec(&mut self, spec: Option<&str>) {
+        let custom_img = spec.and_then(|s| {
+            let p = Path::new(s);
+            let resolved = if p.is_absolute() && p.is_file() {
                 Some(p.to_path_buf())
             } else {
-                let joined = self.wallpapers_dir.join(spec);
+                let joined = self.wallpapers_dir.join(s);
                 joined.is_file().then_some(joined)
-            }
+            };
+            resolved.and_then(|path| load_image(&path))
         });
-        if let Some(path) = resolved {
-            if let Some(img) = load_image(&path) {
-                let rgb = extract_dominant_color(&img);
-                let led = nearest_led_color(rgb.0, rgb.1, rgb.2);
-                self.wallpaper_image = Some(img);
-                self.wallpaper_dominant_rgb = Some(rgb);
-                self.wallpaper_led_color = Some(led);
-            } else {
-                self.wallpaper_image = None;
-                self.wallpaper_dominant_rgb = None;
-                self.wallpaper_led_color = None;
-            }
+
+        // Fall back to the embedded dark obsidian + cyan/violet light-ribbon wallpaper
+        // whenever no custom or per-platform wallpaper is configured.
+        let effective_img =
+            custom_img.or_else(super::default_wallpaper::default_wallpaper_image);
+
+        if let Some(img) = effective_img {
+            let rgb = extract_dominant_color(&img);
+            let led = nearest_led_color(rgb.0, rgb.1, rgb.2);
+            self.wallpaper_image = Some(img);
+            self.wallpaper_dominant_rgb = Some(rgb);
+            self.wallpaper_led_color = Some(led);
         } else {
             self.wallpaper_image = None;
             self.wallpaper_dominant_rgb = None;
@@ -1307,6 +1862,23 @@ impl AppState {
         }
         self.wallpaper_version = self.wallpaper_version.wrapping_add(1);
         self.bg_cache = None;
+    }
+
+    pub fn refresh_wallpaper(&mut self) {
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        let spec = self.active_wallpaper_spec();
+        self.active_wallpaper_key = spec.clone();
+        self.load_wallpaper_for_spec(spec.as_deref());
+    }
+
+    /// Switch active wallpaper immediately if the newly selected platform has a distinct
+    /// per-platform wallpaper binding (or returns to global/built-in default).
+    pub fn sync_wallpaper_for_active_platform(&mut self) {
+        let spec = self.active_wallpaper_spec();
+        if spec != self.active_wallpaper_key {
+            self.active_wallpaper_key = spec.clone();
+            self.load_wallpaper_for_spec(spec.as_deref());
+        }
     }
 
     pub fn cycle_wallpaper(&mut self, dir: i8) -> String {
@@ -1346,11 +1918,23 @@ impl AppState {
     }
 
     pub fn wallpaper_label(&self) -> String {
+        let plat_id = self.active_library().map(|l| l.platform.id.as_str());
+        if let Some(pid) = plat_id {
+            if let Some(wp) = self.user_prefs.platform_wallpapers.get(pid) {
+                if !wp.trim().is_empty() {
+                    let name = Path::new(wp)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(wp);
+                    return format!("{name} (平台专属)");
+                }
+            }
+        }
         self.user_prefs
             .wallpaper
             .as_deref()
             .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
-            .unwrap_or("默认")
+            .unwrap_or("内置深空光带")
             .to_string()
     }
 
@@ -1377,7 +1961,14 @@ impl AppState {
         if let Some(path) = &self.play_stats_path {
             self.play_stats = PlayStatsStore::load(path);
         }
+        self.reload_cloud_config();
+        let tabs = self.visible_tabs();
+        if self.cat_idx >= tabs.len() {
+            self.cat_idx = 0;
+        }
         self.cover_cache.clear();
+        self.platform_icon_cache.clear();
+        self.theme_asset_cache.clear();
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -1406,6 +1997,11 @@ impl AppState {
         if let Ok(new_catalog) = PlatformCatalog::load_with_overlays(base_platforms_path, &overlays) {
             self.catalog = new_catalog;
             self.libraries = scan_library(&self.catalog, &self.games_dir);
+            ensure_platform_media_dirs(
+                &flux_libretro::default_cheats_dir(),
+                &super::ingame::default_bezels_dir(),
+                &self.libraries,
+            );
             let flen = self.filtered_platform_count();
             if flen == 0 {
                 self.platform_idx = 0;
@@ -1419,6 +2015,7 @@ impl AppState {
                 let glen = self.active_browse_items().len();
                 self.game_idx = if glen == 0 { 0 } else { self.game_idx.min(glen - 1) };
             }
+            self.sync_wallpaper_for_active_platform();
         }
         self.bg_cache = None;
     }
@@ -1428,6 +2025,41 @@ impl AppState {
             self.cover_cache.insert(path.to_path_buf(), load_image(path));
         }
         self.cover_cache.get(path).and_then(|o| o.as_ref())
+    }
+
+    /// Load and cache an arbitrary PNG/JPG asset relative to the active theme directory.
+    pub fn get_theme_asset(&mut self, rel: &str) -> Option<&DecodedImage> {
+        let path = self.themes.get(self.theme_idx)?.resolve_asset_path(rel)?;
+        if !self.theme_asset_cache.contains_key(&path) {
+            self.theme_asset_cache
+                .insert(path.clone(), load_image(&path));
+        }
+        self.theme_asset_cache.get(&path).and_then(|o| o.as_ref())
+    }
+
+    /// Load optional CC0 / real console PNG icon for the `Y` platform selector grid from
+    /// `/mnt/sdcard/PlatformIcons/<id>.png` (or `<pkg_dir>/assets/platform_icons/<id>.png`).
+    pub fn get_platform_icon(&mut self, platform_id: &str) -> Option<&DecodedImage> {
+        let key = platform_id.trim().to_ascii_lowercase();
+        if !self.platform_icon_cache.contains_key(&key) {
+            let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let upper = key.to_uppercase();
+            let candidates = [
+                self.platform_icons_dir.join(format!("{key}.png")),
+                self.platform_icons_dir.join(format!("{upper}.png")),
+                self.platform_icons_dir.join(format!("{key}.jpg")),
+                pkg_dir.join("assets/platform_icons").join(format!("{key}.png")),
+                PathBuf::from(format!("assets/platform_icons/{key}.png")),
+            ];
+            let decoded = candidates
+                .iter()
+                .find(|p| p.is_file())
+                .and_then(|p| load_image(p));
+            self.platform_icon_cache.insert(key.clone(), decoded);
+        }
+        self.platform_icon_cache.get(&key).and_then(|o| o.as_ref())
     }
 }
 
@@ -1513,7 +2145,12 @@ pub fn visible_window(total: usize, selected: usize, visible: usize) -> (usize, 
 }
 
 pub fn visible_selected_row(state: &AppState) -> usize {
-    let visible = state.theme().visible_rows.clamp(4, 8);
+    let visible = state
+        .theme()
+        .layout
+        .as_ref()
+        .and_then(|l| l.primary_list_window_size())
+        .unwrap_or_else(|| state.theme().visible_rows.clamp(4, 6));
     let total = state.active_browse_items().len();
     if total > 0 {
         let (start, _) = visible_window(total, state.game_idx, visible);
@@ -1531,6 +2168,136 @@ mod tests {
     fn test_catalog() -> PlatformCatalog {
         PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
             .expect("valid platforms.toml")
+    }
+
+    #[test]
+    fn ensure_platform_media_dirs_creates_cheats_and_bezels_for_non_empty_platforms() {
+        let base = std::env::temp_dir().join(format!(
+            "fluxui_media_dirs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cheats_root = base.join("Cheats");
+        let bezels_root = base.join("Bezels");
+
+        let catalog = test_catalog();
+        let gba = catalog.platforms.iter().find(|p| p.id == "gba").unwrap().clone();
+        let ps1 = catalog.platforms.iter().find(|p| p.id == "ps1").unwrap().clone();
+        let libs = vec![
+            PlatformLibrary {
+                platform: gba,
+                games: vec![GameEntry {
+                    id: "gba-1".into(),
+                    title: "Test".into(),
+                    rom_path: PathBuf::from("/mnt/sdcard/Games/GBA/Test.gba"),
+                    cover_path: None,
+                    disc_paths: vec![],
+                }],
+            },
+            PlatformLibrary {
+                platform: ps1,
+                games: vec![],
+            },
+        ];
+
+        ensure_platform_media_dirs(&cheats_root, &bezels_root, &libs);
+
+        assert!(cheats_root.join("gba").is_dir());
+        assert!(bezels_root.join("gba").is_dir());
+        assert!(!cheats_root.join("ps1").exists());
+        assert!(!bezels_root.join("ps1").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn start_quick_modal_wraps_four_items_and_cycles_cloud_profiles() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.cloud_config.profiles = vec![
+            flux_cloud::CloudProfile {
+                id: "dav".into(),
+                name: "坚果云".into(),
+                provider: "webdav".into(),
+                endpoint: "https://dav.jianguoyun.com/dav/saves".into(),
+                ..flux_cloud::CloudProfile::default()
+            },
+            flux_cloud::CloudProfile {
+                id: "ls".into(),
+                name: "LinkSave".into(),
+                provider: "linksave".into(),
+                endpoint: "https://ls.example.com".into(),
+                ..flux_cloud::CloudProfile::default()
+            },
+        ];
+        state.cloud_config.enabled = false;
+        assert_eq!(state.cloud_profile_label(), "已关闭");
+        assert_eq!(state.cloud_sync_content_label(), "仅电池存档");
+
+        assert_eq!(state.cycle_cloud_profile(1), "坚果云 (WebDAV)");
+        assert!(state.cloud_config.enabled);
+        assert_eq!(state.cycle_cloud_profile(1), "LinkSave (LinkSave)");
+        assert_eq!(state.cycle_cloud_profile(1), "已关闭");
+        assert!(!state.cloud_config.enabled);
+
+        assert_eq!(state.toggle_cloud_sync_states(), "电池 + 即时存档");
+        assert_eq!(state.toggle_cloud_sync_states(), "仅电池存档");
+
+        let gba = state.catalog.platforms[0].clone();
+        let mut m = StartQuickModalState::new(gba, None);
+        assert_eq!(m.selected_idx, 0);
+        m.move_up();
+        assert_eq!(m.selected_idx, 3);
+        m.move_down();
+        assert_eq!(m.selected_idx, 0);
+    }
+
+    #[test]
+    fn osk_shortcuts_toggle_case_and_symbols_preserving_prior_case() {
+        let mut w = WifiOskState::new("TestWiFi".into());
+        assert_eq!(w.mode_label(), "abc");
+        w.toggle_case();
+        assert_eq!(w.mode_label(), "ABC");
+        w.toggle_symbols();
+        assert_eq!(w.mode_label(), "!@#");
+        // Returning from symbols restores uppercase
+        w.toggle_symbols();
+        assert_eq!(w.mode_label(), "ABC");
+
+        let mut s = SearchModalState::new();
+        assert_eq!(s.mode_label(), "abc");
+        s.toggle_case();
+        assert_eq!(s.mode_label(), "ABC");
+        s.toggle_symbols();
+        assert_eq!(s.mode_label(), "!@#");
+        s.toggle_symbols();
+        assert_eq!(s.mode_label(), "ABC");
+    }
+
+    #[test]
+    fn resolved_accent_honors_custom_wallpaper_and_follow_led_modes() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.user_prefs.accent_mode = AccentColorMode::Custom;
+        state.user_prefs.accent_color = Some("#FF6B9D".into());
+        assert_eq!(state.resolved_accent_hex(), "#FF6B9D");
+
+        state.user_prefs.accent_mode = AccentColorMode::FollowWallpaper;
+        state.wallpaper_dominant_rgb = Some((0x22, 0xC5, 0x5E));
+        assert_eq!(state.resolved_accent_hex(), "#22C55E");
+
+        state.user_prefs.accent_mode = AccentColorMode::FollowLed;
+        assert_eq!(
+            state.resolved_accent_hex(),
+            flux_led::led_preset_hex(state.active_led_color())
+        );
+        assert_eq!(state.accent_mode_label(), "跟随摇杆灯");
+    }
+
+    #[test]
+    fn default_wallpaper_loads_automatically_when_no_custom_set() {
+        let state = AppState::new_for_snapshot(test_catalog());
+        assert!(state.wallpaper_image.is_some());
+        assert_eq!(state.wallpaper_label(), "内置深空光带");
     }
 
     #[test]

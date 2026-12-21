@@ -1,0 +1,931 @@
+<script>
+(function initAccentColorPanel() {
+  const PRESETS = [
+    { name: '冰蓝', hex: '#38BDF8' },
+    { name: '翡翠绿', hex: '#10B981' },
+    { name: '暗夜紫', hex: '#A855F7' },
+    { name: '琥珀金', hex: '#F59E0B' },
+    { name: '珊瑚红', hex: '#F43F5E' },
+    { name: '极简白', hex: '#F4F6FA' }
+  ];
+
+  function normalizeHex(raw) {
+    const t = String(raw || '').trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{3}$/.test(t)) {
+      return '#' + t.split('').map(c => (c + c).toUpperCase()).join('');
+    }
+    if (/^[0-9a-fA-F]{6}$/.test(t)) {
+      return '#' + t.toUpperCase();
+    }
+    return null;
+  }
+
+  function mount() {
+    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    if (!container || document.getElementById('flux-accent-card')) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-accent-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:16px;">全局强调色 & 壁纸暗化</h3>
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">控制主界面选中条、顶部激活胶囊与设置页高亮色；支持自由取色或跟随摇杆灯并热更新至掌机。</div>
+        </div>
+        <span id="accent-preview-pill" style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:600;background:#38BDF8;color:#0B0E14;">
+          <span id="accent-preview-label">跟随平台色</span>
+        </span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;align-items:end;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>强调色模式</span>
+          <select id="accent-mode-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+            <option value="follow_platform">跟随平台色 (默认)</option>
+            <option value="follow_led">跟随摇杆灯</option>
+            <option value="custom">自定义强调色</option>
+            <option value="follow_wallpaper">跟随壁纸主色</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>自定义颜色 (#RRGGBB)</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input id="accent-color-picker" type="color" value="#38BDF8" style="width:44px;height:36px;border:none;border-radius:8px;background:transparent;cursor:pointer;">
+            <input id="accent-color-hex" type="text" value="#38BDF8" maxlength="7" placeholder="#38BDF8" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-family:monospace;">
+          </div>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>壁纸暗化遮罩 <strong id="accent-dim-val">62%</strong></span>
+          <input id="accent-dim-range" type="range" min="0" max="85" step="1" value="62">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>封面展示样式</span>
+          <select id="cover-pres-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+            <option value="framed">卡带与光盘 (默认)</option>
+            <option value="raw">原始封面</option>
+          </select>
+        </label>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
+        <span style="font-size:12px;opacity:.72;">快捷预设：</span>
+        <div id="accent-presets" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
+        <button id="accent-save-btn" type="button" style="margin-left:auto;padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;">保存并应用</button>
+      </div>
+      <div id="accent-status-msg" style="font-size:12px;margin-top:8px;min-height:16px;opacity:.85;"></div>
+
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,.10);">
+        <div style="font-size:14px;font-weight:600;margin-bottom:4px;">按平台设定壁纸</div>
+        <div style="font-size:12px;opacity:.72;margin-bottom:10px;">为不同游戏平台指定独立壁纸；未指定的平台自动使用全局壁纸或系统内置默认壁纸。</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+            <span>选择平台</span>
+            <select id="plat-wp-platform" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;"></select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+            <span>选择壁纸</span>
+            <select id="plat-wp-file" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+              <option value="">跟随全局 / 系统默认壁纸</option>
+            </select>
+          </label>
+          <button id="plat-wp-bind-btn" type="button" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:inherit;font-weight:600;cursor:pointer;">绑定平台壁纸</button>
+        </div>
+        <div id="plat-wp-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"></div>
+      </div>
+    `;
+    container.insertBefore(card, container.firstChild);
+
+    const modeSel = card.querySelector('#accent-mode-sel');
+    const picker = card.querySelector('#accent-color-picker');
+    const hexInput = card.querySelector('#accent-color-hex');
+    const dimRange = card.querySelector('#accent-dim-range');
+    const dimVal = card.querySelector('#accent-dim-val');
+    const coverSel = card.querySelector('#cover-pres-sel');
+    const pill = card.querySelector('#accent-preview-pill');
+    const pillLabel = card.querySelector('#accent-preview-label');
+    const saveBtn = card.querySelector('#accent-save-btn');
+    const statusMsg = card.querySelector('#accent-status-msg');
+    const presetsBox = card.querySelector('#accent-presets');
+    const platSel = card.querySelector('#plat-wp-platform');
+    const wpSel = card.querySelector('#plat-wp-file');
+    const bindBtn = card.querySelector('#plat-wp-bind-btn');
+    const platWpList = card.querySelector('#plat-wp-list');
+
+    let currentPlatformWallpapers = {};
+    let platformNameMap = {};
+
+    function updatePreview() {
+      const hex = normalizeHex(hexInput.value) || '#38BDF8';
+      picker.value = hex;
+      const mode = modeSel.value;
+      pill.style.background = hex;
+      saveBtn.style.background = hex;
+      pillLabel.textContent = mode === 'custom'
+        ? `自定义 ${hex}`
+        : mode === 'follow_led'
+          ? '跟随摇杆灯'
+          : mode === 'follow_wallpaper'
+            ? '跟随壁纸主色'
+            : '跟随平台色';
+      dimVal.textContent = `${dimRange.value}%`;
+    }
+
+    function renderPlatformBindings() {
+      platWpList.innerHTML = '';
+      const entries = Object.entries(currentPlatformWallpapers || {});
+      if (!entries.length) {
+        const empty = document.createElement('span');
+        empty.style.cssText = 'font-size:12px;opacity:.6;';
+        empty.textContent = '当前尚未为任何平台单独指定壁纸。';
+        platWpList.appendChild(empty);
+        return;
+      }
+      entries.forEach(([pid, fname]) => {
+        const tag = document.createElement('span');
+        tag.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);font-size:12px;';
+        const label = platformNameMap[pid] ? `${platformNameMap[pid]} (${pid.toUpperCase()})` : pid.toUpperCase();
+        tag.innerHTML = `<span><strong>${label}</strong> → ${fname}</span>`;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.title = '移除绑定';
+        rm.style.cssText = 'border:none;background:transparent;color:inherit;cursor:pointer;font-size:14px;line-height:1;opacity:.8;';
+        rm.addEventListener('click', async () => {
+          delete currentPlatformWallpapers[pid];
+          renderPlatformBindings();
+          await savePrefs('已移除平台壁纸绑定并热更新。');
+        });
+        tag.appendChild(rm);
+        platWpList.appendChild(tag);
+      });
+    }
+
+    PRESETS.forEach(p => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.title = `${p.name} (${p.hex})`;
+      btn.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:inherit;font-size:12px;cursor:pointer;';
+      btn.innerHTML = `<span style="width:12px;height:12px;border-radius:50%;background:${p.hex};display:inline-block;"></span>${p.name}`;
+      btn.addEventListener('click', () => {
+        modeSel.value = 'custom';
+        hexInput.value = p.hex;
+        updatePreview();
+      });
+      presetsBox.appendChild(btn);
+    });
+
+    picker.addEventListener('input', () => {
+      modeSel.value = 'custom';
+      hexInput.value = picker.value.toUpperCase();
+      updatePreview();
+    });
+    hexInput.addEventListener('input', () => {
+      const n = normalizeHex(hexInput.value);
+      if (n) {
+        modeSel.value = 'custom';
+        picker.value = n;
+        updatePreview();
+      }
+    });
+    modeSel.addEventListener('change', updatePreview);
+    dimRange.addEventListener('input', updatePreview);
+
+    async function savePrefs(okText) {
+      const mode = modeSel.value;
+      const hex = normalizeHex(hexInput.value);
+      if (mode === 'custom' && !hex) {
+        statusMsg.textContent = '请输入有效的 #RRGGBB 十六进制颜色值。';
+        return;
+      }
+      statusMsg.textContent = '正在保存...';
+      try {
+        const curRes = await fetch('/api/prefs');
+        const prefs = curRes.ok ? await curRes.json() : {};
+        prefs.accent_mode = mode;
+        prefs.accent_color = hex || prefs.accent_color || '#38BDF8';
+        prefs.wallpaper_dim = Number(dimRange.value) / 100;
+        prefs.cover_presentation = coverSel.value || 'framed';
+        prefs.platform_wallpapers = currentPlatformWallpapers;
+        const putRes = await fetch('/api/prefs', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(prefs)
+        });
+        if (!putRes.ok) {
+          statusMsg.textContent = '保存失败: HTTP ' + putRes.status;
+          return;
+        }
+        statusMsg.textContent = okText || '已保存并热更新至掌机界面。';
+      } catch (e) {
+        statusMsg.textContent = '保存失败: ' + e;
+      }
+    }
+
+    bindBtn.addEventListener('click', async () => {
+      const pid = platSel.value;
+      if (!pid) return;
+      const fname = wpSel.value;
+      if (!fname) {
+        delete currentPlatformWallpapers[pid];
+      } else {
+        currentPlatformWallpapers[pid] = fname;
+      }
+      renderPlatformBindings();
+      await savePrefs('已更新平台壁纸并热更新至掌机界面。');
+    });
+
+    saveBtn.addEventListener('click', () => savePrefs('已保存并热更新至掌机界面。'));
+
+    async function loadCurrent() {
+      try {
+        const [prefsRes, platRes, wpRes] = await Promise.all([
+          fetch('/api/prefs'),
+          fetch('/api/platforms').catch(() => null),
+          fetch('/api/wallpapers').catch(() => null)
+        ]);
+        if (platRes && platRes.ok) {
+          const pd = await platRes.json();
+          const list = Array.isArray(pd) ? pd : (pd.platforms || []);
+          platSel.innerHTML = '';
+          list.forEach(p => {
+            if (!p || !p.id) return;
+            platformNameMap[p.id] = p.name || p.id.toUpperCase();
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = `${p.name || p.id} (${p.id.toUpperCase()})`;
+            platSel.appendChild(opt);
+          });
+        }
+        if (wpRes && wpRes.ok) {
+          const wd = await wpRes.json();
+          const wlist = Array.isArray(wd) ? wd : (wd.wallpapers || wd.files || []);
+          wpSel.innerHTML = '<option value="">跟随全局 / 系统默认壁纸</option>';
+          wlist.forEach(item => {
+            const name = typeof item === 'string' ? item : (item && (item.name || item.file_name));
+            if (!name) return;
+            const opt = document.createElement('option');
+            opt.value = name;
+            opt.textContent = name;
+            wpSel.appendChild(opt);
+          });
+        }
+        if (prefsRes && prefsRes.ok) {
+          const prefs = await prefsRes.json();
+          modeSel.value = prefs.accent_mode || 'follow_platform';
+          const hex = normalizeHex(prefs.accent_color) || '#38BDF8';
+          hexInput.value = hex;
+          picker.value = hex;
+          const dimPct = Math.round((prefs.wallpaper_dim != null ? prefs.wallpaper_dim : 0.62) * 100);
+          dimRange.value = String(Math.max(0, Math.min(85, dimPct)));
+          coverSel.value = prefs.cover_presentation || 'framed';
+          currentPlatformWallpapers = Object.assign({}, prefs.platform_wallpapers || {});
+          updatePreview();
+          renderPlatformBindings();
+        }
+      } catch (_) {}
+    }
+
+    loadCurrent();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
+
+(function initCustomSfxPanel() {
+  const EVENTS = [
+    { key: 'tick', label: '列表移动 (Tick)', desc: '上下/左右翻选菜单项' },
+    { key: 'confirm', label: '确认进入 (Confirm)', desc: '按下 A 键确认选项' },
+    { key: 'back', label: '返回上级 (Back)', desc: '按下 B 键取消或返回' },
+    { key: 'toggle', label: '开关切换 (Toggle)', desc: '切换设置项开关状态' },
+    { key: 'cart_insert', label: '卡带插槽 (Cart Insert)', desc: '卡带类平台启动动画音效' },
+    { key: 'arcade_coin', label: '街机投币 (Arcade Coin)', desc: '街机类平台启动投币音效' },
+    { key: 'disc_spin', label: '光盘旋转 (Disc Spin)', desc: '光盘类平台启动读盘音效' }
+  ];
+
+  const MAX_WAV_BYTES = 2 * 1024 * 1024;
+  let audioCtx = null;
+
+  function playPresetPreview(preset, kind) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+      const tone = (freq, start, dur, type, gainVal) => {
+        const osc = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        osc.type = type || 'sine';
+        osc.frequency.setValueAtTime(freq, now + start);
+        g.gain.setValueAtTime(0.001, now + start);
+        g.gain.linearRampToValueAtTime(gainVal || 0.22, now + start + 0.005);
+        g.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
+        osc.connect(g);
+        g.connect(audioCtx.destination);
+        osc.start(now + start);
+        osc.stop(now + start + dur + 0.01);
+      };
+      if (kind === 'cart_insert') {
+        tone(175, 0.06, 0.08, 'triangle', 0.30);
+        tone(1550, 0.06, 0.04, 'sine', 0.16);
+        tone(2400, 0.09, 0.035, 'sine', 0.14);
+        return;
+      }
+      if (kind === 'arcade_coin') {
+        tone(2860, 0, 0.09, 'sine', 0.22);
+        tone(3120, 0.036, 0.12, 'sine', 0.20);
+        return;
+      }
+      if (kind === 'disc_spin') {
+        tone(180, 0, 0.16, 'sine', 0.18);
+        tone(1120, 0.06, 0.08, 'sine', 0.10);
+        return;
+      }
+      if (preset === 'retro_chip') {
+        if (kind === 'tick') { tone(1318.5, 0, 0.014, 'square', 0.12); tone(1568, 0.014, 0.016, 'square', 0.12); }
+        else if (kind === 'confirm') { tone(523.25, 0, 0.045, 'square', 0.14); tone(659.25, 0.045, 0.045, 'square', 0.14); tone(783.99, 0.09, 0.05, 'square', 0.14); }
+        else if (kind === 'back') { tone(587.33, 0, 0.048, 'square', 0.13); tone(392, 0.048, 0.055, 'square', 0.13); }
+        else { tone(660, 0, 0.035, 'square', 0.13); tone(990, 0.03, 0.035, 'square', 0.13); }
+      } else if (preset === 'soft_minimal') {
+        if (kind === 'tick') { tone(740, 0, 0.032, 'sine', 0.18); }
+        else if (kind === 'confirm') { tone(440, 0, 0.08, 'sine', 0.20); tone(659.25, 0.042, 0.10, 'sine', 0.22); }
+        else if (kind === 'back') { tone(523.25, 0, 0.06, 'sine', 0.18); tone(392, 0.036, 0.075, 'sine', 0.20); }
+        else { tone(523.25, 0, 0.075, 'sine', 0.20); }
+      } else {
+        if (kind === 'tick') { tone(1180, 0, 0.024, 'triangle', 0.22); }
+        else if (kind === 'confirm') { tone(523.25, 0, 0.06, 'sine', 0.22); tone(659.25, 0.05, 0.08, 'sine', 0.24); }
+        else if (kind === 'back') { tone(659.25, 0, 0.05, 'sine', 0.20); tone(493.88, 0.032, 0.065, 'sine', 0.22); }
+        else { tone(587.33, 0, 0.085, 'sine', 0.22); }
+      }
+    } catch (_) {}
+  }
+
+  async function ensureSoundsDir() {
+    await fetch('/api/ops/fs/mkdir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root: 'sdcard', path: '', name: 'Sounds' })
+    }).catch(() => {});
+  }
+
+  async function uploadSoundFile(filename, data) {
+    await ensureSoundsDir();
+    const res = await fetch('/api/ops/fs/upload', {
+      method: 'POST',
+      headers: {
+        'X-Fs-Root': 'sdcard',
+        'X-Fs-Dir': 'Sounds',
+        'X-Filename': filename
+      },
+      body: data
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(txt || ('HTTP ' + res.status));
+    }
+    return res.json();
+  }
+
+  function mount() {
+    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    if (!container || document.getElementById('flux-sfx-card')) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-sfx-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:16px;">自定义界面音效 (UI SFX)</h3>
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">切换内置音效预设，或为任意界面动作上传自定义 WAV（保存至 <code>/mnt/sdcard/Sounds/</code>，1 秒内热更新至掌机）。</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <select id="sfx-preset-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-size:13px;">
+            <option value="crisp_wood">木质轻击 (默认)</option>
+            <option value="retro_chip">复古芯片 (8-bit)</option>
+            <option value="soft_minimal">柔和极简 (水滴)</option>
+          </select>
+          <button id="sfx-preset-save" type="button" style="padding:8px 14px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">应用预设</button>
+        </div>
+      </div>
+      <div id="sfx-status-msg" style="font-size:12px;margin-bottom:10px;min-height:16px;opacity:.85;"></div>
+      <div id="sfx-events-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+    `;
+
+    const accentCard = document.getElementById('flux-accent-card');
+    if (accentCard && accentCard.parentNode === container) {
+      container.insertBefore(card, accentCard.nextSibling);
+    } else {
+      container.insertBefore(card, container.firstChild);
+    }
+
+    const presetSel = card.querySelector('#sfx-preset-sel');
+    const presetSave = card.querySelector('#sfx-preset-save');
+    const statusMsg = card.querySelector('#sfx-status-msg');
+    const listBox = card.querySelector('#sfx-events-list');
+
+    let customFiles = {};
+
+    function renderRows() {
+      listBox.innerHTML = '';
+      EVENTS.forEach(ev => {
+        const fname = ev.key + '.wav';
+        const info = customFiles[fname] || null;
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.03);';
+
+        const left = document.createElement('div');
+        left.style.cssText = 'min-width:190px;flex:1;';
+        const badge = info
+          ? `<span style="margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(16,185,129,.22);color:#6EE7B7;">自定义 WAV (${Math.max(1, Math.round(info.size_bytes / 1024))} KB)</span>`
+          : `<span style="margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.08);opacity:.78;">内置预设</span>`;
+        left.innerHTML = `<div style="font-size:13px;font-weight:600;">${ev.label}${badge}</div><div style="font-size:11px;opacity:.65;margin-top:2px;">${ev.desc} · 文件名 <code>${fname}</code></div>`;
+
+        const right = document.createElement('div');
+        right.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+
+        const playBtn = document.createElement('button');
+        playBtn.type = 'button';
+        playBtn.textContent = '试听';
+        playBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:inherit;font-size:12px;cursor:pointer;';
+        playBtn.addEventListener('click', async () => {
+          if (info) {
+            try {
+              const r = await fetch(`/api/ops/fs/download?root=sdcard&path=${encodeURIComponent('Sounds/' + fname)}&t=${Date.now()}`);
+              if (r.ok) {
+                const buf = await r.arrayBuffer();
+                const blob = new Blob([buf], { type: 'audio/wav' });
+                const url = URL.createObjectURL(blob);
+                const audio = new Audio(url);
+                audio.onended = () => URL.revokeObjectURL(url);
+                await audio.play();
+                return;
+              }
+            } catch (_) {}
+          }
+          playPresetPreview(presetSel.value, ev.key);
+        });
+
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = '.wav,audio/wav';
+        fileInput.style.display = 'none';
+        fileInput.addEventListener('change', async () => {
+          const f = fileInput.files && fileInput.files[0];
+          fileInput.value = '';
+          if (!f) return;
+          if (f.size > MAX_WAV_BYTES) {
+            statusMsg.textContent = `上传失败：${f.name} 超过 2 MB 限制。`;
+            return;
+          }
+          const buf = await f.arrayBuffer();
+          const u8 = new Uint8Array(buf);
+          const isWav = u8.length >= 12
+            && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46
+            && u8[8] === 0x57 && u8[9] === 0x41 && u8[10] === 0x56 && u8[11] === 0x45;
+          if (!isWav) {
+            statusMsg.textContent = '仅支持标准 RIFF/WAVE (.wav) 音频文件。';
+            return;
+          }
+          statusMsg.textContent = `正在上传 ${fname}...`;
+          try {
+            await uploadSoundFile(fname, buf);
+            statusMsg.textContent = `已上传 ${fname} 并将在 1 秒内热更新至掌机。`;
+            await refresh();
+          } catch (e) {
+            statusMsg.textContent = '上传失败: ' + e.message;
+          }
+        });
+
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.textContent = info ? '替换 WAV' : '上传 WAV';
+        upBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(56,189,248,.45);background:rgba(56,189,248,.14);color:inherit;font-size:12px;cursor:pointer;';
+        upBtn.addEventListener('click', () => fileInput.click());
+
+        right.appendChild(playBtn);
+        right.appendChild(upBtn);
+        right.appendChild(fileInput);
+
+        if (info) {
+          const rstBtn = document.createElement('button');
+          rstBtn.type = 'button';
+          rstBtn.textContent = '恢复默认';
+          rstBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(244,63,94,.45);background:rgba(244,63,94,.14);color:inherit;font-size:12px;cursor:pointer;';
+          rstBtn.addEventListener('click', async () => {
+            statusMsg.textContent = `正在移除 ${fname}...`;
+            try {
+              const res = await fetch('/api/ops/fs', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ root: 'sdcard', path: 'Sounds/' + fname })
+              });
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              statusMsg.textContent = `已恢复 ${ev.label} 为内置预设。`;
+              await refresh();
+            } catch (e) {
+              statusMsg.textContent = '恢复失败: ' + e.message;
+            }
+          });
+          right.appendChild(rstBtn);
+        }
+
+        row.appendChild(left);
+        row.appendChild(right);
+        listBox.appendChild(row);
+      });
+    }
+
+    presetSave.addEventListener('click', async () => {
+      const val = presetSel.value || 'crisp_wood';
+      statusMsg.textContent = '正在应用音效预设...';
+      try {
+        await uploadSoundFile('preset.txt', new TextEncoder().encode(val + '\n'));
+        statusMsg.textContent = '音效预设已保存并将在 1 秒内热更新至掌机。';
+        playPresetPreview(val, 'confirm');
+      } catch (e) {
+        statusMsg.textContent = '保存预设失败: ' + e.message;
+      }
+    });
+
+    async function refresh() {
+      customFiles = {};
+      try {
+        const listRes = await fetch('/api/ops/fs/list?root=sdcard&path=Sounds');
+        if (listRes.ok) {
+          const data = await listRes.json();
+          (data.entries || []).forEach(it => {
+            if (it && !it.is_dir && it.name) {
+              customFiles[it.name.toLowerCase()] = it;
+            }
+          });
+        }
+      } catch (_) {}
+      try {
+        const pRes = await fetch('/api/ops/fs/download?root=sdcard&path=Sounds/preset.txt&t=' + Date.now());
+        if (pRes.ok) {
+          const txt = (await pRes.text()).trim().toLowerCase();
+          if (txt === 'retro_chip' || txt === 'soft_minimal' || txt === 'crisp_wood') {
+            presetSel.value = txt;
+          }
+        }
+      } catch (_) {}
+      renderRows();
+    }
+
+    refresh();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
+
+(function initViewportAlignPanel() {
+  async function ensureBezelsDir() {
+    await fetch('/api/ops/fs/mkdir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root: 'sdcard', path: '', name: 'Bezels' })
+    }).catch(() => {});
+  }
+
+  async function writeAlignFile(text) {
+    await ensureBezelsDir();
+    const res = await fetch('/api/ops/fs/upload', {
+      method: 'POST',
+      headers: {
+        'X-Fs-Root': 'sdcard',
+        'X-Fs-Dir': 'Bezels',
+        'X-Filename': 'viewport_align.txt'
+      },
+      body: new TextEncoder().encode(text.trim() + '\n')
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(() => '');
+      throw new Error(msg || ('HTTP ' + res.status));
+    }
+    return res.json();
+  }
+
+  function mount() {
+    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    if (!container || document.getElementById('flux-vp-align-card')) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-vp-align-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:16px;">游戏画面位置 & 遮罩透明区吸附</h3>
+          <div style="font-size:12px;opacity:.72;margin-top:2px;">仅适用于 FluxUI 直启核心。开启「自动吸附」时会自动检测遮罩 PNG 透明开孔并把画面对齐进窗口；也可强制靠上显示，把底部留宽给遮罩装饰（保存至 <code>/mnt/sdcard/Bezels/viewport_align.txt</code>，1 秒内热更新）。</div>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;align-items:end;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>垂直对齐模式</span>
+          <select id="vp-align-mode" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+            <option value="auto">自动吸附遮罩透明区 (默认)</option>
+            <option value="top">画面靠上显示 (底部留宽)</option>
+            <option value="center">始终垂直居中</option>
+          </select>
+        </label>
+        <label id="vp-top-margin-wrap" style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>顶部留白 (px，靠上模式生效)</span>
+          <input id="vp-top-margin" type="number" min="0" max="200" step="2" value="16" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-family:monospace;">
+        </label>
+        <button id="vp-align-save" type="button" style="padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">应用画面位置</button>
+      </div>
+      <div id="vp-align-status" style="font-size:12px;margin-top:8px;min-height:16px;opacity:.85;"></div>
+    `;
+
+    const sfxCard = document.getElementById('flux-sfx-card') || document.getElementById('flux-accent-card');
+    if (sfxCard && sfxCard.parentNode === container) {
+      container.insertBefore(card, sfxCard.nextSibling);
+    } else {
+      container.insertBefore(card, container.firstChild);
+    }
+
+    const modeSel = card.querySelector('#vp-align-mode');
+    const marginInput = card.querySelector('#vp-top-margin');
+    const marginWrap = card.querySelector('#vp-top-margin-wrap');
+    const saveBtn = card.querySelector('#vp-align-save');
+    const statusMsg = card.querySelector('#vp-align-status');
+
+    function syncMarginState() {
+      const isTop = modeSel.value === 'top';
+      marginInput.disabled = !isTop;
+      marginWrap.style.opacity = isTop ? '1' : '.48';
+    }
+
+    modeSel.addEventListener('change', syncMarginState);
+
+    saveBtn.addEventListener('click', async () => {
+      const mode = modeSel.value || 'auto';
+      let payload = mode;
+      if (mode === 'top') {
+        const px = Math.max(0, Math.min(200, Math.round(Number(marginInput.value) || 0)));
+        marginInput.value = String(px);
+        payload = 'top:' + px;
+      }
+      statusMsg.textContent = '正在保存画面位置设置...';
+      try {
+        await writeAlignFile(payload);
+        statusMsg.textContent = `已保存 (${payload})，游戏运行中 1 秒内热更新生效。`;
+      } catch (e) {
+        statusMsg.textContent = '保存失败: ' + e.message;
+      }
+    });
+
+    async function loadCurrent() {
+      try {
+        const r = await fetch('/api/ops/fs/download?root=sdcard&path=Bezels/viewport_align.txt&t=' + Date.now());
+        if (r.ok) {
+          const txt = (await r.text()).trim().toLowerCase();
+          if (txt === 'center') {
+            modeSel.value = 'center';
+          } else if (txt === 'top' || txt.startsWith('top:')) {
+            modeSel.value = 'top';
+            const n = txt.startsWith('top:') ? parseInt(txt.slice(4), 10) : 0;
+            if (!Number.isNaN(n)) marginInput.value = String(Math.max(0, Math.min(200, n)));
+          } else {
+            modeSel.value = 'auto';
+          }
+        }
+      } catch (_) {}
+      syncMarginState();
+    }
+
+    loadCurrent();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
+
+(function initPortMasterOnlineInstaller() {
+  const MAX_PM_ZIP_BYTES = 128 * 1024 * 1024;
+
+  function mount() {
+    const pmMsg = document.getElementById('pm-msg');
+    if (!pmMsg || document.getElementById('flux-pm-installer-bar')) return;
+
+    const bar = document.createElement('div');
+    bar.id = 'flux-pm-installer-bar';
+    bar.style.cssText = 'margin:12px 0 8px;padding:12px 14px;border-radius:10px;border:1px solid rgba(56,189,248,.28);background:rgba(56,189,248,.07);display:flex;flex-direction:column;gap:10px;';
+    bar.innerHTML = `
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div style="flex:1;min-width:220px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;">PortMaster 安装与更新</strong>
+            <span id="pm-install-state-badge" style="padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.10);">检测中...</span>
+          </div>
+          <div id="pm-install-runtimes" style="font-size:12px;opacity:.76;margin-top:4px;">默认从 GitHub 官方源按需下载最新 PortMaster.zip 并自动适配 Pocket AIS，支持自定义镜像、eMMC 离线兜底与本地 ZIP 上传。</div>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <input id="pm-source-url" type="text" placeholder="下载源（留空默认官方 GitHub；可填自定义 .zip 地址或镜像前缀如 https://你的镜像/）" style="flex:1;min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(0,0,0,.24);color:inherit;font-size:12px;font-family:monospace;">
+        <label id="pm-fallback-wrap" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:.88;cursor:pointer;white-space:nowrap;">
+          <input id="pm-fallback-chk" type="checkbox" checked>
+          <span>在线失败时自动回退内置离线包</span>
+        </label>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button id="pm-online-install-btn" type="button" style="padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">一键在线安装 PortMaster</button>
+        <button id="pm-offline-install-btn" type="button" style="display:none;padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:inherit;font-weight:600;cursor:pointer;font-size:13px;">使用内置离线包安装</button>
+        <button id="pm-upload-install-btn" type="button" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(56,189,248,.42);background:rgba(56,189,248,.12);color:inherit;font-weight:600;cursor:pointer;font-size:13px;">上传本地 PortMaster.zip</button>
+        <input id="pm-upload-file-input" type="file" accept=".zip,application/zip" style="display:none;">
+      </div>
+    `;
+    pmMsg.parentNode.insertBefore(bar, pmMsg);
+
+    const badge = bar.querySelector('#pm-install-state-badge');
+    const rtInfo = bar.querySelector('#pm-install-runtimes');
+    const sourceInput = bar.querySelector('#pm-source-url');
+    const fallbackWrap = bar.querySelector('#pm-fallback-wrap');
+    const fallbackChk = bar.querySelector('#pm-fallback-chk');
+    const installBtn = bar.querySelector('#pm-online-install-btn');
+    const offlineBtn = bar.querySelector('#pm-offline-install-btn');
+    const uploadBtn = bar.querySelector('#pm-upload-install-btn');
+    const uploadInput = bar.querySelector('#pm-upload-file-input');
+
+    let busy = false;
+    function setBusy(state, activeBtn, activeText) {
+      busy = state;
+      [installBtn, offlineBtn, uploadBtn, sourceInput, fallbackChk].forEach(el => {
+        el.disabled = state;
+      });
+      [installBtn, offlineBtn, uploadBtn].forEach(b => {
+        b.style.opacity = state ? '.62' : '1';
+      });
+      if (state && activeBtn && activeText) {
+        activeBtn.dataset.origText = activeBtn.textContent;
+        activeBtn.textContent = activeText;
+      } else if (!state) {
+        [installBtn, offlineBtn, uploadBtn].forEach(b => {
+          if (b.dataset.origText) {
+            b.textContent = b.dataset.origText;
+            delete b.dataset.origText;
+          }
+        });
+      }
+    }
+
+    async function refreshInstallState() {
+      try {
+        const res = await fetch('/api/ops/portmaster');
+        if (!res.ok) return;
+        const st = await res.json();
+        const installed = !!st.installed;
+        const runtimes = Array.isArray(st.runtimes) ? st.runtimes : [];
+        const offlineAvailable = !!st.offline_available;
+
+        if (st.config && typeof st.config.download_source === 'string' && !sourceInput.matches(':focus')) {
+          sourceInput.value = st.config.download_source;
+        }
+        offlineBtn.style.display = offlineAvailable ? 'inline-block' : 'none';
+        fallbackWrap.style.display = offlineAvailable ? 'inline-flex' : 'none';
+        if (!offlineAvailable) {
+          fallbackChk.checked = false;
+        }
+
+        if (installed) {
+          badge.textContent = '已安装';
+          badge.style.background = 'rgba(16,185,129,.22)';
+          badge.style.color = '#6EE7B7';
+          if (!busy) installBtn.textContent = '在线更新 / 修复 PortMaster';
+          const rtText = runtimes.length
+            ? `已安装运行库 (${runtimes.length})：${runtimes.join('、')}`
+            : '当前尚未下载游戏运行库（可在掌机 PortMaster 内按需自动下载）。';
+          rtInfo.textContent = rtText;
+        } else {
+          badge.textContent = '未安装';
+          badge.style.background = 'rgba(245,158,11,.22)';
+          badge.style.color = '#FCD34D';
+          if (!busy) installBtn.textContent = '一键在线安装 PortMaster';
+          rtInfo.textContent = offlineAvailable
+            ? '当前 TF 卡未检测到 PortMaster。可在线下载官方最新版（支持自定义镜像），或使用 eMMC 内置离线包 / 本地 ZIP 安装。'
+            : '当前 TF 卡未检测到 PortMaster。可在线下载官方最新版（支持自定义镜像），或上传本地 PortMaster.zip 安装。';
+        }
+      } catch (_) {}
+    }
+
+    async function runInstall(payload, btn, loadingLabel, startHint) {
+      if (busy) return;
+      setBusy(true, btn, loadingLabel);
+      pmMsg.textContent = startHint;
+      try {
+        const res = await fetch('/api/ops/portmaster/install', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || ('HTTP ' + res.status));
+        }
+        const info = data.install || {};
+        if (info.source_mode === 'offline_fallback') {
+          pmMsg.textContent = `在线下载失败（${info.online_error || '网络不可达'}），已自动回退 eMMC 内置离线包并解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'}，联网稳定后可再次点击更新。`;
+        } else if (info.source_mode === 'offline') {
+          pmMsg.textContent = `已使用 eMMC 内置离线包解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并完成 Pocket AIS 适配（联网后可随时在线更新）。`;
+        } else {
+          pmMsg.textContent = `在线安装完成！已解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并自动完成 Pocket AIS 适配，掌机游戏列表已热刷新。`;
+        }
+        if (typeof window.loadPortMasterStatus === 'function') {
+          await window.loadPortMasterStatus();
+        }
+        setBusy(false);
+        await refreshInstallState();
+      } catch (e) {
+        pmMsg.textContent = '安装失败：' + (e && e.message ? e.message : e);
+        setBusy(false);
+      }
+    }
+
+    installBtn.addEventListener('click', () => {
+      const src = sourceInput.value.trim();
+      const useFallback = fallbackWrap.style.display !== 'none' && fallbackChk.checked;
+      runInstall(
+        { mode: 'online', source: src, fallback_offline: useFallback },
+        installBtn,
+        '正在下载并安装...',
+        src
+          ? `正在通过自定义源下载 PortMaster.zip 并自动适配 Pocket AIS...`
+          : '正在从 GitHub 下载官方 PortMaster.zip（约 24 MB）并自动适配 Pocket AIS，请保持网络畅通...'
+      );
+    });
+
+    offlineBtn.addEventListener('click', () => {
+      runInstall(
+        { mode: 'offline' },
+        offlineBtn,
+        '正在解压离线包...',
+        '正在从 eMMC 内置离线快照安装 PortMaster 到 TF 卡并适配 Pocket AIS...'
+      );
+    });
+
+    uploadBtn.addEventListener('click', () => {
+      if (!busy) uploadInput.click();
+    });
+
+    uploadInput.addEventListener('change', async () => {
+      const file = uploadInput.files && uploadInput.files[0];
+      uploadInput.value = '';
+      if (!file || busy) return;
+      if (file.size > MAX_PM_ZIP_BYTES) {
+        pmMsg.textContent = `上传失败：${file.name} 超过 128 MB 限制。`;
+        return;
+      }
+      setBusy(true, uploadBtn, '正在上传并解压...');
+      pmMsg.textContent = `正在上传 ${file.name}（${(file.size / (1024 * 1024)).toFixed(1)} MB）并安装至 TF 卡...`;
+      try {
+        const res = await fetch('/api/ops/portmaster/upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/zip',
+            'X-Filename': encodeURIComponent(file.name)
+          },
+          body: file
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || ('HTTP ' + res.status));
+        }
+        const info = data.install || {};
+        pmMsg.textContent = `本地包安装完成！已解压 ${info.files_extracted || 0} 个文件至 ${info.install_dir || 'Ports/PortMaster'} 并完成 Pocket AIS 适配，掌机游戏列表已热刷新。`;
+        if (typeof window.loadPortMasterStatus === 'function') {
+          await window.loadPortMasterStatus();
+        }
+        setBusy(false);
+        await refreshInstallState();
+      } catch (e) {
+        pmMsg.textContent = '上传安装失败：' + (e && e.message ? e.message : e);
+        setBusy(false);
+      }
+    });
+
+    refreshInstallState();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
+</script>

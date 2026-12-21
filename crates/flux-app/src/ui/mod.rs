@@ -2,12 +2,14 @@
 //! and headless `--dump-frame` PNG snapshot exporter.
 
 pub mod controls;
+pub mod default_wallpaper;
 pub mod details;
 pub mod guide;
 pub mod hotkeys;
 pub mod hwctrl;
 pub mod ingame;
 pub mod launch_fx;
+pub mod menu;
 pub mod network;
 pub mod render;
 pub mod silhouettes;
@@ -16,16 +18,15 @@ pub mod sysinfo;
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
-use details::GameDetailState;
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
-use flux_cloud::{CloudLaunchHook, default_cloud_config_path};
 use flux_core::{
-    FastResumeEntry, FastResumeStartup, LaunchHook, PlatformCatalog, RetroarchAutoStateOpts,
-    RunnerKind, build_launch_plan, check_startup_fast_resume, clear_attempting, clear_fast_resume,
-    default_fast_resume_dir, default_platforms_overlay_dir,
+    FastResumeEntry, FastResumeStartup, LaunchHook, MediaType, PlatformCatalog,
+    RetroarchAutoStateOpts, RunnerKind, build_launch_plan, check_startup_fast_resume,
+    clear_attempting, clear_fast_resume, default_fast_resume_dir, default_platforms_overlay_dir,
     execute_launch_plan_cancellable_with_opts, mark_attempting,
 };
 use flux_led::LedClient;
+use flux_libretro::AspectMode;
 use flux_mod::{
     AnimationSpeed, CoreRunnerPreference, default_fonts_dir, default_mods_roots,
     default_wallpapers_dir,
@@ -36,19 +37,76 @@ use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
     try_load_direct_core,
 };
-use launch_fx::{launch_duration_ms, render_launch_fx};
-use network::{NetworkCommand, NetworkManager};
+use launch_fx::{
+    launch_duration_ms, render_disc_spin_frame, render_launch_fx, render_launch_fx_fast,
+};
+use menu::{PowerAction, SysMenuItem};
+use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
 use render::{render_frame, render_frame_with_net};
 use state::{
-    ActiveGameRow, AppState, BrowseItem, CategoryTab, DiscSelectState, LedPulseState, NetworkPage,
-    SearchFocus, SearchModalState, SuspendedGameBadge, WifiOskState, build_disc_options,
-    visible_selected_row,
+    ActiveGameRow, AppState, BrowseItem, CloudSyncStage, DiscSelectState, LedPulseState,
+    NetworkPage, SearchFocus, SearchModalState, StartQuickModalState, SuspendedGameBadge,
+    WifiOskState, build_disc_options, visible_selected_row,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
+
+/// Cloud save sync is strictly manual (triggered by long-press Y, START modal, or Web UI),
+/// never auto-run on game launch/exit.
+struct NoopCloudHook;
+impl LaunchHook for NoopCloudHook {}
+
+/// Resolve the live LAN `ip:port` for the Web management UI, returning `None` when offline
+/// or when only a loopback/unroutable address is present.
+pub(crate) fn resolve_web_listen_addr(
+    web_port: Option<u16>,
+    sys: &SystemStatus,
+    net: &NetworkSnapshot,
+) -> Option<String> {
+    let port = web_port?;
+    let ip = net
+        .wifi_ip
+        .as_deref()
+        .filter(|ip| sys.wifi_up && sysinfo::is_usable_lan_ip(ip))
+        .or_else(|| {
+            sys.lan_ip
+                .as_deref()
+                .filter(|ip| sysinfo::is_usable_lan_ip(ip))
+        })?;
+    Some(format!("{ip}:{port}"))
+}
+
+/// Wrap-around upward movement across a `cols`-column platform grid.
+pub(crate) fn grid_move_up(idx: usize, count: usize, cols: usize) -> usize {
+    if count == 0 || cols == 0 {
+        return 0;
+    }
+    if idx >= cols {
+        idx - cols
+    } else {
+        let col = idx % cols;
+        let mut last = ((count - 1) / cols) * cols + col;
+        if last >= count {
+            last = last.saturating_sub(cols);
+        }
+        last
+    }
+}
+
+/// Wrap-around downward movement across a `cols`-column platform grid.
+pub(crate) fn grid_move_down(idx: usize, count: usize, cols: usize) -> usize {
+    if count == 0 || cols == 0 {
+        return 0;
+    }
+    if idx + cols < count {
+        idx + cols
+    } else {
+        idx % cols
+    }
+}
 
 /// RAII guard that publishes the active in-game platform ID to the Web/Fan controller
 /// and triggers immediate PWM fan re-evaluation on both game entry and return to menu.
@@ -106,16 +164,19 @@ pub(crate) fn parse_debug_input_action(raw: &str) -> Option<InputAction> {
         "back" | "b" => Some(InputAction::Back),
         "toggle_theme" | "x" => Some(InputAction::ToggleTheme),
         "platform_menu" | "y" => Some(InputAction::PlatformMenu),
+        "cloud_sync" | "y_long" => Some(InputAction::CloudSync),
         "prev_cat" | "l1" => Some(InputAction::PrevCat),
         "next_cat" | "r1" => Some(InputAction::NextCat),
         "jump_prev" | "l2" => Some(InputAction::JumpPrev),
         "jump_next" | "r2" => Some(InputAction::JumpNext),
         "toggle_favorite" | "select" | "sel" => Some(InputAction::ToggleFavorite),
-        "exit" | "start" | "st" | "menu" => Some(InputAction::Exit),
+        "exit" | "start" | "st" => Some(InputAction::Exit),
+        "menu" | "back_sys" => Some(InputAction::Menu),
         "home" => Some(InputAction::Home),
         "volume_up" | "vol_up" => Some(InputAction::VolumeUp),
         "volume_down" | "vol_down" => Some(InputAction::VolumeDown),
         "power" | "power_button" => Some(InputAction::PowerButton),
+        "power_long" => Some(InputAction::PowerLongPress),
         _ => None,
     }
 }
@@ -184,8 +245,6 @@ fn clear_linux_fb0() {
 }
 
 /// Edge detector for waking from soft sleep when external USB/AC power is unplugged.
-/// Tracks whether external power was observed during sleep so plugging in mid-sleep
-/// and unplugging later also triggers wake-up.
 pub(crate) fn should_wake_on_power_unplug(
     was_external_power: &mut bool,
     now_external_power: bool,
@@ -232,13 +291,11 @@ fn enter_menu_sleep(
         return;
     }
 
-    // Wait briefly so power button release completes before entering S3 mem sleep.
     std::thread::sleep(std::time::Duration::from_millis(250));
     let _ = sdl.poll_actions(axis_state);
 
     match hwctrl::enter_s3_mem_sleep() {
         Ok(()) => {
-            // Drain residual wake-key events so the wakeup press doesn't immediately re-sleep.
             std::thread::sleep(std::time::Duration::from_millis(180));
             let _ = sdl.poll_actions(axis_state);
             let _ = sdl.poll_actions(axis_state);
@@ -347,14 +404,11 @@ pub fn run_ui(
             net_services: Some(net_services),
             netplay: state.netplay.clone(),
         };
-        let handle = spawn_server(ctx, web_cfg.port);
-        if let Some(ref h) = handle {
-            state.web_listen_addr = Some(h.lan_url.clone());
-        }
-        handle
+        spawn_server(ctx, web_cfg.port)
     } else {
         None
     };
+    let web_port = _web_handle.as_ref().map(|h| h.port);
 
     let mut led_state = LedPulseState::new(&led, state.active_led_color());
     hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
@@ -370,6 +424,7 @@ pub fn run_ui(
         .unwrap()
         .set_display_color(state.display_color_uniforms(None));
     let mut net_mgr = NetworkManager::new();
+    state.web_listen_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
     let mut suspended_session: Option<SuspendedSession> = None;
@@ -475,7 +530,6 @@ pub fn run_ui(
                 audio.resume();
                 sync_theme_bgm(&state, &mut audio);
                 dirty_frames = 2;
-                // Swallow the wakeup input so we don't accidentally launch a game.
             } else {
                 sdl_slot.as_ref().unwrap().delay(50);
             }
@@ -546,6 +600,11 @@ pub fn run_ui(
         if sys.refresh_if_needed() {
             dirty_frames = dirty_frames.max(2);
         }
+        let next_web_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
+        if state.web_listen_addr != next_web_addr {
+            state.web_listen_addr = next_web_addr;
+            dirty_frames = dirty_frames.max(2);
+        }
 
         if state
             .game_detail
@@ -562,6 +621,43 @@ pub fn run_ui(
             AnimationSpeed::Full => 0.14,
         };
         let mut animating = false;
+        let mut cloud_sfx: Option<SfxKind> = None;
+        if let Some(ov) = state.cloud_sync_overlay.as_mut() {
+            if ov.poll() {
+                dirty_frames = dirty_frames.max(2);
+                match &ov.stage {
+                    CloudSyncStage::Done(_) => cloud_sfx = Some(SfxKind::Confirm),
+                    CloudSyncStage::Error(_) => cloud_sfx = Some(SfxKind::Back),
+                    CloudSyncStage::Running => {}
+                }
+            }
+            if ov.is_running() {
+                animating = true;
+            }
+        }
+        if let Some(kind) = cloud_sfx {
+            trigger_sfx(&state, &mut audio, kind);
+        }
+        let y_prog = if !state.sys_menu.open
+            && !state.power_menu.open
+            && state.info_modal.is_none()
+            && !state.show_grid
+            && state.search_modal.is_none()
+            && state.game_detail.is_none()
+            && state.guide_reader.is_none()
+            && state.start_modal.is_none()
+            && state.cloud_sync_overlay.is_none()
+            && state.disc_select.is_none()
+            && state.network_page == NetworkPage::None
+        {
+            sdl_slot.as_ref().unwrap().y_hold_progress()
+        } else {
+            0.0
+        };
+        if (y_prog - state.y_hold_progress).abs() > 0.01 {
+            state.y_hold_progress = y_prog;
+            dirty_frames = dirty_frames.max(1);
+        }
         let dy = target_row - state.cursor_y_anim;
         if dy.abs() > linear_step {
             state.cursor_y_anim += dy.signum() * linear_step;
@@ -581,11 +677,15 @@ pub fn run_ui(
             state.cover_fade = (state.cover_fade + fade_step).min(1.0);
             animating = true;
         }
-        if !state.show_sys_menu
+        if !state.sys_menu.open
+            && !state.power_menu.open
+            && state.info_modal.is_none()
             && !state.show_grid
             && state.search_modal.is_none()
             && state.game_detail.is_none()
             && state.guide_reader.is_none()
+            && state.start_modal.is_none()
+            && state.cloud_sync_overlay.is_none()
             && state.marquee_active
             && state.theme().anim_speed != AnimationSpeed::Off
         {
@@ -686,6 +786,11 @@ pub fn run_ui(
                     }
                     break;
                 }
+                InputAction::PowerLongPress => {
+                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                    state.power_menu.open_default();
+                    continue;
+                }
                 InputAction::VolumeUp => {
                     state.adjust_volume(5);
                     continue;
@@ -695,6 +800,110 @@ pub fn run_ui(
                     continue;
                 }
                 _ => {}
+            }
+
+            // Topmost interactive modal: Long-Press Power Menu (重启 / 关机[default] / 休眠)
+            if state.power_menu.open {
+                match action {
+                    InputAction::Back | InputAction::Menu => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.power_menu.close();
+                    }
+                    InputAction::Up => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        state.power_menu.move_up();
+                    }
+                    InputAction::Down => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        state.power_menu.move_down();
+                    }
+                    InputAction::Confirm => {
+                        let chosen = state.power_menu.selected_action();
+                        state.power_menu.close();
+                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                        match chosen {
+                            PowerAction::Reboot => {
+                                clear_fast_resume(&default_fast_resume_dir());
+                                if let Some(old) = suspended_session.take() {
+                                    persist_sram_for_suspended(&old);
+                                    drop(old);
+                                    state.suspended_game = None;
+                                }
+                                led.restore();
+                                audio.pause_and_release();
+                                drop(sdl_slot.take());
+                                if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                    eprintln!("FluxUI reboot error: {err}");
+                                }
+                                return Ok(());
+                            }
+                            PowerAction::PowerOff => {
+                                clear_fast_resume(&default_fast_resume_dir());
+                                if let Some(old) = suspended_session.take() {
+                                    persist_sram_for_suspended(&old);
+                                    drop(old);
+                                    state.suspended_game = None;
+                                }
+                                led.restore();
+                                audio.pause_and_release();
+                                drop(sdl_slot.take());
+                                if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
+                                    eprintln!("FluxUI poweroff error: {err}");
+                                }
+                                return Ok(());
+                            }
+                            PowerAction::Sleep => {
+                                enter_menu_sleep(
+                                    &mut state,
+                                    sdl_slot.as_mut().unwrap(),
+                                    &mut audio,
+                                    &led,
+                                    &mut led_state,
+                                    suspended_session.as_ref(),
+                                    &mut axis_state,
+                                    &mut dirty_frames,
+                                    true,
+                                );
+                                if state.sleeping {
+                                    sleep_was_on_external_power = hwctrl::is_external_power_or_charging();
+                                    last_sleep_power_poll = Instant::now();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if state.cloud_sync_overlay.is_some() {
+                if matches!(
+                    action,
+                    InputAction::Back | InputAction::Menu | InputAction::Confirm
+                ) {
+                    let still_running = state
+                        .cloud_sync_overlay
+                        .as_ref()
+                        .is_some_and(|ov| ov.is_running());
+                    state.cloud_sync_overlay = None;
+                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    if still_running {
+                        state.set_toast("云同步已在后台继续运行");
+                    }
+                }
+                continue;
+            }
+
+            if state.info_modal.is_some() {
+                if matches!(
+                    action,
+                    InputAction::Back | InputAction::Menu | InputAction::Confirm
+                ) {
+                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    state.info_modal = None;
+                }
+                continue;
             }
 
             if state.guide_reader.is_some() {
@@ -714,7 +923,7 @@ pub fn run_ui(
 
             if state.game_detail.is_some() {
                 match action {
-                    InputAction::Back | InputAction::Exit => {
+                    InputAction::Back | InputAction::Menu | InputAction::Exit => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                         state.game_detail = None;
                     }
@@ -800,7 +1009,7 @@ pub fn run_ui(
 
             if state.disc_select.is_some() {
                 match action {
-                    InputAction::Back | InputAction::Exit => {
+                    InputAction::Back | InputAction::Menu | InputAction::Exit => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                         state.disc_select = None;
                     }
@@ -867,6 +1076,119 @@ pub fn run_ui(
                 continue;
             }
 
+            // linkSlot-aligned START quick modal:
+            // Core override + Cloud Sync profile/content switch + direct Y/A manual sync.
+            if state.start_modal.is_some() {
+                match action {
+                    InputAction::Back | InputAction::Menu | InputAction::Exit => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.start_modal = None;
+                    }
+                    InputAction::Up => {
+                        if let Some(sm) = state.start_modal.as_mut() {
+                            sm.move_up();
+                        }
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                    }
+                    InputAction::Down => {
+                        if let Some(sm) = state.start_modal.as_mut() {
+                            sm.move_down();
+                        }
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                    }
+                    InputAction::Left | InputAction::Right => {
+                        let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
+                        if let Some(sm) = state.start_modal.clone() {
+                            match sm.selected_idx {
+                                0 => {
+                                    let changed = if let Some(ref g) = sm.game {
+                                        state.cycle_game_core(&sm.platform.id, &g.rom_path, dir)
+                                    } else {
+                                        state.cycle_platform_core(&sm.platform.id, dir)
+                                    };
+                                    if changed.is_some() {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                1 => {
+                                    state.cycle_cloud_profile(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                2 => {
+                                    state.toggle_cloud_sync_states();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    InputAction::Confirm => {
+                        if let Some(sm) = state.start_modal.clone() {
+                            match sm.selected_idx {
+                                0 => {
+                                    let changed = if let Some(ref g) = sm.game {
+                                        state.cycle_game_core(&sm.platform.id, &g.rom_path, 1)
+                                    } else {
+                                        state.cycle_platform_core(&sm.platform.id, 1)
+                                    };
+                                    if changed.is_some() {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                1 => {
+                                    state.cycle_cloud_profile(1);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                2 => {
+                                    state.toggle_cloud_sync_states();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                3 => {
+                                    state.start_modal = None;
+                                    let title = sm.game.as_ref().map(|g| g.title.clone());
+                                    match state.start_manual_cloud_sync(
+                                        &sm.platform,
+                                        title,
+                                        ingame::saves_root_dir(),
+                                    ) {
+                                        Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                                        Err(err) => {
+                                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                            state.set_toast(err);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    InputAction::PlatformMenu | InputAction::CloudSync => {
+                        if let Some(sm) = state.start_modal.take() {
+                            let title = sm.game.as_ref().map(|g| g.title.clone());
+                            match state.start_manual_cloud_sync(
+                                &sm.platform,
+                                title,
+                                ingame::saves_root_dir(),
+                            ) {
+                                Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                                Err(err) => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    state.set_toast(err);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Cross-Platform Search OSK with dedicated direct shortcuts:
+            // A=input/launch, B=backspace, Y=case, X=symbols, SEL=toggle focus, START=confirm, BACK=cancel
             if state.search_modal.is_some() {
                 let query_snapshot = state
                     .search_modal
@@ -885,114 +1207,123 @@ pub fn run_ui(
                         sm.result_idx = results.len() - 1;
                     }
 
-                    match sm.focus {
-                        SearchFocus::Keyboard => {
-                            let rows = sm.rows();
-                            match action {
-                                InputAction::Back => {
-                                    close_search = true;
-                                    sfx = SfxKind::Back;
-                                }
-                                InputAction::Up => {
-                                    sm.osk_row = if sm.osk_row == 0 {
-                                        rows.len() - 1
-                                    } else {
-                                        sm.osk_row - 1
-                                    };
-                                    sm.osk_col = sm.osk_col.min(rows[sm.osk_row].len() - 1);
-                                }
-                                InputAction::Down => {
-                                    sm.osk_row = (sm.osk_row + 1) % rows.len();
-                                    sm.osk_col = sm.osk_col.min(rows[sm.osk_row].len() - 1);
-                                }
-                                InputAction::Left => {
-                                    let len = rows[sm.osk_row].len();
-                                    sm.osk_col = if sm.osk_col == 0 { len - 1 } else { sm.osk_col - 1 };
-                                }
-                                InputAction::Right => {
-                                    let len = rows[sm.osk_row].len();
-                                    sm.osk_col = (sm.osk_col + 1) % len;
-                                }
-                                InputAction::ToggleTheme => {
-                                    sm.query.pop();
-                                    sm.result_idx = 0;
-                                    sfx = SfxKind::Back;
-                                }
-                                InputAction::PlatformMenu => {
-                                    if !results.is_empty() {
-                                        sm.focus = SearchFocus::Results;
+                    if action == InputAction::Menu {
+                        close_search = true;
+                        sfx = SfxKind::Back;
+                    } else if action == InputAction::ToggleFavorite {
+                        if sm.focus == SearchFocus::Keyboard && !results.is_empty() {
+                            sm.focus = SearchFocus::Results;
+                            sfx = SfxKind::Toggle;
+                        } else if sm.focus == SearchFocus::Results {
+                            sm.focus = SearchFocus::Keyboard;
+                            sfx = SfxKind::Toggle;
+                        }
+                    } else {
+                        match sm.focus {
+                            SearchFocus::Keyboard => {
+                                let rows = sm.rows();
+                                match action {
+                                    InputAction::Back => {
+                                        sm.query.pop();
+                                        sm.result_idx = 0;
+                                        sfx = SfxKind::Back;
+                                    }
+                                    InputAction::Up => {
+                                        sm.osk_row = if sm.osk_row == 0 {
+                                            rows.len() - 1
+                                        } else {
+                                            sm.osk_row - 1
+                                        };
+                                        sm.osk_col = sm.osk_col.min(rows[sm.osk_row].len() - 1);
+                                    }
+                                    InputAction::Down => {
+                                        sm.osk_row = (sm.osk_row + 1) % rows.len();
+                                        sm.osk_col = sm.osk_col.min(rows[sm.osk_row].len() - 1);
+                                    }
+                                    InputAction::Left => {
+                                        let len = rows[sm.osk_row].len();
+                                        sm.osk_col = if sm.osk_col == 0 { len - 1 } else { sm.osk_col - 1 };
+                                    }
+                                    InputAction::Right => {
+                                        let len = rows[sm.osk_row].len();
+                                        sm.osk_col = (sm.osk_col + 1) % len;
+                                    }
+                                    InputAction::PlatformMenu => {
+                                        sm.toggle_case();
+                                        let new_rows = sm.rows();
+                                        sm.osk_col = sm.osk_col.min(new_rows[sm.osk_row].len() - 1);
                                         sfx = SfxKind::Toggle;
                                     }
+                                    InputAction::ToggleTheme => {
+                                        sm.toggle_symbols();
+                                        let new_rows = sm.rows();
+                                        sm.osk_col = sm.osk_col.min(new_rows[sm.osk_row].len() - 1);
+                                        sfx = SfxKind::Toggle;
+                                    }
+                                    InputAction::Exit => {
+                                        if let Some(r) = results.get(sm.result_idx) {
+                                            launch_row = Some(r.clone());
+                                            close_search = true;
+                                            sfx = SfxKind::Confirm;
+                                        }
+                                    }
+                                    InputAction::Confirm => {
+                                        let key = rows[sm.osk_row][sm.osk_col];
+                                        match key {
+                                            "空格" => {
+                                                sm.query.push(' ');
+                                                sm.result_idx = 0;
+                                            }
+                                            "退格" => {
+                                                sm.query.pop();
+                                                sm.result_idx = 0;
+                                                sfx = SfxKind::Back;
+                                            }
+                                            "清空" => {
+                                                sm.query.clear();
+                                                sm.result_idx = 0;
+                                                sfx = SfxKind::Back;
+                                            }
+                                            "结果" => {
+                                                if !results.is_empty() {
+                                                    sm.focus = SearchFocus::Results;
+                                                    sfx = SfxKind::Toggle;
+                                                }
+                                            }
+                                            ch => {
+                                                sm.query.push_str(ch);
+                                                sm.result_idx = 0;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                InputAction::Exit => {
+                            }
+                            SearchFocus::Results => match action {
+                                InputAction::Back | InputAction::Left => {
+                                    sm.focus = SearchFocus::Keyboard;
+                                    sfx = SfxKind::Toggle;
+                                }
+                                InputAction::Up if !results.is_empty() => {
+                                    sm.result_idx = if sm.result_idx == 0 {
+                                        results.len() - 1
+                                    } else {
+                                        sm.result_idx - 1
+                                    };
+                                }
+                                InputAction::Down if !results.is_empty() => {
+                                    sm.result_idx = (sm.result_idx + 1) % results.len();
+                                }
+                                InputAction::Confirm | InputAction::Exit => {
                                     if let Some(r) = results.get(sm.result_idx) {
                                         launch_row = Some(r.clone());
                                         close_search = true;
                                         sfx = SfxKind::Confirm;
                                     }
                                 }
-                                InputAction::Confirm => {
-                                    let key = rows[sm.osk_row][sm.osk_col];
-                                    match key {
-                                        "空格" => {
-                                            sm.query.push(' ');
-                                            sm.result_idx = 0;
-                                        }
-                                        "退格" => {
-                                            sm.query.pop();
-                                            sm.result_idx = 0;
-                                            sfx = SfxKind::Back;
-                                        }
-                                        "清空" => {
-                                            sm.query.clear();
-                                            sm.result_idx = 0;
-                                            sfx = SfxKind::Back;
-                                        }
-                                        "结果" => {
-                                            if !results.is_empty() {
-                                                sm.focus = SearchFocus::Results;
-                                                sfx = SfxKind::Toggle;
-                                            }
-                                        }
-                                        ch => {
-                                            sm.query.push_str(ch);
-                                            sm.result_idx = 0;
-                                        }
-                                    }
-                                }
                                 _ => {}
-                            }
+                            },
                         }
-                        SearchFocus::Results => match action {
-                            InputAction::Back | InputAction::Left | InputAction::PlatformMenu => {
-                                sm.focus = SearchFocus::Keyboard;
-                                sfx = SfxKind::Toggle;
-                            }
-                            InputAction::ToggleTheme => {
-                                sm.query.pop();
-                                sm.result_idx = 0;
-                                sm.focus = SearchFocus::Keyboard;
-                                sfx = SfxKind::Back;
-                            }
-                            InputAction::Up if !results.is_empty() => {
-                                sm.result_idx = if sm.result_idx == 0 {
-                                    results.len() - 1
-                                } else {
-                                    sm.result_idx - 1
-                                };
-                            }
-                            InputAction::Down if !results.is_empty() => {
-                                sm.result_idx = (sm.result_idx + 1) % results.len();
-                            }
-                            InputAction::Confirm | InputAction::Exit => {
-                                if let Some(r) = results.get(sm.result_idx) {
-                                    launch_row = Some(r.clone());
-                                    close_search = true;
-                                    sfx = SfxKind::Confirm;
-                                }
-                            }
-                            _ => {}
-                        },
                     }
                 }
 
@@ -1028,7 +1359,10 @@ pub fn run_ui(
                         if let Some(osk) = state.wifi_osk.as_mut() {
                             let rows = osk.rows();
                             match action {
-                                InputAction::Back => cancel = true,
+                                InputAction::Menu => cancel = true,
+                                InputAction::Back => {
+                                    osk.input.pop();
+                                }
                                 InputAction::Up => {
                                     osk.row = if osk.row == 0 { rows.len() - 1 } else { osk.row - 1 };
                                     osk.col = osk.col.min(rows[osk.row].len() - 1);
@@ -1045,11 +1379,18 @@ pub fn run_ui(
                                     let len = rows[osk.row].len();
                                     osk.col = (osk.col + 1) % len;
                                 }
-                                InputAction::ToggleTheme => {
-                                    osk.input.pop();
-                                }
                                 InputAction::PlatformMenu => {
-                                    osk.page = (osk.page + 1) % 3;
+                                    osk.toggle_case();
+                                    let new_rows = osk.rows();
+                                    osk.col = osk.col.min(new_rows[osk.row].len() - 1);
+                                }
+                                InputAction::ToggleTheme => {
+                                    osk.toggle_symbols();
+                                    let new_rows = osk.rows();
+                                    osk.col = osk.col.min(new_rows[osk.row].len() - 1);
+                                }
+                                InputAction::ToggleFavorite => {
+                                    osk.input.push(' ');
                                 }
                                 InputAction::Exit => {
                                     submit = Some((osk.target_ssid.clone(), osk.input.clone()));
@@ -1057,8 +1398,16 @@ pub fn run_ui(
                                 InputAction::Confirm => {
                                     let key = rows[osk.row][osk.col];
                                     match key {
-                                        "a/A" => osk.page = if osk.page == 1 { 0 } else { 1 },
-                                        "符" => osk.page = if osk.page == 2 { 0 } else { 2 },
+                                        "a/A" => {
+                                            osk.toggle_case();
+                                            let new_rows = osk.rows();
+                                            osk.col = osk.col.min(new_rows[osk.row].len() - 1);
+                                        }
+                                        "符" => {
+                                            osk.toggle_symbols();
+                                            let new_rows = osk.rows();
+                                            osk.col = osk.col.min(new_rows[osk.row].len() - 1);
+                                        }
                                         "空格" => osk.input.push(' '),
                                         "退格" => {
                                             osk.input.pop();
@@ -1092,7 +1441,7 @@ pub fn run_ui(
                     NetworkPage::Wifi => {
                         let total = 2 + net_mgr.snapshot.wifi_networks.len();
                         match action {
-                            InputAction::Back | InputAction::Exit => {
+                            InputAction::Back | InputAction::Menu => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Back);
                                 state.network_page = NetworkPage::None;
                             }
@@ -1153,7 +1502,7 @@ pub fn run_ui(
                     NetworkPage::Bluetooth => {
                         let total = 2 + net_mgr.snapshot.bt_devices.len();
                         match action {
-                            InputAction::Back | InputAction::Exit => {
+                            InputAction::Back | InputAction::Menu => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Back);
                                 state.network_page = NetworkPage::None;
                             }
@@ -1209,248 +1558,380 @@ pub fn run_ui(
                 continue;
             }
 
-            if state.show_sys_menu {
-                const SYS_MENU_COUNT: usize = 27;
+            // 6-category linkSlot-aligned UI Settings Menu (summoned/closed by BACK; B goes up 1 level)
+            if state.sys_menu.open {
+                let bt_available = net_mgr.snapshot.bt_available;
                 match action {
-                    InputAction::Back | InputAction::Exit => {
+                    InputAction::Menu => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
-                        state.show_sys_menu = false;
+                        state.sys_menu.close();
+                    }
+                    InputAction::Back => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.sys_menu.go_back();
                     }
                     InputAction::Up => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.sys_menu_idx = if state.sys_menu_idx == 0 {
-                            SYS_MENU_COUNT - 1
-                        } else {
-                            state.sys_menu_idx - 1
-                        };
+                        state.sys_menu.move_up(bt_available, 7);
                     }
                     InputAction::Down => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.sys_menu_idx = (state.sys_menu_idx + 1) % SYS_MENU_COUNT;
+                        state.sys_menu.move_down(bt_available, 7);
                     }
                     InputAction::Left | InputAction::Right | InputAction::Confirm => {
-                        let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
-                        match state.sys_menu_idx {
-                            0 if action == InputAction::Confirm => {
+                        if state.sys_menu.active_category.is_none() {
+                            if matches!(action, InputAction::Confirm | InputAction::Right) {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                state.show_sys_menu = false;
-                                state.search_modal = Some(SearchModalState::new());
+                                state.sys_menu.enter_selected_category();
                             }
-                            1 if action == InputAction::Confirm => {
-                                if let Some(row) = state.active_selected_row() {
-                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                    state.show_sys_menu = false;
-                                    state.game_detail =
-                                        Some(GameDetailState::open(row.platform, row.game));
-                                } else {
-                                    trigger_sfx(&state, &mut audio, SfxKind::Back);
-                                    state.set_toast("请先选中一款游戏");
+                        } else if let Some(item) = state.sys_menu.current_item(bt_available) {
+                            let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
+                            let active_plat_id = state
+                                .active_library()
+                                .map(|l| l.platform.id.clone())
+                                .unwrap_or_else(|| "global".to_string());
+                            match item {
+                                SysMenuItem::Brightness => {
+                                    state.adjust_brightness(dir * 5);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                 }
-                            }
-                            2 => {
-                                state.adjust_volume(dir * 5);
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                            }
-                            3 => {
-                                state.adjust_brightness(dir * 5);
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                            }
-                            4 => {
-                                state.cycle_blue_light(dir);
-                                sdl_slot
-                                    .as_mut()
-                                    .unwrap()
-                                    .set_display_color(state.display_color_uniforms(None));
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                state.set_toast(format!(
-                                    "护眼蓝光过滤: {}",
-                                    state.user_prefs.display_color.blue_light.label()
-                                ));
-                            }
-                            5 => {
-                                state.cycle_sleep_timeout(dir);
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            }
-                            6 => {
-                                state.cycle_perf_profile(dir);
-                                let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, None);
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                state.set_toast(format!(
-                                    "性能模式: {}",
-                                    state.user_prefs.perf_profile.label()
-                                ));
-                            }
-                            7 => {
-                                state.cycle_fast_forward_speed(dir);
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                                state.set_toast(format!(
-                                    "快进倍率: {}×",
-                                    state.user_prefs.effective_fast_forward_speed()
-                                ));
-                            }
-                            8 => {
-                                state.cycle_font_scale(dir);
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                            }
-                            9 => {
-                                state.toggle_ui_sfx();
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            }
-                            10 => {
-                                state.toggle_bgm_enabled();
-                                sync_theme_bgm(&state, &mut audio);
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                state.set_toast(if state.user_prefs.bgm_enabled {
-                                    "背景音乐: 开启".to_string()
-                                } else {
-                                    "背景音乐: 关闭".to_string()
-                                });
-                            }
-                            11 => {
-                                state.adjust_bgm_volume(dir * 5);
-                                audio.set_bgm_volume(state.user_prefs.effective_bgm_volume());
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                            }
-                            12 => {
-                                let len = state.themes.len().max(1);
-                                let next = if dir < 0 {
-                                    if state.theme_idx == 0 { len - 1 } else { state.theme_idx - 1 }
-                                } else {
-                                    (state.theme_idx + 1) % len
-                                };
-                                state.set_theme_idx(next, &mut canvas);
-                                sync_theme_bgm(&state, &mut audio);
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            }
-                            13 => {
-                                let lbl = state.cycle_wallpaper(dir);
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                let lcol = state.active_led_color().to_string();
-                                led_state.set_color(&led, &lcol);
-                                state.set_toast(format!("壁纸: {lbl}"));
-                            }
-                            14 => {
-                                state.toggle_led_enabled();
-                                led.set_enabled(state.user_prefs.led_enabled);
-                                if state.user_prefs.led_enabled {
+                                SysMenuItem::BlueLight => {
+                                    state.cycle_blue_light(dir);
+                                    sdl_slot
+                                        .as_mut()
+                                        .unwrap()
+                                        .set_display_color(state.display_color_uniforms(None));
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::AspectRatio => {
+                                    let cur = AspectMode::from_str_lossy(
+                                        state.user_prefs.effective_aspect_mode_str(&active_plat_id),
+                                    );
+                                    let next = cur.cycle(dir);
+                                    state.user_prefs.aspect_mode = next.as_str().to_string();
+                                    state.user_prefs.platform_aspect.remove(&active_plat_id);
+                                    state.save_user_prefs();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::ShaderFilter => {
+                                    let next = state
+                                        .user_prefs
+                                        .effective_video_filter(&active_plat_id)
+                                        .cycle(dir);
+                                    state.user_prefs.video_filter = next;
+                                    state.user_prefs.platform_filters.remove(&active_plat_id);
+                                    state.save_user_prefs();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::HandheldColor => {
+                                    state.cycle_handheld_color(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::GbPalette => {
+                                    state.cycle_gb_palette(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::BezelOverlay => {
+                                    state.user_prefs.bezel_enabled = !state.user_prefs.bezel_enabled;
+                                    state.save_user_prefs();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::PlatformBezel => {
+                                    let lbl = state.cycle_platform_bezel(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("平台遮罩: {lbl}"));
+                                }
+                                SysMenuItem::DynamicBezel => {
+                                    state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
+                                    state.save_user_prefs();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::ThemeSelect => {
+                                    let len = state.themes.len().max(1);
+                                    let next = if dir < 0 {
+                                        if state.theme_idx == 0 { len - 1 } else { state.theme_idx - 1 }
+                                    } else {
+                                        (state.theme_idx + 1) % len
+                                    };
+                                    state.set_theme_idx(next, &mut canvas);
+                                    sync_theme_bgm(&state, &mut audio);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::AccentMode => {
+                                    state.cycle_accent_mode(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::Wallpaper => {
+                                    let lbl = state.cycle_wallpaper(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                     let lcol = state.active_led_color().to_string();
                                     led_state.set_color(&led, &lcol);
+                                    state.set_toast(format!("壁纸: {lbl}"));
                                 }
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            }
-                            15 => {
-                                state.adjust_led_brightness(dir);
-                                led.set_user_brightness(state.user_prefs.effective_led_brightness());
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                            }
-                            16 => {
-                                state.toggle_led_color_source();
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                let lcol = state.active_led_color().to_string();
-                                led_state.set_color(&led, &lcol);
-                                state.set_toast(format!("摇杆灯: {}", state.led_source_label()));
-                            }
-                            17 => {
-                                state.cycle_dpad_debounce(dir);
-                                sdl_slot
-                                    .as_mut()
-                                    .unwrap()
-                                    .set_dpad_debounce(state.user_prefs.dpad_debounce);
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            }
-                            18 => {
-                                if let Some(lib) = state.active_library() {
-                                    let pid = lib.platform.id.clone();
-                                    if let Some(lbl) = state.cycle_platform_core(&pid, dir) {
+                                SysMenuItem::WallpaperDim => {
+                                    state.adjust_wallpaper_dim(dir as f32 * 0.05);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                }
+                                SysMenuItem::CoverPresentation => {
+                                    state.toggle_cover_presentation();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::FontScale => {
+                                    state.cycle_font_scale(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                }
+                                SysMenuItem::ListLayout => {
+                                    let mode = state.toggle_browse_mode();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("列表浏览模式: {}", mode.label()));
+                                }
+                                SysMenuItem::ShowRecentTab => {
+                                    state.toggle_show_recent_tab();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::SystemVolume => {
+                                    state.adjust_volume(dir * 5);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                }
+                                SysMenuItem::UiSfx => {
+                                    state.toggle_ui_sfx();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::BgmToggle => {
+                                    state.toggle_bgm_enabled();
+                                    sync_theme_bgm(&state, &mut audio);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::BgmVolume => {
+                                    state.adjust_bgm_volume(dir * 5);
+                                    audio.set_bgm_volume(state.user_prefs.effective_bgm_volume());
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                }
+                                SysMenuItem::MainControlsHelp if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.info_modal = Some((
+                                        "主界面按键说明".to_string(),
+                                        vec![
+                                            "A：启动 / 继续挂起游戏 / 进入文件夹".to_string(),
+                                            "B：返回上级目录或关闭当前弹窗".to_string(),
+                                            "X：打开全库即时搜索（支持拼音首字母）".to_string(),
+                                            "Y：短按打开 46 平台网格 · 长按 (1秒) 手动云同步".to_string(),
+                                            "SELECT：一键收藏 / 取消收藏当前游戏".to_string(),
+                                            "START：核心与云存档快捷菜单（按 Y 可直接云同步）".to_string(),
+                                            "L1 / R1：切换顶部平台分类标签".to_string(),
+                                            "L2 / R2：按首字母快速跳转列表".to_string(),
+                                            "BACK：唤出 / 关闭系统设置菜单".to_string(),
+                                            "HOME：秒回后台挂起中的游戏  ·  长按电源：电源菜单".to_string(),
+                                        ],
+                                    ));
+                                }
+                                SysMenuItem::FastForwardRate => {
+                                    state.cycle_fast_forward_speed(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                }
+                                SysMenuItem::ShowFps => {
+                                    state.user_prefs.show_fps = !state.user_prefs.show_fps;
+                                    state.save_user_prefs();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::AutoSaveLoad => {
+                                    let next = !(state.user_prefs.auto_save_state
+                                        && state.user_prefs.auto_load_state);
+                                    state.user_prefs.auto_save_state = next;
+                                    state.user_prefs.auto_load_state = next;
+                                    state.save_user_prefs();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::HotkeyOverview if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.info_modal = Some((
+                                        "游戏内快捷键一览".to_string(),
+                                        vec![
+                                            "短按 BACK：打开 / 关闭游戏内暂停菜单".to_string(),
+                                            "长按 BACK (1秒)：自动存档并退出游戏".to_string(),
+                                            "短按 HOME：挂起游戏回主界面（再按 HOME 0ms 秒回）".to_string(),
+                                            "SELECT + START：紧急退出当前核心".to_string(),
+                                            "组合键 + R1 / L1：快速即时存档 / 读档".to_string(),
+                                            "组合键 + 左 / 右：切换存档槽位 (0~9)".to_string(),
+                                            "组合键 + L2 / R2：按住回溯 / 按住快进".to_string(),
+                                            "组合键 + X / Y：切换画面比例 / 锁定快进".to_string(),
+                                            "长按电源键 (0.9秒)：唤出电源菜单（重启/关机/休眠）".to_string(),
+                                        ],
+                                    ));
+                                }
+                                SysMenuItem::HotkeyRemap if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    let web_hint = state
+                                        .web_listen_addr
+                                        .as_deref()
+                                        .map(|a| format!("Web 端地址：http://{a}"))
+                                        .unwrap_or_else(|| "连接 Wi-Fi 后可在 Web 端管理".to_string());
+                                    state.info_modal = Some((
+                                        "按键与快捷键映射".to_string(),
+                                        vec![
+                                            "1. 游戏内按 BACK -> 快捷键一览 -> 按 X 进入 16 键改键与连发".to_string(),
+                                            "2. 支持 5 秒倒计时按键捕获与单游戏独立配置".to_string(),
+                                            format!("3. 也可在浏览器直接编辑：{web_hint}"),
+                                        ],
+                                    ));
+                                }
+                                SysMenuItem::DpadDebounce => {
+                                    state.cycle_dpad_debounce(dir);
+                                    sdl_slot
+                                        .as_mut()
+                                        .unwrap()
+                                        .set_dpad_debounce(state.user_prefs.dpad_debounce);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::WifiManager if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.wifi_idx = 0;
+                                    net_mgr.snapshot.last_result = None;
+                                    state.network_page = NetworkPage::Wifi;
+                                    net_mgr.send(NetworkCommand::RefreshWifi);
+                                }
+                                SysMenuItem::NetworkServices if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    let ip_str = net_mgr
+                                        .snapshot
+                                        .wifi_ip
+                                        .as_deref()
+                                        .filter(|ip| sys.wifi_up && sysinfo::is_usable_lan_ip(ip))
+                                        .or_else(|| {
+                                            sys.lan_ip
+                                                .as_deref()
+                                                .filter(|ip| sysinfo::is_usable_lan_ip(ip))
+                                        })
+                                        .unwrap_or("未联网");
+                                    let (smb_on, ftp_port, ftp_on, ssh_on) =
+                                        if let Some(ref mgr) = state.net_services {
+                                            let s = mgr.snapshot(ip_str);
+                                            (s.smb.running, s.ftp.port, s.ftp.running, s.ssh.running)
+                                        } else {
+                                            (
+                                                state.user_prefs.smb_enabled,
+                                                21,
+                                                state.user_prefs.ftp_enabled,
+                                                state.user_prefs.ssh_enabled,
+                                            )
+                                        };
+                                    let st = |b: bool| if b { "运行中" } else { "已停止" };
+                                    let web_s = state
+                                        .web_listen_addr
+                                        .as_deref()
+                                        .map(|a| format!("http://{a}"))
+                                        .unwrap_or_else(|| "未联网（连接 Wi-Fi 后自动启用）".to_string());
+                                    state.info_modal = Some((
+                                        "网络服务 (Web / SMB / FTP / SSH)".to_string(),
+                                        vec![
+                                            format!("Web 管理后台：{web_s}"),
+                                            format!("SMB 共享 (445)：{}  ·  \\\\{ip_str}\\sdcard", st(smb_on)),
+                                            format!("FTP 服务 ({ftp_port})：{}  ·  ftp://{ip_str}:{ftp_port}", st(ftp_on)),
+                                            format!("SSH 终端 (22)：{}  ·  ssh root@{ip_str}", st(ssh_on)),
+                                            "默认账密：root / root（可在 Web 管理页开关各服务）".to_string(),
+                                            "强调色、分平台壁纸、云存档账号均可在 Web 端配置".to_string(),
+                                        ],
+                                    ));
+                                }
+                                SysMenuItem::BluetoothManager if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.bt_idx = 0;
+                                    net_mgr.snapshot.last_result = None;
+                                    state.network_page = NetworkPage::Bluetooth;
+                                    net_mgr.send(NetworkCommand::RefreshBt);
+                                }
+                                SysMenuItem::CloudSyncProfile => {
+                                    state.cycle_cloud_profile(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::CloudSyncContent => {
+                                    state.toggle_cloud_sync_states();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::PowerProfile => {
+                                    state.cycle_perf_profile(dir);
+                                    let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, None);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::AutoSleep => {
+                                    state.cycle_sleep_timeout(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::LedControl => {
+                                    if action == InputAction::Confirm {
+                                        state.toggle_led_enabled();
+                                        led.set_enabled(state.user_prefs.led_enabled);
+                                        if state.user_prefs.led_enabled {
+                                            let lcol = state.active_led_color().to_string();
+                                            led_state.set_color(&led, &lcol);
+                                        }
                                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                        state.set_toast(format!("{} 核心: {lbl}", pid.to_uppercase()));
+                                    } else {
+                                        state.adjust_led_brightness(dir);
+                                        led.set_user_brightness(state.user_prefs.effective_led_brightness());
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                     }
                                 }
-                            }
-                            19 => {
-                                if let Some(row) = state.active_selected_row() {
-                                    if let Some(lbl) = state.cycle_game_core(
-                                        &row.platform.id,
-                                        &row.game.rom_path,
-                                        dir,
-                                    ) {
-                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                        state.set_toast(format!("单游戏核心: {lbl}"));
+                                SysMenuItem::ModsManager if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    let mut lines = vec![
+                                        format!("已加载主题包：{} 个", state.themes.len()),
+                                        format!("已发现核心 Mod：{} 个", state.core_mods.len()),
+                                        format!("壁纸数量：{} 张 · 字体数量：{} 个", state.wallpapers.len(), state.fonts.len()),
+                                    ];
+                                    for m in state.core_mods.iter().take(5) {
+                                        lines.push(format!("• {} ({})", m.entry.name, m.entry.platforms.join("/")));
                                     }
+                                    state.info_modal = Some(("Mod 与扩展包".to_string(), lines));
                                 }
-                            }
-                            20 => {
-                                let mode = state.toggle_browse_mode();
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                state.set_toast(format!("列表浏览模式: {}", mode.label()));
-                            }
-                            21 => {
-                                state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
-                                state.save_user_prefs();
-                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                state.set_toast(if state.user_prefs.reflective_bezel {
-                                    "动态反射边框: 开启".to_string()
-                                } else {
-                                    "动态反射边框: 关闭".to_string()
-                                });
-                            }
-                            22 if action == InputAction::Confirm => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                state.wifi_idx = 0;
-                                net_mgr.snapshot.last_result = None;
-                                state.network_page = NetworkPage::Wifi;
-                                net_mgr.send(NetworkCommand::RefreshWifi);
-                            }
-                            23 if action == InputAction::Confirm => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                state.bt_idx = 0;
-                                net_mgr.snapshot.last_result = None;
-                                state.network_page = NetworkPage::Bluetooth;
-                                net_mgr.send(NetworkCommand::RefreshBt);
-                            }
-                            24 if action == InputAction::Confirm => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                if let Some(old) = suspended_session.take() {
-                                    persist_sram_for_suspended(&old);
-                                    drop(old);
-                                    state.suspended_game = None;
+                                SysMenuItem::RescanLibrary if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.apply_hot_reload(&base_platforms_path, &mut canvas);
+                                    let total_games: usize =
+                                        state.libraries.iter().map(|l| l.games.len()).sum();
+                                    state.set_toast(format!(
+                                        "扫描完成：{} 个平台 · {} 款游戏",
+                                        state.libraries.len(),
+                                        total_games
+                                    ));
                                 }
-                                led.restore();
-                                return Ok(());
+                                SysMenuItem::DateTime if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    state.info_modal = Some((
+                                        "日期与时间".to_string(),
+                                        vec![
+                                            format!("当前系统时间：{}", sys.time_str),
+                                            "连接 Wi-Fi 后由系统自动通过 NTP 同步时间".to_string(),
+                                            "也可在 Web 管理后台校准时区与时间".to_string(),
+                                        ],
+                                    ));
+                                }
+                                SysMenuItem::About if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    let web_s = state
+                                        .web_listen_addr
+                                        .as_deref()
+                                        .map(|a| format!("http://{a}"))
+                                        .unwrap_or_else(|| {
+                                            if web_port.is_some() {
+                                                "未联网（连接 Wi-Fi 后可用）".to_string()
+                                            } else {
+                                                "未启动".to_string()
+                                            }
+                                        });
+                                    state.info_modal = Some((
+                                        "关于 FluxUI".to_string(),
+                                        vec![
+                                            format!("版本：FluxUI v{}", env!("CARGO_PKG_VERSION")),
+                                            "平台：AISLPC Pocket AIS (RK3562 · 1024×768 4:3 · Mali-G52)".to_string(),
+                                            format!("已识别平台：{} 个（支持 46 平台目录）", state.libraries.len()),
+                                            format!("Web 管理后台：{web_s}"),
+                                            "云存档：纯手动同步（长按 Y / START / Web 端触发，启动退出不阻塞）".to_string(),
+                                        ],
+                                    ));
+                                }
+                                _ => {}
                             }
-                            25 if action == InputAction::Confirm => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                clear_fast_resume(&default_fast_resume_dir());
-                                if let Some(old) = suspended_session.take() {
-                                    persist_sram_for_suspended(&old);
-                                    drop(old);
-                                    state.suspended_game = None;
-                                }
-                                led.restore();
-                                audio.pause_and_release();
-                                drop(sdl_slot.take());
-                                if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
-                                    eprintln!("FluxUI reboot error: {err}");
-                                }
-                                return Ok(());
-                            }
-                            26 if action == InputAction::Confirm => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                clear_fast_resume(&default_fast_resume_dir());
-                                if let Some(old) = suspended_session.take() {
-                                    persist_sram_for_suspended(&old);
-                                    drop(old);
-                                    state.suspended_game = None;
-                                }
-                                led.restore();
-                                audio.pause_and_release();
-                                drop(sdl_slot.take());
-                                if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
-                                    eprintln!("FluxUI poweroff error: {err}");
-                                }
-                                return Ok(());
-                            }
-                            _ => {}
                         }
                     }
                     _ => {}
@@ -1466,19 +1947,16 @@ pub fn run_ui(
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                         state.show_grid = false;
                     }
-                    InputAction::Exit => {
+                    InputAction::Menu => {
                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                         state.show_grid = false;
-                        state.show_sys_menu = true;
-                        state.sys_menu_idx = 0;
+                        state.reload_cloud_config();
+                        state.sys_menu.open_menu();
                     }
                     InputAction::ToggleTheme => {
-                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                        let next = (state.theme_idx + 1) % state.themes.len().max(1);
-                        state.set_theme_idx(next, &mut canvas);
-                        sync_theme_bgm(&state, &mut audio);
-                        let name = state.theme().name.clone();
-                        state.set_toast(format!("主题: {name}"));
+                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                        state.show_grid = false;
+                        state.search_modal = Some(SearchModalState::new());
                     }
                     InputAction::Left if count > 0 => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
@@ -1498,13 +1976,13 @@ pub fn run_ui(
                     }
                     InputAction::Up if count > 0 => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.grid_idx = state.grid_idx.saturating_sub(3);
+                        state.grid_idx = grid_move_up(state.grid_idx, count, 3);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
                     InputAction::Down if count > 0 => {
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.grid_idx = (state.grid_idx + 3).min(count - 1);
+                        state.grid_idx = grid_move_down(state.grid_idx, count, 3);
                         let c = state.grid_platforms()[state.grid_idx].led_color.clone();
                         led_state.set_color(&led, &c);
                     }
@@ -1527,27 +2005,62 @@ pub fn run_ui(
                             state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
                         }
                         state.show_grid = false;
+                        state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
+                        sync_theme_bgm(&state, &mut audio);
                     }
                     _ => {}
                 }
                 continue;
             }
 
+            // Main UI Screen Bindings:
+            // BACK = Settings Menu, X = Search, Y (short) = Platform Grid, Y (long 1s) = Manual Cloud Sync,
+            // SEL = Favorite, START = Core & Cloud Quick Modal
             match action {
-                InputAction::Exit => {
+                InputAction::Menu => {
                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                    state.show_sys_menu = true;
-                    state.sys_menu_idx = 0;
+                    state.reload_cloud_config();
+                    state.sys_menu.open_menu();
                 }
                 InputAction::ToggleTheme => {
-                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                    let next = (state.theme_idx + 1) % state.themes.len().max(1);
-                    state.set_theme_idx(next, &mut canvas);
-                    sync_theme_bgm(&state, &mut audio);
-                    let name = state.theme().name.clone();
-                    state.set_toast(format!("主题: {name}"));
+                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                    state.search_modal = Some(SearchModalState::new());
+                }
+                InputAction::Exit => {
+                    state.reload_cloud_config();
+                    if let Some(row) = state.active_selected_row() {
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        state.start_modal =
+                            Some(StartQuickModalState::new(row.platform, Some(row.game)));
+                    } else if let Some(lib) = state.active_library().cloned() {
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        state.start_modal = Some(StartQuickModalState::new(lib.platform, None));
+                    }
+                }
+                InputAction::CloudSync => {
+                    let target = if let Some(row) = state.active_selected_row() {
+                        Some((row.platform, Some(row.game.title)))
+                    } else {
+                        state
+                            .active_library()
+                            .cloned()
+                            .map(|lib| (lib.platform, None))
+                    };
+                    if let Some((plat, title)) = target {
+                        match state.start_manual_cloud_sync(&plat, title, ingame::saves_root_dir())
+                        {
+                            Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                            Err(err) => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                state.set_toast(err);
+                            }
+                        }
+                    } else {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.set_toast("请先选择一个平台或游戏再同步云存档");
+                    }
                 }
                 InputAction::ToggleFavorite => {
                     if let Some((title, fav)) = state.toggle_selected_favorite() {
@@ -1583,9 +2096,10 @@ pub fn run_ui(
                         .min(state.grid_platforms().len().saturating_sub(1));
                 }
                 InputAction::PrevCat => {
+                    let tab_count = state.visible_tabs().len().max(1);
                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
                     state.cat_idx = if state.cat_idx == 0 {
-                        CategoryTab::ALL.len() - 1
+                        tab_count - 1
                     } else {
                         state.cat_idx - 1
                     };
@@ -1595,19 +2109,22 @@ pub fn run_ui(
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                     sync_theme_bgm(&state, &mut audio);
                 }
                 InputAction::NextCat => {
+                    let tab_count = state.visible_tabs().len().max(1);
                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                    state.cat_idx = (state.cat_idx + 1) % CategoryTab::ALL.len();
+                    state.cat_idx = (state.cat_idx + 1) % tab_count;
                     state.platform_idx = 0;
                     state.current_folder = None;
                     state.game_idx = 0;
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                     sync_theme_bgm(&state, &mut audio);
@@ -1626,6 +2143,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         sync_theme_bgm(&state, &mut audio);
@@ -1641,6 +2159,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         sync_theme_bgm(&state, &mut audio);
@@ -1752,12 +2271,14 @@ pub fn run_ui(
                     let _ = state.leave_folder();
                     trigger_sfx(&state, &mut audio, SfxKind::Back);
                 }
-                InputAction::VolumeUp | InputAction::VolumeDown | InputAction::PowerButton => {}
+                InputAction::VolumeUp
+                | InputAction::VolumeDown
+                | InputAction::PowerButton
+                | InputAction::PowerLongPress => {}
             }
         }
 
         if let Some(t0) = frame_started {
-            // Pace active frames to <= 60Hz (16.6ms) so RK3562 KMSDRM never hits -EBUSY (-16) pageflip errors.
             let elapsed_us = t0.elapsed().as_micros() as u64;
             if elapsed_us < 16_600 {
                 std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
@@ -1939,13 +2460,36 @@ fn launch_game_now_opts(
     skip_auto_load: bool,
     fast_resume_mode: bool,
 ) -> Result<(), String> {
+    if platform.id.eq_ignore_ascii_case("ports")
+        && !flux_core::is_portmaster_installed(Some(&state.games_dir))
+    {
+        trigger_sfx(state, audio, SfxKind::Back);
+        let web_url = state
+            .web_listen_addr
+            .as_deref()
+            .map(|a| format!("http://{a}"))
+            .unwrap_or_else(|| "http://<设备IP>:8080（请先连接 Wi-Fi）".to_string());
+        state.info_modal = Some((
+            "未检测到 PortMaster 运行环境".to_string(),
+            vec![
+                "当前 TF 卡尚未安装 PortMaster，无法启动 Ports 移植游戏。".to_string(),
+                "请用手机或电脑浏览器打开 Web 管理页一键在线安装：".to_string(),
+                format!("1. 访问：{web_url}"),
+                "2. 进入「运维与文件」->「PortMaster」卡片".to_string(),
+                "3. 点击「一键在线安装 PortMaster」（自动适配 1024×768 与按键）".to_string(),
+                "安装完成后掌机会自动刷新，即可正常启动 Ports 游戏。".to_string(),
+            ],
+        ));
+        *dirty_frames = 2;
+        return Ok(());
+    }
+
     if let Some(old) = suspended_session.take() {
         persist_sram_for_suspended(&old);
         drop(old);
         state.suspended_game = None;
     }
 
-    trigger_sfx(state, audio, SfxKind::Confirm);
     audio.stop_bgm();
     let core_mod = state
         .resolved_game_core_mod(&platform.id, &game.rom_path)
@@ -1993,59 +2537,170 @@ fn launch_game_now_opts(
         }
     }
     let plan = build_launch_plan(&launch_platform, game);
+    let try_direct = launch_platform.runner == RunnerKind::Retroarch
+        && core_mod
+            .as_ref()
+            .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
+
+    // Pre-capture the main UI once and clone cover once so launch animations run at solid 60fps.
+    let anim_speed = state.theme().anim_speed;
     let total_ms = if fast_resume_mode {
         0
     } else {
-        launch_duration_ms(state.theme().anim_speed)
+        launch_duration_ms(anim_speed)
     };
-    if total_ms > 0 {
-        let theme_snapshot = state.effective_theme();
-        let start = Instant::now();
-        let mut beat_sent = false;
+    let theme_snapshot = state.effective_theme();
+    let cover_owned = game
+        .cover_path
+        .as_deref()
+        .and_then(|cp| state.get_cover(cp))
+        .cloned();
+    let base_pixels = if total_ms > 0 {
+        render_frame(canvas, state, sys);
+        canvas.pixels.clone()
+    } else {
+        Vec::new()
+    };
+
+    // Play media-tailored launch SFX (linkslot-inspired cart insertion / arcade coin / disc spin)
+    let launch_sfx = match platform.media_type {
+        MediaType::Cart => SfxKind::CartInsert,
+        MediaType::Arcade => SfxKind::ArcadeCoin,
+        MediaType::Disc => SfxKind::DiscSpin,
+    };
+    trigger_sfx(state, audio, launch_sfx);
+
+    // Optical disc direct launch: continuous 60fps spin while loading core in background thread,
+    // transitioning to gameplay as soon as loading completes — with peak-aligned LED breathing-to-solid.
+    let mut preloaded_direct = None;
+    if platform.media_type == MediaType::Disc && try_direct && total_ms > 0 {
+        let lp_bg = launch_platform.clone();
+        let game_bg = game.clone();
+        let cm_bg = core_mod.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = try_load_direct_core(&lp_bg, &game_bg, cm_bg.as_ref());
+            let _ = tx.send(res);
+        });
+
+        let led_on = led.is_enabled();
+        let target_bri = led.user_brightness().clamp(1, 4);
+        if led_on {
+            led.mode(&plan.led_color);
+        }
+        // Start breathing at peak (PI) so initial transition from menu solid LED is seamless
+        let mut breath_phase = std::f32::consts::PI;
+        let mut last_bri: u8 = target_bri;
+        let mut angle_rad: f32 = 0.0;
+        let spin_start = Instant::now();
+        let mut last_frame = spin_start;
+        let mut load_done_at: Option<Instant> = None;
+
         loop {
-            let elapsed = start.elapsed().as_millis() as u64;
-            let p = (elapsed as f32 / total_ms as f32).min(1.0);
-            if !beat_sent && p >= 0.33 {
-                led.beat(4, &plan.led_color);
-                beat_sent = true;
+            let frame_t0 = Instant::now();
+            let dt = frame_t0
+                .duration_since(last_frame)
+                .as_secs_f32()
+                .clamp(0.004, 0.05);
+            last_frame = frame_t0;
+
+            let elapsed_secs = spin_start.elapsed().as_secs_f32();
+            let intro_p = (elapsed_secs / 0.22).clamp(0.0, 1.0);
+            let omega = 2.4 + 5.6 * intro_p;
+            angle_rad = (angle_rad + omega * dt) % std::f32::consts::TAU;
+
+            if preloaded_direct.is_none() {
+                if let Ok(res) = rx.try_recv() {
+                    preloaded_direct = Some(res);
+                    load_done_at = Some(Instant::now());
+                }
             }
-            render_frame(canvas, state, sys);
-            let cover = game.cover_path.as_deref().and_then(|cp| state.get_cover(cp));
-            render_launch_fx(
+
+            // Smooth LED breathing during spin; once loading finishes, if breathing is dim,
+            // continue smoothly along the breathing curve until reaching peak brightness,
+            // then lock solid before entering gameplay (zero abrupt brightness jump).
+            if led_on && target_bri > 1 {
+                let speed = if load_done_at.is_some() { 4.2 } else { 2.85 };
+                breath_phase = (breath_phase + speed * dt).rem_euclid(std::f32::consts::TAU);
+                let wave = 0.5 - 0.5 * breath_phase.cos(); // 0.0 at 0/2π, 1.0 peak at π
+                let bri = (1.0 + wave * (target_bri - 1) as f32).round() as u8;
+                if bri != last_bri {
+                    led.brightness(bri);
+                    last_bri = bri;
+                }
+            }
+
+            render_disc_spin_frame(
                 canvas,
+                &base_pixels,
                 &theme_snapshot,
                 platform,
                 &game.title,
-                cover,
+                cover_owned.as_ref(),
+                intro_p,
+                angle_rad,
+            );
+            let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
+
+            if let Some(done_t) = load_done_at {
+                let near_peak = !led_on
+                    || target_bri <= 1
+                    || last_bri >= target_bri
+                    || (breath_phase - std::f32::consts::PI).abs() < 0.20
+                    || done_t.elapsed().as_millis() >= 1400;
+                if intro_p >= 1.0 && near_peak {
+                    if led_on {
+                        led.mode(&plan.led_color);
+                        led.brightness(target_bri);
+                    }
+                    break;
+                }
+            }
+
+            let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+            if elapsed_us < 16_600 {
+                std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+            }
+        }
+    } else if total_ms > 0 {
+        let start = Instant::now();
+        let mut beat_sent = false;
+        let cover_pres = state.user_prefs.cover_presentation;
+        loop {
+            let frame_t0 = Instant::now();
+            let elapsed = start.elapsed().as_millis() as u64;
+            let p = (elapsed as f32 / total_ms as f32).min(1.0);
+            if !beat_sent && p >= 0.42 {
+                led.beat(4, &plan.led_color);
+                beat_sent = true;
+            }
+            render_launch_fx_fast(
+                canvas,
+                &base_pixels,
+                &theme_snapshot,
+                platform,
+                &game.title,
+                cover_owned.as_ref(),
+                cover_pres,
                 p,
             );
             let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
             if elapsed >= total_ms {
                 break;
             }
-            sdl_slot.as_mut().unwrap().delay(16);
+            let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+            if elapsed_us < 16_600 {
+                std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+            }
         }
     } else {
         led.beat(4, &plan.led_color);
     }
 
-    let cloud_hook = CloudLaunchHook::new(
-        default_cloud_config_path(),
-        ingame::saves_root_dir(),
-        state.catalog.clone(),
-    )
-    .with_games_dir(state.games_dir.clone());
-
-    let try_direct = launch_platform.runner == RunnerKind::Retroarch
-        && core_mod
-            .as_ref()
-            .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
     if try_direct {
-        let _ = cloud_hook.pre_launch(&plan);
-        if let Some(msg) = cloud_hook.take_last_notice() {
-            state.set_toast(msg);
-        }
-        match try_load_direct_core(&launch_platform, game, core_mod.as_ref()) {
+        let load_res = preloaded_direct
+            .unwrap_or_else(|| try_load_direct_core(&launch_platform, game, core_mod.as_ref()));
+        match load_res {
             Ok(core) => {
                 let mut sess = SuspendedSession {
                     platform: launch_platform.clone(),
@@ -2094,12 +2749,6 @@ fn launch_game_now_opts(
                     dirty_frames,
                 );
                 sync_theme_bgm(state, audio);
-                if is_exited {
-                    let _ = cloud_hook.post_exit(&plan, 0);
-                    if let Some(msg) = cloud_hook.take_last_notice() {
-                        state.set_toast(msg);
-                    }
-                }
                 return Ok(());
             }
             Err(err) => {
@@ -2123,9 +2772,24 @@ fn launch_game_now_opts(
     let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
     let force_exit = vol_watcher.force_exit_flag();
     let play_start = Instant::now();
+    let overlay_path = if state.user_prefs.bezel_enabled {
+        let mod_root = state.themes[state.theme_idx].root_dir.as_deref();
+        ingame::find_bezel_path(
+            &ingame::default_bezels_dir(),
+            mod_root,
+            &platform.id,
+            &game.rom_path,
+            state.user_prefs.effective_platform_bezel(&platform.id),
+        )
+        .and_then(|png| flux_core::launcher::ensure_bezel_overlay_cfg(&png))
+        .and_then(|cfg| flux_core::launcher::map_host_bezel_to_chroot(&cfg))
+    } else {
+        None
+    };
     let auto_state_opts = RetroarchAutoStateOpts {
         auto_save: state.user_prefs.effective_auto_save_state(&platform.id),
         auto_load: !skip_auto_load && state.user_prefs.effective_auto_load_state(&platform.id),
+        overlay_path,
     };
     let runner_tier = if launch_platform.runner == RunnerKind::Retroarch {
         "retroarch"
@@ -2140,7 +2804,7 @@ fn launch_game_now_opts(
     );
     let res = execute_launch_plan_cancellable_with_opts(
         &plan,
-        &cloud_hook,
+        &NoopCloudHook,
         Some(&force_exit),
         auto_state_opts,
     );
@@ -2169,9 +2833,6 @@ fn launch_game_now_opts(
     let lcol = state.active_led_color().to_string();
     led_state.set_color(led, &lcol);
     state.record_play_session(&platform.id, game, play_secs);
-    if let Some(msg) = cloud_hook.take_last_notice() {
-        state.set_toast(msg);
-    }
     match res {
         Ok(0) => {}
         Ok(code) => {
@@ -2236,7 +2897,6 @@ fn finish_ingame_return(
 }
 
 /// Headless 1024×768 PNG snapshot exporter (`--dump-frame <dir>`).
-/// Does not touch SDL2 or `/dev/input/event*`.
 pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut canvas = Canvas::new();
     let mut state = AppState::new_for_snapshot(catalog);
@@ -2301,21 +2961,64 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_debug_input_action, should_wake_on_power_unplug};
+    use super::{
+        NetworkSnapshot, SystemStatus, grid_move_down, grid_move_up, parse_debug_input_action,
+        resolve_web_listen_addr, should_wake_on_power_unplug,
+    };
     use crate::sdl2::InputAction;
 
     #[test]
+    fn resolve_web_listen_addr_hides_ip_when_offline_or_loopback() {
+        let mut sys = SystemStatus::snapshot_mock();
+        let mut net = NetworkSnapshot::default();
+        assert_eq!(
+            resolve_web_listen_addr(Some(8080), &sys, &net).as_deref(),
+            Some("192.168.1.88:8080")
+        );
+
+        // Wi-Fi IP takes precedence when Wi-Fi is up
+        net.wifi_ip = Some("10.0.0.15".to_string());
+        assert_eq!(
+            resolve_web_listen_addr(Some(8080), &sys, &net).as_deref(),
+            Some("10.0.0.15:8080")
+        );
+
+        // When offline, stale wifi_ip and loopback must not be surfaced
+        sys.wifi_up = false;
+        sys.lan_ip = None;
+        assert_eq!(resolve_web_listen_addr(Some(8080), &sys, &net), None);
+
+        sys.lan_ip = Some("127.0.0.1".to_string());
+        assert_eq!(resolve_web_listen_addr(Some(8080), &sys, &net), None);
+
+        // Disabled web server never reports an address
+        sys.wifi_up = true;
+        sys.lan_ip = Some("192.168.1.88".to_string());
+        assert_eq!(resolve_web_listen_addr(None, &sys, &net), None);
+    }
+
+    #[test]
+    fn platform_grid_wraps_cleanly_vertically_on_ragged_last_row() {
+        // 10 items in 3 columns: rows [0,1,2], [3,4,5], [6,7,8], [9]
+        assert_eq!(grid_move_up(0, 10, 3), 9);
+        assert_eq!(grid_move_up(1, 10, 3), 7);
+        assert_eq!(grid_move_up(2, 10, 3), 8);
+        assert_eq!(grid_move_down(9, 10, 3), 0);
+        assert_eq!(grid_move_down(7, 10, 3), 1);
+        assert_eq!(grid_move_down(8, 10, 3), 2);
+        assert_eq!(grid_move_down(3, 10, 3), 6);
+        assert_eq!(grid_move_up(6, 10, 3), 3);
+    }
+
+    #[test]
     fn wakes_from_soft_sleep_on_external_power_unplug_edge() {
-        // Started plugged in: staying plugged does not wake; unplugging wakes.
         let mut was_ext = true;
         assert!(!should_wake_on_power_unplug(&mut was_ext, true));
         assert!(was_ext);
         assert!(should_wake_on_power_unplug(&mut was_ext, false));
         assert!(!was_ext);
-        // Staying unplugged does not re-trigger.
         assert!(!should_wake_on_power_unplug(&mut was_ext, false));
 
-        // Started unplugged: plugging in arms detector; later unplugging wakes.
         let mut was_ext_later = false;
         assert!(!should_wake_on_power_unplug(&mut was_ext_later, false));
         assert!(!should_wake_on_power_unplug(&mut was_ext_later, true));
@@ -2326,9 +3029,25 @@ mod tests {
     #[test]
     fn parses_debug_input_actions_case_insensitively() {
         assert_eq!(parse_debug_input_action("START"), Some(InputAction::Exit));
+        assert_eq!(parse_debug_input_action("menu"), Some(InputAction::Menu));
+        assert_eq!(
+            parse_debug_input_action("power_long"),
+            Some(InputAction::PowerLongPress)
+        );
         assert_eq!(parse_debug_input_action("a"), Some(InputAction::Confirm));
         assert_eq!(parse_debug_input_action("  L2 "), Some(InputAction::JumpPrev));
-        assert_eq!(parse_debug_input_action("toggle_favorite"), Some(InputAction::ToggleFavorite));
+        assert_eq!(
+            parse_debug_input_action("toggle_favorite"),
+            Some(InputAction::ToggleFavorite)
+        );
+        assert_eq!(
+            parse_debug_input_action("cloud_sync"),
+            Some(InputAction::CloudSync)
+        );
+        assert_eq!(
+            parse_debug_input_action("Y_LONG"),
+            Some(InputAction::CloudSync)
+        );
         assert_eq!(parse_debug_input_action("unknown_btn"), None);
     }
 }

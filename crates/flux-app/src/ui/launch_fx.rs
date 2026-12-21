@@ -1,14 +1,30 @@
-//! Three parametric launch animations (`cart`, `disc`, `arcade`) ~550ms total.
-//! Shared identically between live playback and headless `--dump-frame` snapshots.
+//! High-FPS parametric launch animations (`cart`, `disc`, `arcade`).
+//!
+//! - Uses a pre-captured snapshot of the main UI (`base_pixels`) dimmed in a single pass
+//!   instead of calling `render_frame()` or expensive per-frame glows/drop shadows, keeping
+//!   frame times well under 16ms on RK3562 for smooth 60fps playback.
+//! - Right-side cover/media glides smoothly from `RIGHT_STAGE_RECT` to screen center while
+//!   dimming the background.
+//! - Cartridge insertion adopts `linkslot`'s two-stage tactile catch curve (initial slide,
+//!   slight pin-catch creep, decisive snap home).
+//! - Optical disc exposes `render_disc_spin_frame` for continuous spinning until background
+//!   core loading completes (no artificial fixed duration).
 
-use super::silhouettes::render_tactile_media;
+use super::silhouettes::render_framed_cover;
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use flux_core::{MediaType, PlatformDef};
-use flux_mod::{AnimationSpeed, ThemeScheme, ThemeVariant};
+use flux_mod::{AnimationSpeed, CoverPresentation, ThemeScheme, ThemeVariant};
+
+/// Matches the right-side showcase rect in `render::render_main_screen`.
+pub const RIGHT_STAGE_RECT: (i32, i32, i32, i32) = (566, 74, 426, 376);
+
+const CART_CATCH_IN: f32 = 0.42;
+const CART_CATCH_OUT: f32 = 0.62;
+const CART_CREEP: f32 = 0.03;
 
 pub fn launch_duration_ms(speed: AnimationSpeed) -> u64 {
     match speed {
-        AnimationSpeed::Full => 550,
+        AnimationSpeed::Full => 540,
         AnimationSpeed::Fast => 260,
         AnimationSpeed::Off => 0,
     }
@@ -24,20 +40,50 @@ fn ease_in_quad(t: f32) -> f32 {
     t * t
 }
 
-fn ease_out_back(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let c1 = 1.70158;
-    let c3 = c1 + 1.0;
-    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+fn quintic_ease(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
 }
 
-/// Render a single frame of the launch transition at normalized progress `p` in `0.0..=1.0`.
-pub fn render_launch_fx(
+/// Two-stage tactile cartridge insertion curve inspired by `linkslot`:
+/// glides smoothly to the connector catch (`0..0.42`), pauses with subtle resistance creep
+/// (`0.42..0.62`), then snaps decisively home (`0.62..1.0`).
+pub fn cart_insert_curve(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < CART_CATCH_IN {
+        quintic_ease(t / CART_CATCH_IN) * 0.46
+    } else if t < CART_CATCH_OUT {
+        let u = (t - CART_CATCH_IN) / (CART_CATCH_OUT - CART_CATCH_IN);
+        0.46 + u * CART_CREEP
+    } else {
+        let u = (t - CART_CATCH_OUT) / (1.0 - CART_CATCH_OUT);
+        0.46 + CART_CREEP + quintic_ease(u) * (1.0 - 0.46 - CART_CREEP)
+    }
+}
+
+fn lerp_i32(a: i32, b: i32, t: f32) -> i32 {
+    (a as f32 + (b - a) as f32 * t).round() as i32
+}
+
+fn lerp_rect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), t: f32) -> (i32, i32, i32, i32) {
+    (
+        lerp_i32(a.0, b.0, t),
+        lerp_i32(a.1, b.1, t),
+        lerp_i32(a.2, b.2, t),
+        lerp_i32(a.3, b.3, t),
+    )
+}
+
+/// Render a single 60fps launch frame using a pre-captured `base_pixels` UI snapshot.
+#[allow(clippy::too_many_arguments)]
+pub fn render_launch_fx_fast(
     canvas: &mut Canvas,
+    base_pixels: &[u32],
     theme: &ThemeScheme,
     platform: &PlatformDef,
     game_title: &str,
     cover: Option<&DecodedImage>,
+    cover_pres: CoverPresentation,
     p: f32,
 ) {
     let p = p.clamp(0.0, 1.0);
@@ -50,204 +96,264 @@ pub fn render_launch_fx(
     let hairline = with_alpha(if is_light { 0x0000_0000 } else { 0x00FF_FFFF }, 40);
 
     match platform.media_type {
-        MediaType::Cart => render_cart_fx(
-            canvas, theme, platform, game_title, cover, accent, card_bg, surface, txt_main,
-            txt_muted, hairline, is_light, p,
-        ),
-        MediaType::Disc => render_disc_fx(
-            canvas, theme, platform, game_title, cover, accent, card_bg, surface, txt_main,
-            txt_muted, hairline, is_light, p,
-        ),
-        MediaType::Arcade => render_arcade_fx(
-            canvas, theme, platform, game_title, accent, card_bg, surface, txt_main, txt_muted,
-            hairline, p,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_cart_fx(
-    canvas: &mut Canvas,
-    theme: &ThemeScheme,
-    platform: &PlatformDef,
-    title: &str,
-    cover: Option<&DecodedImage>,
-    accent: u32,
-    card_bg: u32,
-    surface: u32,
-    txt_main: u32,
-    txt_muted: u32,
-    hairline: u32,
-    is_light: bool,
-    p: f32,
-) {
-    let cx = SCREEN_W as i32 / 2;
-    let cy = SCREEN_H as i32 / 2;
-
-    // Phase 1 (0..0.33): dim background & gather radial accent glow
-    let dim_alpha = if p < 0.33 {
-        (ease_out_cubic(p / 0.33) * 236.0) as u8
-    } else {
-        236
-    };
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0006_080D, dim_alpha));
-    let glow_r = if p < 0.33 {
-        (220.0 + 180.0 * ease_out_cubic(p / 0.33)) as i32
-    } else {
-        400
-    };
-    canvas.draw_radial_glow(cx, cy + 20, glow_r, accent, 0.32);
-
-    // Phase 2 (0.33..0.76): downward slot-insertion with eased bounce + slot seam gleam
-    let insert_y = if p < 0.33 {
-        let t = ease_out_cubic(p / 0.33);
-        (-28.0 * (1.0 - t)) as i32
-    } else if p < 0.76 {
-        let t = (p - 0.33) / 0.43;
-        (ease_out_back(t) * 92.0) as i32
-    } else {
-        92
-    };
-
-    let stage_w = 340;
-    let stage_h = 370;
-    let stage_x = cx - stage_w / 2;
-    let stage_y = cy - stage_h / 2 - 20 + insert_y;
-    let shadow_str = if p < 0.33 { 0.55 } else { 0.25 };
-
-    if let Some(img) = cover {
-        canvas.draw_drop_shadow(stage_x + 20, stage_y + 16, stage_w - 40, stage_h - 32, 12, shadow_str);
-        canvas.draw_image_fit(img, stage_x + 20, stage_y + 16, stage_w - 40, stage_h - 32);
-    } else {
-        render_tactile_media(
+        MediaType::Cart => render_cart_fx_fast(
             canvas,
+            base_pixels,
             theme,
             platform,
-            title,
+            game_title,
+            cover,
+            cover_pres,
             accent,
             card_bg,
             surface,
             txt_main,
             txt_muted,
             hairline,
-            shadow_str,
             is_light,
-            stage_x,
-            stage_y,
-            stage_w,
-            stage_h,
-        );
-    }
-
-    // Cartridge slot housing with metallic bevel lip so the lower edge of the cart disappears into the slot
-    let slot_y = cy + 168;
-    canvas.fill_round_rect(cx - 216, slot_y, 432, 124, 14, 0xFF0B_0E15);
-    canvas.stroke_round_rect(cx - 216, slot_y, 432, 124, 14, with_alpha(0x00FF_FFFF, 36));
-    canvas.fill_rect(cx - 208, slot_y, 416, 6, 0xFF04_0508);
-    canvas.fill_rect(cx - 214, slot_y, 428, 1, with_alpha(0x00FF_FFFF, 85));
-    canvas.fill_rect(cx - 210, slot_y + 1, 420, 2, with_alpha(accent, 150));
-    if (0.33..=0.78).contains(&p) {
-        let seam_t = ((p - 0.33) / 0.45).clamp(0.0, 1.0);
-        let seam_w = (40.0 + 360.0 * (1.0 - (seam_t * 2.0 - 1.0).abs())) as i32;
-        canvas.fill_round_rect(cx - seam_w / 2, slot_y, seam_w, 3, 2, with_alpha(accent, 240));
-    }
-
-    // Phase 3 (0.76..1.0): clean fade to black
-    if p > 0.76 {
-        let fade = ease_in_quad((p - 0.76) / 0.24);
-        canvas.fill_rect(
-            0,
-            0,
-            SCREEN_W as i32,
-            SCREEN_H as i32,
-            with_alpha(0x0000_0000, (fade * 255.0) as u8),
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_disc_fx(
-    canvas: &mut Canvas,
-    theme: &ThemeScheme,
-    platform: &PlatformDef,
-    title: &str,
-    cover: Option<&DecodedImage>,
-    accent: u32,
-    card_bg: u32,
-    surface: u32,
-    txt_main: u32,
-    txt_muted: u32,
-    hairline: u32,
-    is_light: bool,
-    p: f32,
-) {
-    let cx = SCREEN_W as i32 / 2;
-    let cy = SCREEN_H as i32 / 2;
-
-    let dim_alpha = if p < 0.33 {
-        (ease_out_cubic(p / 0.33) * 232.0) as u8
-    } else {
-        232
-    };
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0006_080D, dim_alpha));
-
-    // Expanding soft radial halo during spin-up (0.33..0.76)
-    let halo_r = if p < 0.33 {
-        240
-    } else {
-        240 + (ease_out_cubic((p - 0.33) / 0.43) * 240.0) as i32
-    };
-    canvas.draw_radial_glow(cx, cy, halo_r, accent, 0.36);
-
-    if let Some(img) = cover {
-        canvas.draw_drop_shadow(cx - 170, cy - 170, 340, 340, 20, 0.45);
-        canvas.draw_image_fit(img, cx - 170, cy - 170, 340, 340);
-    } else {
-        render_tactile_media(
+            p,
+        ),
+        MediaType::Disc => {
+            let intro_p = (p / 0.30).clamp(0.0, 1.0);
+            let angle = p * 12.0;
+            render_disc_spin_frame(
+                canvas,
+                base_pixels,
+                theme,
+                platform,
+                game_title,
+                cover,
+                intro_p,
+                angle,
+            );
+            if p > 0.82 {
+                let fade = ease_in_quad((p - 0.82) / 0.18);
+                canvas.fill_rect(
+                    0,
+                    0,
+                    SCREEN_W as i32,
+                    SCREEN_H as i32,
+                    with_alpha(0x0000_0000, (fade * 255.0) as u8),
+                );
+            }
+        }
+        MediaType::Arcade => render_arcade_fx_fast(
             canvas,
+            base_pixels,
             theme,
             platform,
-            title,
+            game_title,
+            cover,
+            cover_pres,
             accent,
             card_bg,
             surface,
             txt_main,
             txt_muted,
             hairline,
-            0.45,
             is_light,
-            cx - 190,
-            cy - 190,
-            380,
-            380,
-        );
+            p,
+        ),
     }
+}
 
-    // Subtle inner label ring separating printed label area from outer data track
-    canvas.stroke_circle(cx, cy, 146, with_alpha(accent, 75));
-    // Outer translucent data-track band
-    canvas.stroke_circle(cx, cy, 174, with_alpha(accent, 130));
-    canvas.stroke_circle(cx, cy, 184, with_alpha(accent, 55));
+/// Backward-compatible wrapper used by headless `--dump-frame` and unit tests.
+pub fn render_launch_fx(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    game_title: &str,
+    cover: Option<&DecodedImage>,
+    p: f32,
+) {
+    let base = canvas.pixels.clone();
+    render_launch_fx_fast(
+        canvas,
+        &base,
+        theme,
+        platform,
+        game_title,
+        cover,
+        CoverPresentation::Framed,
+        p,
+    );
+}
 
-    // Specular sweep / accelerating spin markers strictly on outer track band (r = 179)
-    let angle = if p < 0.33 {
-        (p / 0.33) * 0.9
-    } else {
-        0.9 + ease_in_quad((p - 0.33) / 0.67) * 14.0
-    };
-    for k in 0..3 {
-        let base_a = angle + (k as f32) * 2.094;
-        for (trail, rad, alpha) in [(0.0f32, 4, 235u8), (0.09, 3, 150), (0.18, 2, 85)] {
-            let a = base_a - trail;
-            let rx = cx + (a.cos() * 179.0) as i32;
-            let ry = cy + (a.sin() * 179.0) as i32;
-            canvas.fill_circle(rx, ry, rad + 3, with_alpha(accent, alpha / 2));
-            canvas.fill_circle(rx, ry, rad, with_alpha(0x00FF_FFFF, alpha));
+/// Continuous 60fps optical disc spin renderer with NO fixed duration:
+/// - `intro_p` (`0.0..=1.0`, ~220ms) glides & enlarges the disc from `RIGHT_STAGE_RECT`
+///   to screen center while dimming `base_pixels`.
+/// - `angle_rad` continuously rotates the printed disc label and outer data-track sweep
+///   until background core loading finishes.
+#[allow(clippy::too_many_arguments)]
+pub fn render_disc_spin_frame(
+    canvas: &mut Canvas,
+    base_pixels: &[u32],
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    game_title: &str,
+    cover: Option<&DecodedImage>,
+    intro_p: f32,
+    angle_rad: f32,
+) {
+    let intro = ease_out_cubic(intro_p.clamp(0.0, 1.0));
+    let is_light = theme.variant == ThemeVariant::Light;
+    let accent = parse_hex_color(&platform.theme_color, 0xFF38_BDF8);
+    let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
+    let txt_muted = parse_hex_color(&theme.text_muted, 0xFF8B_96AC);
+    let hairline = with_alpha(if is_light { 0x0000_0000 } else { 0x00FF_FFFF }, 42);
+
+    let dim_alpha = (intro * 226.0) as u8;
+    canvas.dim_pixels_into(base_pixels, dim_alpha);
+
+    let cx = SCREEN_W as i32 / 2;
+    let cy = SCREEN_H as i32 / 2 - 14;
+    let target_rect = (cx - 202, cy - 202, 404, 404);
+    let (sx, sy, sw, sh) = lerp_rect(RIGHT_STAGE_RECT, target_rect, intro);
+    let cur_cx = sx + sw / 2;
+    let cur_cy = sy + sh / 2;
+
+    render_framed_cover(
+        canvas,
+        theme,
+        platform,
+        game_title,
+        cover,
+        angle_rad,
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        txt_muted,
+        hairline,
+        0.0,
+        is_light,
+        sx,
+        sy,
+        sw,
+        sh,
+    );
+
+    // Outer translucent data-track rings + rotating specular markers
+    let ring_r = ((sw.min(sh) / 2) - 4).max(72);
+    let outer_a = (intro * 150.0) as u8;
+    if outer_a > 8 {
+        canvas.stroke_circle(cur_cx, cur_cy, ring_r + 6, with_alpha(accent, outer_a));
+        canvas.stroke_circle(cur_cx, cur_cy, ring_r + 14, with_alpha(accent, outer_a / 2));
+
+        let orbit_r = (ring_r + 10) as f32;
+        for k in 0..3 {
+            let base_a = angle_rad + (k as f32) * 2.094_395;
+            for (trail, rad, alpha) in [(0.0f32, 4, 235u8), (0.11, 3, 145), (0.22, 2, 80)] {
+                let a = base_a - trail;
+                let rx = cur_cx + (a.cos() * orbit_r) as i32;
+                let ry = cur_cy + (a.sin() * orbit_r) as i32;
+                let eff_a = ((alpha as f32) * intro) as u8;
+                canvas.fill_circle(rx, ry, rad + 2, with_alpha(accent, eff_a / 2));
+                canvas.fill_circle(rx, ry, rad, with_alpha(0x00FF_FFFF, eff_a));
+            }
         }
     }
 
-    if p > 0.76 {
-        let fade = ease_in_quad((p - 0.76) / 0.24);
+    // Subtle status pill below the spinning disc
+    if intro > 0.35 {
+        let pill_a = (((intro - 0.35) / 0.65).clamp(0.0, 1.0) * 215.0) as u8;
+        let pill_w = 240;
+        let pill_h = 38;
+        let pill_x = cx - pill_w / 2;
+        let pill_y = cy + 224;
+        canvas.fill_round_rect(pill_x, pill_y, pill_w, pill_h, 19, with_alpha(0x0010_1522, pill_a));
+        canvas.stroke_round_rect(pill_x, pill_y, pill_w, pill_h, 19, with_alpha(accent, pill_a));
+        let lbl_sz = theme.scaled_font(18);
+        canvas.draw_text_centered(
+            cx,
+            pill_y + (pill_h - lbl_sz as i32) / 2,
+            lbl_sz,
+            with_alpha(0x00F4_F6FA, pill_a),
+            pill_w - 20,
+            "正在读取光盘…",
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cart_fx_fast(
+    canvas: &mut Canvas,
+    base_pixels: &[u32],
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    title: &str,
+    cover: Option<&DecodedImage>,
+    cover_pres: CoverPresentation,
+    accent: u32,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_muted: u32,
+    hairline: u32,
+    is_light: bool,
+    p: f32,
+) {
+    let cx = SCREEN_W as i32 / 2;
+    let cy = SCREEN_H as i32 / 2;
+
+    // Phase 1 (0..0.30): glide & enlarge right-side cartridge to center while dimming UI
+    let intro = if p < 0.30 {
+        ease_out_cubic(p / 0.30)
+    } else {
+        1.0
+    };
+    let dim_alpha = (intro * 228.0) as u8;
+    canvas.dim_pixels_into(base_pixels, dim_alpha);
+
+    let center_rect = (cx - 196, cy - 224, 392, 412);
+    let (mut sx, mut sy, sw, sh) = lerp_rect(RIGHT_STAGE_RECT, center_rect, intro);
+
+    // Phase 2 (0.30..0.82): two-stage linkslot tactile insertion downward into slot
+    if p >= 0.30 {
+        let ins_t = ((p - 0.30) / 0.52).clamp(0.0, 1.0);
+        let drop_px = (cart_insert_curve(ins_t) * 142.0).round() as i32;
+        sy += drop_px;
+        sx = center_rect.0;
+    }
+
+    if cover_pres == CoverPresentation::Raw {
+        if let Some(img) = cover {
+            canvas.draw_image_fit(img, sx + 16, sy + 14, sw - 32, sh - 28);
+        } else {
+            render_framed_cover(
+                canvas, theme, platform, title, None, 0.0, accent, card_bg, surface, txt_main,
+                txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+            );
+        }
+    } else {
+        render_framed_cover(
+            canvas, theme, platform, title, cover, 0.0, accent, card_bg, surface, txt_main,
+            txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+        );
+    }
+
+    // Cartridge slot housing rises smoothly from bottom during Phase 1 so the cart slides into it
+    let slot_y_target = cy + 164;
+    let slot_y = lerp_i32(SCREEN_H as i32 + 20, slot_y_target, intro);
+    canvas.fill_round_rect(cx - 224, slot_y, 448, 160, 16, 0xFF0A_0D14);
+    canvas.stroke_round_rect(cx - 224, slot_y, 448, 160, 16, with_alpha(0x00FF_FFFF, 38));
+    // Dark recessed slot mouth + metallic bevel lip
+    canvas.fill_rect(cx - 214, slot_y, 428, 7, 0xFF03_0407);
+    canvas.fill_rect(cx - 220, slot_y, 440, 1, with_alpha(0x00FF_FFFF, 90));
+    canvas.fill_rect(cx - 216, slot_y + 1, 432, 2, with_alpha(accent, 145));
+
+    // Dynamic accent seam gleam pulsing during catch & lock-in
+    if (0.30..=0.84).contains(&p) {
+        let seam_t = ((p - 0.30) / 0.54).clamp(0.0, 1.0);
+        let seam_w = (44.0 + 380.0 * (1.0 - (seam_t * 2.0 - 1.0).abs())) as i32;
+        canvas.fill_round_rect(cx - seam_w / 2, slot_y, seam_w, 3, 2, with_alpha(accent, 245));
+    }
+
+    // Phase 3 (0.82..1.0): clean fade to black
+    if p > 0.82 {
+        let fade = ease_in_quad((p - 0.82) / 0.18);
         canvas.fill_rect(
             0,
             0,
@@ -259,41 +365,37 @@ fn render_disc_fx(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_arcade_fx(
+fn render_arcade_fx_fast(
     canvas: &mut Canvas,
+    base_pixels: &[u32],
     theme: &ThemeScheme,
     platform: &PlatformDef,
     title: &str,
+    cover: Option<&DecodedImage>,
+    cover_pres: CoverPresentation,
     accent: u32,
     card_bg: u32,
     surface: u32,
     txt_main: u32,
     txt_muted: u32,
     hairline: u32,
+    is_light: bool,
     p: f32,
 ) {
     let cx = SCREEN_W as i32 / 2;
     let cy = SCREEN_H as i32 / 2;
 
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, 0xEB06_080D);
-
-    // Subtle CRT horizontal scanlines
-    for y in (0..SCREEN_H as i32).step_by(6) {
-        canvas.fill_rect(0, y, SCREEN_W as i32, 2, with_alpha(0x0000_0000, 75));
-    }
-
-    // Phase 3 (0.73..1.0): CRT vertical collapse to horizontal bright line then black
-    if p > 0.73 {
-        let t = ((p - 0.73) / 0.27).clamp(0.0, 1.0);
+    // Phase 3 (0.76..1.0): CRT vertical collapse to horizontal bright line then black
+    if p > 0.76 {
+        let t = ((p - 0.76) / 0.24).clamp(0.0, 1.0);
         let collapse_h = ((1.0 - ease_out_cubic(t)) * 320.0).max(3.0) as i32;
         let collapse_w = if t < 0.7 {
             540
         } else {
             (540.0 * (1.0 - (t - 0.7) / 0.3)) as i32
         };
-        canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, 0xFF00_0000);
+        canvas.pixels.fill(0xFF00_0000);
         if collapse_w > 4 {
-            canvas.draw_radial_glow(cx, cy, 180, accent, 0.28 * (1.0 - t));
             canvas.fill_round_rect(
                 cx - collapse_w / 2,
                 cy - collapse_h / 2,
@@ -307,58 +409,63 @@ fn render_arcade_fx(
                 cy - 1,
                 collapse_w,
                 2,
-                with_alpha(0x00FF_FFFF, (240.0 * (1.0 - t)) as u8),
+                with_alpha(0x00FF_FFFF, (245.0 * (1.0 - t)) as u8),
             );
         }
         return;
     }
 
-    // Phase 1 & 2: CRT marquee frame + restrained 2-pulse "COIN / START"
-    let fw = 520;
-    let fh = 290;
-    let fx = cx - fw / 2;
-    let fy = cy - fh / 2;
-    canvas.draw_radial_glow(cx, cy, 340, accent, 0.24);
-    canvas.draw_drop_shadow(fx, fy, fw, fh, 18, 0.55);
-    canvas.fill_round_rect(fx, fy, fw, fh, 18, card_bg);
-    canvas.stroke_round_rect(fx, fy, fw, fh, 18, with_alpha(accent, 190));
-
-    canvas.fill_round_rect(fx + 24, fy + 22, fw - 48, 36, 8, with_alpha(accent, 210));
-    canvas.draw_text_centered(
-        cx,
-        fy + 29,
-        theme.scaled_font(19),
-        0xFF0A_0D12,
-        fw - 64,
-        &platform.name,
-    );
-
-    canvas.fill_round_rect(fx + 24, fy + 74, fw - 48, 130, 12, surface);
-    canvas.stroke_round_rect(fx + 24, fy + 74, fw - 48, 130, 12, hairline);
-    canvas.draw_text_centered(
-        cx,
-        fy + 122,
-        theme.scaled_font(29),
-        txt_main,
-        fw - 64,
-        title,
-    );
-
-    // Two gentle geometric pulses between p = 0.29 and 0.73
-    let pulse_on = if p < 0.29 {
-        true
+    let intro = if p < 0.30 {
+        ease_out_cubic(p / 0.30)
     } else {
-        let phase = ((p - 0.29) / 0.44) * 4.0;
-        (phase.floor() as i32) % 2 == 0
+        1.0
     };
-    let pill_col = if pulse_on {
-        with_alpha(accent, 235)
+    canvas.dim_pixels_into(base_pixels, (intro * 228.0) as u8);
+
+    let center_rect = (cx - 224, cy - 196, 448, 362);
+    let (sx, sy, sw, sh) = lerp_rect(RIGHT_STAGE_RECT, center_rect, intro);
+
+    if cover_pres == CoverPresentation::Raw {
+        if let Some(img) = cover {
+            canvas.draw_image_fit(img, sx + 16, sy + 14, sw - 32, sh - 28);
+        } else {
+            render_framed_cover(
+                canvas, theme, platform, title, None, 0.0, accent, card_bg, surface, txt_main,
+                txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+            );
+        }
     } else {
-        with_alpha(txt_muted, 80)
-    };
-    let pill_txt = if pulse_on { 0xFF0A_0D12 } else { txt_muted };
-    canvas.fill_round_rect(cx - 120, fy + 222, 240, 42, 21, pill_col);
-    canvas.draw_text_centered(cx, fy + 232, theme.scaled_font(19), pill_txt, 220, "COIN  ·  START");
+        render_framed_cover(
+            canvas, theme, platform, title, cover, 0.0, accent, card_bg, surface, txt_main,
+            txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+        );
+    }
+
+    // Two gentle geometric COIN · START pulses once centered
+    if intro > 0.55 {
+        let pulse_on = if p < 0.32 {
+            true
+        } else {
+            let phase = ((p - 0.32) / 0.44) * 4.0;
+            (phase.floor() as i32) % 2 == 0
+        };
+        let pill_col = if pulse_on {
+            with_alpha(accent, 235)
+        } else {
+            with_alpha(txt_muted, 85)
+        };
+        let pill_txt = if pulse_on { 0xFF0A_0D12 } else { txt_muted };
+        let py = center_rect.1 + center_rect.3 + 22;
+        canvas.fill_round_rect(cx - 126, py, 252, 42, 21, pill_col);
+        canvas.draw_text_centered(
+            cx,
+            py + 10,
+            theme.scaled_font(19),
+            pill_txt,
+            230,
+            "COIN  ·  START",
+        );
+    }
 }
 
 #[cfg(test)]
@@ -367,9 +474,21 @@ mod tests {
 
     #[test]
     fn launch_duration_scales_with_speed() {
-        assert_eq!(launch_duration_ms(AnimationSpeed::Full), 550);
+        assert_eq!(launch_duration_ms(AnimationSpeed::Full), 540);
         assert_eq!(launch_duration_ms(AnimationSpeed::Fast), 260);
         assert_eq!(launch_duration_ms(AnimationSpeed::Off), 0);
+    }
+
+    #[test]
+    fn cart_insert_curve_is_monotonic_with_catch_plateau() {
+        let a = cart_insert_curve(0.0);
+        let b = cart_insert_curve(0.42);
+        let c = cart_insert_curve(0.62);
+        let d = cart_insert_curve(1.0);
+        assert!((a - 0.0).abs() < 1e-4);
+        assert!((b - 0.46).abs() < 1e-4);
+        assert!((c - 0.49).abs() < 1e-4);
+        assert!((d - 1.0).abs() < 1e-4);
     }
 
     #[test]

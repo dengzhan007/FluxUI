@@ -224,20 +224,23 @@ pub enum InputAction {
     Down,
     Left,
     Right,
-    Confirm,      // A
-    Back,         // B / FN
-    Home,         // HOME (BTN_MODE)
-    PlatformMenu, // Y
+    Confirm,        // A
+    Back,           // B (BTN_SOUTH)
+    Menu,           // BACK / FN (BTN_TRIGGER_HAPPY1 | KEY_BACK, keyboard M)
+    Home,           // HOME (BTN_MODE)
+    PlatformMenu,   // Short-press Y (< 1000ms)
+    CloudSync,      // Long-press Y (>= 1000ms)
     ToggleFavorite, // SELECT / F
-    ToggleTheme,  // X / T
-    PrevCat,      // L1
-    NextCat,      // R1
-    JumpPrev,     // L2 / [
-    JumpNext,     // R2 / ]
-    Exit,         // Start / Esc
-    VolumeUp,     // Volume + / =
-    VolumeDown,   // Volume - / -
-    PowerButton,  // Short-press KEY_POWER (116)
+    ToggleTheme,    // X / T
+    PrevCat,        // L1
+    NextCat,        // R1
+    JumpPrev,       // L2 / [
+    JumpNext,       // R2 / ]
+    Exit,           // Start / Esc
+    VolumeUp,       // Volume + / =
+    VolumeDown,     // Volume - / -
+    PowerButton,    // Short-press KEY_POWER (116, < 900ms)
+    PowerLongPress, // Long-press KEY_POWER (116, >= 900ms)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -279,6 +282,7 @@ mod unix_impl {
     const SDLK_LEFT: i32 = 0x4000_0050;
     const SDLK_DOWN: i32 = 0x4000_0051;
     const SDLK_UP: i32 = 0x4000_0052;
+    const SDLK_M: i32 = b'm' as i32;
     const SDLK_Y: i32 = b'y' as i32;
     const SDLK_Q: i32 = b'q' as i32;
     const SDLK_T: i32 = b't' as i32;
@@ -663,6 +667,13 @@ impl SdlVideo {
         self.evdevs.iter().any(EvdevDevice::a_held)
     }
 
+    pub fn y_hold_progress(&self) -> f32 {
+        self.evdevs
+            .iter()
+            .map(EvdevDevice::y_hold_progress)
+            .fold(0.0f32, f32::max)
+    }
+
     pub fn poll_actions(&mut self, axis_state: &mut (i8, i8)) -> Vec<InputAction> {
         let mut actions = Vec::new();
         let use_evdev = !self.evdevs.is_empty();
@@ -685,6 +696,7 @@ impl SdlVideo {
                         SDLK_RIGHT => actions.push(InputAction::Right),
                         SDLK_RETURN | SDLK_SPACE => actions.push(InputAction::Confirm),
                         SDLK_BACKSPACE => actions.push(InputAction::Back),
+                        SDLK_M => actions.push(InputAction::Menu),
                         SDLK_T => actions.push(InputAction::ToggleTheme),
                         SDLK_F => actions.push(InputAction::ToggleFavorite),
                         SDLK_LBRACKET => actions.push(InputAction::JumpPrev),
@@ -1039,6 +1051,14 @@ impl SdlVideo {
         _color: DisplayColorUniforms,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    pub fn is_a_held(&self) -> bool {
+        false
+    }
+
+    pub fn y_hold_progress(&self) -> f32 {
+        0.0
     }
 
     pub fn poll_actions(&mut self, _axis_state: &mut (i8, i8)) -> Vec<InputAction> {
