@@ -170,15 +170,8 @@ pub fn find_bezel_path(
     None
 }
 
-fn load_bezel_for_game(
-    bezels_dir: &Path,
-    mod_root: Option<&Path>,
-    platform_id: &str,
-    rom_path: &Path,
-    platform_bezel_pref: Option<&str>,
-) -> Option<Vec<u32>> {
-    let path = find_bezel_path(bezels_dir, mod_root, platform_id, rom_path, platform_bezel_pref)?;
-    let img = load_image(&path)?;
+fn load_and_scale_bezel_png(path: &Path) -> Option<Vec<u32>> {
+    let img = load_image(path)?;
     if img.width == 0 || img.height == 0 {
         return None;
     }
@@ -195,6 +188,74 @@ fn load_bezel_for_game(
         }
     }
     Some(scaled)
+}
+
+fn load_bezel_for_game(
+    bezels_dir: &Path,
+    mod_root: Option<&Path>,
+    platform_id: &str,
+    rom_path: &Path,
+    platform_bezel_pref: Option<&str>,
+) -> Option<Vec<u32>> {
+    let path = find_bezel_path(bezels_dir, mod_root, platform_id, rom_path, platform_bezel_pref)?;
+    load_and_scale_bezel_png(&path)
+}
+
+/// Decode and scale a bezel PNG to `1024×768`, detect its transparent viewport hole,
+/// and atomically write the `FXBZ` raw RGBA8888 payload consumed by `libflux_bezel_hook.so`.
+pub fn prepare_wayland_bezel_raw(
+    png_path: &Path,
+    dst_path: &Path,
+) -> Result<Option<flux_libretro::BezelHole>, String> {
+    use std::io::Write;
+
+    let pixels = load_and_scale_bezel_png(png_path)
+        .ok_or_else(|| format!("failed to decode bezel PNG {}", png_path.display()))?;
+    let hole = flux_libretro::detect_bezel_transparent_hole(&pixels, SCREEN_W, SCREEN_H);
+
+    if let Some(parent) = dst_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create bezel dir {}: {e}", parent.display()))?;
+        }
+    }
+
+    let mut tmp_os = dst_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    {
+        let file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+        let mut w = std::io::BufWriter::new(file);
+        w.write_all(b"FXBZ")
+            .map_err(|e| format!("failed to write FXBZ magic: {e}"))?;
+        w.write_all(&(SCREEN_W as u32).to_le_bytes())
+            .map_err(|e| format!("failed to write FXBZ width: {e}"))?;
+        w.write_all(&(SCREEN_H as u32).to_le_bytes())
+            .map_err(|e| format!("failed to write FXBZ height: {e}"))?;
+        w.write_all(&0u32.to_le_bytes())
+            .map_err(|e| format!("failed to write FXBZ flags: {e}"))?;
+        let mut rgba = Vec::with_capacity(SCREEN_W * SCREEN_H * 4);
+        for px in pixels {
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            let a = ((px >> 24) & 0xFF) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        w.write_all(&rgba)
+            .map_err(|e| format!("failed to write FXBZ pixels: {e}"))?;
+        w.flush()
+            .map_err(|e| format!("failed to flush FXBZ file: {e}"))?;
+    }
+
+    fs::rename(&tmp_path, dst_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to rename bezel raw {}: {e}", dst_path.display())
+    })?;
+
+    Ok(hole)
 }
 
 #[inline]
@@ -3173,6 +3234,67 @@ mod tests {
             find_bezel_path(&root, None, "gba", rom, Some("sp_silver.png")),
             Some(plat_dir.join("Metroid.png"))
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepares_wayland_bezel_raw_fxbz_and_detects_transparent_hole() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_wayland_bezel_raw_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Build a synthetic 256×192 RGBA PNG (1/4 of 1024×768) with a transparent hole at (8, 5, 240, 136).
+        let w = 256usize;
+        let h = 192usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                let in_hole = (8..248).contains(&x) && (5..141).contains(&y);
+                if in_hole {
+                    rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba[off..off + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+                }
+            }
+        }
+        let png_path = root.join("psp_test.png");
+        {
+            let file = fs::File::create(&png_path).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+
+        let raw_path = root.join("flux-bezel.rgba");
+        let hole = prepare_wayland_bezel_raw(&png_path, &raw_path)
+            .expect("prepare_wayland_bezel_raw succeeded")
+            .expect("transparent hole detected");
+
+        assert_eq!(hole.x, 32);
+        assert_eq!(hole.y, 20);
+        assert_eq!(hole.w, 960);
+        assert_eq!(hole.h, 544);
+        assert_eq!(hole.canvas_w, SCREEN_W);
+        assert_eq!(hole.canvas_h, SCREEN_H);
+
+        let bytes = fs::read(&raw_path).unwrap();
+        assert_eq!(bytes.len(), 16 + SCREEN_W * SCREEN_H * 4);
+        assert_eq!(&bytes[0..4], b"FXBZ");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), SCREEN_W as u32);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), SCREEN_H as u32);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
+        // Top-left corner pixel is opaque (0x12, 0x34, 0x56, 0xFF)
+        assert_eq!(&bytes[16..20], &[0x12, 0x34, 0x56, 0xFF]);
+        // Center of hole (512, 292) is fully transparent
+        let hole_px = 16 + (292 * SCREEN_W + 512) * 4;
+        assert_eq!(bytes[hole_px + 3], 0);
 
         let _ = fs::remove_dir_all(&root);
     }
