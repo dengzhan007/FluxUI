@@ -17,8 +17,9 @@ pub use history::{
 };
 pub use launcher::{
     LaunchCommand, LaunchHook, LaunchPlan, NoopLaunchHook, RetroarchAutoStateOpts,
-    build_chroot_retroarch_cfg_with_opts, build_launch_plan, execute_launch_plan,
-    execute_launch_plan_cancellable, execute_launch_plan_cancellable_with_opts,
+    WaylandBezelHole, build_chroot_retroarch_cfg_with_opts, build_launch_plan,
+    execute_launch_plan, execute_launch_plan_cancellable,
+    execute_launch_plan_cancellable_with_opts,
 };
 pub use platform::{
     MediaType, PlatformCatalog, PlatformCategory, PlatformDef, PlatformSaveRule, RunnerKind,
