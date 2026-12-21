@@ -232,13 +232,20 @@ pub fn render_frame_with_net(
             let idx_sz = theme.scaled_font(22);
             let sub_sz = theme.scaled_font(21);
             let (header_title, idx_badge, sub) = if is_virtual {
-                let title = match state.current_category() {
+                let base_title = match state.current_category() {
                     CategoryTab::Recent => "最近游玩",
                     CategoryTab::Favorite => "我的收藏",
                     _ => "",
                 };
-                let sub = format!("{} 款游戏 · 跨平台视图", browse_items.len());
-                (title.to_string(), format!("{:02} 款", browse_items.len()), sub)
+                if let Some(fp) = state.virtual_filter_platform() {
+                    let short = grid_short_name(&fp.name);
+                    let title = format!("{base_title} · {short}");
+                    let sub = format!("{} 款游戏 · 按 B 显示全部", browse_items.len());
+                    (title, format!("{:02} 款", browse_items.len()), sub)
+                } else {
+                    let sub = format!("{} 款游戏 · 跨平台视图 · Y 筛选平台", browse_items.len());
+                    (base_title.to_string(), format!("{:02} 款", browse_items.len()), sub)
+                }
             } else {
                 let lib = active_lib.as_ref().unwrap();
                 let title = if let Some(folder) = state.current_folder.as_deref() {
@@ -790,7 +797,9 @@ pub fn render_frame_with_net(
                 Some(BrowseItem::Game(row)) if state.is_suspended_rom(&row.game.rom_path) => "继续",
                 _ => "启动",
             };
-            let b_lbl = if state.current_folder.is_some() {
+            let b_lbl = if state.is_virtual_tab() && state.virtual_platform_filter.is_some() {
+                "全部"
+            } else if state.current_folder.is_some() {
                 "上级"
             } else {
                 "返回"
@@ -1164,21 +1173,29 @@ fn build_layout_template_ctx(
     let selected_item = browse_items.get(state.game_idx);
 
     let (platform_name, platform_id, platform_spec) = if is_virtual {
-        let name = match state.current_category() {
+        let base_name = match state.current_category() {
             CategoryTab::Recent => "最近游玩",
             CategoryTab::Favorite => "我的收藏",
             _ => "跨平台视图",
         };
-        let id = match state.current_category() {
-            CategoryTab::Recent => "recent",
-            CategoryTab::Favorite => "favorite",
-            _ => "all",
+        let (name, id) = if let Some(fp) = state.virtual_filter_platform() {
+            (format!("{base_name} · {}", grid_short_name(&fp.name)), fp.id.clone())
+        } else {
+            let id = match state.current_category() {
+                CategoryTab::Recent => "recent",
+                CategoryTab::Favorite => "favorite",
+                _ => "all",
+            };
+            (base_name.to_string(), id.to_string())
         };
         let spec = match selected_item {
             Some(BrowseItem::Game(row)) => platform_hardware_spec(&row.platform),
+            _ if state.virtual_platform_filter.is_some() => {
+                format!("{} 款游戏 · 按 B 显示全部", browse_items.len())
+            }
             _ => format!("{} 款游戏 · 跨平台视图", browse_items.len()),
         };
-        (name.to_string(), id.to_string(), spec)
+        (name, id, spec)
     } else if let Some(lib) = active_lib {
         let name = if let Some(folder) = state.current_folder.as_deref() {
             format!("{} / {}", lib.platform.name, folder)
@@ -1970,7 +1987,9 @@ fn render_layout_key_hints(
         Some(BrowseItem::Game(row)) if state.is_suspended_rom(&row.game.rom_path) => "继续",
         _ => "启动",
     };
-    let b_lbl = if state.current_folder.is_some() {
+    let b_lbl = if state.is_virtual_tab() && state.virtual_platform_filter.is_some() {
+        "全部"
+    } else if state.current_folder.is_some() {
         "上级"
     } else {
         "返回"
@@ -3458,7 +3477,13 @@ fn render_platform_grid(
 
     let title_sz = theme.scaled_font(32);
     let hint_sz = theme.scaled_font(21);
-    canvas.draw_text(mx + 32, my + 22, title_sz, txt_main, 260, "选择平台");
+    let grid_title = match state.current_category() {
+        CategoryTab::All => "选择平台".to_string(),
+        CategoryTab::Favorite => "筛选平台 · 收藏".to_string(),
+        CategoryTab::Recent => "筛选平台 · 最近".to_string(),
+        cat => format!("选择平台 · {}", cat.label()),
+    };
+    canvas.draw_text(mx + 32, my + 22, title_sz, txt_main, 340, &grid_title);
     let items: Vec<PlatformDef> = state.grid_platforms().into_iter().cloned().collect();
     let per_page = 12usize;
     let total_pages = items.len().max(1).div_ceil(per_page);

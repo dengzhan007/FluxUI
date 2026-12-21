@@ -44,9 +44,9 @@ use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
 use render::{render_frame, render_frame_with_net};
 use state::{
-    ActiveGameRow, AppState, BrowseItem, CloudSyncStage, DiscSelectState, LedPulseState,
-    NetworkPage, SearchFocus, SearchModalState, StartQuickModalState, SuspendedGameBadge,
-    WifiOskState, build_disc_options, visible_selected_row,
+    ActiveGameRow, AppState, BrowseItem, CategoryTab, CloudSyncStage, DiscSelectState,
+    LedPulseState, NetworkPage, SearchFocus, SearchModalState, StartQuickModalState,
+    SuspendedGameBadge, WifiOskState, build_disc_options, visible_selected_row,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -823,6 +823,7 @@ pub fn run_ui(
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                         match chosen {
                             PowerAction::Reboot => {
+                                state.remember_nav_state();
                                 clear_fast_resume(&default_fast_resume_dir());
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -838,6 +839,7 @@ pub fn run_ui(
                                 return Ok(());
                             }
                             PowerAction::PowerOff => {
+                                state.remember_nav_state();
                                 clear_fast_resume(&default_fast_resume_dir());
                                 if let Some(old) = suspended_session.take() {
                                     persist_sram_for_suspended(&old);
@@ -1713,9 +1715,9 @@ pub fn run_ui(
                                         "主界面按键说明".to_string(),
                                         vec![
                                             "A：启动 / 继续挂起游戏 / 进入文件夹".to_string(),
-                                            "B：返回上级目录或关闭当前弹窗".to_string(),
+                                            "B：返回上级目录 / 清除平台筛选 / 关闭弹窗".to_string(),
                                             "X：打开全库即时搜索（支持拼音首字母）".to_string(),
-                                            "Y：短按打开 46 平台网格 · 长按 (1秒) 手动云同步".to_string(),
+                                            "Y：短按打开当前分类平台网格 · 长按 (1秒) 手动云同步".to_string(),
                                             "SELECT：一键收藏 / 取消收藏当前游戏".to_string(),
                                             "START：核心与云存档快捷菜单（按 Y 可直接云同步）".to_string(),
                                             "L1 / R1：切换顶部平台分类标签".to_string(),
@@ -1940,8 +1942,7 @@ pub fn run_ui(
             }
 
             if state.show_grid {
-                let grid_items = state.grid_platforms();
-                let count = grid_items.len();
+                let count = state.grid_platforms().len();
                 match action {
                     InputAction::Back | InputAction::PlatformMenu => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -1988,23 +1989,36 @@ pub fn run_ui(
                     }
                     InputAction::Confirm if count > 0 => {
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                        let chosen_id = state.grid_platforms()[state.grid_idx].id.clone();
-                        state.cat_idx = 0;
-                        state.current_folder = None;
-                        if let Some(pos) = state
-                            .libraries
-                            .iter()
-                            .position(|l| l.platform.id == chosen_id)
-                        {
-                            state.platform_idx = pos;
+                        let (chosen_id, chosen_name) = {
+                            let gp = state.grid_platforms();
+                            let chosen = gp[state.grid_idx];
+                            (chosen.id.clone(), chosen.name.clone())
+                        };
+                        if state.is_virtual_tab() {
+                            state.virtual_platform_filter = Some(chosen_id);
                             state.game_idx = 0;
                             state.cursor_y_anim = 0.0;
                             state.cover_fade = 0.2;
                             state.reset_marquee();
+                            state.set_toast(format!("已筛选平台: {chosen_name}（按 B 显示全部）"));
                         } else {
-                            state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
+                            state.current_folder = None;
+                            if let Some(pos) = state
+                                .filtered_libraries()
+                                .iter()
+                                .position(|l| l.platform.id == chosen_id)
+                            {
+                                state.platform_idx = pos;
+                                state.game_idx = 0;
+                                state.cursor_y_anim = 0.0;
+                                state.cover_fade = 0.2;
+                                state.reset_marquee();
+                            } else {
+                                state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
+                            }
                         }
                         state.show_grid = false;
+                        state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
@@ -2089,11 +2103,44 @@ pub fn run_ui(
                     }
                 }
                 InputAction::PlatformMenu => {
-                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                    state.show_grid = true;
-                    state.grid_idx = state
-                        .platform_idx
-                        .min(state.grid_platforms().len().saturating_sub(1));
+                    let initial_idx = {
+                        let plats = state.grid_platforms();
+                        if plats.is_empty() {
+                            None
+                        } else if state.is_virtual_tab() {
+                            Some(
+                                state
+                                    .virtual_platform_filter
+                                    .as_deref()
+                                    .and_then(|pid| plats.iter().position(|p| p.id == pid))
+                                    .unwrap_or(0),
+                            )
+                        } else {
+                            Some(
+                                state
+                                    .active_library()
+                                    .and_then(|lib| {
+                                        plats.iter().position(|p| p.id == lib.platform.id)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        state.platform_idx.min(plats.len().saturating_sub(1))
+                                    }),
+                            )
+                        }
+                    };
+                    if let Some(idx) = initial_idx {
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                        state.show_grid = true;
+                        state.grid_idx = idx;
+                    } else {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        let msg = match state.current_category() {
+                            CategoryTab::Favorite => "暂无已收藏的平台".to_string(),
+                            CategoryTab::Recent => "暂无最近游玩的平台".to_string(),
+                            cat => format!("「{}」分类暂无平台", cat.label()),
+                        };
+                        state.set_toast(msg);
+                    }
                 }
                 InputAction::PrevCat => {
                     let tab_count = state.visible_tabs().len().max(1);
@@ -2105,10 +2152,12 @@ pub fn run_ui(
                     };
                     state.platform_idx = 0;
                     state.current_folder = None;
+                    state.virtual_platform_filter = None;
                     state.game_idx = 0;
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.remember_nav_state();
                     state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
@@ -2120,10 +2169,12 @@ pub fn run_ui(
                     state.cat_idx = (state.cat_idx + 1) % tab_count;
                     state.platform_idx = 0;
                     state.current_folder = None;
+                    state.virtual_platform_filter = None;
                     state.game_idx = 0;
                     state.cursor_y_anim = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
+                    state.remember_nav_state();
                     state.sync_wallpaper_for_active_platform();
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
@@ -2143,6 +2194,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
@@ -2159,6 +2211,7 @@ pub fn run_ui(
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
+                        state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
@@ -2261,14 +2314,35 @@ pub fn run_ui(
                             )?;
                         }
                         None if !state.is_virtual_tab() => {
-                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                            state.show_grid = true;
+                            if state.grid_platforms().is_empty() {
+                                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                state.set_toast(format!(
+                                    "「{}」分类暂无平台",
+                                    state.current_category().label()
+                                ));
+                            } else {
+                                trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                state.show_grid = true;
+                                state.grid_idx = 0;
+                            }
                         }
                         None => {}
                     }
                 }
                 InputAction::Back => {
-                    let _ = state.leave_folder();
+                    if state.is_virtual_tab() && state.virtual_platform_filter.is_some() {
+                        state.virtual_platform_filter = None;
+                        state.game_idx = 0;
+                        state.cursor_y_anim = 0.0;
+                        state.cover_fade = 0.25;
+                        state.reset_marquee();
+                        state.remember_nav_state();
+                        let lcol = state.active_led_color().to_string();
+                        led_state.set_color(&led, &lcol);
+                        state.set_toast("已显示全部平台");
+                    } else {
+                        let _ = state.leave_folder();
+                    }
                     trigger_sfx(&state, &mut audio, SfxKind::Back);
                 }
                 InputAction::VolumeUp

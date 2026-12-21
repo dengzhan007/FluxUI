@@ -196,7 +196,7 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
         let cover_path = find_imgs_cover(&dir, &primary)
             .or_else(|| info.and_then(|m| m.image.clone()));
         result.push(GameEntry {
-            id: format!("{}:{}", platform.id, rel_key),
+            id: format!("{}:{rel_key}", platform.id),
             title,
             rom_path: primary,
             cover_path,
@@ -363,7 +363,7 @@ mod tests {
         let ports = PlatformDef {
             id: "ports".into(),
             name: "PortMaster".into(),
-            category: PlatformCategory::ArcadePorts,
+            category: PlatformCategory::Ports,
             media_type: MediaType::Arcade,
             theme_color: "#00D2D3".into(),
             led_color: "rainbow".into(),
