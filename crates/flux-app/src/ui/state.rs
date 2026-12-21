@@ -31,18 +31,20 @@ pub enum CategoryTab {
     Handheld,
     CartConsole,
     DiscConsole,
-    ArcadePorts,
+    Arcade,
+    Ports,
 }
 
 impl CategoryTab {
-    pub const ALL: [CategoryTab; 7] = [
+    pub const ALL: [CategoryTab; 8] = [
         CategoryTab::All,
         CategoryTab::Recent,
         CategoryTab::Favorite,
         CategoryTab::Handheld,
         CategoryTab::CartConsole,
         CategoryTab::DiscConsole,
-        CategoryTab::ArcadePorts,
+        CategoryTab::Arcade,
+        CategoryTab::Ports,
     ];
 
     pub fn visible_tabs(show_recent: bool) -> Vec<CategoryTab> {
@@ -61,7 +63,35 @@ impl CategoryTab {
             Self::Handheld => "掌机",
             Self::CartConsole => "卡带",
             Self::DiscConsole => "光盘",
-            Self::ArcadePorts => "街机",
+            Self::Arcade => "街机",
+            Self::Ports => "移植",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Recent => "recent",
+            Self::Favorite => "favorite",
+            Self::Handheld => "handheld",
+            Self::CartConsole => "cart_console",
+            Self::DiscConsole => "disc_console",
+            Self::Arcade => "arcade",
+            Self::Ports => "ports",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "recent" => Some(Self::Recent),
+            "favorite" => Some(Self::Favorite),
+            "handheld" => Some(Self::Handheld),
+            "cart_console" => Some(Self::CartConsole),
+            "disc_console" => Some(Self::DiscConsole),
+            "arcade" | "arcade_ports" => Some(Self::Arcade),
+            "ports" => Some(Self::Ports),
+            _ => None,
         }
     }
 
@@ -72,7 +102,8 @@ impl CategoryTab {
             Self::Handheld => cat == PlatformCategory::Handheld,
             Self::CartConsole => cat == PlatformCategory::CartConsole,
             Self::DiscConsole => cat == PlatformCategory::DiscConsole,
-            Self::ArcadePorts => cat == PlatformCategory::ArcadePorts,
+            Self::Arcade => cat == PlatformCategory::Arcade,
+            Self::Ports => cat == PlatformCategory::Ports,
         }
     }
 }
@@ -640,6 +671,7 @@ impl AppState {
             marquee_start: Instant::now(),
             marquee_active: false,
         };
+        s.restore_last_nav_state();
         s.refresh_wallpaper();
         s
     }
@@ -796,6 +828,85 @@ impl AppState {
         };
         s.refresh_wallpaper();
         s
+    }
+
+    /// Persist the active top category tab and platform (or virtual-tab platform filter)
+    /// into `user.toml` so cold boot returns to where the user left off.
+    pub fn remember_nav_state(&mut self) {
+        let cat_key = Some(self.current_category().key().to_string());
+        let plat_id = if self.is_virtual_tab() {
+            self.virtual_platform_filter.clone()
+        } else {
+            self.active_library().map(|lib| lib.platform.id.clone())
+        };
+        if self.user_prefs.last_category != cat_key || self.user_prefs.last_platform_id != plat_id {
+            self.user_prefs.last_category = cat_key;
+            self.user_prefs.last_platform_id = plat_id;
+            self.save_user_prefs();
+        }
+    }
+
+    /// Restore the last active category tab and platform from `user_prefs` on startup.
+    /// Falls back cleanly to `All` / first available platform if the saved tab is hidden
+    /// or the saved platform no longer has games.
+    pub fn restore_last_nav_state(&mut self) {
+        let tabs = self.visible_tabs();
+        let target_tab = self
+            .user_prefs
+            .last_category
+            .as_deref()
+            .and_then(CategoryTab::from_key)
+            .and_then(|tab| tabs.iter().position(|&t| t == tab))
+            .unwrap_or(0);
+        self.cat_idx = target_tab;
+        self.platform_idx = 0;
+        self.game_idx = 0;
+        self.current_folder = None;
+        self.virtual_platform_filter = None;
+
+        let Some(saved_pid) = self
+            .user_prefs
+            .last_platform_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+
+        if self.is_virtual_tab() {
+            let has_games = self
+                .raw_virtual_games(self.current_category())
+                .iter()
+                .any(|r| r.platform.id.eq_ignore_ascii_case(&saved_pid));
+            if has_games {
+                if let Some(canon_id) = self
+                    .libraries
+                    .iter()
+                    .find(|l| l.platform.id.eq_ignore_ascii_case(&saved_pid))
+                    .map(|l| l.platform.id.clone())
+                {
+                    self.virtual_platform_filter = Some(canon_id);
+                }
+            }
+        } else if let Some(pos) = self
+            .filtered_libraries()
+            .iter()
+            .position(|lib| lib.platform.id.eq_ignore_ascii_case(&saved_pid))
+        {
+            self.platform_idx = pos;
+        } else if self.current_category() != CategoryTab::All && self.filtered_libraries().is_empty()
+        {
+            if let Some(pos) = self
+                .libraries
+                .iter()
+                .position(|lib| lib.platform.id.eq_ignore_ascii_case(&saved_pid))
+            {
+                self.cat_idx = 0;
+                self.platform_idx = pos;
+            }
+        }
     }
 
     pub fn reload_cloud_config(&mut self) {
@@ -1816,7 +1927,7 @@ impl AppState {
     }
 
     /// Return the platforms shown in the `Y` platform selector grid, scoped to
-    /// the current top category tab (`全部` / `掌机` / `卡带` / `光盘` / `街机` / `收藏` / `最近`).
+    /// the current top category tab (`全部` / `掌机` / `卡带` / `光盘` / `街机` / `移植` / `收藏` / `最近`).
     pub fn grid_platforms(&self) -> Vec<&PlatformDef> {
         match self.current_category() {
             cat @ (CategoryTab::Recent | CategoryTab::Favorite) => {
@@ -2303,7 +2414,7 @@ mod tests {
         let all_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
         assert_eq!(all_ids, vec!["gba", "ps1", "neogeo"]);
 
-        // Handheld / DiscConsole / ArcadePorts / CartConsole
+        // Handheld / DiscConsole / Arcade / Ports / CartConsole
         state.cat_idx = tab_idx(&state, CategoryTab::Handheld);
         let hh_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
         assert_eq!(hh_ids, vec!["gba"]);
@@ -2312,9 +2423,12 @@ mod tests {
         let disc_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
         assert_eq!(disc_ids, vec!["ps1"]);
 
-        state.cat_idx = tab_idx(&state, CategoryTab::ArcadePorts);
+        state.cat_idx = tab_idx(&state, CategoryTab::Arcade);
         let arc_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
         assert_eq!(arc_ids, vec!["neogeo"]);
+
+        state.cat_idx = tab_idx(&state, CategoryTab::Ports);
+        assert!(state.grid_platforms().is_empty());
 
         state.cat_idx = tab_idx(&state, CategoryTab::CartConsole);
         assert!(state.grid_platforms().is_empty());
@@ -2353,6 +2467,73 @@ mod tests {
         state.cat_idx = tab_idx(&state, CategoryTab::Recent);
         let rec_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
         assert_eq!(rec_ids, vec!["neogeo"]);
+    }
+
+    #[test]
+    fn restores_last_category_and_platform_from_user_prefs() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        let tab_idx = |s: &AppState, target: CategoryTab| -> usize {
+            s.visible_tabs()
+                .iter()
+                .position(|&t| t == target)
+                .expect("tab visible")
+        };
+
+        // 1. Save All + neogeo and restore
+        state.cat_idx = tab_idx(&state, CategoryTab::All);
+        state.platform_idx = 2;
+        state.remember_nav_state();
+        assert_eq!(state.user_prefs.last_category.as_deref(), Some("all"));
+        assert_eq!(state.user_prefs.last_platform_id.as_deref(), Some("neogeo"));
+
+        state.cat_idx = 0;
+        state.platform_idx = 0;
+        state.restore_last_nav_state();
+        assert_eq!(state.current_category(), CategoryTab::All);
+        assert_eq!(
+            state.active_library().map(|l| l.platform.id.as_str()),
+            Some("neogeo")
+        );
+
+        // 2. Restore DiscConsole + ps1
+        state.user_prefs.last_category = Some("disc_console".into());
+        state.user_prefs.last_platform_id = Some("ps1".into());
+        state.restore_last_nav_state();
+        assert_eq!(state.current_category(), CategoryTab::DiscConsole);
+        assert_eq!(
+            state.active_library().map(|l| l.platform.id.as_str()),
+            Some("ps1")
+        );
+
+        // 3. Legacy "arcade_ports" key restores to Arcade + neogeo
+        state.user_prefs.last_category = Some("arcade_ports".into());
+        state.user_prefs.last_platform_id = Some("neogeo".into());
+        state.restore_last_nav_state();
+        assert_eq!(state.current_category(), CategoryTab::Arcade);
+        assert_eq!(
+            state.active_library().map(|l| l.platform.id.as_str()),
+            Some("neogeo")
+        );
+
+        // 4. Virtual tab Favorite + platform filter restores only when favorites exist
+        let ps1_rom = state.libraries[1].games[0].rom_path.to_string_lossy().into_owned();
+        state.play_stats.toggle_favorite("ps1", &ps1_rom, "FF7");
+        state.user_prefs.last_category = Some("favorite".into());
+        state.user_prefs.last_platform_id = Some("ps1".into());
+        state.restore_last_nav_state();
+        assert_eq!(state.current_category(), CategoryTab::Favorite);
+        assert_eq!(state.virtual_platform_filter.as_deref(), Some("ps1"));
+
+        // 5. Hidden Recent tab falls back cleanly to All
+        state.user_prefs.show_recent_tab = false;
+        state.user_prefs.last_category = Some("recent".into());
+        state.user_prefs.last_platform_id = Some("ps1".into());
+        state.restore_last_nav_state();
+        assert_eq!(state.current_category(), CategoryTab::All);
+        assert_eq!(
+            state.active_library().map(|l| l.platform.id.as_str()),
+            Some("ps1")
+        );
     }
 
     #[test]
