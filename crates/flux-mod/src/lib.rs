@@ -1894,6 +1894,13 @@ pub struct UserPrefs {
     /// Whether to show the "最近游玩" tab in the main UI category bar.
     #[serde(default = "default_enabled")]
     pub show_recent_tab: bool,
+    /// Last active category tab key (`"all"`, `"recent"`, `"favorite"`, `"handheld"`,
+    /// `"cart_console"`, `"disc_console"`, `"arcade"`, `"ports"`) restored on boot.
+    #[serde(default)]
+    pub last_category: Option<String>,
+    /// Last active platform ID (or virtual-tab platform filter ID) restored on boot.
+    #[serde(default)]
+    pub last_platform_id: Option<String>,
     pub led_color_source: LedColorSource,
     pub video_filter: VideoFilter,
     pub platform_filters: BTreeMap<String, VideoFilter>,
@@ -1988,6 +1995,8 @@ impl Default for UserPrefs {
             accent_mode: AccentColorMode::FollowPlatform,
             accent_color: None,
             show_recent_tab: true,
+            last_category: None,
+            last_platform_id: None,
             led_color_source: LedColorSource::default(),
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
@@ -2533,6 +2542,8 @@ PS1 = "#22D3EE"
             accent_color: Some("#F59E0B".into()),
             platform_wallpapers,
             show_recent_tab: false,
+            last_category: Some("handheld".into()),
+            last_platform_id: Some("psp".into()),
             browse_mode: BrowseMode::Folder,
             display_color: DisplayColorPrefs {
                 brightness: 5,
@@ -2560,6 +2571,8 @@ PS1 = "#22D3EE"
         assert_eq!(loaded.normalized_accent_hex().as_deref(), Some("#F59E0B"));
         assert_eq!(loaded.effective_wallpaper_for(Some("gba")), Some("gba_neon.jpg"));
         assert!(!loaded.show_recent_tab);
+        assert_eq!(loaded.last_category.as_deref(), Some("handheld"));
+        assert_eq!(loaded.last_platform_id.as_deref(), Some("psp"));
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
         assert_eq!(loaded.fan.mode, FanMode::CustomCurve);
