@@ -24,7 +24,7 @@ use flux_core::{GameEntry, PlatformDef};
 use flux_libretro::{
     AspectMode, CheatSet, DiscoveredRoom, HostConfig, JoinConfig, LibretroCore, LoadError,
     NetplayMode, NetplayState, NetplayStatus, REWIND_SAMPLE_INTERVAL_FRAMES, RewindThread,
-    default_cheats_dir, find_cheat_file, resolve_core_path,
+    default_cheats_dir, default_stock_cheats_dir, load_merged_cheats, resolve_core_path,
 };
 use flux_mod::{
     CoreRunnerPreference, DiscoveredCoreMod, HotkeyButton, HotkeyConfig, HotkeyTrigger,
@@ -88,17 +88,69 @@ pub fn default_bezels_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Bezels"))
 }
 
-fn find_bezel_path(
+/// List all `.png` bezel filenames inside `<bezels_dir>/<platform_id>/`, sorted alphabetically.
+pub fn discover_platform_bezels(bezels_dir: &Path, platform_id: &str) -> Vec<String> {
+    let dir = bezels_dir.join(platform_id);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_file() {
+                return None;
+            }
+            let ext = path.extension().and_then(|s| s.to_str())?;
+            if !ext.eq_ignore_ascii_case("png") {
+                return None;
+            }
+            e.file_name().to_str().map(|s| s.to_string())
+        })
+        .collect();
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
+}
+
+/// Resolve the bezel PNG path for a game.
+/// Priority:
+/// 1. `platform_bezel_pref == Some("off")` -> disabled (`None`)
+/// 2. Per-game `<bezels_dir>/<platform_id>/<rom_stem>.png`
+/// 3. User-selected `platform_bezel_pref` inside `<bezels_dir>/<platform_id>/` (or `<bezels_dir>/`)
+/// 4. `<bezels_dir>/<platform_id>.png`
+/// 5. Active theme `<mod_root>/bezels/<platform_id>.png`
+/// 6. `<bezels_dir>/default.png`
+pub fn find_bezel_path(
     bezels_dir: &Path,
     mod_root: Option<&Path>,
     platform_id: &str,
     rom_path: &Path,
+    platform_bezel_pref: Option<&str>,
 ) -> Option<PathBuf> {
+    if platform_bezel_pref.is_some_and(|p| p.eq_ignore_ascii_case("off")) {
+        return None;
+    }
     let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if !stem.is_empty() {
         let per_rom = bezels_dir.join(platform_id).join(format!("{stem}.png"));
         if per_rom.is_file() {
             return Some(per_rom);
+        }
+    }
+    if let Some(pref) = platform_bezel_pref {
+        if !pref.is_empty() {
+            let p = Path::new(pref);
+            if p.is_absolute() && p.is_file() {
+                return Some(p.to_path_buf());
+            }
+            let in_plat = bezels_dir.join(platform_id).join(pref);
+            if in_plat.is_file() {
+                return Some(in_plat);
+            }
+            let in_root = bezels_dir.join(pref);
+            if in_root.is_file() {
+                return Some(in_root);
+            }
         }
     }
     let per_plat = bezels_dir.join(format!("{platform_id}.png"));
@@ -123,8 +175,9 @@ fn load_bezel_for_game(
     mod_root: Option<&Path>,
     platform_id: &str,
     rom_path: &Path,
+    platform_bezel_pref: Option<&str>,
 ) -> Option<Vec<u32>> {
-    let path = find_bezel_path(bezels_dir, mod_root, platform_id, rom_path)?;
+    let path = find_bezel_path(bezels_dir, mod_root, platform_id, rom_path, platform_bezel_pref)?;
     let img = load_image(&path)?;
     if img.width == 0 || img.height == 0 {
         return None;
@@ -387,6 +440,41 @@ fn load_slot_preview(
     }
 }
 
+/// Canonical battery-save (`.srm`) path alongside the ROM (`<rom_dir>/<stem>.srm`),
+/// matching stock AISOS/AisRock `savefiles_in_content_dir = "true"` so battery saves
+/// are seamlessly shared across both systems.
+pub fn rom_sram_path(saves_root: &Path, platform_id: &str, rom_path: &Path) -> PathBuf {
+    let stem = rom_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("game");
+    if let Some(parent) = rom_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        parent.join(format!("{stem}.srm"))
+    } else {
+        platform_save_dir(saves_root, platform_id).join(format!("{stem}.srm"))
+    }
+}
+
+/// Resolve SRAM path on load: prefer `<rom_dir>/<stem>.srm`, falling back to legacy
+/// `/mnt/sdcard/Saves/<platform_id>/<stem>.srm` for seamless migration.
+pub fn rom_sram_load_path(saves_root: &Path, platform_id: &str, rom_path: &Path) -> PathBuf {
+    let primary = rom_sram_path(saves_root, platform_id, rom_path);
+    if primary.is_file() {
+        return primary;
+    }
+    let stem = rom_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("game");
+    let legacy = platform_save_dir(saves_root, platform_id).join(format!("{stem}.srm"));
+    if legacy.is_file() {
+        return legacy;
+    }
+    primary
+}
+
 pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> (PathBuf, PathBuf) {
     let dir = platform_save_dir(saves_root, platform_id);
     let stem = rom_path
@@ -394,7 +482,10 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("game");
-    (dir.join(format!("{stem}.srm")), dir.join(format!("{stem}.state0")))
+    (
+        rom_sram_path(saves_root, platform_id, rom_path),
+        dir.join(format!("{stem}.state0")),
+    )
 }
 
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
@@ -439,12 +530,12 @@ pub fn try_load_direct_core(
     let save_dir = platform_save_dir(&saves_root, &platform.id);
     let mut core = LibretroCore::load(&core_path, &game.rom_path, &sys_dir, &save_dir)?;
 
-    let (sram_path, _) = rom_save_paths(&saves_root, &platform.id, &game.rom_path);
-    match core.load_sram(&sram_path) {
+    let sram_load_path = rom_sram_load_path(&saves_root, &platform.id, &game.rom_path);
+    match core.load_sram(&sram_load_path) {
         Ok(0) => {}
         Ok(n) => eprintln!(
             "FluxUI libretro: loaded SRAM ({n} bytes) from {}",
-            sram_path.display()
+            sram_load_path.display()
         ),
         Err(err) => eprintln!("FluxUI libretro: SRAM load warning: {err}"),
     }
@@ -634,11 +725,13 @@ pub fn run_ingame_loop(
 
     // Bezel overlay (loaded once at game start)
     let mod_root = state.themes[state.theme_idx].root_dir.as_deref();
+    let platform_bezel_pref = state.user_prefs.effective_platform_bezel(&platform.id);
     let bezel_pixels = load_bezel_for_game(
         &default_bezels_dir(),
         mod_root,
         &platform.id,
         &game.rom_path,
+        platform_bezel_pref,
     );
     if let Some(bez) = &bezel_pixels {
         sdl.upload_bezel(bez, SCREEN_W as i32, SCREEN_H as i32)?;
@@ -646,12 +739,13 @@ pub fn run_ingame_loop(
         sdl.clear_bezel();
     }
 
-    // Cheats (.cht) discovery + initial apply
-    let cheat_path = find_cheat_file(&default_cheats_dir(), &platform.id, &game.rom_path);
-    let mut cheat_set = cheat_path
-        .as_deref()
-        .and_then(|p| CheatSet::load_file(p).ok())
-        .unwrap_or_default();
+    // Cheats (.cht) two-tier discovery (read-only stock DB + TF-card user supplement)
+    let (mut cheat_set, cheat_save_path, _) = load_merged_cheats(
+        &default_cheats_dir(),
+        &default_stock_cheats_dir(),
+        &platform.id,
+        &game.rom_path,
+    );
     if !cheat_set.entries.is_empty() && core.supports_cheats() {
         if state.netplay.guardrails().cheats_disabled {
             core.reset_cheats();
@@ -660,6 +754,7 @@ pub fn run_ingame_loop(
         }
     }
     let mut cheat_idx: usize = 0;
+    let mut cheats_dirty = false;
 
     // In-game Remap & Hotkeys submenu (Press-A 5s countdown capture) + TXT/EPUB Guide reader
     let mut remap_menu: Option<RemapMenuState> = None;
@@ -913,7 +1008,7 @@ pub fn run_ingame_loop(
                                     next_frame = Instant::now();
                                     last_flip_start = next_frame - frame_dur;
                                     if paused {
-                                        pause_dirty = 2;
+                                        pause_dirty = pause_dirty.max(2);
                                     } else {
                                         overlay_dirty = true;
                                     }
@@ -1233,8 +1328,9 @@ pub fn run_ingame_loop(
                             for &action in &actions {
                                 match action {
                                     InputAction::Back | InputAction::Menu => {
-                                        if let Some(cp) = &cheat_path {
-                                            let _ = cheat_set.save_atomic(cp);
+                                        if cheats_dirty {
+                                            let _ = cheat_set.save_atomic(&cheat_save_path);
+                                            cheats_dirty = false;
                                         }
                                         if core.supports_cheats() {
                                             if state.netplay.guardrails().cheats_disabled {
@@ -1274,6 +1370,7 @@ pub fn run_ingame_loop(
                                     | InputAction::Right => {
                                         if let Some(entry) = cheat_set.entries.get_mut(cheat_idx) {
                                             entry.enabled = !entry.enabled;
+                                            cheats_dirty = true;
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             pause_dirty = 2;
                                         }
@@ -3035,12 +3132,49 @@ mod tests {
         let (srm, st0) = rom_save_paths(saves, "gba", rom);
         assert_eq!(
             srm,
-            PathBuf::from("/mnt/sdcard/Saves/gba/釉色最终完美汉化版.srm")
+            PathBuf::from("/mnt/sdcard/Roms/GBA/釉色最终完美汉化版.srm")
         );
         assert_eq!(
             st0,
             PathBuf::from("/mnt/sdcard/Saves/gba/釉色最终完美汉化版.state0")
         );
+    }
+
+    #[test]
+    fn find_bezel_path_honors_per_game_platform_pref_and_off() {
+        let root = std::env::temp_dir().join(format!("fluxui_bezel_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let plat_dir = root.join("gba");
+        fs::create_dir_all(&plat_dir).unwrap();
+        fs::write(plat_dir.join("sp_silver.png"), b"PNG").unwrap();
+        fs::write(plat_dir.join("sp_black.png"), b"PNG").unwrap();
+        fs::write(root.join("gba.png"), b"PNG").unwrap();
+
+        let list = discover_platform_bezels(&root, "gba");
+        assert_eq!(list, vec!["sp_black.png", "sp_silver.png"]);
+
+        let rom = Path::new("/mnt/sdcard/Games/GBA/Metroid.gba");
+        // Default auto falls back to <platform_id>.png
+        assert_eq!(
+            find_bezel_path(&root, None, "gba", rom, None),
+            Some(root.join("gba.png"))
+        );
+        // Platform pref picks specific bezel inside Bezels/gba/
+        assert_eq!(
+            find_bezel_path(&root, None, "gba", rom, Some("sp_silver.png")),
+            Some(plat_dir.join("sp_silver.png"))
+        );
+        // "off" disables bezel for this platform
+        assert_eq!(find_bezel_path(&root, None, "gba", rom, Some("off")), None);
+
+        // Per-game override wins over platform pref
+        fs::write(plat_dir.join("Metroid.png"), b"PNG").unwrap();
+        assert_eq!(
+            find_bezel_path(&root, None, "gba", rom, Some("sp_silver.png")),
+            Some(plat_dir.join("Metroid.png"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
