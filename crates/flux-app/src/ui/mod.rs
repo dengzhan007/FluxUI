@@ -21,9 +21,9 @@ use crate::sdl2::{InputAction, SdlVideo};
 use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
 use flux_core::{
     FastResumeEntry, FastResumeStartup, LaunchHook, MediaType, PlatformCatalog,
-    RetroarchAutoStateOpts, RunnerKind, build_launch_plan, check_startup_fast_resume,
-    clear_attempting, clear_fast_resume, default_fast_resume_dir, default_platforms_overlay_dir,
-    execute_launch_plan_cancellable_with_opts, mark_attempting,
+    RetroarchAutoStateOpts, RunnerKind, WaylandBezelHole, build_launch_plan,
+    check_startup_fast_resume, clear_attempting, clear_fast_resume, default_fast_resume_dir,
+    default_platforms_overlay_dir, execute_launch_plan_cancellable_with_opts, mark_attempting,
 };
 use flux_led::LedClient;
 use flux_libretro::AspectMode;
@@ -2856,7 +2856,7 @@ fn launch_game_now_opts(
     let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
     let force_exit = vol_watcher.force_exit_flag();
     let play_start = Instant::now();
-    let overlay_path = if state.user_prefs.bezel_enabled {
+    let bezel_png = if state.user_prefs.bezel_enabled {
         let mod_root = state.themes[state.theme_idx].root_dir.as_deref();
         ingame::find_bezel_path(
             &ingame::default_bezels_dir(),
@@ -2865,15 +2865,52 @@ fn launch_game_now_opts(
             &game.rom_path,
             state.user_prefs.effective_platform_bezel(&platform.id),
         )
-        .and_then(|png| flux_core::launcher::ensure_bezel_overlay_cfg(&png))
-        .and_then(|cfg| flux_core::launcher::map_host_bezel_to_chroot(&cfg))
     } else {
         None
+    };
+    let overlay_path = if launch_platform.runner == RunnerKind::Retroarch {
+        bezel_png
+            .as_deref()
+            .and_then(flux_core::launcher::ensure_bezel_overlay_cfg)
+            .and_then(|cfg| flux_core::launcher::map_host_bezel_to_chroot(&cfg))
+    } else {
+        None
+    };
+    const HOST_STAGED_WAYLAND_BEZEL_RAW: &str = "/tmp/fluxui-wayland-bezel.rgba";
+    let (wayland_bezel_raw, wayland_bezel_hole) = if launch_platform.wayland {
+        let staged = PathBuf::from(HOST_STAGED_WAYLAND_BEZEL_RAW);
+        if let Some(png) = bezel_png.as_deref() {
+            match ingame::prepare_wayland_bezel_raw(png, &staged) {
+                Ok(hole) => (
+                    Some(staged),
+                    hole.map(|h| WaylandBezelHole {
+                        x: h.x,
+                        y: h.y,
+                        w: h.w,
+                        h: h.h,
+                        canvas_w: h.canvas_w,
+                        canvas_h: h.canvas_h,
+                    }),
+                ),
+                Err(err) => {
+                    eprintln!("FluxUI wayland bezel prepare warning: {err}");
+                    let _ = std::fs::remove_file(&staged);
+                    (None, None)
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&staged);
+            (None, None)
+        }
+    } else {
+        (None, None)
     };
     let auto_state_opts = RetroarchAutoStateOpts {
         auto_save: state.user_prefs.effective_auto_save_state(&platform.id),
         auto_load: !skip_auto_load && state.user_prefs.effective_auto_load_state(&platform.id),
         overlay_path,
+        wayland_bezel_raw,
+        wayland_bezel_hole,
     };
     let runner_tier = if launch_platform.runner == RunnerKind::Retroarch {
         "retroarch"
