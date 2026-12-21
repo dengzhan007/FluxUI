@@ -3300,7 +3300,10 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx - 8, cy - 1, 3, 2, color);
             canvas.fill_rect(cx + 5, cy - 1, 3, 2, color);
         }
-        SysMenuItem::AspectRatio | SysMenuItem::BezelOverlay | SysMenuItem::DynamicBezel => {
+        SysMenuItem::AspectRatio
+        | SysMenuItem::BezelOverlay
+        | SysMenuItem::PlatformBezel
+        | SysMenuItem::DynamicBezel => {
             canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
             canvas.fill_rect(cx - 5, cy - 3, 10, 6, with_alpha(color, 85));
         }
@@ -3697,6 +3700,9 @@ fn sys_item_value_label(
             } else {
                 "◀  关闭  ▶".into()
             }
+        }
+        SysMenuItem::PlatformBezel => {
+            format!("◀  {}  ▶", state.active_platform_bezel_label())
         }
         SysMenuItem::DynamicBezel => {
             if state.user_prefs.reflective_bezel {
