@@ -62,6 +62,38 @@ pub fn map_host_rom_to_chroot(rom_path: &Path) -> String {
     raw.into_owned()
 }
 
+/// Maps a host TF-card bezel file path (`/mnt/sdcard/Bezels/...`) to its bind-mounted
+/// path inside the `baseos-emmc-bridge` chroot (`/storage/bezels/...`).
+pub fn map_host_bezel_to_chroot(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let prefix = "/mnt/sdcard/bezels/";
+    if lower.starts_with(prefix) {
+        let rel = &normalized[prefix.len()..];
+        if !rel.is_empty() {
+            return Some(format!("/storage/bezels/{rel}"));
+        }
+    }
+    None
+}
+
+/// Ensure a standard 4-line RetroArch overlay `.cfg` sidecar exists next to a bezel `.png`.
+/// Never overwrites an existing `.cfg`, so custom user overlay configs are preserved.
+pub fn ensure_bezel_overlay_cfg(png_path: &Path) -> Option<PathBuf> {
+    let file_name = png_path.file_name()?.to_str()?;
+    let cfg_path = png_path.with_extension("cfg");
+    if !cfg_path.is_file() {
+        let content = format!(
+            "overlays = 1\noverlay0_overlay = \"{file_name}\"\noverlay0_full_screen = true\noverlay0_descs = 0\n"
+        );
+        if std::fs::write(&cfg_path, content).is_err() {
+            return None;
+        }
+    }
+    Some(cfg_path)
+}
+
 pub fn resolve_chroot_core_path(core: &str) -> String {
     if core.starts_with('/') {
         core.to_string()
@@ -219,10 +251,12 @@ input_save_state_btn = \"nul\"
 input_load_state_btn = \"nul\"
 ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetroarchAutoStateOpts {
     pub auto_save: bool,
     pub auto_load: bool,
+    /// Optional chroot path to a RetroArch overlay `.cfg` (e.g. `/storage/bezels/gba/classic.cfg`).
+    pub overlay_path: Option<String>,
 }
 
 impl Default for RetroarchAutoStateOpts {
@@ -230,6 +264,7 @@ impl Default for RetroarchAutoStateOpts {
         Self {
             auto_save: true,
             auto_load: true,
+            overlay_path: None,
         }
     }
 }
@@ -243,11 +278,26 @@ pub fn build_chroot_retroarch_cfg_with_opts(
     opts: RetroarchAutoStateOpts,
 ) -> String {
     let mut cfg = String::from(CHROOT_RETROARCH_CFG_CONTENT);
+    // Battery saves (.srm) live alongside ROMs to stay 100% shared with stock AISOS/AisRock;
+    // savestates (.state*) are isolated per-platform under `/storage/saves/retroarch/<platform>`
+    // so core mismatches between systems never corrupt savestates.
+    cfg.push_str("savefiles_in_content_dir = \"true\"\n");
+    cfg.push_str("savestates_in_content_dir = \"false\"\n");
     if !platform_id.is_empty() {
         let save_dir = format!("/storage/saves/{platform_id}");
+        let state_dir = format!("/storage/saves/retroarch/{platform_id}");
         cfg.push_str(&format!(
-            "savefile_directory = \"{save_dir}\"\nsavestate_directory = \"{save_dir}\"\n"
+            "savefile_directory = \"{save_dir}\"\nsavestate_directory = \"{state_dir}\"\n"
         ));
+    }
+    cfg.push_str("cheat_database_path = \"/storage/cheats\"\n");
+    cfg.push_str("overlay_directory = \"/storage/bezels\"\n");
+    if let Some(overlay) = opts.overlay_path.as_deref().filter(|s| !s.is_empty()) {
+        cfg.push_str(&format!(
+            "input_overlay_enable = \"true\"\ninput_overlay = \"{overlay}\"\ninput_overlay_opacity = \"1.000000\"\ninput_overlay_hide_in_menu = \"true\"\n"
+        ));
+    } else {
+        cfg.push_str("input_overlay_enable = \"false\"\n");
     }
     cfg.push_str(&format!(
         "savestate_auto_save = \"{}\"\nsavestate_auto_load = \"{}\"\n",
@@ -610,6 +660,29 @@ fn write_exec_script_if_changed(path: &Path, script: &str) {
     }
 }
 
+/// Ensure a chroot tmpfs directory (under `/run/emmc-storage/...`) is symlinked to a persistent
+/// TF-card save directory (`chroot_target`, e.g. `/storage/saves/psp/SAVEDATA`), migrating any
+/// existing tmpfs files into `host_target` before replacing the directory with a symlink.
+#[cfg(unix)]
+fn ensure_chroot_save_symlink(link_path: &Path, host_target: &Path, chroot_target: &str) {
+    let _ = std::fs::create_dir_all(host_target);
+    if let Some(parent) = link_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(link_path) {
+        if meta.file_type().is_symlink() {
+            if std::fs::read_link(link_path).ok().as_deref() == Some(Path::new(chroot_target)) {
+                return;
+            }
+            let _ = std::fs::remove_file(link_path);
+        } else if meta.is_dir() {
+            copy_missing_files(link_path, host_target);
+            let _ = std::fs::remove_dir_all(link_path);
+        }
+    }
+    let _ = std::os::unix::fs::symlink(chroot_target, link_path);
+}
+
 fn copy_missing_files(src_dir: &Path, dst_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(src_dir) else {
         return;
@@ -762,6 +835,9 @@ pub fn execute_launch_plan_cancellable_with_opts(
                 let _ = std::fs::create_dir_all(
                     Path::new("/mnt/sdcard/Saves").join(&plan.platform_id),
                 );
+                let _ = std::fs::create_dir_all(
+                    Path::new("/mnt/sdcard/Saves/retroarch").join(&plan.platform_id),
+                );
             }
             let _ = std::fs::write(
                 CHROOT_RETROARCH_APPEND_CFG,
@@ -798,11 +874,12 @@ pub fn execute_launch_plan_cancellable_with_opts(
             let _ = std::fs::create_dir_all("/run/emmc-storage/roms/bios/dc");
             #[cfg(unix)]
             {
-                let bios_src = Path::new("/storage/roms/bios/dc/dc_boot.bin");
                 let flycast_data = Path::new("/run/emmc-storage/.local/share/flycast");
+                let tf_dc_saves = Path::new("/mnt/sdcard/Saves/dc");
+                ensure_chroot_save_symlink(flycast_data, tf_dc_saves, "/storage/saves/dc");
+                let bios_src = Path::new("/storage/roms/bios/dc/dc_boot.bin");
                 if Path::new("/run/emmc-storage/roms/bios/dc/dc_boot.bin").exists() {
-                    let _ = std::fs::create_dir_all(flycast_data);
-                    let link = flycast_data.join("dc_boot.bin");
+                    let link = tf_dc_saves.join("dc_boot.bin");
                     if !link.exists() {
                         let _ = std::os::unix::fs::symlink(bios_src, link);
                     }
@@ -819,6 +896,14 @@ pub fn execute_launch_plan_cancellable_with_opts(
                     if !dst.join(".config").exists() && src.join(".config").is_file() {
                         let _ = std::fs::copy(src.join(".config"), dst.join(".config"));
                     }
+                }
+                #[cfg(unix)]
+                {
+                    ensure_chroot_save_symlink(
+                        Path::new("/run/emmc-storage/.local/share/yabasanshiro"),
+                        Path::new("/mnt/sdcard/Saves/ss"),
+                        "/storage/saves/ss",
+                    );
                 }
             } else {
                 let core_opts = Path::new("/run/emmc-storage/.config/retroarch/retroarch-core-options.cfg");
@@ -950,6 +1035,16 @@ pub fn execute_launch_plan_cancellable_with_opts(
                     if std::fs::symlink_metadata(&assets_dst).is_err() {
                         let _ = std::os::unix::fs::symlink("/usr/config/ppsspp/assets", &assets_dst);
                     }
+                    ensure_chroot_save_symlink(
+                        &dst.join("PSP/SAVEDATA"),
+                        Path::new("/mnt/sdcard/Saves/psp/SAVEDATA"),
+                        "/storage/saves/psp/SAVEDATA",
+                    );
+                    ensure_chroot_save_symlink(
+                        &dst.join("PSP/PPSSPP_STATE"),
+                        Path::new("/mnt/sdcard/Saves/psp/PPSSPP_STATE"),
+                        "/storage/saves/psp/PPSSPP_STATE",
+                    );
                 }
             }
             let controls_ini = dst.join("PSP/SYSTEM/controls.ini");
@@ -1162,6 +1257,33 @@ mod tests {
             map_host_rom_to_chroot(Path::new("/custom/roms/demo.nes")),
             "/custom/roms/demo.nes"
         );
+        assert_eq!(
+            map_host_bezel_to_chroot(Path::new("/mnt/sdcard/Bezels/gba/sp.cfg")).as_deref(),
+            Some("/storage/bezels/gba/sp.cfg")
+        );
+        assert_eq!(map_host_bezel_to_chroot(Path::new("/tmp/other.cfg")), None);
+    }
+
+    #[test]
+    fn ensures_bezel_overlay_cfg_without_overwriting_custom_cfg() {
+        let root = std::env::temp_dir().join(format!("fluxui_bezel_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let png = root.join("gba_classic.png");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+
+        let cfg = ensure_bezel_overlay_cfg(&png).expect("cfg generated");
+        let generated = std::fs::read_to_string(&cfg).unwrap();
+        assert!(generated.contains("overlays = 1"));
+        assert!(generated.contains("overlay0_overlay = \"gba_classic.png\""));
+        assert!(generated.contains("overlay0_full_screen = true"));
+        assert!(generated.contains("overlay0_descs = 0"));
+
+        // Custom .cfg must be preserved verbatim.
+        std::fs::write(&cfg, "overlays = 1\n# custom\n").unwrap();
+        let cfg2 = ensure_bezel_overlay_cfg(&png).expect("cfg preserved");
+        assert_eq!(std::fs::read_to_string(&cfg2).unwrap(), "overlays = 1\n# custom\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1333,6 +1455,11 @@ mod tests {
         let ra = build_chroot_retroarch_cfg("n64");
         assert!(ra.contains("input_enable_hotkey_btn = \"nul\""));
         assert!(ra.contains("input_menu_toggle_btn = \"10\""));
+        assert!(ra.contains("savefiles_in_content_dir = \"true\""));
+        assert!(ra.contains("savestates_in_content_dir = \"false\""));
+        assert!(ra.contains("savestate_directory = \"/storage/saves/retroarch/n64\""));
+        assert!(ra.contains("cheat_database_path = \"/storage/cheats\""));
+        assert!(ra.contains("overlay_directory = \"/storage/bezels\""));
 
         let dcfg = patch_drastic_cfg(
             "controls_b[CONTROL_INDEX_UP] = 1038\ncontrols_b[CONTROL_INDEX_MENU] = 1035\n",
@@ -1436,22 +1563,27 @@ mod tests {
         let def = build_chroot_retroarch_cfg("gba");
         assert!(def.contains("savestate_auto_save = \"true\""));
         assert!(def.contains("savestate_auto_load = \"true\""));
+        assert!(def.contains("input_overlay_enable = \"false\""));
 
         let skip = build_chroot_retroarch_cfg_with_opts(
             "gba",
             RetroarchAutoStateOpts {
                 auto_save: true,
                 auto_load: false,
+                overlay_path: Some("/storage/bezels/gba/sp.cfg".into()),
             },
         );
         assert!(skip.contains("savestate_auto_save = \"true\""));
         assert!(skip.contains("savestate_auto_load = \"false\""));
+        assert!(skip.contains("input_overlay_enable = \"true\""));
+        assert!(skip.contains("input_overlay = \"/storage/bezels/gba/sp.cfg\""));
 
         let off = build_chroot_retroarch_cfg_with_opts(
             "ps1",
             RetroarchAutoStateOpts {
                 auto_save: false,
                 auto_load: false,
+                overlay_path: None,
             },
         );
         assert!(off.contains("savestate_auto_save = \"false\""));
