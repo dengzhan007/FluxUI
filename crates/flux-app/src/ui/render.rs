@@ -12,10 +12,14 @@ use super::state::{
     visible_window,
 };
 use super::sysinfo::SystemStatus;
-use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
+use crate::canvas::{
+    Canvas, DecodedImage, SCREEN_H, SCREEN_W, blend_pixel, parse_hex_color, with_alpha,
+};
 use flux_core::{MediaType, PlatformDef};
 use flux_libretro::AspectMode;
 use flux_mod::{AnimationSpeed, BrowseMode, CoverPresentation, ThemeScheme, ThemeVariant};
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 pub fn render_frame(canvas: &mut Canvas, state: &mut AppState, sys: &SystemStatus) {
     render_frame_with_net(canvas, state, sys, None);
@@ -34,6 +38,11 @@ pub fn render_frame_with_net(
     } else {
         state.marquee_start.elapsed().as_secs_f32()
     };
+    let rapid_scrolling =
+        theme.anim_speed != AnimationSpeed::Off && update_rapid_scroll_damping(state.marquee_start);
+    if rapid_scrolling {
+        state.marquee_active = true;
+    }
     let is_light = theme.variant == ThemeVariant::Light;
 
     let bg_top = parse_hex_color(&theme.bg_color, 0xFF0D_1016);
@@ -122,9 +131,26 @@ pub fn render_frame_with_net(
                 let lw = canvas.measure_text(tab_sz, label);
                 let pw = lw + 20;
                 if active {
-                    canvas.fill_round_rect(tx, pill_y, pw, pill_h, 12, with_alpha(accent, 42));
-                    canvas.stroke_round_rect(tx, pill_y, pw, pill_h, 12, with_alpha(accent, 195));
-                    canvas.fill_round_rect(tx + 10, pill_y + pill_h - 4, (pw - 20).max(16), 3, 2, accent);
+                    fill_horizontal_fade_rect(
+                        canvas,
+                        tx + 4,
+                        pill_y + 4,
+                        (pw - 8).max(16),
+                        pill_h - 10,
+                        accent,
+                        if is_light { 24 } else { 22 },
+                        0,
+                    );
+                    fill_horizontal_fade_rect(
+                        canvas,
+                        tx + 8,
+                        pill_y + pill_h - 4,
+                        (pw - 16).max(16),
+                        3,
+                        accent,
+                        235,
+                        55,
+                    );
                 }
                 let ty = pill_y + (pill_h - tab_sz as i32) / 2 - 1;
                 canvas.draw_text(
@@ -221,7 +247,7 @@ pub fn render_frame_with_net(
         canvas.draw_text_ellipsis(left_x, sub_y, sub_sz, txt_subtle, left_w, &sub);
         canvas.fill_rect(left_x, content_y + 82, left_w, 1, with_alpha(divider, 135));
 
-        // Main Game List: 6 rows at 84px height, 34px selected / 28px unselected
+        // Main Game List: Scheme D borderless left-bleed ribbon + rapid-scroll damping
         let visible = theme.visible_rows.clamp(4, 6);
         let list_y = content_y + 92;
         let row_h = ((content_h - 94) / visible as i32).clamp(74, 86);
@@ -243,31 +269,32 @@ pub fn render_frame_with_net(
             );
         }
 
+        let has_wallpaper = state.wallpaper_image.is_some();
         if !browse_items.is_empty() {
             let pill_y = list_y + (state.cursor_y_anim * row_h as f32).round() as i32;
             let pill_h = row_h - 8;
-            let pill_col = if is_light {
-                with_alpha(card_bg, 248)
-            } else {
-                with_alpha(surface, 232)
-            };
-            if is_light {
-                canvas.draw_drop_shadow(
-                    left_x,
-                    pill_y,
-                    left_w,
-                    pill_h,
-                    theme.item_radius,
-                    theme.shadow_strength * 0.65,
-                );
-            }
-            canvas.fill_round_rect(left_x, pill_y, left_w, pill_h, theme.item_radius, pill_col);
-            canvas.stroke_round_rect(left_x, pill_y, left_w, pill_h, theme.item_radius, hairline);
-            canvas.fill_round_rect(left_x + 6, pill_y + 10, 5, pill_h - 20, 3, accent);
+            draw_borderless_selection_row(
+                canvas,
+                left_x,
+                pill_y,
+                left_w,
+                pill_h,
+                accent,
+                is_light,
+                has_wallpaper,
+                true,
+                Some(left_x + 24),
+                240,
+                rapid_scrolling,
+            );
         }
 
-        let sel_sz = theme.scaled_font(34);
-        let unsel_sz = theme.scaled_font(28);
+        let unsel_sz = theme.scaled_font(27);
+        let sel_sz = if rapid_scrolling {
+            unsel_sz
+        } else {
+            theme.scaled_font(30)
+        };
         let gold_star = 0xFFFA_CC15;
         let cnt_sz = theme.scaled_font(20);
         let susp_badge_sz = theme.scaled_font(18);
@@ -276,6 +303,11 @@ pub fn render_frame_with_net(
             let ry = list_y + slot as i32 * row_h;
             let text_col = if selected { txt_main } else { txt_subtle };
             let font_sz = if selected { sel_sz } else { unsel_sz };
+            let text_x = if selected && !rapid_scrolling {
+                left_x + 24
+            } else {
+                left_x + 18
+            };
             let ty = ry + (row_h - 8 - font_sz as i32) / 2;
 
             match &browse_items[idx] {
@@ -288,10 +320,10 @@ pub fn render_frame_with_net(
                     let cy = ry + (row_h - 8 - cnt_sz as i32) / 2;
                     let cnt_col = if selected { accent } else { txt_subtle };
                     canvas.draw_text(left_x + left_w - 16 - cw, cy, cnt_sz, cnt_col, cw + 6, &cnt_label);
-                    let max_w = (left_w - 44 - cw).max(60);
+                    let max_w = (left_w - (text_x - left_x) - 22 - cw).max(60);
                     if selected {
                         if canvas.draw_text_marquee(
-                            left_x + 22,
+                            text_x,
                             ty,
                             font_sz,
                             text_col,
@@ -302,7 +334,7 @@ pub fn render_frame_with_net(
                             state.marquee_active = true;
                         }
                     } else {
-                        canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, max_w, &label);
+                        canvas.draw_text_ellipsis(text_x, ty, font_sz, text_col, max_w, &label);
                     }
                 }
                 BrowseItem::Game(row) => {
@@ -345,10 +377,10 @@ pub fn render_frame_with_net(
                         );
                         right_reserve += bpw + 8;
                     }
-                    let max_w = (left_w - 26 - right_reserve).max(60);
+                    let max_w = (left_w - (text_x - left_x) - 4 - right_reserve).max(60);
                     if selected {
                         if canvas.draw_text_marquee(
-                            left_x + 22,
+                            text_x,
                             ty,
                             font_sz,
                             text_col,
@@ -359,7 +391,7 @@ pub fn render_frame_with_net(
                             state.marquee_active = true;
                         }
                     } else {
-                        canvas.draw_text_ellipsis(left_x + 22, ty, font_sz, text_col, max_w, &label);
+                        canvas.draw_text_ellipsis(text_x, ty, font_sz, text_col, max_w, &label);
                     }
                 }
             }
@@ -1013,7 +1045,7 @@ fn render_start_quick_modal(
     state: &AppState,
     sm: &StartQuickModalState,
     card_bg: u32,
-    surface: u32,
+    _surface: u32,
     txt_main: u32,
     txt_subtle: u32,
     accent: u32,
@@ -1077,9 +1109,20 @@ fn render_start_quick_modal(
         let ry = start_y + idx as i32 * row_h;
         let sel = idx == sm.selected_idx;
         if sel {
-            canvas.fill_round_rect(mx + 22, ry, mw - 44, row_h - 8, 12, surface);
-            canvas.stroke_round_rect(mx + 22, ry, mw - 44, row_h - 8, 12, with_alpha(accent, 170));
-            canvas.fill_round_rect(mx + 28, ry + 11, 5, row_h - 30, 3, accent);
+            draw_borderless_selection_row(
+                canvas,
+                mx + 22,
+                ry,
+                mw - 44,
+                row_h - 8,
+                accent,
+                is_light,
+                false,
+                false,
+                None,
+                0,
+                false,
+            );
         }
         let lcol = if sel { txt_main } else { txt_subtle };
         let vcol = if sel { accent } else { txt_subtle };
@@ -1353,15 +1396,21 @@ fn render_search_modal(
             let ry = pane_y + 8 + slot as i32 * row_h;
             let sel = idx == clamped_idx;
             if sel {
-                let bg = if sm.focus == SearchFocus::Results {
-                    with_alpha(surface, 240)
-                } else {
-                    with_alpha(surface, 150)
-                };
-                canvas.fill_round_rect(right_x + 8, ry, right_w - 16, row_h - 4, 9, bg);
-                canvas.stroke_round_rect(right_x + 8, ry, right_w - 16, row_h - 4, 9, hairline);
                 let pcol = parse_hex_color(&row.platform.theme_color, accent);
-                canvas.fill_round_rect(right_x + 12, ry + 8, 4, row_h - 20, 2, pcol);
+                draw_borderless_selection_row(
+                    canvas,
+                    right_x + 8,
+                    ry,
+                    right_w - 16,
+                    row_h - 4,
+                    pcol,
+                    is_light,
+                    false,
+                    false,
+                    None,
+                    0,
+                    sm.focus != SearchFocus::Results,
+                );
             }
             let label = format!("[{}] {}", row.platform.id.to_uppercase(), row.game.title);
             let col = if sel { txt_main } else { txt_subtle };
@@ -2014,7 +2063,7 @@ fn render_system_menu(
     sys: &SystemStatus,
     net: Option<&NetworkSnapshot>,
     card_bg: u32,
-    surface: u32,
+    _surface: u32,
     badge_bg: u32,
     txt_main: u32,
     txt_subtle: u32,
@@ -2077,9 +2126,20 @@ fn render_system_menu(
             let ry = start_y + slot as i32 * row_h;
             let selected = idx == state.sys_menu.item_idx;
             if selected {
-                canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 8, 12, surface);
-                canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 8, 12, hairline);
-                canvas.fill_round_rect(mx + 30, ry + 12, 5, row_h - 32, 3, accent);
+                draw_borderless_selection_row(
+                    canvas,
+                    mx + 24,
+                    ry,
+                    mw - 48,
+                    row_h - 8,
+                    accent,
+                    is_light,
+                    false,
+                    false,
+                    None,
+                    0,
+                    false,
+                );
             }
             let lcol = if selected { txt_main } else { txt_subtle };
             let vcol = if selected { accent } else { txt_subtle };
@@ -2131,9 +2191,20 @@ fn render_system_menu(
             let ry = start_y + idx as i32 * row_h;
             let selected = idx == state.sys_menu.category_idx;
             if selected {
-                canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 10, 14, surface);
-                canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 10, 14, hairline);
-                canvas.fill_round_rect(mx + 30, ry + 14, 5, row_h - 38, 3, accent);
+                draw_borderless_selection_row(
+                    canvas,
+                    mx + 24,
+                    ry,
+                    mw - 48,
+                    row_h - 10,
+                    accent,
+                    is_light,
+                    false,
+                    false,
+                    None,
+                    0,
+                    false,
+                );
             }
             let lcol = if selected { txt_main } else { txt_subtle };
             let scol = if selected { accent } else { txt_subtle };
@@ -2229,7 +2300,6 @@ pub(crate) fn render_power_menu_modal(
 ) {
     let is_light = theme.variant == ThemeVariant::Light;
     let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
-    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
     let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
     let txt_subtle = if is_light { 0xFF4B_5563 } else { 0xFF9B_A5B7 };
     let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
@@ -2271,9 +2341,20 @@ pub(crate) fn render_power_menu_modal(
         let selected = idx == selected_idx;
         let bar_col = if act.is_destructive() { red_col } else { accent };
         if selected {
-            canvas.fill_round_rect(mx + 20, ry, mw - 40, row_h - 8, 12, surface);
-            canvas.stroke_round_rect(mx + 20, ry, mw - 40, row_h - 8, 12, with_alpha(bar_col, 175));
-            canvas.fill_round_rect(mx + 26, ry + 12, 5, row_h - 32, 3, bar_col);
+            draw_borderless_selection_row(
+                canvas,
+                mx + 20,
+                ry,
+                mw - 40,
+                row_h - 8,
+                bar_col,
+                is_light,
+                false,
+                false,
+                None,
+                0,
+                false,
+            );
         }
         let lcol = if selected {
             if act.is_destructive() { red_col } else { txt_main }
@@ -2424,8 +2505,20 @@ fn render_network_modal(
             let ry = start_y + vis_i as i32 * row_h;
             let sel = idx == state.wifi_idx;
             if sel {
-                canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, surface);
-                canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, hairline);
+                draw_borderless_selection_row(
+                    canvas,
+                    mx + 24,
+                    ry,
+                    mw - 48,
+                    row_h - 6,
+                    accent,
+                    is_light,
+                    false,
+                    false,
+                    None,
+                    0,
+                    false,
+                );
             }
             let (secured, left, right) = match idx {
                 0 => (
@@ -2534,8 +2627,20 @@ fn render_network_modal(
             let ry = start_y + vis_i as i32 * row_h;
             let sel = idx == state.bt_idx;
             if sel {
-                canvas.fill_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, surface);
-                canvas.stroke_round_rect(mx + 24, ry, mw - 48, row_h - 6, 10, hairline);
+                draw_borderless_selection_row(
+                    canvas,
+                    mx + 24,
+                    ry,
+                    mw - 48,
+                    row_h - 6,
+                    accent,
+                    is_light,
+                    false,
+                    false,
+                    None,
+                    0,
+                    false,
+                );
             }
             let (left, right) = match idx {
                 0 => (
@@ -2620,7 +2725,7 @@ fn render_disc_select_modal(
     theme: &ThemeScheme,
     ds: &DiscSelectState,
     card_bg: u32,
-    surface: u32,
+    _surface: u32,
     txt_main: u32,
     txt_subtle: u32,
     accent: u32,
@@ -2649,18 +2754,161 @@ fn render_disc_select_modal(
 
     let (start, end) = visible_window(ds.options.len(), ds.selected_idx, visible);
     let opt_sz = theme.scaled_font(22);
+    let is_light = theme.variant == ThemeVariant::Light;
     for (slot, idx) in (start..end).enumerate() {
         let opt = &ds.options[idx];
         let ry = my + 82 + slot as i32 * row_h;
         let selected = idx == ds.selected_idx;
         if selected {
-            canvas.fill_round_rect(mx + 22, ry, mw - 44, row_h - 6, 11, surface);
-            canvas.stroke_round_rect(mx + 22, ry, mw - 44, row_h - 6, 11, hairline);
-            canvas.fill_round_rect(mx + 28, ry + 10, 4, row_h - 26, 2, accent);
+            draw_borderless_selection_row(
+                canvas,
+                mx + 22,
+                ry,
+                mw - 44,
+                row_h - 6,
+                accent,
+                is_light,
+                false,
+                false,
+                None,
+                0,
+                false,
+            );
         }
         let col = if selected { txt_main } else { txt_subtle };
         let ty = ry + (row_h - 6 - opt_sz as i32) / 2;
         canvas.draw_text_ellipsis(mx + 44, ty, opt_sz, col, mw - 80, &opt.label);
+    }
+}
+
+/// Detect consecutive rapid cursor steps (<= 280 ms apart) and hold rapid-scroll damping
+/// for 160 ms after the last step so list typography stays calm without flashing during fast scroll.
+fn update_rapid_scroll_damping(move_stamp: Instant) -> bool {
+    thread_local! {
+        static LAST_STAMP: Cell<Option<Instant>> = const { Cell::new(None) };
+        static RAPID_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    LAST_STAMP.with(|last| {
+        RAPID_UNTIL.with(|until| {
+            let prev = last.get();
+            if prev != Some(move_stamp) {
+                if let Some(p) = prev {
+                    if move_stamp.saturating_duration_since(p) <= Duration::from_millis(280) {
+                        until.set(Some(now + Duration::from_millis(160)));
+                    }
+                }
+                last.set(Some(move_stamp));
+            }
+            let active = until.get().is_some_and(|u| now < u);
+            if !active {
+                until.set(None);
+            }
+            active
+        })
+    })
+}
+
+/// Fill a horizontal gradient rectangle whose alpha fades smoothly from `start_alpha` at `x`
+/// to `end_alpha` at `x + w - 1` using a quadratic ease-out curve when fading down.
+#[allow(clippy::too_many_arguments)]
+fn fill_horizontal_fade_rect(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+    start_alpha: u8,
+    end_alpha: u8,
+) {
+    if w <= 0 || h <= 0 || (start_alpha == 0 && end_alpha == 0) {
+        return;
+    }
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(SCREEN_W as i32).max(0) as usize;
+    let y1 = (y + h).min(SCREEN_H as i32).max(0) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
+    let denom = (w - 1).max(1) as f32;
+    let sa = start_alpha as f32;
+    let ea = end_alpha as f32;
+    let mut col_colors = [0u32; SCREEN_W];
+    for (px, slot) in col_colors.iter_mut().enumerate().take(x1).skip(x0) {
+        let t = ((px as i32 - x) as f32 / denom).clamp(0.0, 1.0);
+        let a_f = if sa >= ea {
+            let inv = 1.0 - t;
+            ea + (sa - ea) * inv * inv
+        } else {
+            sa + (ea - sa) * t
+        };
+        let a = a_f.round().clamp(0.0, 255.0) as u32;
+        *slot = (a << 24) | rgb;
+    }
+    for py in y0..y1 {
+        let row = py * SCREEN_W;
+        for (px, &src) in col_colors.iter().enumerate().take(x1).skip(x0) {
+            let a = src >> 24;
+            if a == 0 {
+                continue;
+            }
+            if a == 255 {
+                canvas.pixels[row + px] = src;
+            } else {
+                canvas.pixels[row + px] = blend_pixel(canvas.pixels[row + px], src);
+            }
+        }
+    }
+}
+
+/// Scheme D borderless selection highlight: soft left-bleed horizontal fade ribbon,
+/// sleek left accent anchor with subtle halo, and optional fading underline that softens
+/// during rapid scrolling.
+#[allow(clippy::too_many_arguments)]
+fn draw_borderless_selection_row(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    accent: u32,
+    is_light: bool,
+    has_wallpaper: bool,
+    bleed_left: bool,
+    underline_x: Option<i32>,
+    underline_w: i32,
+    rapid_scrolling: bool,
+) {
+    let (ribbon_x, ribbon_w, bar_x) = if bleed_left {
+        (0, (x + w + 28).min(SCREEN_W as i32), 0)
+    } else {
+        (x, w, x)
+    };
+    if has_wallpaper {
+        fill_horizontal_fade_rect(canvas, ribbon_x, y, ribbon_w, h, 0x0000_0000, 72, 0);
+    }
+    let start_alpha = if has_wallpaper {
+        50
+    } else if is_light {
+        34
+    } else {
+        38
+    };
+    fill_horizontal_fade_rect(canvas, ribbon_x, y, ribbon_w, h, accent, start_alpha, 0);
+
+    let bar_pad = (h / 6).clamp(8, 14);
+    let bar_h = (h - bar_pad * 2).max(16);
+    canvas.fill_round_rect(bar_x, y + bar_pad, 4, bar_h, 2, accent);
+    canvas.fill_rect(bar_x + 4, y + bar_pad + 2, 2, (bar_h - 4).max(8), with_alpha(accent, 75));
+
+    if let Some(ux) = underline_x {
+        if underline_w > 0 {
+            let line_alpha = if rapid_scrolling { 42 } else { 160 };
+            fill_horizontal_fade_rect(canvas, ux, y + h - 4, underline_w, 2, accent, line_alpha, 0);
+        }
     }
 }
 
@@ -2731,5 +2979,27 @@ mod tests {
             platform_hardware_spec(&dummy_plat("custom99", MediaType::Cart)),
             "CUSTOM99 · Cartridge"
         );
+    }
+
+    #[test]
+    fn horizontal_fade_rect_dissolves_monotonically_to_right() {
+        let mut canvas = Canvas::new();
+        canvas.pixels.fill(0xFF00_0000);
+        fill_horizontal_fade_rect(&mut canvas, 10, 20, 200, 16, 0x00FF_FFFF, 128, 0);
+        let left_r = (canvas.pixels[24 * SCREEN_W + 10] >> 16) & 0xFF;
+        let mid_r = (canvas.pixels[24 * SCREEN_W + 110] >> 16) & 0xFF;
+        let right_r = (canvas.pixels[24 * SCREEN_W + 209] >> 16) & 0xFF;
+        assert!(left_r > 100, "expected strong left alpha, got {left_r}");
+        assert!(mid_r > 10 && mid_r < left_r, "expected smooth mid fade, got {mid_r}");
+        assert_eq!(right_r, 0, "expected right edge fully transparent");
+    }
+
+    #[test]
+    fn rapid_scroll_damping_engages_on_quick_consecutive_moves() {
+        let t0 = Instant::now();
+        // First cold step does not trigger rapid-scroll damping
+        assert!(!update_rapid_scroll_damping(t0));
+        // Second step within 280 ms engages damping
+        assert!(update_rapid_scroll_damping(t0 + Duration::from_millis(80)));
     }
 }
