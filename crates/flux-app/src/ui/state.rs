@@ -364,6 +364,7 @@ pub struct AppState {
     pub platform_idx: usize,
     pub game_idx: usize,
     pub current_folder: Option<String>,
+    pub virtual_platform_filter: Option<String>,
     pub search_modal: Option<SearchModalState>,
     pub game_detail: Option<GameDetailState>,
     pub guide_reader: Option<GuideReaderState>,
@@ -586,6 +587,7 @@ impl AppState {
             platform_idx: 0,
             game_idx: 0,
             current_folder: None,
+            virtual_platform_filter: None,
             search_modal: None,
             game_detail: None,
             guide_reader: None,
@@ -739,6 +741,7 @@ impl AppState {
             platform_idx: 0,
             game_idx: 0,
             current_folder: None,
+            virtual_platform_filter: None,
             search_modal: None,
             game_detail: None,
             guide_reader: None,
@@ -1077,6 +1080,7 @@ impl AppState {
 
     pub fn toggle_show_recent_tab(&mut self) {
         self.user_prefs.show_recent_tab = !self.user_prefs.show_recent_tab;
+        self.virtual_platform_filter = None;
         let tabs = self.visible_tabs();
         if self.cat_idx >= tabs.len() {
             self.cat_idx = 0;
@@ -1505,6 +1509,18 @@ impl AppState {
         )
     }
 
+    pub fn virtual_filter_platform(&self) -> Option<&PlatformDef> {
+        if !self.is_virtual_tab() {
+            return None;
+        }
+        let pid = self.virtual_platform_filter.as_deref()?;
+        self.libraries
+            .iter()
+            .map(|l| &l.platform)
+            .find(|p| p.id == pid)
+            .or_else(|| self.catalog.platforms.iter().find(|p| p.id == pid))
+    }
+
     pub fn filtered_libraries(&self) -> Vec<&PlatformLibrary> {
         let cat = self.current_category();
         self.libraries
@@ -1521,8 +1537,8 @@ impl AppState {
         }
     }
 
-    pub fn active_games(&self) -> Vec<ActiveGameRow> {
-        match self.current_category() {
+    fn raw_virtual_games(&self, cat: CategoryTab) -> Vec<ActiveGameRow> {
+        match cat {
             CategoryTab::Recent => {
                 let mut rows = Vec::new();
                 for meta in self.play_stats.recent_entries(64) {
@@ -1546,6 +1562,22 @@ impl AppState {
                     }
                 }
                 rows
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn active_games(&self) -> Vec<ActiveGameRow> {
+        match self.current_category() {
+            cat @ (CategoryTab::Recent | CategoryTab::Favorite) => {
+                let rows = self.raw_virtual_games(cat);
+                if let Some(ref pid) = self.virtual_platform_filter {
+                    rows.into_iter()
+                        .filter(|r| r.platform.id == *pid)
+                        .collect()
+                } else {
+                    rows
+                }
             }
             _ => self
                 .active_library()
@@ -1738,6 +1770,9 @@ impl AppState {
             .toggle_favorite(&row.platform.id, &rom_str, &row.game.title);
         self.save_play_stats();
         if self.current_category() == CategoryTab::Favorite && !fav {
+            if self.virtual_platform_filter.is_some() && self.active_browse_items().is_empty() {
+                self.virtual_platform_filter = None;
+            }
             let new_len = self.active_browse_items().len();
             self.game_idx = if new_len == 0 {
                 0
@@ -1780,11 +1815,47 @@ impl AppState {
         Some(key)
     }
 
+    /// Return the platforms shown in the `Y` platform selector grid, scoped to
+    /// the current top category tab (`全部` / `掌机` / `卡带` / `光盘` / `街机` / `收藏` / `最近`).
     pub fn grid_platforms(&self) -> Vec<&PlatformDef> {
-        if self.libraries.is_empty() {
-            self.catalog.platforms.iter().collect()
-        } else {
-            self.libraries.iter().map(|l| &l.platform).collect()
+        match self.current_category() {
+            cat @ (CategoryTab::Recent | CategoryTab::Favorite) => {
+                let mut seen: Vec<String> = Vec::new();
+                for row in self.raw_virtual_games(cat) {
+                    if !seen.contains(&row.platform.id) {
+                        seen.push(row.platform.id);
+                    }
+                }
+                seen.iter()
+                    .filter_map(|pid| {
+                        self.libraries
+                            .iter()
+                            .find(|l| l.platform.id == *pid)
+                            .map(|l| &l.platform)
+                    })
+                    .collect()
+            }
+            CategoryTab::All => {
+                if self.libraries.is_empty() {
+                    self.catalog.platforms.iter().collect()
+                } else {
+                    self.libraries.iter().map(|l| &l.platform).collect()
+                }
+            }
+            cat => {
+                if self.libraries.is_empty() {
+                    self.catalog
+                        .platforms
+                        .iter()
+                        .filter(|p| cat.matches(p.category))
+                        .collect()
+                } else {
+                    self.filtered_libraries()
+                        .into_iter()
+                        .map(|l| &l.platform)
+                        .collect()
+                }
+            }
         }
     }
 
@@ -1966,6 +2037,9 @@ impl AppState {
         if self.cat_idx >= tabs.len() {
             self.cat_idx = 0;
         }
+        if !self.is_virtual_tab() {
+            self.virtual_platform_filter = None;
+        }
         self.cover_cache.clear();
         self.platform_icon_cache.clear();
         self.theme_asset_cache.clear();
@@ -2011,6 +2085,9 @@ impl AppState {
                 self.platform_idx = self.platform_idx.min(flen - 1);
                 if self.current_folder.is_some() && self.active_browse_items().is_empty() {
                     self.current_folder = None;
+                }
+                if self.virtual_platform_filter.is_some() && self.active_browse_items().is_empty() {
+                    self.virtual_platform_filter = None;
                 }
                 let glen = self.active_browse_items().len();
                 self.game_idx = if glen == 0 { 0 } else { self.game_idx.min(glen - 1) };
@@ -2209,6 +2286,73 @@ mod tests {
         assert!(!bezels_root.join("ps1").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grid_platforms_scopes_to_category_and_virtual_tabs() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        let tab_idx = |s: &AppState, target: CategoryTab| -> usize {
+            s.visible_tabs()
+                .iter()
+                .position(|&t| t == target)
+                .expect("tab visible")
+        };
+
+        // All: all 3 snapshot platforms
+        state.cat_idx = tab_idx(&state, CategoryTab::All);
+        let all_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(all_ids, vec!["gba", "ps1", "neogeo"]);
+
+        // Handheld / DiscConsole / ArcadePorts / CartConsole
+        state.cat_idx = tab_idx(&state, CategoryTab::Handheld);
+        let hh_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(hh_ids, vec!["gba"]);
+
+        state.cat_idx = tab_idx(&state, CategoryTab::DiscConsole);
+        let disc_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(disc_ids, vec!["ps1"]);
+
+        state.cat_idx = tab_idx(&state, CategoryTab::ArcadePorts);
+        let arc_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(arc_ids, vec!["neogeo"]);
+
+        state.cat_idx = tab_idx(&state, CategoryTab::CartConsole);
+        assert!(state.grid_platforms().is_empty());
+
+        // Favorite tab: empty initially, then scoped to platforms with favorites
+        state.cat_idx = tab_idx(&state, CategoryTab::Favorite);
+        assert!(state.grid_platforms().is_empty());
+
+        let gba_rom = state.libraries[0].games[0].rom_path.to_string_lossy().into_owned();
+        let ps1_rom = state.libraries[1].games[0].rom_path.to_string_lossy().into_owned();
+        let neogeo_game = state.libraries[2].games[0].clone();
+        state.play_stats.toggle_favorite("gba", &gba_rom, "Aria");
+        state.play_stats.toggle_favorite("ps1", &ps1_rom, "FF7");
+
+        let fav_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(fav_ids.len(), 2);
+        assert!(fav_ids.contains(&"gba"));
+        assert!(fav_ids.contains(&"ps1"));
+
+        // Filtering Favorite to ps1 narrows active_games() but keeps both platforms in grid_platforms()
+        state.virtual_platform_filter = Some("ps1".into());
+        assert_eq!(state.active_games().len(), 1);
+        assert_eq!(state.active_games()[0].platform.id, "ps1");
+        assert_eq!(state.grid_platforms().len(), 2);
+
+        // Removing the last favorite under the active filter auto-clears virtual_platform_filter
+        state.game_idx = 0;
+        let removed = state.toggle_selected_favorite();
+        assert!(matches!(removed, Some((_, false))));
+        assert!(state.virtual_platform_filter.is_none());
+        assert_eq!(state.active_games().len(), 1);
+        assert_eq!(state.active_games()[0].platform.id, "gba");
+
+        // Recent tab: scoped to platforms with recorded play sessions
+        state.record_play_session("neogeo", &neogeo_game, 120);
+        state.cat_idx = tab_idx(&state, CategoryTab::Recent);
+        let rec_ids: Vec<&str> = state.grid_platforms().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(rec_ids, vec!["neogeo"]);
     }
 
     #[test]
