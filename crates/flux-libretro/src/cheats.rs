@@ -203,18 +203,19 @@ pub fn merge_stock_and_user(stock: Option<CheatSet>, user: Option<CheatSet>) -> 
         for u_entry in u.entries {
             let u_code = u_entry.code.trim().to_ascii_lowercase();
             let u_desc = u_entry.desc.trim().to_ascii_lowercase();
-            let existing = entries
-                .iter_mut()
-                .find(|e| {
+            let existing_idx = entries
+                .iter()
+                .position(|e| {
                     e.code.trim().to_ascii_lowercase() == u_code
                         && e.desc.trim().to_ascii_lowercase() == u_desc
                 })
                 .or_else(|| {
                     entries
-                        .iter_mut()
-                        .find(|e| e.code.trim().to_ascii_lowercase() == u_code)
+                        .iter()
+                        .position(|e| e.code.trim().to_ascii_lowercase() == u_code)
                 });
-            if let Some(target) = existing {
+            if let Some(idx) = existing_idx {
+                let target = &mut entries[idx];
                 target.enabled = u_entry.enabled;
                 if !u_entry.desc.trim().is_empty() {
                     target.desc = u_entry.desc;
