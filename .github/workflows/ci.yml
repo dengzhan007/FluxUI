@@ -35,10 +35,12 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app
-      - name: Cross-compile librkcrypto stub for aarch64
+      - name: Cross-compile librkcrypto stub and Wayland bezel overlay hook for aarch64
         run: |
           aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wl,-soname,librkcrypto.so \
             -o target/librkcrypto.so tools/rkcrypto-stub/rkcrypto_stub.c
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-soname,libflux_bezel_hook.so \
+            -o target/libflux_bezel_hook.so tools/bezel-hook/flux_bezel_hook.c -ldl
       - name: Fetch LinkSave CLI (v0.0.9 aarch64)
         run: |
           set -euo pipefail
@@ -91,6 +93,8 @@ jobs:
           chmod 0755 "$STAGE/bin/linksave"
           cp target/librkcrypto.so "$STAGE/lib/librkcrypto.so"
           chmod 0755 "$STAGE/lib/librkcrypto.so"
+          cp target/libflux_bezel_hook.so "$STAGE/lib/libflux_bezel_hook.so"
+          chmod 0755 "$STAGE/lib/libflux_bezel_hook.so"
           cp target/fonts/NotoSansCJKsc-Regular.otf "$STAGE/assets/fonts/"
           cp target/fonts/NotoSansSymbols2-Regular.ttf "$STAGE/assets/fonts/"
           cp target/fonts/NotoEmoji-Regular.ttf "$STAGE/assets/fonts/"
