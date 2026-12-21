@@ -1636,6 +1636,11 @@ pub fn run_ui(
                                     state.save_user_prefs();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::PlatformBezel => {
+                                    let lbl = state.cycle_platform_bezel(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("平台遮罩: {lbl}"));
+                                }
                                 SysMenuItem::DynamicBezel => {
                                     state.user_prefs.reflective_bezel = !state.user_prefs.reflective_bezel;
                                     state.save_user_prefs();
@@ -2767,9 +2772,24 @@ fn launch_game_now_opts(
     let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
     let force_exit = vol_watcher.force_exit_flag();
     let play_start = Instant::now();
+    let overlay_path = if state.user_prefs.bezel_enabled {
+        let mod_root = state.themes[state.theme_idx].root_dir.as_deref();
+        ingame::find_bezel_path(
+            &ingame::default_bezels_dir(),
+            mod_root,
+            &platform.id,
+            &game.rom_path,
+            state.user_prefs.effective_platform_bezel(&platform.id),
+        )
+        .and_then(|png| flux_core::launcher::ensure_bezel_overlay_cfg(&png).ok())
+        .and_then(|cfg| flux_core::launcher::map_host_bezel_to_chroot(&cfg))
+    } else {
+        None
+    };
     let auto_state_opts = RetroarchAutoStateOpts {
         auto_save: state.user_prefs.effective_auto_save_state(&platform.id),
         auto_load: !skip_auto_load && state.user_prefs.effective_auto_load_state(&platform.id),
+        overlay_path,
     };
     let runner_tier = if launch_platform.runner == RunnerKind::Retroarch {
         "retroarch"
