@@ -1899,6 +1899,9 @@ pub struct UserPrefs {
     pub platform_filters: BTreeMap<String, VideoFilter>,
     #[serde(default = "default_enabled")]
     pub bezel_enabled: bool,
+    /// Optional per-platform bezel selection (`platform_id -> "off"` or `.png` filename inside `Bezels/<platform_id>/`).
+    #[serde(default)]
+    pub platform_bezels: BTreeMap<String, String>,
     #[serde(default = "default_enabled")]
     pub reflective_bezel: bool,
     pub show_fps: bool,
@@ -1989,6 +1992,7 @@ impl Default for UserPrefs {
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
             bezel_enabled: true,
+            platform_bezels: BTreeMap::new(),
             reflective_bezel: true,
             show_fps: false,
             rewind_mode: RewindMode::Auto,
@@ -2078,6 +2082,31 @@ impl UserPrefs {
             .get(platform_id)
             .copied()
             .unwrap_or(self.video_filter)
+    }
+
+    /// Resolve per-platform bezel override (`None` = auto, `Some("off")` = disabled for platform,
+    /// `Some("<filename>.png")` = specific bezel file inside `Bezels/<platform_id>/`).
+    pub fn effective_platform_bezel(&self, platform_id: &str) -> Option<&str> {
+        let pid = platform_id.trim();
+        if pid.is_empty() {
+            return None;
+        }
+        if let Some(val) = self
+            .platform_bezels
+            .get(pid)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+        for (k, v) in &self.platform_bezels {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && k.trim().eq_ignore_ascii_case(pid) {
+                return Some(trimmed);
+            }
+        }
+        None
     }
 
     pub fn effective_aspect_mode_str(&self, platform_id: &str) -> &str {
@@ -2373,6 +2402,11 @@ rows = 2
         assert_eq!(prefs.effective_wallpaper_for(Some("GBA")), Some("gba_bg.png"));
         assert_eq!(prefs.effective_wallpaper_for(Some("ps1")), Some("global.jpg"));
         assert_eq!(prefs.effective_wallpaper_for(None), Some("global.jpg"));
+
+        prefs.platform_bezels.insert("gba".into(), "sp_dark.png".into());
+        assert_eq!(prefs.effective_platform_bezel("gba"), Some("sp_dark.png"));
+        assert_eq!(prefs.effective_platform_bezel("GBA"), Some("sp_dark.png"));
+        assert_eq!(prefs.effective_platform_bezel("ps1"), None);
     }
 
     #[test]
