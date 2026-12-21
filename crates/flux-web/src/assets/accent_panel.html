@@ -21,7 +21,7 @@
   }
 
   function mount() {
-    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    const container = document.getElementById('sub-app-theme') || document.getElementById('tab-themes') || document.querySelector('main') || document.body;
     if (!container || document.getElementById('flux-accent-card')) return;
 
     const card = document.createElement('section');
@@ -31,64 +31,64 @@
     card.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;font-size:16px;">全局强调色 & 壁纸暗化</h3>
-          <div style="font-size:12px;opacity:.72;margin-top:2px;">控制主界面选中条、顶部激活胶囊与设置页高亮色；支持自由取色或跟随摇杆灯并热更新至掌机。</div>
+          <h3 style="margin:0;font-size:15.5px;">全局强调色 & 壁纸暗化</h3>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">控制主界面选中条、顶部激活胶囊与设置页高亮色；支持自由取色或跟随摇杆灯并热更新至掌机。</div>
         </div>
-        <span id="accent-preview-pill" style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:600;background:#38BDF8;color:#0B0E14;">
+        <span id="accent-preview-pill" style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-size:12.5px;font-weight:600;background:var(--accent);color:var(--btn-ink);">
           <span id="accent-preview-label">跟随平台色</span>
         </span>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;align-items:end;">
-        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
           <span>强调色模式</span>
-          <select id="accent-mode-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+          <select id="accent-mode-sel" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
             <option value="follow_platform">跟随平台色 (默认)</option>
             <option value="follow_led">跟随摇杆灯</option>
             <option value="custom">自定义强调色</option>
             <option value="follow_wallpaper">跟随壁纸主色</option>
           </select>
         </label>
-        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
           <span>自定义颜色 (#RRGGBB)</span>
           <div style="display:flex;align-items:center;gap:8px;">
-            <input id="accent-color-picker" type="color" value="#38BDF8" style="width:44px;height:36px;border:none;border-radius:8px;background:transparent;cursor:pointer;">
-            <input id="accent-color-hex" type="text" value="#38BDF8" maxlength="7" placeholder="#38BDF8" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-family:monospace;">
+            <input id="accent-color-picker" type="color" value="#38BDF8" style="width:44px;height:36px;border:1px solid var(--hairline-strong);border-radius:8px;background:var(--input-bg);cursor:pointer;padding:2px;">
+            <input id="accent-color-hex" type="text" value="#38BDF8" maxlength="7" placeholder="#38BDF8" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);font-family:var(--font-mono);">
           </div>
         </label>
-        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
           <span>壁纸暗化遮罩 <strong id="accent-dim-val">62%</strong></span>
           <input id="accent-dim-range" type="range" min="0" max="85" step="1" value="62">
         </label>
-        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
           <span>封面展示样式</span>
-          <select id="cover-pres-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+          <select id="cover-pres-sel" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
             <option value="framed">卡带与光盘 (默认)</option>
             <option value="raw">原始封面</option>
           </select>
         </label>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
-        <span style="font-size:12px;opacity:.72;">快捷预设：</span>
+        <span style="font-size:12px;color:var(--text-muted);">快捷预设：</span>
         <div id="accent-presets" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
-        <button id="accent-save-btn" type="button" style="margin-left:auto;padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;">保存并应用</button>
+        <button id="accent-save-btn" type="button" class="btn-primary" style="margin-left:auto;">保存并应用</button>
       </div>
-      <div id="accent-status-msg" style="font-size:12px;margin-top:8px;min-height:16px;opacity:.85;"></div>
+      <div id="accent-status-msg" style="font-size:12px;margin-top:8px;min-height:16px;color:var(--text-subtle);"></div>
 
-      <div style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,.10);">
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--hairline);">
         <div style="font-size:14px;font-weight:600;margin-bottom:4px;">按平台设定壁纸</div>
-        <div style="font-size:12px;opacity:.72;margin-bottom:10px;">为不同游戏平台指定独立壁纸；未指定的平台自动使用全局壁纸或系统内置默认壁纸。</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">为不同游戏平台指定独立壁纸；未指定的平台自动使用全局壁纸或系统内置默认壁纸。</div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
-          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
             <span>选择平台</span>
-            <select id="plat-wp-platform" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;"></select>
+            <select id="plat-wp-platform" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);"></select>
           </label>
-          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
             <span>选择壁纸</span>
-            <select id="plat-wp-file" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+            <select id="plat-wp-file" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
               <option value="">跟随全局 / 系统默认壁纸</option>
             </select>
           </label>
-          <button id="plat-wp-bind-btn" type="button" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:inherit;font-weight:600;cursor:pointer;">绑定平台壁纸</button>
+          <button id="plat-wp-bind-btn" type="button">绑定平台壁纸</button>
         </div>
         <div id="plat-wp-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"></div>
       </div>
@@ -120,6 +120,7 @@
       const mode = modeSel.value;
       pill.style.background = hex;
       saveBtn.style.background = hex;
+      saveBtn.style.borderColor = hex;
       pillLabel.textContent = mode === 'custom'
         ? `自定义 ${hex}`
         : mode === 'follow_led'
@@ -135,21 +136,21 @@
       const entries = Object.entries(currentPlatformWallpapers || {});
       if (!entries.length) {
         const empty = document.createElement('span');
-        empty.style.cssText = 'font-size:12px;opacity:.6;';
+        empty.style.cssText = 'font-size:12px;color:var(--text-muted);';
         empty.textContent = '当前尚未为任何平台单独指定壁纸。';
         platWpList.appendChild(empty);
         return;
       }
       entries.forEach(([pid, fname]) => {
         const tag = document.createElement('span');
-        tag.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);font-size:12px;';
+        tag.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--hairline-strong);background:var(--surface);font-size:12px;color:var(--text);';
         const label = platformNameMap[pid] ? `${platformNameMap[pid]} (${pid.toUpperCase()})` : pid.toUpperCase();
         tag.innerHTML = `<span><strong>${label}</strong> → ${fname}</span>`;
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.textContent = '×';
         rm.title = '移除绑定';
-        rm.style.cssText = 'border:none;background:transparent;color:inherit;cursor:pointer;font-size:14px;line-height:1;opacity:.8;';
+        rm.style.cssText = 'border:none;background:transparent;color:var(--text-subtle);cursor:pointer;font-size:14px;line-height:1;padding:0 2px;';
         rm.addEventListener('click', async () => {
           delete currentPlatformWallpapers[pid];
           renderPlatformBindings();
@@ -164,12 +165,13 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.title = `${p.name} (${p.hex})`;
-      btn.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:inherit;font-size:12px;cursor:pointer;';
-      btn.innerHTML = `<span style="width:12px;height:12px;border-radius:50%;background:${p.hex};display:inline-block;"></span>${p.name}`;
+      btn.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--hairline-strong);background:var(--surface);color:var(--text);font-size:12px;cursor:pointer;';
+      btn.innerHTML = `<span style="width:12px;height:12px;border-radius:50%;background:${p.hex};border:1px solid rgba(0,0,0,.2);display:inline-block;"></span>${p.name}`;
       btn.addEventListener('click', () => {
         modeSel.value = 'custom';
         hexInput.value = p.hex;
         updatePreview();
+        if (typeof window.applyWebAccentHex === 'function') window.applyWebAccentHex(p.hex);
       });
       presetsBox.appendChild(btn);
     });
@@ -178,6 +180,7 @@
       modeSel.value = 'custom';
       hexInput.value = picker.value.toUpperCase();
       updatePreview();
+      if (typeof window.applyWebAccentHex === 'function') window.applyWebAccentHex(hexInput.value);
     });
     hexInput.addEventListener('input', () => {
       const n = normalizeHex(hexInput.value);
@@ -185,6 +188,7 @@
         modeSel.value = 'custom';
         picker.value = n;
         updatePreview();
+        if (typeof window.applyWebAccentHex === 'function') window.applyWebAccentHex(n);
       }
     });
     modeSel.addEventListener('change', updatePreview);
@@ -214,6 +218,9 @@
         if (!putRes.ok) {
           statusMsg.textContent = '保存失败: HTTP ' + putRes.status;
           return;
+        }
+        if (mode === 'custom' && hex && typeof window.applyWebAccentHex === 'function') {
+          window.applyWebAccentHex(hex);
         }
         statusMsg.textContent = okText || '已保存并热更新至掌机界面。';
       } catch (e) {
@@ -391,7 +398,7 @@
   }
 
   function mount() {
-    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    const container = document.getElementById('sub-app-font-sfx') || document.getElementById('tab-themes') || document.querySelector('main') || document.body;
     if (!container || document.getElementById('flux-sfx-card')) return;
 
     const card = document.createElement('section');
@@ -401,28 +408,23 @@
     card.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;font-size:16px;">自定义界面音效 (UI SFX)</h3>
-          <div style="font-size:12px;opacity:.72;margin-top:2px;">切换内置音效预设，或为任意界面动作上传自定义 WAV（保存至 <code>/mnt/sdcard/Sounds/</code>，1 秒内热更新至掌机）。</div>
+          <h3 style="margin:0;font-size:15.5px;">自定义界面音效 (UI SFX)</h3>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">切换内置音效预设，或为任意界面动作上传自定义 WAV（保存至 <code>/mnt/sdcard/Sounds/</code>，1 秒内热更新至掌机）。</div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <select id="sfx-preset-sel" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-size:13px;">
+          <select id="sfx-preset-sel" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);font-size:13px;width:auto;">
             <option value="crisp_wood">木质轻击 (默认)</option>
             <option value="retro_chip">复古芯片 (8-bit)</option>
             <option value="soft_minimal">柔和极简 (水滴)</option>
           </select>
-          <button id="sfx-preset-save" type="button" style="padding:8px 14px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">应用预设</button>
+          <button id="sfx-preset-save" type="button" class="btn-primary">应用预设</button>
         </div>
       </div>
-      <div id="sfx-status-msg" style="font-size:12px;margin-bottom:10px;min-height:16px;opacity:.85;"></div>
+      <div id="sfx-status-msg" style="font-size:12px;margin-bottom:10px;min-height:16px;color:var(--text-subtle);"></div>
       <div id="sfx-events-list" style="display:flex;flex-direction:column;gap:8px;"></div>
     `;
 
-    const accentCard = document.getElementById('flux-accent-card');
-    if (accentCard && accentCard.parentNode === container) {
-      container.insertBefore(card, accentCard.nextSibling);
-    } else {
-      container.insertBefore(card, container.firstChild);
-    }
+    container.appendChild(card);
 
     const presetSel = card.querySelector('#sfx-preset-sel');
     const presetSave = card.querySelector('#sfx-preset-save');
@@ -437,22 +439,22 @@
         const fname = ev.key + '.wav';
         const info = customFiles[fname] || null;
         const row = document.createElement('div');
-        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.03);';
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;border-radius:10px;border:1px solid var(--hairline);background:var(--surface);';
 
         const left = document.createElement('div');
         left.style.cssText = 'min-width:190px;flex:1;';
         const badge = info
-          ? `<span style="margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(16,185,129,.22);color:#6EE7B7;">自定义 WAV (${Math.max(1, Math.round(info.size_bytes / 1024))} KB)</span>`
-          : `<span style="margin-left:8px;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.08);opacity:.78;">内置预设</span>`;
-        left.innerHTML = `<div style="font-size:13px;font-weight:600;">${ev.label}${badge}</div><div style="font-size:11px;opacity:.65;margin-top:2px;">${ev.desc} · 文件名 <code>${fname}</code></div>`;
+          ? `<span class="badge ok" style="margin-left:8px;">自定义 WAV (${Math.max(1, Math.round(info.size_bytes / 1024))} KB)</span>`
+          : `<span class="badge" style="margin-left:8px;">内置预设</span>`;
+        left.innerHTML = `<div style="font-size:13px;font-weight:600;">${ev.label}${badge}</div><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${ev.desc} · 文件名 <code>${fname}</code></div>`;
 
         const right = document.createElement('div');
         right.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
 
         const playBtn = document.createElement('button');
         playBtn.type = 'button';
+        playBtn.className = 'btn-sm';
         playBtn.textContent = '试听';
-        playBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:inherit;font-size:12px;cursor:pointer;';
         playBtn.addEventListener('click', async () => {
           if (info) {
             try {
@@ -504,8 +506,9 @@
 
         const upBtn = document.createElement('button');
         upBtn.type = 'button';
+        upBtn.className = 'btn-sm';
+        upBtn.style.borderColor = 'var(--accent)';
         upBtn.textContent = info ? '替换 WAV' : '上传 WAV';
-        upBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(56,189,248,.45);background:rgba(56,189,248,.14);color:inherit;font-size:12px;cursor:pointer;';
         upBtn.addEventListener('click', () => fileInput.click());
 
         right.appendChild(playBtn);
@@ -515,8 +518,8 @@
         if (info) {
           const rstBtn = document.createElement('button');
           rstBtn.type = 'button';
+          rstBtn.className = 'btn-sm btn-danger';
           rstBtn.textContent = '恢复默认';
-          rstBtn.style.cssText = 'padding:5px 10px;border-radius:7px;border:1px solid rgba(244,63,94,.45);background:rgba(244,63,94,.14);color:inherit;font-size:12px;cursor:pointer;';
           rstBtn.addEventListener('click', async () => {
             statusMsg.textContent = `正在移除 ${fname}...`;
             try {
@@ -616,7 +619,7 @@
   }
 
   function mount() {
-    const container = document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    const container = document.getElementById('sub-hw-display') || document.getElementById('tab-themes') || document.querySelector('main') || document.body;
     if (!container || document.getElementById('flux-vp-align-card')) return;
 
     const card = document.createElement('section');
@@ -626,34 +629,29 @@
     card.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;font-size:16px;">游戏画面位置 & 遮罩透明区吸附</h3>
-          <div style="font-size:12px;opacity:.72;margin-top:2px;">仅适用于 FluxUI 直启核心。开启「自动吸附」时会自动检测遮罩 PNG 透明开孔并把画面对齐进窗口；也可强制靠上显示，把底部留宽给遮罩装饰（保存至 <code>/mnt/sdcard/Bezels/viewport_align.txt</code>，1 秒内热更新）。</div>
+          <h3 style="margin:0;font-size:15.5px;">游戏画面位置 & 遮罩透明区吸附</h3>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">仅适用于 FluxUI 直启核心。开启「自动吸附」时会自动检测遮罩 PNG 透明开孔并把画面对齐进窗口；也可强制靠上显示，把底部留宽给遮罩装饰（保存至 <code>/mnt/sdcard/Bezels/viewport_align.txt</code>，1 秒内热更新）。</div>
         </div>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;align-items:end;">
-        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
           <span>垂直对齐模式</span>
-          <select id="vp-align-mode" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;">
+          <select id="vp-align-mode" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
             <option value="auto">自动吸附遮罩透明区 (默认)</option>
             <option value="top">画面靠上显示 (底部留宽)</option>
             <option value="center">始终垂直居中</option>
           </select>
         </label>
-        <label id="vp-top-margin-wrap" style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+        <label id="vp-top-margin-wrap" style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
           <span>顶部留白 (px，靠上模式生效)</span>
-          <input id="vp-top-margin" type="number" min="0" max="200" step="2" value="16" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(0,0,0,.25);color:inherit;font-family:monospace;">
+          <input id="vp-top-margin" type="number" min="0" max="200" step="2" value="16" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);font-family:var(--font-mono);">
         </label>
-        <button id="vp-align-save" type="button" style="padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">应用画面位置</button>
+        <button id="vp-align-save" type="button" class="btn-primary">应用画面位置</button>
       </div>
-      <div id="vp-align-status" style="font-size:12px;margin-top:8px;min-height:16px;opacity:.85;"></div>
+      <div id="vp-align-status" style="font-size:12px;margin-top:8px;min-height:16px;color:var(--text-subtle);"></div>
     `;
 
-    const sfxCard = document.getElementById('flux-sfx-card') || document.getElementById('flux-accent-card');
-    if (sfxCard && sfxCard.parentNode === container) {
-      container.insertBefore(card, sfxCard.nextSibling);
-    } else {
-      container.insertBefore(card, container.firstChild);
-    }
+    container.appendChild(card);
 
     const modeSel = card.querySelector('#vp-align-mode');
     const marginInput = card.querySelector('#vp-top-margin');
@@ -724,30 +722,30 @@
 
     const bar = document.createElement('div');
     bar.id = 'flux-pm-installer-bar';
-    bar.style.cssText = 'margin:12px 0 8px;padding:12px 14px;border-radius:10px;border:1px solid rgba(56,189,248,.28);background:rgba(56,189,248,.07);display:flex;flex-direction:column;gap:10px;';
+    bar.style.cssText = 'margin:14px 0 8px;padding:14px 16px;border-radius:12px;border:1px solid rgba(var(--accent-rgb),.32);background:rgba(var(--accent-rgb),.07);display:flex;flex-direction:column;gap:10px;';
     bar.innerHTML = `
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <div style="flex:1;min-width:220px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <strong style="font-size:13px;">PortMaster 安装与更新</strong>
-            <span id="pm-install-state-badge" style="padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.10);">检测中...</span>
+            <strong style="font-size:13.5px;">PortMaster 安装与更新</strong>
+            <span id="pm-install-state-badge" class="badge">检测中...</span>
           </div>
-          <div id="pm-install-runtimes" style="font-size:12px;opacity:.76;margin-top:4px;">默认从 GitHub 官方源按需下载最新 PortMaster.zip 并自动适配 Pocket AIS，支持自定义镜像、eMMC 离线兜底与本地 ZIP 上传。</div>
+          <div id="pm-install-runtimes" style="font-size:12px;color:var(--text-subtle);margin-top:4px;">默认从 GitHub 官方源按需下载最新 PortMaster.zip 并自动适配 Pocket AIS，支持自定义镜像、eMMC 离线兜底与本地 ZIP 上传。</div>
         </div>
       </div>
 
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <input id="pm-source-url" type="text" placeholder="下载源（留空默认官方 GitHub；可填自定义 .zip 地址或镜像前缀如 https://你的镜像/）" style="flex:1;min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(0,0,0,.24);color:inherit;font-size:12px;font-family:monospace;">
-        <label id="pm-fallback-wrap" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:.88;cursor:pointer;white-space:nowrap;">
+        <input id="pm-source-url" type="text" placeholder="下载源（留空默认官方 GitHub；可填自定义 .zip 地址或镜像前缀如 https://你的镜像/）" style="flex:1;min-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);font-size:12px;font-family:var(--font-mono);">
+        <label id="pm-fallback-wrap" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-subtle);cursor:pointer;white-space:nowrap;margin:0;">
           <input id="pm-fallback-chk" type="checkbox" checked>
           <span>在线失败时自动回退内置离线包</span>
         </label>
       </div>
 
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <button id="pm-online-install-btn" type="button" style="padding:8px 16px;border-radius:8px;border:none;font-weight:600;cursor:pointer;background:#38BDF8;color:#0B0E14;font-size:13px;">一键在线安装 PortMaster</button>
-        <button id="pm-offline-install-btn" type="button" style="display:none;padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.08);color:inherit;font-weight:600;cursor:pointer;font-size:13px;">使用内置离线包安装</button>
-        <button id="pm-upload-install-btn" type="button" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(56,189,248,.42);background:rgba(56,189,248,.12);color:inherit;font-weight:600;cursor:pointer;font-size:13px;">上传本地 PortMaster.zip</button>
+        <button id="pm-online-install-btn" type="button" class="btn-primary">一键在线安装 PortMaster</button>
+        <button id="pm-offline-install-btn" type="button" style="display:none;">使用内置离线包安装</button>
+        <button id="pm-upload-install-btn" type="button" style="border-color:var(--accent);">上传本地 PortMaster.zip</button>
         <input id="pm-upload-file-input" type="file" accept=".zip,application/zip" style="display:none;">
       </div>
     `;
@@ -768,9 +766,6 @@
       busy = state;
       [installBtn, offlineBtn, uploadBtn, sourceInput, fallbackChk].forEach(el => {
         el.disabled = state;
-      });
-      [installBtn, offlineBtn, uploadBtn].forEach(b => {
-        b.style.opacity = state ? '.62' : '1';
       });
       if (state && activeBtn && activeText) {
         activeBtn.dataset.origText = activeBtn.textContent;
@@ -797,7 +792,7 @@
         if (st.config && typeof st.config.download_source === 'string' && !sourceInput.matches(':focus')) {
           sourceInput.value = st.config.download_source;
         }
-        offlineBtn.style.display = offlineAvailable ? 'inline-block' : 'none';
+        offlineBtn.style.display = offlineAvailable ? 'inline-flex' : 'none';
         fallbackWrap.style.display = offlineAvailable ? 'inline-flex' : 'none';
         if (!offlineAvailable) {
           fallbackChk.checked = false;
@@ -805,8 +800,7 @@
 
         if (installed) {
           badge.textContent = '已安装';
-          badge.style.background = 'rgba(16,185,129,.22)';
-          badge.style.color = '#6EE7B7';
+          badge.className = 'badge ok';
           if (!busy) installBtn.textContent = '在线更新 / 修复 PortMaster';
           const rtText = runtimes.length
             ? `已安装运行库 (${runtimes.length})：${runtimes.join('、')}`
@@ -814,8 +808,7 @@
           rtInfo.textContent = rtText;
         } else {
           badge.textContent = '未安装';
-          badge.style.background = 'rgba(245,158,11,.22)';
-          badge.style.color = '#FCD34D';
+          badge.className = 'badge warn';
           if (!busy) installBtn.textContent = '一键在线安装 PortMaster';
           rtInfo.textContent = offlineAvailable
             ? '当前 TF 卡未检测到 PortMaster。可在线下载官方最新版（支持自定义镜像），或使用 eMMC 内置离线包 / 本地 ZIP 安装。'
