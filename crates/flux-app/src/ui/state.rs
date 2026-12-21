@@ -273,9 +273,17 @@ impl StartQuickModalState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudSyncStage {
-    Running,
+    Running(String),
     Done(String),
     Error(String),
+}
+
+enum CloudSyncEvent {
+    Progress(String),
+    Finished {
+        result: Result<flux_cloud::SyncSummary, String>,
+        auto_wifi_off: bool,
+    },
 }
 
 /// Non-blocking handheld manual cloud sync progress & result overlay.
@@ -287,46 +295,72 @@ pub struct CloudSyncOverlayState {
     pub sync_states: bool,
     pub started_at: Instant,
     pub stage: CloudSyncStage,
-    rx: Option<Receiver<Result<flux_cloud::SyncSummary, String>>>,
+    rx: Option<Receiver<CloudSyncEvent>>,
 }
 
 impl CloudSyncOverlayState {
     pub fn poll(&mut self) -> bool {
-        let Some(rx) = self.rx.as_ref() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok(Ok(sum)) => {
-                let mut msg = format!(
-                    "同步完成：上传 {} · 下载 {} · 跳过 {}",
-                    sum.uploaded, sum.downloaded, sum.skipped
-                );
-                if sum.conflicts > 0 {
-                    msg.push_str(&format!(" · 冲突备份 {}", sum.conflicts));
+        let mut changed = false;
+        let mut finished = false;
+        if let Some(rx) = self.rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(CloudSyncEvent::Progress(msg)) => {
+                        self.stage = CloudSyncStage::Running(msg);
+                        changed = true;
+                    }
+                    Ok(CloudSyncEvent::Finished {
+                        result: Ok(sum),
+                        auto_wifi_off,
+                    }) => {
+                        let mut msg = format!(
+                            "同步完成：上传 {} · 下载 {} · 跳过 {}",
+                            sum.uploaded, sum.downloaded, sum.skipped
+                        );
+                        if sum.conflicts > 0 {
+                            msg.push_str(&format!(" · 冲突备份 {}", sum.conflicts));
+                        }
+                        if !sum.errors.is_empty() {
+                            msg.push_str(&format!(" · {} 项警告", sum.errors.len()));
+                        }
+                        if auto_wifi_off {
+                            msg.push_str(" · 已自动关闭 Wi-Fi");
+                        }
+                        self.stage = CloudSyncStage::Done(msg);
+                        changed = true;
+                        finished = true;
+                        break;
+                    }
+                    Ok(CloudSyncEvent::Finished {
+                        result: Err(mut err),
+                        auto_wifi_off,
+                    }) => {
+                        if auto_wifi_off && !err.contains("已自动关闭 Wi-Fi") {
+                            err.push_str("（已自动关闭 Wi-Fi）");
+                        }
+                        self.stage = CloudSyncStage::Error(err);
+                        changed = true;
+                        finished = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.stage = CloudSyncStage::Error("云同步后台线程意外中断".to_string());
+                        changed = true;
+                        finished = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 }
-                if !sum.errors.is_empty() {
-                    msg.push_str(&format!(" · {} 项警告", sum.errors.len()));
-                }
-                self.stage = CloudSyncStage::Done(msg);
-                self.rx = None;
-                true
             }
-            Ok(Err(err)) => {
-                self.stage = CloudSyncStage::Error(err);
-                self.rx = None;
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.stage = CloudSyncStage::Error("云同步后台线程意外中断".to_string());
-                self.rx = None;
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
         }
+        if finished {
+            self.rx = None;
+        }
+        changed
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self.stage, CloudSyncStage::Running)
+        matches!(self.stage, CloudSyncStage::Running(_))
     }
 }
 
@@ -1021,6 +1055,29 @@ impl AppState {
         std::thread::Builder::new()
             .name("flux-cloud-manual".into())
             .spawn(move || {
+                let wifi_guard = match super::network::ensure_wifi_for_cloud_sync(|msg| {
+                    let _ = tx.send(CloudSyncEvent::Progress(msg.to_string()));
+                }) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        let _ = tx.send(CloudSyncEvent::Finished {
+                            result: Err(err),
+                            auto_wifi_off: false,
+                        });
+                        return;
+                    }
+                };
+
+                let sync_msg = if wifi_guard.turned_on_by_us() {
+                    match wifi_guard.connected_ssid() {
+                        Some(ssid) => format!("已自动连接 {ssid}，正在同步云存档..."),
+                        None => "Wi-Fi 已连接，正在同步云存档...".to_string(),
+                    }
+                } else {
+                    "正在连接云端并校验/传输存档...".to_string()
+                };
+                let _ = tx.send(CloudSyncEvent::Progress(sync_msg));
+
                 let res = flux_cloud::sync_platform_with_games(
                     &cfg,
                     &saves_root,
@@ -1028,7 +1085,17 @@ impl AppState {
                     &plat_bg,
                     flux_cloud::SyncDirection::Both,
                 );
-                let _ = tx.send(res);
+
+                if wifi_guard.turned_on_by_us() {
+                    let _ = tx.send(CloudSyncEvent::Progress(
+                        "同步结束，正在自动关闭 Wi-Fi 省电...".to_string(),
+                    ));
+                }
+                let auto_wifi_off = wifi_guard.finish();
+                let _ = tx.send(CloudSyncEvent::Finished {
+                    result: res,
+                    auto_wifi_off,
+                });
             })
             .map_err(|e| format!("无法启动云同步线程: {e}"))?;
 
@@ -1039,7 +1106,7 @@ impl AppState {
             profile_label,
             sync_states,
             started_at: Instant::now(),
-            stage: CloudSyncStage::Running,
+            stage: CloudSyncStage::Running("正在检查网络状态...".to_string()),
             rx: Some(rx),
         });
         Ok(())

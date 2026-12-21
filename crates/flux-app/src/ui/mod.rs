@@ -622,18 +622,28 @@ pub fn run_ui(
         };
         let mut animating = false;
         let mut cloud_sfx: Option<SfxKind> = None;
+        let mut cloud_finished = false;
         if let Some(ov) = state.cloud_sync_overlay.as_mut() {
             if ov.poll() {
                 dirty_frames = dirty_frames.max(2);
                 match &ov.stage {
-                    CloudSyncStage::Done(_) => cloud_sfx = Some(SfxKind::Confirm),
-                    CloudSyncStage::Error(_) => cloud_sfx = Some(SfxKind::Back),
-                    CloudSyncStage::Running => {}
+                    CloudSyncStage::Done(_) => {
+                        cloud_sfx = Some(SfxKind::Confirm);
+                        cloud_finished = true;
+                    }
+                    CloudSyncStage::Error(_) => {
+                        cloud_sfx = Some(SfxKind::Back);
+                        cloud_finished = true;
+                    }
+                    CloudSyncStage::Running(_) => {}
                 }
             }
             if ov.is_running() {
                 animating = true;
             }
+        }
+        if cloud_finished {
+            net_mgr.send(NetworkCommand::RefreshWifi);
         }
         if let Some(kind) = cloud_sfx {
             trigger_sfx(&state, &mut audio, kind);
