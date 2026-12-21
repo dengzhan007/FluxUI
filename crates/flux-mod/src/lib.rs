@@ -1,24 +1,29 @@
-//! Theme `scheme.toml` and Mod manifest (`mod.toml`) loader.
+//! Theme `scheme.toml`, free-layout `layout.toml`, and Mod manifest (`mod.toml`) loader.
 //!
 //! Designed for zero-overhead extensibility:
-//! - Default built-in presets (`Editorial Dark` / `Editorial Paper`) run with zero extra assets.
-//! - Mod authors can ship a lightweight folder (`mod.toml` + `scheme.toml` + optional font/bg PNG)
-//!   to customize palette, surface translucency, typography, layout geometry, and media styling
-//!   without bloating the core runtime.
+//! - Default built-in presets (`Editorial Dark` / `Editorial Paper` / `Cover Gallery`) run with zero extra assets.
+//! - Mod authors can ship a lightweight folder (`mod.toml` + `scheme.toml` + optional `layout.toml` + font/bg/image PNGs)
+//!   to customize palette, surface translucency, typography, full declarative free-layout geometry,
+//!   and media styling without bloating the core runtime.
 
 pub mod fan;
+pub mod layout;
 pub mod lua_sandbox;
-pub use lua_sandbox::{
-    ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
-    ModPermissionEntry, ModPermissionsStore, SandboxRuntimePaths, ScriptActionManifest,
-    ScriptRunResult, discover_script_mods, run_script_hook, trigger_hook_for_enabled_mods,
-};
 pub use fan::{
     DEFAULT_FAN_HYSTERESIS_C, FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap,
     FanPrefs, MAX_CUSTOM_FAN_PRESETS, MAX_FAN_HYSTERESIS_C, MIN_FAN_SPIN_DUTY_PCT,
     ResolvedFanTarget, clamp_fan_curve, clamp_spin_duty, default_fan_curve,
 };
 pub use flux_libretro::VideoFilter;
+pub use layout::{
+    CategoryHighlightStyle, CoverMode, ElementKind, GradientDir, ImageFit, LayoutElement,
+    LayoutRect, ListStyle, SelectionStyle, TextAlign, ThemeLayout, is_safe_theme_asset_rel,
+};
+pub use lua_sandbox::{
+    ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
+    ModPermissionEntry, ModPermissionsStore, SandboxRuntimePaths, ScriptActionManifest,
+    ScriptRunResult, discover_script_mods, run_script_hook, trigger_hook_for_enabled_mods,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -848,6 +853,10 @@ pub struct ThemeScheme {
     pub background_image: Option<String>,
     pub bgm_file: Option<String>,
     pub ui_sfx: bool,
+
+    // Declarative free-layout engine (`layout.toml` or inline `[layout]` table)
+    pub layout_file: Option<String>,
+    pub layout: Option<ThemeLayout>,
 }
 
 impl ThemeScheme {
@@ -891,6 +900,8 @@ impl ThemeScheme {
             background_image: None,
             bgm_file: None,
             ui_sfx: true,
+            layout_file: None,
+            layout: None,
         }
     }
 
@@ -934,6 +945,20 @@ impl ThemeScheme {
             background_image: None,
             bgm_file: None,
             ui_sfx: true,
+            layout_file: None,
+            layout: None,
+        }
+    }
+
+    /// Built-in showcase theme constructed 100% via the declarative `ThemeLayout` engine:
+    /// horizontal CoverFlow carousel + floating bottom metadata dock.
+    pub fn cover_gallery() -> Self {
+        Self {
+            id: "cover-gallery".into(),
+            name: "封面画廊 (自由排版)".into(),
+            author: "FluxUI".into(),
+            layout: Some(ThemeLayout::cover_gallery_preset()),
+            ..Self::editorial_dark()
         }
     }
 
@@ -1009,6 +1034,24 @@ impl LoadedTheme {
         }
     }
 
+    pub fn resolve_asset_path(&self, rel: &str) -> Option<PathBuf> {
+        if !is_safe_theme_asset_rel(rel) {
+            return None;
+        }
+        let dir = self.root_dir.as_ref()?;
+        let candidate = dir.join(rel.trim());
+        if !candidate.is_file() {
+            return None;
+        }
+        if let (Ok(canon_root), Ok(canon_cand)) = (dir.canonicalize(), candidate.canonicalize()) {
+            if !canon_cand.starts_with(&canon_root) {
+                return None;
+            }
+            return Some(canon_cand);
+        }
+        Some(candidate)
+    }
+
     pub fn resolved_font_path(&self) -> Option<PathBuf> {
         let rel = self.scheme.font_file.as_deref()?;
         self.root_dir.as_ref().map(|d| d.join(rel))
@@ -1018,6 +1061,33 @@ impl LoadedTheme {
         let rel = self.scheme.background_image.as_deref()?;
         self.root_dir.as_ref().map(|d| d.join(rel))
     }
+}
+
+fn load_theme_with_layout(root_dir: &Path, scheme_path: &Path) -> Option<LoadedTheme> {
+    let mut scheme = ThemeScheme::load_file(scheme_path).ok()?;
+    if scheme.layout.is_none() {
+        let layout_candidate = if let Some(rel) = scheme
+            .layout_file
+            .as_deref()
+            .filter(|r| is_safe_theme_asset_rel(r))
+        {
+            Some(root_dir.join(rel))
+        } else {
+            let sibling = root_dir.join("layout.toml");
+            sibling.is_file().then_some(sibling)
+        };
+        if let Some(layout_path) = layout_candidate {
+            if layout_path.is_file() {
+                if let Ok(layout) = ThemeLayout::load_file(&layout_path) {
+                    scheme.layout = Some(layout);
+                }
+            }
+        }
+    }
+    Some(LoadedTheme {
+        scheme,
+        root_dir: Some(root_dir.to_path_buf()),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1207,11 +1277,13 @@ pub fn discover_mods(mods_root: &Path) -> Vec<DiscoveredMod> {
 }
 
 /// Discover all available themes: built-in presets + standalone `themes/<dir>/scheme.toml`
-/// + enabled Mod theme packs (`mods/<dir>/mod.toml` referencing `scheme_file`).
+/// + enabled Mod theme packs (`mods/<dir>/mod.toml` referencing `scheme_file`),
+/// automatically attaching sibling `layout.toml` or `scheme.layout_file` when present.
 pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme> {
     let mut out = vec![
         LoadedTheme::builtin(ThemeScheme::editorial_dark()),
         LoadedTheme::builtin(ThemeScheme::editorial_paper()),
+        LoadedTheme::builtin(ThemeScheme::cover_gallery()),
     ];
 
     if let Ok(entries) = fs::read_dir(themes_root) {
@@ -1223,17 +1295,11 @@ pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme>
         dirs.sort();
         for dir in dirs {
             let scheme_path = dir.join("scheme.toml");
-            if let Ok(scheme) = ThemeScheme::load_file(&scheme_path) {
-                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == scheme.id) {
-                    *existing = LoadedTheme {
-                        scheme,
-                        root_dir: Some(dir),
-                    };
+            if let Some(loaded) = load_theme_with_layout(&dir, &scheme_path) {
+                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == loaded.scheme.id) {
+                    *existing = loaded;
                 } else {
-                    out.push(LoadedTheme {
-                        scheme,
-                        root_dir: Some(dir),
-                    });
+                    out.push(loaded);
                 }
             }
         }
@@ -1245,17 +1311,11 @@ pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme>
         }
         if let Some(scheme_rel) = &m.manifest.scheme_file {
             let scheme_path = m.root.join(scheme_rel);
-            if let Ok(scheme) = ThemeScheme::load_file(&scheme_path) {
-                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == scheme.id) {
-                    *existing = LoadedTheme {
-                        scheme,
-                        root_dir: Some(m.root),
-                    };
+            if let Some(loaded) = load_theme_with_layout(&m.root, &scheme_path) {
+                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == loaded.scheme.id) {
+                    *existing = loaded;
                 } else {
-                    out.push(LoadedTheme {
-                        scheme,
-                        root_dir: Some(m.root),
-                    });
+                    out.push(loaded);
                 }
             }
         }
@@ -2230,6 +2290,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discover_themes_loads_external_layout_toml_and_safe_assets() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_theme_layout_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let themes_dir = root.join("themes");
+        let mods_dir = root.join("mods");
+        let custom_dir = themes_dir.join("retro-wall");
+        fs::create_dir_all(custom_dir.join("assets")).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(custom_dir.join("assets/frame.png"), b"\x89PNG").unwrap();
+        fs::write(
+            custom_dir.join("scheme.toml"),
+            r##"
+id = "retro-wall"
+name = "Retro Wall"
+variant = "dark"
+"##,
+        )
+        .unwrap();
+        fs::write(
+            custom_dir.join("layout.toml"),
+            r##"
+version = 1
+base_width = 1024
+base_height = 768
+
+[[elements]]
+type = "game_list"
+rect = [32, 80, 960, 600]
+list_style = "grid"
+columns = 4
+rows = 2
+"##,
+        )
+        .unwrap();
+
+        let themes = discover_themes(&themes_dir, &mods_dir);
+        assert!(themes.iter().any(|t| t.scheme.id == "cover-gallery" && t.scheme.layout.is_some()));
+        let custom = themes
+            .iter()
+            .find(|t| t.scheme.id == "retro-wall")
+            .expect("custom theme discovered");
+        let layout = custom.scheme.layout.as_ref().expect("sibling layout.toml attached");
+        assert_eq!(layout.elements.len(), 1);
+        assert_eq!(layout.elements[0].list_style, ListStyle::Grid);
+        assert!(custom.resolve_asset_path("assets/frame.png").is_some());
+        assert!(custom.resolve_asset_path("../scheme.toml").is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn accent_color_mode_hex_normalization_and_wallpaper_dim_default() {
         let mut prefs = UserPrefs::default();
         assert_eq!(prefs.accent_mode, AccentColorMode::FollowPlatform);
@@ -2281,6 +2395,7 @@ list_ratio = 0.44
         assert!(scheme.show_status_bar);
         assert!(scheme.ui_sfx);
         assert!(scheme.bgm_file.is_none());
+        assert!(scheme.layout.is_none());
     }
 
     #[test]
