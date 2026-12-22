@@ -25,6 +25,7 @@ pub enum HotkeyCommand {
     Rewind,
     OpenGuide,
     ToggleFps,
+    ShaderPanel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +187,7 @@ impl HotkeyStateMachine {
         }
     }
 
-    fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 12] {
+    fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 13] {
         [
             (HotkeyCommand::PauseMenu, self.config.pause_menu.clone()),
             (HotkeyCommand::ExitGame, self.config.exit_game.clone()),
@@ -200,6 +201,7 @@ impl HotkeyStateMachine {
             (HotkeyCommand::Rewind, self.config.rewind.clone()),
             (HotkeyCommand::OpenGuide, self.config.open_guide.clone()),
             (HotkeyCommand::ToggleFps, self.config.toggle_fps.clone()),
+            (HotkeyCommand::ShaderPanel, self.config.shader_panel.clone()),
         ]
     }
 

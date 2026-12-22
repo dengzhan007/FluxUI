@@ -3326,7 +3326,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
             canvas.fill_rect(cx - 5, cy - 3, 10, 6, with_alpha(color, 85));
         }
-        SysMenuItem::ShaderFilter | SysMenuItem::HandheldColor | SysMenuItem::GbPalette => {
+        SysMenuItem::ShaderFilter | SysMenuItem::FrameBlend | SysMenuItem::HandheldColor | SysMenuItem::GbPalette => {
             canvas.fill_circle(cx - 3, cy - 2, 4, with_alpha(color, 210));
             canvas.fill_circle(cx + 3, cy - 2, 4, with_alpha(color, 130));
             canvas.fill_circle(cx, cy + 3, 4, with_alpha(color, 175));
@@ -3709,6 +3709,10 @@ fn sys_item_value_label(
         SysMenuItem::ShaderFilter => {
             let f = state.user_prefs.effective_video_filter(active_plat_id);
             format!("◀  {}  ▶", f.label())
+        }
+        SysMenuItem::FrameBlend => {
+            let fb = state.user_prefs.effective_frame_blend(active_plat_id);
+            format!("◀  {}  ▶", fb.label())
         }
         SysMenuItem::HandheldColor => {
             format!(

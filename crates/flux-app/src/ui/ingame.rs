@@ -842,6 +842,10 @@ pub fn run_ingame_loop(
     hotkeys.reset_with_held(init_joy, init_sys);
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
+    let mut shader_panel = ShaderPanelState::default();
+    let mut prev_shader_panel_key: Option<(usize, flux_libretro::VideoFilter, flux_libretro::FrameBlend)> = None;
+    let mut reset_blend = true;
+    let lcd_response = flux_libretro::LcdResponse::for_platform(&platform.id);
 
     // Auto-load dedicated `resume.state` on fresh game start unless user long-pressed A (skip_auto_load).
     let resume_state_path = rom_resume_state_path(&saves_root, &platform.id, &game.rom_path);
@@ -2038,15 +2042,85 @@ pub fn run_ingame_loop(
                         ingame_toast =
                             Some((msg.to_string(), Instant::now() + Duration::from_millis(1100)));
                     }
+                    HotkeyCommand::ShaderPanel => {
+                        shader_panel.open = !shader_panel.open;
+                        overlay_dirty = true;
+                        if !shader_panel.open {
+                            resume_mask = true;
+                        }
+                        trigger_sfx(
+                            state,
+                            audio,
+                            if shader_panel.open {
+                                SfxKind::Confirm
+                            } else {
+                                SfxKind::Back
+                            },
+                        );
+                    }
                     HotkeyCommand::Rewind => {}
                 }
             }
             if paused {
+                shader_panel.open = false;
+                reset_blend = true;
                 continue;
             }
 
+            // Non-pausing live Shader & Frame-Blend preview panel (game keeps running behind it)
+            if shader_panel.open {
+                for &action in &actions {
+                    match action {
+                        InputAction::Up | InputAction::Down => {
+                            shader_panel.row = 1 - shader_panel.row;
+                            overlay_dirty = true;
+                            trigger_sfx(state, audio, SfxKind::Tick);
+                        }
+                        InputAction::Left | InputAction::Right => {
+                            let dir = if action == InputAction::Left { -1 } else { 1 };
+                            if shader_panel.row == 0 {
+                                let next = state
+                                    .user_prefs
+                                    .effective_video_filter(&platform.id)
+                                    .cycle(dir);
+                                state
+                                    .user_prefs
+                                    .platform_filters
+                                    .insert(platform.id.clone(), next);
+                                state.save_user_prefs();
+                            } else {
+                                let next = state
+                                    .user_prefs
+                                    .effective_frame_blend(&platform.id)
+                                    .cycle(dir);
+                                state
+                                    .user_prefs
+                                    .platform_frame_blends
+                                    .insert(platform.id.clone(), next);
+                                state.save_user_prefs();
+                                reset_blend = true;
+                            }
+                            overlay_dirty = true;
+                            trigger_sfx(state, audio, SfxKind::Toggle);
+                        }
+                        InputAction::Confirm | InputAction::Back => {
+                            shader_panel.open = false;
+                            overlay_dirty = true;
+                            resume_mask = true;
+                            trigger_sfx(state, audio, SfxKind::Back);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             // Prepare masked joypad state for the core, then apply 16-button remap & Turbo
-            let mut core_joy = hk.masked_joy;
+            let mut core_joy = if shader_panel.open {
+                flux_libretro::JoypadState::default()
+            } else {
+                hk.masked_joy
+            };
             if resume_mask {
                 if !joy.a
                     && !joy.b
@@ -2234,10 +2308,15 @@ pub fn run_ingame_loop(
             let cur_rewind_hud_key =
                 rewinding.then(|| (rewind_bar_pct, (rewind_rem_secs * 10.0).round() as u32));
 
+            let active_blend = state.user_prefs.effective_frame_blend(&platform.id);
+            let cur_shader_panel_key = shader_panel
+                .open
+                .then_some((shader_panel.row, active_filter, active_blend));
             let has_overlay = ingame_toast.is_some()
                 || state.volume_osd.is_some()
                 || state.user_prefs.show_fps
-                || rewinding;
+                || rewinding
+                || shader_panel.open;
             let cur_toast_text = ingame_toast.as_ref().map(|(m, _)| m.as_str());
             let cur_vol_val = state.volume_osd.map(|(v, _)| v);
             if has_overlay != prev_has_overlay
@@ -2245,6 +2324,7 @@ pub fn run_ingame_loop(
                 || cur_rewind_hud_key != prev_rewind_hud_key
                 || cur_toast_text != prev_toast_text.as_deref()
                 || cur_vol_val != prev_vol_val
+                || cur_shader_panel_key != prev_shader_panel_key
             {
                 overlay_dirty = true;
                 prev_has_overlay = has_overlay;
@@ -2252,6 +2332,7 @@ pub fn run_ingame_loop(
                 prev_rewind_hud_key = cur_rewind_hud_key;
                 prev_toast_text = cur_toast_text.map(str::to_string);
                 prev_vol_val = cur_vol_val;
+                prev_shader_panel_key = cur_shader_panel_key;
             }
 
             if has_overlay && overlay_dirty {
@@ -2283,6 +2364,17 @@ pub fn run_ingame_loop(
                 if let Some((vol, _)) = state.volume_osd {
                     render_ingame_volume_osd(canvas, &theme, vol, accent);
                 }
+                if shader_panel.open {
+                    render_shader_panel_overlay(
+                        canvas,
+                        &theme,
+                        accent,
+                        shader_panel.row,
+                        active_filter,
+                        active_blend,
+                        lcd_response,
+                    );
+                }
                 presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
                 overlay_dirty = false;
             }
@@ -2297,12 +2389,16 @@ pub fn run_ingame_loop(
                     aspect_ratio: core.aspect_ratio(),
                     aspect_mode: session.aspect_mode,
                     filter: active_filter,
+                    frame_blend: active_blend,
+                    lcd_response,
+                    reset_blend,
                     draw_bezel: state.user_prefs.bezel_enabled,
                     reflective_bezel: state.user_prefs.reflective_bezel,
                     draw_overlay: has_overlay,
                     color: state.display_color_uniforms(Some(&platform.id)),
                 },
             );
+            reset_blend = false;
             let t3 = Instant::now();
 
             if bench_fps {
@@ -2411,6 +2507,112 @@ fn persist_sram_and_finish(
         }
     }
     audio.end_game_stream();
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ShaderPanelState {
+    open: bool,
+    row: usize,
+}
+
+/// Translucent bottom-centered real-time Shader & Frame-Blend preview overlay.
+/// Rendered onto the in-game overlay layer while the game continues running at 60 FPS.
+fn render_shader_panel_overlay(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    accent: u32,
+    selected_row: usize,
+    filter: flux_libretro::VideoFilter,
+    blend: flux_libretro::FrameBlend,
+    lcd_response: flux_libretro::LcdResponse,
+) {
+    let pw = (SCREEN_W as i32 * 88) / 100;
+    let ph = 158;
+    let px = (SCREEN_W as i32 - pw) / 2;
+    let py = SCREEN_H as i32 - ph - 22;
+
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF1_F5F9);
+    let txt_dim = parse_hex_color(&theme.text_muted, 0xFF94_A3B8);
+
+    // Translucent dark glass backdrop + accent rim
+    canvas.fill_round_rect(px, py, pw, ph, 16, 0xCC0C_121E);
+    canvas.stroke_round_rect(px, py, pw, ph, 16, with_alpha(accent, 190));
+
+    // Header row
+    let hdr_sz = theme.scaled_font(17);
+    let hint_sz = theme.scaled_font(15);
+    canvas.draw_text(
+        px + 22,
+        py + 14,
+        hdr_sz,
+        accent,
+        360,
+        "实时画面预览 · 着色器 / 帧混合",
+    );
+    let hint = "↑↓ 切换项   ◀▶ 实时切换   A/B 关闭";
+    let hw = canvas.measure_text(hint_sz, hint);
+    canvas.draw_text(
+        px + pw - 22 - hw,
+        py + 16,
+        hint_sz,
+        txt_dim,
+        hw + 8,
+        hint,
+    );
+    canvas.fill_rect(px + 20, py + 44, pw - 40, 1, with_alpha(txt_dim, 70));
+
+    let lcd_tag = match lcd_response {
+        flux_libretro::LcdResponse::Dmg => "DMG",
+        flux_libretro::LcdResponse::Gbc => "GBC",
+        flux_libretro::LcdResponse::Gba => "GBA",
+    };
+    let blend_val = if blend == flux_libretro::FrameBlend::Ghosting {
+        format!("◀  {} ({})  ▶", blend.label(), lcd_tag)
+    } else {
+        format!("◀  {}  ▶", blend.label())
+    };
+    let rows = [
+        ("画面着色器", format!("◀  {}  ▶", filter.label())),
+        ("GPU 帧混合", blend_val),
+    ];
+
+    let row_h = 46;
+    let start_y = py + 54;
+    let lbl_sz = theme.scaled_font(20);
+    let val_sz = theme.scaled_font(19);
+    for (idx, (label, value)) in rows.iter().enumerate() {
+        let ry = start_y + idx as i32 * (row_h + 6);
+        let active = idx == selected_row;
+        let bg = if active {
+            with_alpha(accent, 52)
+        } else {
+            0x4416_2032
+        };
+        canvas.fill_round_rect(px + 18, ry, pw - 36, row_h, 10, bg);
+        if active {
+            canvas.stroke_round_rect(px + 18, ry, pw - 36, row_h, 10, with_alpha(accent, 220));
+            canvas.fill_round_rect(px + 24, ry + 10, 5, row_h - 20, 3, accent);
+        }
+        let ty = ry + (row_h - lbl_sz as i32) / 2;
+        canvas.draw_text(
+            px + 40,
+            ty,
+            lbl_sz,
+            if active { txt_main } else { txt_dim },
+            280,
+            label,
+        );
+        let vw = canvas.measure_text(val_sz, value);
+        let vy = ry + (row_h - val_sz as i32) / 2;
+        canvas.draw_text(
+            px + pw - 36 - vw,
+            vy,
+            val_sz,
+            if active { accent } else { txt_main },
+            vw + 8,
+            value,
+        );
+    }
 }
 
 fn render_ingame_volume_osd(canvas: &mut Canvas, theme: &ThemeScheme, vol: u8, accent: u32) {
@@ -3126,7 +3328,7 @@ fn render_hotkey_overview_submenu(
     canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
 
     let mods = &cfg.modifiers;
-    let rows: [(&str, String); 11] = [
+    let rows: [(&str, String); 12] = [
         ("呼出/关闭游戏菜单", format_hotkey_trigger(&cfg.pause_menu, mods)),
         ("保存并退出游戏", format_hotkey_trigger(&cfg.exit_game, mods)),
         ("挂起回主界面 (0ms)", format_hotkey_trigger(&cfg.suspend_home, mods)),
@@ -3152,10 +3354,11 @@ fn render_hotkey_overview_submenu(
         ("切换画面比例", format_hotkey_trigger(&cfg.aspect_cycle, mods)),
         ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
         ("切换 FPS 显示", format_hotkey_trigger(&cfg.toggle_fps, mods)),
+        ("实时着色器预览", format_hotkey_trigger(&cfg.shader_panel, mods)),
     ];
 
-    let row_h = 41;
-    let start_y = my + 96;
+    let row_h = 38;
+    let start_y = my + 92;
     let lbl_sz = theme.scaled_font(19);
     let val_sz = theme.scaled_font(18);
     for (idx, (label, combo)) in rows.iter().enumerate() {
