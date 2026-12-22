@@ -1756,6 +1756,58 @@ fn default_sleep_timeout_secs() -> u32 {
     180
 }
 
+/// Pocket AIS hardware joystick LED effect style (driven by MCU via `baseos-ledd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LedEffect {
+    #[default]
+    Solid,
+    Breath,
+    Rainbow,
+    RainbowBreath,
+}
+
+impl LedEffect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Breath => "breath",
+            Self::Rainbow => "rainbow",
+            Self::RainbowBreath => "rainbow_breath",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Solid => 0,
+            Self::Breath => 1,
+            Self::Rainbow => 2,
+            Self::RainbowBreath => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "常亮",
+            Self::Breath => "硬件呼吸",
+            Self::Rainbow => "彩虹流光",
+            Self::RainbowBreath => "彩虹呼吸",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        const ALL: [LedEffect; 4] = [
+            LedEffect::Solid,
+            LedEffect::Breath,
+            LedEffect::Rainbow,
+            LedEffect::RainbowBreath,
+        ];
+        let idx = ALL.iter().position(|&e| e == self).unwrap_or(0) as i8;
+        let next = (idx + if dir >= 0 { 1 } else { -1 }).rem_euclid(ALL.len() as i8) as usize;
+        ALL[next]
+    }
+}
+
 fn default_led_brightness() -> u8 {
     3
 }
@@ -1927,6 +1979,8 @@ pub struct UserPrefs {
     #[serde(default = "default_led_brightness")]
     pub led_brightness: u8,
     #[serde(default)]
+    pub led_effect: LedEffect,
+    #[serde(default)]
     pub dpad_debounce: DpadDebounceTier,
     #[serde(default)]
     pub perf_profile: PerfProfile,
@@ -2011,6 +2065,7 @@ impl Default for UserPrefs {
             sleep_timeout_secs: 180,
             led_enabled: true,
             led_brightness: 3,
+            led_effect: LedEffect::Solid,
             dpad_debounce: DpadDebounceTier::Off,
             perf_profile: PerfProfile::Balanced,
             platform_perf: BTreeMap::new(),

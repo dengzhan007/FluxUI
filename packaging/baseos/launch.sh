@@ -39,7 +39,7 @@ if [ -d "$PKG_DIR/assets/bezels" ]; then
 fi
 
 cleanup() {
-  if [ -x /usr/sbin/baseos-led ]; then
+  if [ ! -e /run/baseos-shutting-down ] && [ -x /usr/sbin/baseos-led ]; then
     /usr/sbin/baseos-led restore >/dev/null 2>&1 || true
   fi
 }

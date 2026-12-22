@@ -3391,7 +3391,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_rect(cx - 1, cy - 8, 2, 6, color);
         }
-        SysMenuItem::LedControl => {
+        SysMenuItem::LedControl | SysMenuItem::LedEffect => {
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_circle(cx, cy, 3, color);
         }
@@ -3831,6 +3831,7 @@ fn sys_item_value_label(
                 "◀  已关闭  ▶".into()
             }
         }
+        SysMenuItem::LedEffect => format!("◀  {}  ▶", state.user_prefs.led_effect.label()),
         SysMenuItem::ModsManager => format!("{} 个核心 Mod · A 查看 ›", state.core_mods.len()),
         SysMenuItem::RescanLibrary => "A 立即扫描 ›".into(),
         SysMenuItem::DateTime => "A 查看系统时间 ›".into(),

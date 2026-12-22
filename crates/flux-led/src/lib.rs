@@ -12,6 +12,7 @@ pub struct LedClient {
     socket_path: PathBuf,
     enabled: AtomicBool,
     user_brightness: AtomicU8,
+    effect_code: AtomicU8,
     #[cfg(unix)]
     sock: Option<UnixDatagram>,
 }
@@ -26,6 +27,7 @@ impl LedClient {
             socket_path: socket_path.as_ref().to_path_buf(),
             enabled: AtomicBool::new(true),
             user_brightness: AtomicU8::new(3),
+            effect_code: AtomicU8::new(0),
             #[cfg(unix)]
             sock,
         }
@@ -72,9 +74,28 @@ impl LedClient {
         self.user_brightness.load(Ordering::Relaxed)
     }
 
+    /// Hardware effect mode: 0=solid, 1=single-color MCU breath, 2=rainbow scroll, 3=rainbow breath.
+    pub fn set_effect_code(&self, code: u8) {
+        self.effect_code.store(code.min(3), Ordering::Relaxed);
+    }
+
+    pub fn effect_code(&self) -> u8 {
+        self.effect_code.load(Ordering::Relaxed)
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.effect_code() != 0
+    }
+
     pub fn mode(&self, name: &str) {
         if self.is_enabled() {
-            self.send_raw(&format!("mode {name}"));
+            let cmd_mode = match self.effect_code() {
+                1 => color_to_breath_mode(name),
+                2 => "rainbow",
+                3 => "breath",
+                _ => name,
+            };
+            self.send_raw(&format!("mode {cmd_mode}"));
         }
     }
 
@@ -106,6 +127,21 @@ impl LedClient {
         if self.is_enabled() {
             self.send_raw("restore");
         }
+    }
+}
+
+/// Map a static color name to Pocket AIS MCU native stepless breathing mode (`17..=24`).
+pub fn color_to_breath_mode(name: &str) -> &'static str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "green" | "g" | "led_g" | "breath_g" | "led_breath_g" => "breath_g",
+        "blue" | "b" | "led_b" | "breath_b" | "led_breath_b" => "breath_b",
+        "red" | "r" | "led_r" | "breath_r" | "led_breath_r" => "breath_r",
+        "cyan" | "c" | "led_g_b" | "breath_c" | "led_breath_g_b" => "breath_c",
+        "yellow" | "y" | "led_r_g" | "breath_y" | "led_breath_r_g" => "breath_y",
+        "magenta" | "purple" | "m" | "led_b_r" | "breath_m" | "led_breath_b_r" => "breath_m",
+        "white" | "w" | "led_r_b_g" | "breath_w" | "led_breath_r_b_g" => "breath_w",
+        "rainbow" | "scroll" | "led_scrolling" | "breath" | "led_breath" => "breath",
+        _ => "breath_c",
     }
 }
 

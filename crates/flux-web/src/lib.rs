@@ -494,6 +494,7 @@ struct HardwarePrefsPatch {
     sleep_timeout_secs: Option<u32>,
     led_enabled: Option<bool>,
     led_brightness: Option<u8>,
+    led_effect: Option<flux_mod::LedEffect>,
     dpad_debounce: Option<DpadDebounceTier>,
     perf_profile: Option<PerfProfile>,
     fast_forward_speed: Option<u8>,
@@ -588,6 +589,7 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "sleep_timeout_secs": prefs.sleep_timeout_secs,
         "led_enabled": prefs.led_enabled,
         "led_brightness": prefs.effective_led_brightness(),
+        "led_effect": prefs.led_effect.as_str(),
         "dpad_debounce": prefs.dpad_debounce,
         "perf_profile": prefs.perf_profile,
         "fast_forward_speed": prefs.effective_fast_forward_speed(),
@@ -1544,6 +1546,9 @@ fn handle_request(
                     }
                     if let Some(lb) = patch.led_brightness {
                         prefs.led_brightness = lb.clamp(1, 4);
+                    }
+                    if let Some(le) = patch.led_effect {
+                        prefs.led_effect = le;
                     }
                     if let Some(dd) = patch.dpad_debounce {
                         prefs.dpad_debounce = dd;
