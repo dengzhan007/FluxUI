@@ -1,100 +1,177 @@
-# FluxUI Handoff — 摇杆灯关机去跳白与 Pocket AIS 原生硬件呼吸（PR #61）
+# FluxUI Handoff — WebUI 摇杆灯开机白灯切色时间微调 & 一键预览
 
 - **Active Owner**: `Gemini-Web`
-- **Branch**: `feat/led-hardware-breath-and-shutdown-fix` (based on `main` @ `75152a2`)
-- **PR**: https://github.com/dengzhan007/FluxUI/pull/61
+- **Repository**: `dengzhan007/FluxUI`（联动 `dengzhan007/BaseOS-MultiFrontend-PocketAIS` 同名分支 `feat/led-boot-cycle-tuning`）
+- **Branch**: `feat/led-boot-cycle-tuning`
 - **Review / Merge Owner**: `Gemini-Web`（PR 仅在用户明确批准后合并）
-- **关联上游仓库**: `dengzhan007/BaseOS-MultiFrontend-PocketAIS`（`src/baseos-ledd.c`、`overlay/usr/share/baseos/power-quiesce.sh`）
+- **安全红线**：全程**严禁**写入内部 eMMC `/dev/mmcblk0` 或 TF 卡 U-Boot（LBA `64..32767`）；所有 `aarch64` 编译由 GitHub Actions CI 完成，不得本地交叉编译或自行合并 PR。
 
 ---
 
-## 1. Execution Report（Antigravity）
+## 1. 本次功能设计（已完成本地 `cargo test` 34/34 验证）
 
-- **Patch 校验**: `fluxui-led-hardware-breath-and-shutdown-fix.patch`（`24348 bytes`，SHA-256 `d4937eed161f9d30b10c99cf9d72169a5820fb953a74ccf8f7d1bba54c967a2a`）校验通过，已合入 9 个文件（`+143 / -12`），提交 `0307d94`。
-- **CI Run**: [`50984721926`](https://github.com/dengzhan007/FluxUI/actions/runs/50984721926) 双绿
-  - `Host Check & Test`: 44s 通过
-  - `Build Pocket AIS (aarch64)`: 2m11s 通过
-- **实机部署**: `tools/adb-update.ps1 -RunId 50984721926 -TargetDir /mnt/sdcard/Frontends/fluxui`
-  - 67 files pushed，SHA-256 `7390456d17629a864aee4728f89067a88a5dca1c95c52ec57a351745f083a04a`
-  - 全程未推送 `main`，未写入 `/dev/mmcblk0` 或 U-Boot。
-
-### 本地与自动化验证汇总
-
-| 项目 | 状态 | 实测结果 |
-|---|---|---|
-| `git diff --stat` | PASS | 9 个文件（`+143 / -12`） |
-| `sh -n packaging/baseos/launch.sh` | PASS | Git 索引为 `i/lf`，WSL `dash` 按 LF 检查通过（Windows 工作区因 `core.autocrlf=true` 为 CRLF） |
-| WSL `cargo check --workspace` | PASS | Ubuntu 24.04（`gcc 13.3.0`）通过，无新增警告（原有 `flux-audio` 2 条、`flux-app` 15 条 dead_code） |
-| WSL `cargo test -p flux-led -p flux-mod -p flux-web` | PASS | `flux-led` 2/2、`flux-mod` 26/26、`flux-web` 30/30 |
-| 固件枚举对齐（Pocket AIS） | PASS | 实机 `/usr/sbin/baseos-led`（`17..=24`）与 `/usr/sbin/baseos-ledd` 均包含 `breath_g/b/r/c/y/m/w`、`rainbow`、`breath` |
-| `launch.sh` 关机守卫 | PASS | 实机第 42 行已包含 `if [ ! -e /run/baseos-shutting-down ] && [ -x /usr/sbin/baseos-led ]; then` |
-| WebUI API 实测（`adb forward`） | PASS | 首页含 `hw-led-effect`；`POST /api/system/hardware` 切换 `breath → rainbow → rainbow_breath → solid` 均立即返回并写入 `user.toml`（测毕已清理 forward） |
-
-### 实机目视验收反馈（用户实测）
-
-| 验收项 | 状态 | 用户实测反馈 |
-|---|---|---|
-| **P0 关机/重启去跳白** | PARTIAL | **已不跳白**；但熄灭是**阶梯熄灭**，不是无级呼吸渐灭 |
-| **P0 硬件无级呼吸 / 开机过渡** | PARTIAL | 开机颜色正确，但仍是**阶梯熄灭与阶梯点亮**；设为「硬件呼吸」时，开机**先亮起前端色再闪一下才开始呼吸** |
-| **P1 WebUI 联调** | PASS | 正常 |
-| **回归（模拟器启动等）** | PASS | 模拟器正常 |
-
-- **用户期望目标**：
-  - 关机/重启：由当前色平滑**呼吸渐灭**至全灭（而非 4 档亮度阶梯熄灭）。
-  - 开机：白色**呼吸熄灭** → 随后**呼吸点亮**到前端色；若前端设定本身是**硬件呼吸**，则**顺畅衔接，零闪烁、零二次切换**。
+1. **`crates/flux-led/src/lib.rs`（已直接推送至本分支）**：
+   - 新增 `/data/led.conf`（支持 `FLUXUI_LED_CONF` 环境变量覆写便于单测）的 `BOOT_CYCLE_MS` 读写：`read_boot_cycle_ms()` / `write_boot_cycle_ms()`（默认 `4250`，安全钳位 `3800..4800`，原子写入且完整保留 `MODE=` / `BRI=`）。
+   - 新增 `LedClient::set_boot_cycle_ms(ms)`（发送 `boot_cycle <ms>`）与 `LedClient::test_boot(Option<u32>)`（发送 `test_boot [ms]`）。
+   - 4 项 `flux-led` 单元测试已全部通过。
+2. **`crates/flux-web/src/lib.rs` & `crates/flux-web/src/assets/index.html`（请 Antigravity 应用下方已验证补丁并推送）**：
+   - `GET /api/system/hardware` 返回 `led_boot_cycle_ms`、`led_boot_cycle_default_ms`（`4250`）、`led_boot_cycle_min_ms`（`3800`）、`led_boot_cycle_max_ms`（`4800`）。
+   - `POST /api/system/hardware` 接收可选 `led_boot_cycle_ms`，原子写入 `/data/led.conf` 并通过 `/run/baseos-led.sock` 热更新 `baseos-ledd`。
+   - 新增 `POST /api/system/led/test-boot`（可选 `{ "boot_cycle_ms": 4250 }`），触发一次实时开机白灯单次呼吸→谷底切入当前主题色预览，免重启即可调准个体 MCU 频偏。
+   - WebUI「壁纸与灯效 → 摇杆灯硬件参数」新增「开机白灯切色时间」滑块（`3800–4800 ms`，步进 `25 ms`）、「预览开机切色」按钮与「恢复默认 (4250ms)」按钮。
 
 ---
 
-## 2. 根因定位（已核对 `BaseOS-MultiFrontend-PocketAIS` 源码与实机脚本）
+## 2. Antigravity 待执行步骤
 
-**三个视觉缺陷的根因全部位于 BaseOS 系统层守护进程 `dengzhan007/BaseOS-MultiFrontend-PocketAIS`，而非 `FluxUI` PR #61 逻辑：**
+### Step A：应用 `flux-web` 补丁并推送触发 CI
+在 `FluxUI` 仓库检出 `feat/led-boot-cycle-tuning`，将下方补丁保存后执行 `git apply`，跑一遍 `cargo test -p flux-led -p flux-web`（34/34 绿），提交并推送至 `feat/led-boot-cycle-tuning`：
 
-1. **关机/重启「阶梯熄灭」**：
-   - `src/baseos-ledd.c:301-322` `led_fade_out_and_power_off()`：
-     - 当前若为原生呼吸模式（`17..24`），会先强行切回静态底色（`mode_to_static_base`）并 `usleep(80000)`；
-     - 随后软件循环把硬件仅有的 4 档离散亮度 `bri 4 → 3 → 2 → 1`（每档 `90ms`）往下切，肉眼必然看到阶梯熄灭。
-   - `overlay/usr/share/baseos/power-quiesce.sh`：
-     - 启动 `baseos-led stop &` 后仅等待 **`0.6s`**（`led_wait -lt 6`, `sleep 0.1`）就强写 `/sys/kernel/debug/regulator/vcc-led/enable = 0`，若后续改用 MCU 原生呼吸渐灭，0.6s 极可能半路被硬断电。
-2. **开机「阶梯熄灭与阶梯点亮」**：
-   - `src/baseos-ledd.c:522-533` `BOOT_FX_FADE_OUT_WHITE`：软件循环 `bri 3 → 2 → 1 → MODE_OFF`（每档 `90ms`）。
-   - `src/baseos-ledd.c:546-562` `BOOT_FX_FADE_IN_TARGET`：软件循环 `base_mode`（静态色）`bri 1 → 2 → 3 → target_bri`（每档 `90ms`）。
-3. **设为「硬件呼吸」时开机「先亮起前端色再闪一下才开始呼吸」**：
-   - `src/baseos-ledd.c:549-560`：
-     ```c
-     int base_mode = mode_to_static_base(target_mode);
-     if (ctx->boot_fx_step <= target_bri) {
-         led_set_mode_bri(ctx, base_mode, ctx->boot_fx_step, ...);
-         ...
-     } else {
-         if (target_mode != base_mode) {
-             led_set_mode_bri(ctx, target_mode, target_bri, 3, true);
-         }
-         ctx->boot_fx_state = BOOT_FX_NONE;
-     }
-     ```
-     在最后一步才由静态 `base_mode` 切到原生呼吸 `target_mode`（`17..24`），MCU 重置呼吸相位，肉眼必然先看到静态前端色亮起再闪一下才开始呼吸。
+```diff
+diff --git a/crates/flux-web/src/assets/index.html b/crates/flux-web/src/assets/index.html
+index ff9098b..84f3e89 100644
+--- a/crates/flux-web/src/assets/index.html
++++ b/crates/flux-web/src/assets/index.html
+@@ -301,6 +301,10 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
+ <div><label>摇杆灯效</label><select id="hw-led-effect"><option value="solid">常亮</option><option value="breath">硬件呼吸</option><option value="rainbow">彩虹流光</option><option value="rainbow_breath">彩虹呼吸</option></select></div>
+ <div style="display:flex;align-items:flex-end"><button class="btn-primary" onclick="saveHardware()">应用灯效硬件设置</button></div>
+ </div>
++<div class="form-grid" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--hairline)">
++<div style="grid-column:span 2"><label>开机白灯切色时间: <strong id="hw-led-boot-ms-val">4250 ms</strong></label><input type="range" id="hw-led-boot-ms" min="3800" max="4800" step="25" value="4250" oninput="document.getElementById('hw-led-boot-ms-val').textContent=this.value+' ms'"><div style="font-size:12px;color:var(--text-muted);margin-top:4px">微调开机单次白灯呼吸在最暗谷底切入主题色的时机（3800–4800 ms，默认 4250 ms，用于抵消不同机身 MCU 晶振频偏）。</div></div>
++<div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap"><button onclick="previewLedBootCycle()">预览开机切色</button><button onclick="resetLedBootCycle()">恢复默认 (4250ms)</button></div>
++</div>
+ </div>
+ </div>
+ <div class="card"><h2>TF 卡壁纸库 <span class="badge overlay" id="wp-count">0</span></h2><div class="grid" id="wp-grid"></div></div>
+@@ -620,10 +624,12 @@ function renderDisplayColor(dc){if(!dc)return;const bri=dc.brightness??0,con=dc.
+ async function saveDisplayColor(){const dc=await api('/api/system/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brightness:Number(document.getElementById('dc-bri').value),contrast:Number(document.getElementById('dc-con').value),saturation:Number(document.getElementById('dc-sat').value),hue:Number(document.getElementById('dc-hue').value),color_temp:Number(document.getElementById('dc-temp').value),blue_light:document.getElementById('dc-bluelight').value,handheld_color:document.getElementById('dc-handheld').value,gb_palette:document.getElementById('dc-gbpal').value})});renderDisplayColor(dc);toast('屏幕色彩校准已热更新');}
+ async function applyDisplayPreset(preset){const dc=await api('/api/system/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})});renderDisplayColor(dc);toast('已应用色彩预设');}
+ async function resetDisplayColor(){const dc=await api('/api/system/display/reset',{method:'POST'});renderDisplayColor(dc);toast('已恢复默认屏幕色彩设置');}
+-function renderHardware(hw){if(!hw)return;gHardware=hw;const bri=hw.brightness_pct??80;document.getElementById('hw-bri').value=bri;document.getElementById('hw-bri-val').textContent=bri+'%';document.getElementById('ov-bri').value=bri;document.getElementById('ov-bri-val').textContent=bri+'%';document.getElementById('hw-sleep').value=String(hw.sleep_timeout_secs??180);document.getElementById('hw-led-on').value=hw.led_enabled===false?'false':'true';document.getElementById('hw-led-bri').value=String(hw.led_brightness??3);document.getElementById('hw-led-effect').value=hw.led_effect||'solid';document.getElementById('hw-dpad').value=hw.dpad_debounce||'off';const perf=hw.perf_profile||'balanced';document.getElementById('hw-perf').value=perf;document.querySelectorAll('#ov-perf-btns button').forEach(b=>b.classList.toggle('btn-primary',b.dataset.perf===perf));document.getElementById('hw-ff').value=String(hw.fast_forward_speed??4);document.getElementById('hw-rewind-mode').value=hw.rewind_mode||'auto';const rmb=hw.rewind_buffer_mb??48;document.getElementById('hw-rewind-mb').value=rmb;document.getElementById('hw-rewind-mb-val').textContent=rmb+' MB';document.getElementById('hw-bgm').value=hw.bgm_enabled?'true':'false';const bvol=hw.bgm_volume??55;document.getElementById('hw-bgm-vol').value=bvol;document.getElementById('hw-bgm-vol-val').textContent=bvol+'%';document.getElementById('hw-fast-resume').value=hw.fast_resume===false?'false':'true';document.getElementById('hw-auto-load').value=hw.auto_load_state===false?'false':'true';document.getElementById('hw-auto-save').value=hw.auto_save_state===false?'false':'true';const cpuTxt=`${hw.cpu_governor||'unknown'}${hw.cpu_freq_mhz?` · ${hw.cpu_freq_mhz} MHz`:''}`;document.getElementById('hw-cpu-badge').textContent=cpuTxt;document.getElementById('ov-cpu-badge').textContent=cpuTxt;}
++function renderHardware(hw){if(!hw)return;gHardware=hw;const bri=hw.brightness_pct??80;document.getElementById('hw-bri').value=bri;document.getElementById('hw-bri-val').textContent=bri+'%';document.getElementById('ov-bri').value=bri;document.getElementById('ov-bri-val').textContent=bri+'%';document.getElementById('hw-sleep').value=String(hw.sleep_timeout_secs??180);document.getElementById('hw-led-on').value=hw.led_enabled===false?'false':'true';document.getElementById('hw-led-bri').value=String(hw.led_brightness??3);document.getElementById('hw-led-effect').value=hw.led_effect||'solid';const lbm=hw.led_boot_cycle_ms??4250;document.getElementById('hw-led-boot-ms').value=String(lbm);document.getElementById('hw-led-boot-ms-val').textContent=lbm+' ms';document.getElementById('hw-dpad').value=hw.dpad_debounce||'off';const perf=hw.perf_profile||'balanced';document.getElementById('hw-perf').value=perf;document.querySelectorAll('#ov-perf-btns button').forEach(b=>b.classList.toggle('btn-primary',b.dataset.perf===perf));document.getElementById('hw-ff').value=String(hw.fast_forward_speed??4);document.getElementById('hw-rewind-mode').value=hw.rewind_mode||'auto';const rmb=hw.rewind_buffer_mb??48;document.getElementById('hw-rewind-mb').value=rmb;document.getElementById('hw-rewind-mb-val').textContent=rmb+' MB';document.getElementById('hw-bgm').value=hw.bgm_enabled?'true':'false';const bvol=hw.bgm_volume??55;document.getElementById('hw-bgm-vol').value=bvol;document.getElementById('hw-bgm-vol-val').textContent=bvol+'%';document.getElementById('hw-fast-resume').value=hw.fast_resume===false?'false':'true';document.getElementById('hw-auto-load').value=hw.auto_load_state===false?'false':'true';document.getElementById('hw-auto-save').value=hw.auto_save_state===false?'false':'true';const cpuTxt=`${hw.cpu_governor||'unknown'}${hw.cpu_freq_mhz?` · ${hw.cpu_freq_mhz} MHz`:''}`;document.getElementById('hw-cpu-badge').textContent=cpuTxt;document.getElementById('ov-cpu-badge').textContent=cpuTxt;}
+ async function quickSetPerf(profile){document.getElementById('hw-perf').value=profile;await saveHardware();}
+ async function quickSetBrightness(val){document.getElementById('hw-bri').value=val;document.getElementById('hw-bri-val').textContent=val+'%';await saveHardware();}
+-async function saveHardware(){const body={brightness_pct:Number(document.getElementById('hw-bri').value),sleep_timeout_secs:Number(document.getElementById('hw-sleep').value),led_enabled:document.getElementById('hw-led-on').value==='true',led_brightness:Number(document.getElementById('hw-led-bri').value),led_effect:document.getElementById('hw-led-effect').value,dpad_debounce:document.getElementById('hw-dpad').value,perf_profile:document.getElementById('hw-perf').value,fast_forward_speed:Number(document.getElementById('hw-ff').value),rewind_mode:document.getElementById('hw-rewind-mode').value,rewind_buffer_mb:Number(document.getElementById('hw-rewind-mb').value),bgm_enabled:document.getElementById('hw-bgm').value==='true',bgm_volume:Number(document.getElementById('hw-bgm-vol').value),fast_resume:document.getElementById('hw-fast-resume').value==='true',auto_load_state:document.getElementById('hw-auto-load').value==='true',auto_save_state:document.getElementById('hw-auto-save').value==='true'};const hw=await api('/api/system/hardware',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});renderHardware(hw);refreshFanStatus(false);toast('硬件控制设置已热更新');}
++async function previewLedBootCycle(){const ms=Number(document.getElementById('hw-led-boot-ms').value)||4250;try{const r=await api('/api/system/led/test-boot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({boot_cycle_ms:ms})});toast(`已触发开机白灯切色预览 (${r.boot_cycle_ms||ms} ms)`);}catch(e){toast('预览触发失败: '+e.message);}}
++async function resetLedBootCycle(){document.getElementById('hw-led-boot-ms').value='4250';document.getElementById('hw-led-boot-ms-val').textContent='4250 ms';await saveHardware();}
++async function saveHardware(){const body={brightness_pct:Number(document.getElementById('hw-bri').value),sleep_timeout_secs:Number(document.getElementById('hw-sleep').value),led_enabled:document.getElementById('hw-led-on').value==='true',led_brightness:Number(document.getElementById('hw-led-bri').value),led_effect:document.getElementById('hw-led-effect').value,led_boot_cycle_ms:Number(document.getElementById('hw-led-boot-ms').value),dpad_debounce:document.getElementById('hw-dpad').value,perf_profile:document.getElementById('hw-perf').value,fast_forward_speed:Number(document.getElementById('hw-ff').value),rewind_mode:document.getElementById('hw-rewind-mode').value,rewind_buffer_mb:Number(document.getElementById('hw-rewind-mb').value),bgm_enabled:document.getElementById('hw-bgm').value==='true',bgm_volume:Number(document.getElementById('hw-bgm-vol').value),fast_resume:document.getElementById('hw-fast-resume').value==='true',auto_load_state:document.getElementById('hw-auto-load').value==='true',auto_save_state:document.getElementById('hw-auto-save').value==='true'};const hw=await api('/api/system/hardware',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});renderHardware(hw);refreshFanStatus(false);toast('硬件控制设置已热更新');}
+ const FAN_PRESET_HINTS={auto:'自动温控（默认均衡曲线）：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',follow_perf:'跟随性能模式：根据当前 RK3562 性能档位自动套用下方映射的风扇模式',quiet:'静音曲线：50°C→0% · 60°C→25% · 70°C→55% · 80°C→100%',balanced:'均衡曲线：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',performance:'强冷曲线：40°C→25% · 50°C→55% · 60°C→80% · 70°C→100%',turbo:'疾风曲线：35°C→45% · 45°C→70% · 55°C→90% · 65°C→100%',off:'关闭风扇：强制输出 PWM 0%，由内核自动切断 fan-vcc 供电',custom_fixed:'临时固定转速：恒定维持下方 PWM 占空比（1–15% 死区自动抬升至 16%）',custom_curve:''};
+ const FAN_BUILTIN_LABELS={auto:'自动温控',follow_perf:'跟随性能模式',quiet:'静音模式',balanced:'均衡模式',performance:'强冷模式',turbo:'疾风模式',off:'关闭风扇',custom_fixed:'临时固定转速',custom_curve:'临时温控曲线'};
+ const PERF_LABELS={power_save:'省电',balanced:'均衡',performance:'性能',max:'满血'};
+diff --git a/crates/flux-web/src/lib.rs b/crates/flux-web/src/lib.rs
+index eb64dd5..5974b63 100644
+--- a/crates/flux-web/src/lib.rs
++++ b/crates/flux-web/src/lib.rs
+@@ -495,6 +495,7 @@ struct HardwarePrefsPatch {
+     led_enabled: Option<bool>,
+     led_brightness: Option<u8>,
+     led_effect: Option<flux_mod::LedEffect>,
++    led_boot_cycle_ms: Option<u32>,
+     dpad_debounce: Option<DpadDebounceTier>,
+     perf_profile: Option<PerfProfile>,
+     fast_forward_speed: Option<u8>,
+@@ -590,6 +591,10 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
+         "led_enabled": prefs.led_enabled,
+         "led_brightness": prefs.effective_led_brightness(),
+         "led_effect": prefs.led_effect.as_str(),
++        "led_boot_cycle_ms": flux_led::read_boot_cycle_ms(&flux_led::led_conf_path()),
++        "led_boot_cycle_default_ms": flux_led::DEFAULT_BOOT_CYCLE_MS,
++        "led_boot_cycle_min_ms": flux_led::MIN_BOOT_CYCLE_MS,
++        "led_boot_cycle_max_ms": flux_led::MAX_BOOT_CYCLE_MS,
+         "dpad_debounce": prefs.dpad_debounce,
+         "perf_profile": prefs.perf_profile,
+         "fast_forward_speed": prefs.effective_fast_forward_speed(),
+@@ -1550,6 +1555,14 @@ fn handle_request(
+                     if let Some(le) = patch.led_effect {
+                         prefs.led_effect = le;
+                     }
++                    if let Some(boot_ms) = patch.led_boot_cycle_ms {
++                        let clamped = flux_led::clamp_boot_cycle_ms(boot_ms);
++                        let conf_path = flux_led::led_conf_path();
++                        if conf_path.parent().is_some_and(|p| p.exists()) {
++                            let _ = flux_led::write_boot_cycle_ms(&conf_path, clamped);
++                        }
++                        flux_led::LedClient::from_env().set_boot_cycle_ms(clamped);
++                    }
+                     if let Some(dd) = patch.dpad_debounce {
+                         prefs.dpad_debounce = dd;
+                     }
+@@ -1602,6 +1615,33 @@ fn handle_request(
+             },
+             Err(e) => err_response(400, e),
+         },
++        (Method::Post, "/api/system/led/test-boot") => match read_body_limited(&mut req, 4 * 1024) {
++            Ok(body) => {
++                #[derive(Deserialize, Default)]
++                struct LedTestBootReq {
++                    boot_cycle_ms: Option<u32>,
++                }
++                let parsed: Result<LedTestBootReq, _> = if body.is_empty() {
++                    Ok(LedTestBootReq::default())
++                } else {
++                    serde_json::from_slice(&body)
++                };
++                match parsed {
++                    Ok(req_body) => {
++                        let effective = req_body
++                            .boot_cycle_ms
++                            .map(flux_led::clamp_boot_cycle_ms)
++                            .unwrap_or_else(|| {
++                                flux_led::read_boot_cycle_ms(&flux_led::led_conf_path())
++                            });
++                        flux_led::LedClient::from_env().test_boot(Some(effective));
++                        json_response(200, json!({ "ok": true, "boot_cycle_ms": effective }))
++                    }
++                    Err(e) => err_response(400, &format!("invalid test-boot json: {e}")),
++                }
++            }
++            Err(e) => err_response(400, e),
++        },
+         (Method::Get, "/api/system/display") => {
+             let prefs = UserPrefs::load(&ctx.user_prefs_path);
+             json_response(200, display_color_json(&prefs))
+@@ -3916,6 +3956,19 @@ args = ["--mod", "{mod_dir}", "{rom}"]
+         assert_eq!(hw_post_v["rewind_mode"], "on");
+         assert_eq!(hw_post_v["rewind_buffer_mb"], 64);
+         assert_eq!(hw_post_v["sleep_timeout_secs"], 300);
++        assert_eq!(hw_post_v["led_boot_cycle_default_ms"], 4250);
++
++        let (code, tb_body) = http_call(
++            port,
++            "POST",
++            "/api/system/led/test-boot",
++            &[("Content-Type", "application/json")],
++            br#"{"boot_cycle_ms":4325}"#,
++        );
++        assert_eq!(code, 200);
++        let tb_v: serde_json::Value = serde_json::from_str(&tb_body).unwrap();
++        assert_eq!(tb_v["ok"], true);
++        assert_eq!(tb_v["boot_cycle_ms"], 4325);
+ 
+         let png_bytes = make_solid_png(34, 197, 94);
+         let (code, body) = http_call(
+```
 
-### FluxUI 侧次要备注
-- `crates/flux-app/src/ui/mod.rs:415-418` 启动时先调用 `led.set_user_brightness(...)` 再调用 `led.set_enabled(...)`，会重复发两次相同的 `bri <n>`（无视觉副作用，但后续可顺手合并）。
-- 实机 `/usr/sbin/baseos-led status` 读取的是静态 `/data/led.conf`（固定输出 `MODE=white BRI=4`），不反映 `baseos-ledd` 运行时状态。
-- 实机 rootfs `/` 为 `/dev/root`（`ext4`，TF 卡 `/dev/mmcblk1p2`，`114.5M` 可用），后续调试更新 `baseos-ledd` 无需触碰内部 eMMC `/dev/mmcblk0`。
+### Step B：联动实机联调（需先刷入 BaseOS `feat/led-boot-cycle-tuning` 最新 `.aisupd`，再用 `tools/adb-update.ps1` 部署本分支 FluxUI CI 产物）
+1. **CLI 与配置持久化**：`baseos-led boot-cycle` 默认返回 `4250`；`baseos-led status` 显示 `BOOT_CYCLE_MS=4250`；执行 `baseos-led mode cyan` 后确认 `/data/led.conf` 不丢失 `BOOT_CYCLE_MS`。
+2. **WebUI 读写与保存**：访问 WebUI「外观 → 壁纸与灯效 → 摇杆灯硬件参数」，调节「开机白灯切色时间」（如 `4300 ms`）点击「应用灯效硬件设置」，确认 `/data/led.conf` 更新为 `BOOT_CYCLE_MS=4300` 且刷新网页后回显 `4300 ms`。
+3. **免重启一键预览**：拖动滑块点击「预览开机切色」（`POST /api/system/led/test-boot`），实机目视确认白灯完整呼吸 1 次后在最暗谷底无缝切回当前 FluxUI 颜色/灯效；点击「恢复默认 (4250ms)」确认回写 `4250`。
+4. **实机重启验证**：使用默认 `4250 ms` 或用户满意值执行 1 次完整重启，确认开机单次白灯呼吸切色顺滑无双呼吸。
 
 ---
 
-## 3. Open Questions & 建议下一步（供 `Gemini-Web` 架构拍板）
+## 3. Verification Report（Antigravity 回填区）
 
-1. **是否按两阶段推进**：
-   - **PR #61（FluxUI）**：已实现关机去跳白、原生硬件呼吸选项、WebUI 联调与持久化（WebUI / 模拟器 / 去跳白均已实测通过），可由上游决定先行审阅合并或顺手清理重复 `bri` 发送。
-   - **BaseOS 新任务（`BaseOS-MultiFrontend-PocketAIS`）**：改造 `src/baseos-ledd.c` 与 `overlay/usr/share/baseos/power-quiesce.sh`，改用 MCU 原生呼吸模式（`17..24`）驱动开机/关机过渡：
-     - 关机/重启：常亮色 → `static_to_breath(cur_mode)` 无级渐灭至波谷后 `MODE_OFF` + 断电；已是呼吸模式则不再切回静态底色；同步放宽 `power-quiesce.sh` 的 `led_wait`（仍在 8s failsafe 看门狗内）。
-     - 开机：`white` → `breath_w` 无级渐灭至波谷 → 切 `breath_<前端色>` 无级渐亮；若目标本身为呼吸模式（`17..24`）则**不再二次切换**直接衔接；若目标为常亮（`1..7`）则在波峰切回静态色。
-2. **需要上游安排一次实机目视时序标定（确定 `T_down` / `T_up` 毫秒数）**：
-   - 由于 Agent 无法目视灯珠，派单修改 `baseos-ledd.c` 前建议用户跑下面单行命令并回报 2 个观察值：
-     ```powershell
-     adb shell 'baseos-ledd --send "mode white"; baseos-ledd --send "bri 4"; sleep 1; echo GO_BREATH_W; baseos-ledd --send "mode breath_w"; sleep 4; echo GO_OFF; baseos-ledd --send "mode off"; sleep 0.5; echo GO_BREATH_G; baseos-ledd --send "mode breath_g"; sleep 4; baseos-ledd --send "mode green"'
-     ```
-     - `GO_BREATH_W` 瞬间：`white → breath_w` 是从最亮往暗呼吸，还是从暗重新起亮？到达波谷（熄灭）耗时约多少毫秒？
-     - `GO_BREATH_G` 瞬间：`off → breath_g` 是从暗平滑渐亮，还是先亮再暗？到达波峰（最亮）耗时约多少毫秒？
-3. **待上游确认边界**：
-   - `rainbow`（模式 `8`）开机过渡建议：从波谷先走 `breath`（`24`）还是直接切 `rainbow`（`8`）？
-   - 关机 `power-quiesce.sh` 的 `led_wait` 上限建议（如 `2.0s` / `2.5s`）？
+- **CI Run / Artifact**：
+  - FluxUI PR #62：Run [`51064541701`](https://github.com/dengzhan007/FluxUI/actions/runs/51064541701) / Commit `98a374c766e5aefe9841d55fa6d9c62e7754fe80`（`Host Check & Test` 46s + `Build Pocket AIS (aarch64)` 1m52s 双绿）
+  - 部署产物 `bin/fluxui` SHA-256：`214d94305a58d57d5738b7d24a635e1355714ffd96f86ed88689c5cea1e6124a`（`tools/adb-update.ps1 -RunId 51064541701 -NoReboot`）
+  - 联动 BaseOS PR #29：Run [`51063917514`](https://github.com/dengzhan007/BaseOS-MultiFrontend-PocketAIS/actions/runs/51063917514) / Commit `3c3ace6c2c023d1cc5019bb595150346649f0030`（`baseos-pocket-ais-update-173`，`BASEOS_BUILD=f4cc8953eac4c090c2013f4dff51971e8e3ff021`，`.aisupd` SHA-256 `9434f920c04932f289f36e3268dd5d0a9ad6c544626c470315279bd79490a2bb`）
+- **实机验收结果（`pocket-ais-baseos`）**：
+  - **补丁与 CI**：按 `docs/HANDOFF.md` 应用 `crates/flux-web/src/assets/index.html` 与 `crates/flux-web/src/lib.rs` 补丁并推送触发 PR #62 CI；因本地 Windows GNU 缺 `gcc.exe` 编译 `ring`/`luajit-src`，全量 `cargo test --workspace` 与 `aarch64` 编译均由 Linux CI Run `51064541701` 验证通过。
+  - **BaseOS A/B 升级与安全校验**：PASS — Slot `B` (`e37a7039`) → Slot `A` (`f4cc8953`)，33.18s 写入校验后自动切换并 commit（`trial: none (committed)`），`/mnt/sdcard/*.aisupd` 已自动清理；零触碰 `/dev/mmcblk0` 与 U-Boot。
+  - **CLI 与持久化**：PASS — `baseos-led boot-cycle` 默认返回 `4250`；`baseos-led status` 输出 `BOOT_CYCLE_MS=4250`；设置 `4300` 后执行 `baseos-led mode cyan`，`/data/led.conf` 保留 `BOOT_CYCLE_MS=4300`；越界 `9999` 钳位至 `4800`；`default` 恢复 `4250`。
+  - **WebUI 滑块读写与保存**：PASS — 经 `adb forward tcp:18080 tcp:8080` 验证主页 HTML 含 `hw-led-boot-ms` 滑块、`previewLedBootCycle`、`resetLedBootCycle`、「预览开机切色」与「恢复默认 (4250ms)」；`GET /api/system/hardware` 返回 `led_boot_cycle_ms=4250, default=4250, min=3800, max=4800`；`POST` `4300` 后重读及 `/data/led.conf` 均为 `4300`；`POST` `1000` 钳位至 `3800`；恢复 `4250` 后 `/data/led.conf` 回写 `BOOT_CYCLE_MS=4250`。
+  - **免重启「预览开机切色」**：PASS — `POST /api/system/led/test-boot` `{"boot_cycle_ms":4300}` 返回 `200 {"ok":true,"boot_cycle_ms":4300}`；CLI `baseos-led test-boot 4250` 返回 `exit=0`，结束后 `baseos-ledd` 状态正常。（**注**：开机/预览白灯呼吸切色肉眼观感建议用户实机顺眼确认一次。）
+  - **实机重启回归（2 次）**：PASS — `2c7d3945...` → `61429735...` → `9c7754bb...`，两次重启后均保持 Slot `A` committed、`MODE=white BRI=4 BOOT_CYCLE_MS=4250`、`/run/baseos-ledd-boot-done` 存在、`baseos-ledd --daemon` 与 `fluxui` 正常运行。
+  - **清理状态**：已移除 `adb forward tcp:18080`，`/data/led.conf` 已还原为 `MODE=white / BRI=4 / BOOT_CYCLE_MS=4250`。
+  - **备注**：第 1 次重启后数分钟读取 `baseos-led status` 曾见 `VCC_LED=0`（与升级前基线一致），第 2 次重启刚进入 FluxUI 时为 `VCC_LED=1`，守护进程与 socket 均在线。
