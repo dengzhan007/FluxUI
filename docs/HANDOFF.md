@@ -1,6 +1,6 @@
 # FluxUI Handoff — WebUI 摇杆灯开机白灯切色时间微调 & 一键预览
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Repository**: `dengzhan007/FluxUI`（联动 `dengzhan007/BaseOS-MultiFrontend-PocketAIS` 同名分支 `feat/led-boot-cycle-tuning`）
 - **Branch**: `feat/led-boot-cycle-tuning`
 - **Review / Merge Owner**: `Gemini-Web`（PR 仅在用户明确批准后合并）
@@ -162,5 +162,16 @@ index eb64dd5..5974b63 100644
 
 ## 3. Verification Report（Antigravity 回填区）
 
-- **CI Run / Artifact**：待回填
-- **实机验收结果**：待回填
+- **CI Run / Artifact**：
+  - FluxUI PR #62：Run [`51064541701`](https://github.com/dengzhan007/FluxUI/actions/runs/51064541701) / Commit `98a374c766e5aefe9841d55fa6d9c62e7754fe80`（`Host Check & Test` 46s + `Build Pocket AIS (aarch64)` 1m52s 双绿）
+  - 部署产物 `bin/fluxui` SHA-256：`214d94305a58d57d5738b7d24a635e1355714ffd96f86ed88689c5cea1e6124a`（`tools/adb-update.ps1 -RunId 51064541701 -NoReboot`）
+  - 联动 BaseOS PR #29：Run [`51063917514`](https://github.com/dengzhan007/BaseOS-MultiFrontend-PocketAIS/actions/runs/51063917514) / Commit `3c3ace6c2c023d1cc5019bb595150346649f0030`（`baseos-pocket-ais-update-173`，`BASEOS_BUILD=f4cc8953eac4c090c2013f4dff51971e8e3ff021`，`.aisupd` SHA-256 `9434f920c04932f289f36e3268dd5d0a9ad6c544626c470315279bd79490a2bb`）
+- **实机验收结果（`pocket-ais-baseos`）**：
+  - **补丁与 CI**：按 `docs/HANDOFF.md` 应用 `crates/flux-web/src/assets/index.html` 与 `crates/flux-web/src/lib.rs` 补丁并推送触发 PR #62 CI；因本地 Windows GNU 缺 `gcc.exe` 编译 `ring`/`luajit-src`，全量 `cargo test --workspace` 与 `aarch64` 编译均由 Linux CI Run `51064541701` 验证通过。
+  - **BaseOS A/B 升级与安全校验**：PASS — Slot `B` (`e37a7039`) → Slot `A` (`f4cc8953`)，33.18s 写入校验后自动切换并 commit（`trial: none (committed)`），`/mnt/sdcard/*.aisupd` 已自动清理；零触碰 `/dev/mmcblk0` 与 U-Boot。
+  - **CLI 与持久化**：PASS — `baseos-led boot-cycle` 默认返回 `4250`；`baseos-led status` 输出 `BOOT_CYCLE_MS=4250`；设置 `4300` 后执行 `baseos-led mode cyan`，`/data/led.conf` 保留 `BOOT_CYCLE_MS=4300`；越界 `9999` 钳位至 `4800`；`default` 恢复 `4250`。
+  - **WebUI 滑块读写与保存**：PASS — 经 `adb forward tcp:18080 tcp:8080` 验证主页 HTML 含 `hw-led-boot-ms` 滑块、`previewLedBootCycle`、`resetLedBootCycle`、「预览开机切色」与「恢复默认 (4250ms)」；`GET /api/system/hardware` 返回 `led_boot_cycle_ms=4250, default=4250, min=3800, max=4800`；`POST` `4300` 后重读及 `/data/led.conf` 均为 `4300`；`POST` `1000` 钳位至 `3800`；恢复 `4250` 后 `/data/led.conf` 回写 `BOOT_CYCLE_MS=4250`。
+  - **免重启「预览开机切色」**：PASS — `POST /api/system/led/test-boot` `{"boot_cycle_ms":4300}` 返回 `200 {"ok":true,"boot_cycle_ms":4300}`；CLI `baseos-led test-boot 4250` 返回 `exit=0`，结束后 `baseos-ledd` 状态正常。（**注**：开机/预览白灯呼吸切色肉眼观感建议用户实机顺眼确认一次。）
+  - **实机重启回归（2 次）**：PASS — `2c7d3945...` → `61429735...` → `9c7754bb...`，两次重启后均保持 Slot `A` committed、`MODE=white BRI=4 BOOT_CYCLE_MS=4250`、`/run/baseos-ledd-boot-done` 存在、`baseos-ledd --daemon` 与 `fluxui` 正常运行。
+  - **清理状态**：已移除 `adb forward tcp:18080`，`/data/led.conf` 已还原为 `MODE=white / BRI=4 / BOOT_CYCLE_MS=4250`。
+  - **备注**：第 1 次重启后数分钟读取 `baseos-led status` 曾见 `VCC_LED=0`（与升级前基线一致），第 2 次重启刚进入 FluxUI 时为 `VCC_LED=1`，守护进程与 socket 均在线。
