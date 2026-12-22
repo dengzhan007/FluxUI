@@ -1,0 +1,782 @@
+diff --git a/crates/flux-app/src/sdl2/mod.rs b/crates/flux-app/src/sdl2/mod.rs
+index 489f9b3..7952a5c 100644
+--- a/crates/flux-app/src/sdl2/mod.rs
++++ b/crates/flux-app/src/sdl2/mod.rs
+@@ -30,6 +30,9 @@ pub struct GameFrameMeta {
+     pub aspect_ratio: f32,
+     pub aspect_mode: flux_libretro::AspectMode,
+     pub filter: flux_libretro::VideoFilter,
++    pub frame_blend: flux_libretro::FrameBlend,
++    pub lcd_response: flux_libretro::LcdResponse,
++    pub reset_blend: bool,
+     pub draw_bezel: bool,
+     pub reflective_bezel: bool,
+     pub draw_overlay: bool,
+@@ -636,6 +639,9 @@ impl SdlVideo {
+         aspect_ratio: f32,
+         aspect_mode: flux_libretro::AspectMode,
+         filter: flux_libretro::VideoFilter,
++        frame_blend: flux_libretro::FrameBlend,
++        lcd_response: flux_libretro::LcdResponse,
++        reset_blend: bool,
+         draw_bezel: bool,
+         reflective_bezel: bool,
+         draw_overlay: bool,
+@@ -653,6 +659,9 @@ impl SdlVideo {
+                 aspect_ratio,
+                 aspect_mode,
+                 filter,
++                frame_blend,
++                lcd_response,
++                reset_blend,
+                 draw_bezel,
+                 reflective_bezel,
+                 draw_overlay,
+@@ -928,6 +937,9 @@ impl AsyncGamePresenter {
+                                     meta.aspect_ratio,
+                                     meta.aspect_mode,
+                                     meta.filter,
++                                    meta.frame_blend,
++                                    meta.lcd_response,
++                                    meta.reset_blend,
+                                     meta.draw_bezel,
+                                     meta.reflective_bezel,
+                                     meta.draw_overlay,
+@@ -1045,6 +1057,9 @@ impl SdlVideo {
+         _aspect_ratio: f32,
+         _aspect_mode: flux_libretro::AspectMode,
+         _filter: flux_libretro::VideoFilter,
++        _frame_blend: flux_libretro::FrameBlend,
++        _lcd_response: flux_libretro::LcdResponse,
++        _reset_blend: bool,
+         _draw_bezel: bool,
+         _reflective_bezel: bool,
+         _draw_overlay: bool,
+@@ -1144,6 +1159,9 @@ mod tests {
+             aspect_ratio: 1.0,
+             aspect_mode: flux_libretro::AspectMode::AspectFit,
+             filter: flux_libretro::VideoFilter::None,
++            frame_blend: flux_libretro::FrameBlend::Off,
++            lcd_response: flux_libretro::LcdResponse::Gba,
++            reset_blend: false,
+             draw_bezel: false,
+             reflective_bezel: true,
+             draw_overlay: false,
+@@ -1155,6 +1173,9 @@ mod tests {
+             aspect_ratio: 1.5,
+             aspect_mode: flux_libretro::AspectMode::Full,
+             filter: flux_libretro::VideoFilter::SharpBilinear,
++            frame_blend: flux_libretro::FrameBlend::Ghosting,
++            lcd_response: flux_libretro::LcdResponse::Dmg,
++            reset_blend: true,
+             draw_bezel: true,
+             reflective_bezel: false,
+             draw_overlay: true,
+diff --git a/crates/flux-app/src/ui/controls.rs b/crates/flux-app/src/ui/controls.rs
+index 9259f10..ad4ea6a 100644
+--- a/crates/flux-app/src/ui/controls.rs
++++ b/crates/flux-app/src/ui/controls.rs
+@@ -173,7 +173,7 @@ pub const GAME_BUTTON_ROWS: usize = 18;
+ /// - `10`: 打开游戏攻略 (default Modifier + X)
+ /// - `11`: 切换 FPS 显示 (default Modifier + Y)
+ /// - `12`: 一键恢复默认快捷键
+-pub const HOTKEY_ROWS: usize = 13;
++pub const HOTKEY_ROWS: usize = 14;
+ 
+ fn hotkey_row_label(idx: usize) -> &'static str {
+     match idx {
+@@ -189,6 +189,7 @@ fn hotkey_row_label(idx: usize) -> &'static str {
+         9 => "切换画面比例",
+         10 => "打开游戏攻略",
+         11 => "切换 FPS 显示",
++        12 => "实时着色器预览",
+         _ => "恢复默认快捷键",
+     }
+ }
+@@ -205,6 +206,7 @@ fn hotkey_trigger_ref(cfg: &HotkeyConfig, idx: usize) -> Option<&HotkeyTrigger>
+         9 => Some(&cfg.aspect_cycle),
+         10 => Some(&cfg.open_guide),
+         11 => Some(&cfg.toggle_fps),
++        12 => Some(&cfg.shader_panel),
+         _ => None,
+     }
+ }
+@@ -221,6 +223,7 @@ fn hotkey_trigger_mut(cfg: &mut HotkeyConfig, idx: usize) -> Option<&mut HotkeyT
+         9 => Some(&mut cfg.aspect_cycle),
+         10 => Some(&mut cfg.open_guide),
+         11 => Some(&mut cfg.toggle_fps),
++        12 => Some(&mut cfg.shader_panel),
+         _ => None,
+     }
+ }
+diff --git a/crates/flux-app/src/ui/hotkeys.rs b/crates/flux-app/src/ui/hotkeys.rs
+index 213ee97..fb517a6 100644
+--- a/crates/flux-app/src/ui/hotkeys.rs
++++ b/crates/flux-app/src/ui/hotkeys.rs
+@@ -25,6 +25,7 @@ pub enum HotkeyCommand {
+     Rewind,
+     OpenGuide,
+     ToggleFps,
++    ShaderPanel,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -186,7 +187,7 @@ impl HotkeyStateMachine {
+         }
+     }
+ 
+-    fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 12] {
++    fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 13] {
+         [
+             (HotkeyCommand::PauseMenu, self.config.pause_menu.clone()),
+             (HotkeyCommand::ExitGame, self.config.exit_game.clone()),
+@@ -200,6 +201,7 @@ impl HotkeyStateMachine {
+             (HotkeyCommand::Rewind, self.config.rewind.clone()),
+             (HotkeyCommand::OpenGuide, self.config.open_guide.clone()),
+             (HotkeyCommand::ToggleFps, self.config.toggle_fps.clone()),
++            (HotkeyCommand::ShaderPanel, self.config.shader_panel.clone()),
+         ]
+     }
+ 
+diff --git a/crates/flux-app/src/ui/ingame.rs b/crates/flux-app/src/ui/ingame.rs
+index 77e5ca0..767ac78 100644
+--- a/crates/flux-app/src/ui/ingame.rs
++++ b/crates/flux-app/src/ui/ingame.rs
+@@ -842,6 +842,10 @@ pub fn run_ingame_loop(
+     hotkeys.reset_with_held(init_joy, init_sys);
+     let mut resume_mask = false;
+     let mut ingame_toast: Option<(String, Instant)> = None;
++    let mut shader_panel = ShaderPanelState::default();
++    let mut prev_shader_panel_key: Option<(usize, flux_libretro::VideoFilter, flux_libretro::FrameBlend)> = None;
++    let mut reset_blend = true;
++    let lcd_response = flux_libretro::LcdResponse::for_platform(&platform.id);
+ 
+     // Auto-load dedicated `resume.state` on fresh game start unless user long-pressed A (skip_auto_load).
+     let resume_state_path = rom_resume_state_path(&saves_root, &platform.id, &game.rom_path);
+@@ -2038,15 +2042,85 @@ pub fn run_ingame_loop(
+                         ingame_toast =
+                             Some((msg.to_string(), Instant::now() + Duration::from_millis(1100)));
+                     }
++                    HotkeyCommand::ShaderPanel => {
++                        shader_panel.open = !shader_panel.open;
++                        overlay_dirty = true;
++                        if !shader_panel.open {
++                            resume_mask = true;
++                        }
++                        trigger_sfx(
++                            state,
++                            audio,
++                            if shader_panel.open {
++                                SfxKind::Confirm
++                            } else {
++                                SfxKind::Back
++                            },
++                        );
++                    }
+                     HotkeyCommand::Rewind => {}
+                 }
+             }
+             if paused {
++                shader_panel.open = false;
++                reset_blend = true;
+                 continue;
+             }
+ 
++            // Non-pausing live Shader & Frame-Blend preview panel (game keeps running behind it)
++            if shader_panel.open {
++                for &action in &actions {
++                    match action {
++                        InputAction::Up | InputAction::Down => {
++                            shader_panel.row = 1 - shader_panel.row;
++                            overlay_dirty = true;
++                            trigger_sfx(state, audio, SfxKind::Tick);
++                        }
++                        InputAction::Left | InputAction::Right => {
++                            let dir = if action == InputAction::Left { -1 } else { 1 };
++                            if shader_panel.row == 0 {
++                                let next = state
++                                    .user_prefs
++                                    .effective_video_filter(&platform.id)
++                                    .cycle(dir);
++                                state
++                                    .user_prefs
++                                    .platform_filters
++                                    .insert(platform.id.clone(), next);
++                                state.save_user_prefs();
++                            } else {
++                                let next = state
++                                    .user_prefs
++                                    .effective_frame_blend(&platform.id)
++                                    .cycle(dir);
++                                state
++                                    .user_prefs
++                                    .platform_frame_blends
++                                    .insert(platform.id.clone(), next);
++                                state.save_user_prefs();
++                                reset_blend = true;
++                            }
++                            overlay_dirty = true;
++                            trigger_sfx(state, audio, SfxKind::Toggle);
++                        }
++                        InputAction::Confirm | InputAction::Back => {
++                            shader_panel.open = false;
++                            overlay_dirty = true;
++                            resume_mask = true;
++                            trigger_sfx(state, audio, SfxKind::Back);
++                            break;
++                        }
++                        _ => {}
++                    }
++                }
++            }
++
+             // Prepare masked joypad state for the core, then apply 16-button remap & Turbo
+-            let mut core_joy = hk.masked_joy;
++            let mut core_joy = if shader_panel.open {
++                flux_libretro::JoypadState::default()
++            } else {
++                hk.masked_joy
++            };
+             if resume_mask {
+                 if !joy.a
+                     && !joy.b
+@@ -2234,10 +2308,15 @@ pub fn run_ingame_loop(
+             let cur_rewind_hud_key =
+                 rewinding.then(|| (rewind_bar_pct, (rewind_rem_secs * 10.0).round() as u32));
+ 
++            let active_blend = state.user_prefs.effective_frame_blend(&platform.id);
++            let cur_shader_panel_key = shader_panel
++                .open
++                .then_some((shader_panel.row, active_filter, active_blend));
+             let has_overlay = ingame_toast.is_some()
+                 || state.volume_osd.is_some()
+                 || state.user_prefs.show_fps
+-                || rewinding;
++                || rewinding
++                || shader_panel.open;
+             let cur_toast_text = ingame_toast.as_ref().map(|(m, _)| m.as_str());
+             let cur_vol_val = state.volume_osd.map(|(v, _)| v);
+             if has_overlay != prev_has_overlay
+@@ -2245,6 +2324,7 @@ pub fn run_ingame_loop(
+                 || cur_rewind_hud_key != prev_rewind_hud_key
+                 || cur_toast_text != prev_toast_text.as_deref()
+                 || cur_vol_val != prev_vol_val
++                || cur_shader_panel_key != prev_shader_panel_key
+             {
+                 overlay_dirty = true;
+                 prev_has_overlay = has_overlay;
+@@ -2252,6 +2332,7 @@ pub fn run_ingame_loop(
+                 prev_rewind_hud_key = cur_rewind_hud_key;
+                 prev_toast_text = cur_toast_text.map(str::to_string);
+                 prev_vol_val = cur_vol_val;
++                prev_shader_panel_key = cur_shader_panel_key;
+             }
+ 
+             if has_overlay && overlay_dirty {
+@@ -2283,6 +2364,17 @@ pub fn run_ingame_loop(
+                 if let Some((vol, _)) = state.volume_osd {
+                     render_ingame_volume_osd(canvas, &theme, vol, accent);
+                 }
++                if shader_panel.open {
++                    render_shader_panel_overlay(
++                        canvas,
++                        &theme,
++                        accent,
++                        shader_panel.row,
++                        active_filter,
++                        active_blend,
++                        lcd_response,
++                    );
++                }
+                 presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
+                 overlay_dirty = false;
+             }
+@@ -2297,12 +2389,16 @@ pub fn run_ingame_loop(
+                     aspect_ratio: core.aspect_ratio(),
+                     aspect_mode: session.aspect_mode,
+                     filter: active_filter,
++                    frame_blend: active_blend,
++                    lcd_response,
++                    reset_blend,
+                     draw_bezel: state.user_prefs.bezel_enabled,
+                     reflective_bezel: state.user_prefs.reflective_bezel,
+                     draw_overlay: has_overlay,
+                     color: state.display_color_uniforms(Some(&platform.id)),
+                 },
+             );
++            reset_blend = false;
+             let t3 = Instant::now();
+ 
+             if bench_fps {
+@@ -2413,6 +2509,112 @@ fn persist_sram_and_finish(
+     audio.end_game_stream();
+ }
+ 
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++struct ShaderPanelState {
++    open: bool,
++    row: usize,
++}
++
++/// Translucent bottom-centered real-time Shader & Frame-Blend preview overlay.
++/// Rendered onto the in-game overlay layer while the game continues running at 60 FPS.
++fn render_shader_panel_overlay(
++    canvas: &mut Canvas,
++    theme: &ThemeScheme,
++    accent: u32,
++    selected_row: usize,
++    filter: flux_libretro::VideoFilter,
++    blend: flux_libretro::FrameBlend,
++    lcd_response: flux_libretro::LcdResponse,
++) {
++    let pw = (SCREEN_W as i32 * 88) / 100;
++    let ph = 158;
++    let px = (SCREEN_W as i32 - pw) / 2;
++    let py = SCREEN_H as i32 - ph - 22;
++
++    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF1_F5F9);
++    let txt_dim = parse_hex_color(&theme.text_muted, 0xFF94_A3B8);
++
++    // Translucent dark glass backdrop + accent rim
++    canvas.fill_round_rect(px, py, pw, ph, 16, 0xCC0C_121E);
++    canvas.stroke_round_rect(px, py, pw, ph, 16, with_alpha(accent, 190));
++
++    // Header row
++    let hdr_sz = theme.scaled_font(17);
++    let hint_sz = theme.scaled_font(15);
++    canvas.draw_text(
++        px + 22,
++        py + 14,
++        hdr_sz,
++        accent,
++        360,
++        "实时画面预览 · 着色器 / 帧混合",
++    );
++    let hint = "↑↓ 切换项   ◀▶ 实时切换   A/B 关闭";
++    let hw = canvas.measure_text(hint_sz, hint);
++    canvas.draw_text(
++        px + pw - 22 - hw,
++        py + 16,
++        hint_sz,
++        txt_dim,
++        hw + 8,
++        hint,
++    );
++    canvas.fill_rect(px + 20, py + 44, pw - 40, 1, with_alpha(txt_dim, 70));
++
++    let lcd_tag = match lcd_response {
++        flux_libretro::LcdResponse::Dmg => "DMG",
++        flux_libretro::LcdResponse::Gbc => "GBC",
++        flux_libretro::LcdResponse::Gba => "GBA",
++    };
++    let blend_val = if blend == flux_libretro::FrameBlend::Ghosting {
++        format!("◀  {} ({})  ▶", blend.label(), lcd_tag)
++    } else {
++        format!("◀  {}  ▶", blend.label())
++    };
++    let rows = [
++        ("画面着色器", format!("◀  {}  ▶", filter.label())),
++        ("GPU 帧混合", blend_val),
++    ];
++
++    let row_h = 46;
++    let start_y = py + 54;
++    let lbl_sz = theme.scaled_font(20);
++    let val_sz = theme.scaled_font(19);
++    for (idx, (label, value)) in rows.iter().enumerate() {
++        let ry = start_y + idx as i32 * (row_h + 6);
++        let active = idx == selected_row;
++        let bg = if active {
++            with_alpha(accent, 52)
++        } else {
++            0x4416_2032
++        };
++        canvas.fill_round_rect(px + 18, ry, pw - 36, row_h, 10, bg);
++        if active {
++            canvas.stroke_round_rect(px + 18, ry, pw - 36, row_h, 10, with_alpha(accent, 220));
++            canvas.fill_round_rect(px + 24, ry + 10, 5, row_h - 20, 3, accent);
++        }
++        let ty = ry + (row_h - lbl_sz as i32) / 2;
++        canvas.draw_text(
++            px + 40,
++            ty,
++            lbl_sz,
++            if active { txt_main } else { txt_dim },
++            280,
++            label,
++        );
++        let vw = canvas.measure_text(val_sz, value);
++        let vy = ry + (row_h - val_sz as i32) / 2;
++        canvas.draw_text(
++            px + pw - 36 - vw,
++            vy,
++            val_sz,
++            if active { accent } else { txt_main },
++            vw + 8,
++            value,
++        );
++    }
++}
++
+ fn render_ingame_volume_osd(canvas: &mut Canvas, theme: &ThemeScheme, vol: u8, accent: u32) {
+     let is_light = theme.variant == ThemeVariant::Light;
+     let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+@@ -3126,7 +3328,7 @@ fn render_hotkey_overview_submenu(
+     canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
+ 
+     let mods = &cfg.modifiers;
+-    let rows: [(&str, String); 11] = [
++    let rows: [(&str, String); 12] = [
+         ("呼出/关闭游戏菜单", format_hotkey_trigger(&cfg.pause_menu, mods)),
+         ("保存并退出游戏", format_hotkey_trigger(&cfg.exit_game, mods)),
+         ("挂起回主界面 (0ms)", format_hotkey_trigger(&cfg.suspend_home, mods)),
+@@ -3152,10 +3354,11 @@ fn render_hotkey_overview_submenu(
+         ("切换画面比例", format_hotkey_trigger(&cfg.aspect_cycle, mods)),
+         ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
+         ("切换 FPS 显示", format_hotkey_trigger(&cfg.toggle_fps, mods)),
++        ("实时着色器预览", format_hotkey_trigger(&cfg.shader_panel, mods)),
+     ];
+ 
+-    let row_h = 41;
+-    let start_y = my + 96;
++    let row_h = 38;
++    let start_y = my + 92;
+     let lbl_sz = theme.scaled_font(19);
+     let val_sz = theme.scaled_font(18);
+     for (idx, (label, combo)) in rows.iter().enumerate() {
+diff --git a/crates/flux-app/src/ui/menu.rs b/crates/flux-app/src/ui/menu.rs
+index ff0eb00..89e8e2d 100644
+--- a/crates/flux-app/src/ui/menu.rs
++++ b/crates/flux-app/src/ui/menu.rs
+@@ -67,6 +67,7 @@ pub enum SysMenuItem {
+     BlueLight,
+     AspectRatio,
+     ShaderFilter,
++    FrameBlend,
+     HandheldColor,
+     GbPalette,
+     BezelOverlay,
+@@ -122,7 +123,8 @@ impl SysMenuItem {
+             Self::Brightness => "屏幕亮度",
+             Self::BlueLight => "护眼蓝光过滤",
+             Self::AspectRatio => "画面比例",
+-            Self::ShaderFilter => "画面滤镜",
++            Self::ShaderFilter => "画面着色器",
++            Self::FrameBlend => "GPU 帧混合",
+             Self::HandheldColor => "掌机校色",
+             Self::GbPalette => "GB 调色板",
+             Self::BezelOverlay => "边框覆盖",
+@@ -193,6 +195,7 @@ impl SysMenuItem {
+                 Self::BlueLight,
+                 Self::AspectRatio,
+                 Self::ShaderFilter,
++                Self::FrameBlend,
+                 Self::HandheldColor,
+                 Self::GbPalette,
+                 Self::BezelOverlay,
+diff --git a/crates/flux-app/src/ui/mod.rs b/crates/flux-app/src/ui/mod.rs
+index c79bc28..cdf4f2d 100644
+--- a/crates/flux-app/src/ui/mod.rs
++++ b/crates/flux-app/src/ui/mod.rs
+@@ -1705,6 +1705,16 @@ pub fn run_ui(
+                                     state.save_user_prefs();
+                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                 }
++                                SysMenuItem::FrameBlend => {
++                                    let next = state
++                                        .user_prefs
++                                        .effective_frame_blend(&active_plat_id)
++                                        .cycle(dir);
++                                    state.user_prefs.frame_blend = next;
++                                    state.user_prefs.platform_frame_blends.remove(&active_plat_id);
++                                    state.save_user_prefs();
++                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
++                                }
+                                 SysMenuItem::HandheldColor => {
+                                     state.cycle_handheld_color(dir);
+                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+diff --git a/crates/flux-app/src/ui/render.rs b/crates/flux-app/src/ui/render.rs
+index c81c435..6e1ba64 100644
+--- a/crates/flux-app/src/ui/render.rs
++++ b/crates/flux-app/src/ui/render.rs
+@@ -3326,7 +3326,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size:
+             canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
+             canvas.fill_rect(cx - 5, cy - 3, 10, 6, with_alpha(color, 85));
+         }
+-        SysMenuItem::ShaderFilter | SysMenuItem::HandheldColor | SysMenuItem::GbPalette => {
++        SysMenuItem::ShaderFilter | SysMenuItem::FrameBlend | SysMenuItem::HandheldColor | SysMenuItem::GbPalette => {
+             canvas.fill_circle(cx - 3, cy - 2, 4, with_alpha(color, 210));
+             canvas.fill_circle(cx + 3, cy - 2, 4, with_alpha(color, 130));
+             canvas.fill_circle(cx, cy + 3, 4, with_alpha(color, 175));
+@@ -3710,6 +3710,10 @@ fn sys_item_value_label(
+             let f = state.user_prefs.effective_video_filter(active_plat_id);
+             format!("◀  {}  ▶", f.label())
+         }
++        SysMenuItem::FrameBlend => {
++            let fb = state.user_prefs.effective_frame_blend(active_plat_id);
++            format!("◀  {}  ▶", fb.label())
++        }
+         SysMenuItem::HandheldColor => {
+             format!(
+                 "◀  {}  ▶",
+diff --git a/crates/flux-libretro/src/lib.rs b/crates/flux-libretro/src/lib.rs
+index 5b0a1ad..9a7d61a 100644
+--- a/crates/flux-libretro/src/lib.rs
++++ b/crates/flux-libretro/src/lib.rs
+@@ -31,7 +31,7 @@ pub use rewind::{
+     RewindThread,
+ };
+ pub use video::{
+-    AspectMode, BezelHole, PixelFormat, VideoFilter, ViewportAlign, blit_to_canvas,
++    AspectMode, BezelHole, FrameBlend, LcdResponse, PixelFormat, VideoFilter, ViewportAlign, blit_to_canvas,
+     blit_to_canvas_filtered, compute_dest_rect, compute_dest_rect_with_align,
+     convert_slice_to_argb8888, detect_bezel_transparent_hole, rgb565_to_argb8888,
+     set_active_bezel_hole, set_viewport_align_override, xrgb1555_to_argb8888,
+diff --git a/crates/flux-libretro/src/video.rs b/crates/flux-libretro/src/video.rs
+index 3342cfd..075a593 100644
+--- a/crates/flux-libretro/src/video.rs
++++ b/crates/flux-libretro/src/video.rs
+@@ -15,23 +15,42 @@ use std::time::{Duration, Instant};
+ pub enum VideoFilter {
+     #[default]
+     None,
++    SharpBilinear,
+     Scanline,
+     LcdGrid,
+-    SharpBilinear,
++    Lcd3x,
++    Halftone,
++    Simpletex,
++    FourPass,
+ }
+ 
+ impl VideoFilter {
++    pub const ALL: [Self; 8] = [
++        Self::None,
++        Self::SharpBilinear,
++        Self::Scanline,
++        Self::LcdGrid,
++        Self::Lcd3x,
++        Self::Halftone,
++        Self::Simpletex,
++        Self::FourPass,
++    ];
++
+     pub fn label(self) -> &'static str {
+         match self {
+             Self::None => "无滤镜",
++            Self::SharpBilinear => "锐利柔化",
+             Self::Scanline => "扫描线",
+             Self::LcdGrid => "LCD 点阵",
+-            Self::SharpBilinear => "锐利柔化",
++            Self::Lcd3x => "LCD 3x",
++            Self::Halftone => "点阵柔光",
++            Self::Simpletex => "纸纹 LCD",
++            Self::FourPass => "掌机四通道 LCD",
+         }
+     }
+ 
+     pub fn cycle(self, dir: i8) -> Self {
+-        let all = [Self::None, Self::Scanline, Self::LcdGrid, Self::SharpBilinear];
++        let all = Self::ALL;
+         let idx = all.iter().position(|&f| f == self).unwrap_or(0);
+         let next = if dir < 0 {
+             if idx == 0 { all.len() - 1 } else { idx - 1 }
+@@ -42,6 +61,88 @@ impl VideoFilter {
+     }
+ }
+ 
++/// GPU frame blending mode applied at native source resolution before the main shader.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum FrameBlend {
++    #[default]
++    Off,
++    /// 50/50 temporal mix (eliminates 30 Hz shadow/transparency flicker).
++    Mix,
++    /// Exponential LCD pixel rise/fall response curve (authentic handheld ghosting).
++    Ghosting,
++}
++
++impl FrameBlend {
++    pub const ALL: [Self; 3] = [Self::Off, Self::Mix, Self::Ghosting];
++
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Off => "关闭",
++            Self::Mix => "混合 (50/50)",
++            Self::Ghosting => "液晶拖影",
++        }
++    }
++
++    pub fn cycle(self, dir: i8) -> Self {
++        let all = Self::ALL;
++        let idx = all.iter().position(|&m| m == self).unwrap_or(0);
++        let next = if dir < 0 {
++            if idx == 0 { all.len() - 1 } else { idx - 1 }
++        } else {
++            (idx + 1) % all.len()
++        };
++        all[next]
++    }
++
++    /// Return `[keep_rise, keep_fall]` blend weights for the GPU `GhostPass`,
++    /// or `None` when frame blending is disabled.
++    pub fn keep_factors(self, response: LcdResponse) -> Option<[f32; 2]> {
++        match self {
++            Self::Off => None,
++            Self::Mix => Some([0.5, 0.5]),
++            Self::Ghosting => Some(response.keep_factors()),
++        }
++    }
++}
++
++/// Handheld LCD pixel rise/fall response timing profile for `FrameBlend::Ghosting`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum LcdResponse {
++    Dmg,
++    Gbc,
++    #[default]
++    Gba,
++}
++
++impl LcdResponse {
++    /// Resolve the closest authentic handheld LCD response curve from a platform ID.
++    pub fn for_platform(platform_id: &str) -> Self {
++        match platform_id.trim().to_ascii_lowercase().as_str() {
++            "gb" | "sgb" | "pokemini" | "ws" => Self::Dmg,
++            "gbc" | "gg" | "lynx" | "ngp" | "ngpc" | "wsc" => Self::Gbc,
++            _ => Self::Gba,
++        }
++    }
++
++    /// `(rise_ms, fall_ms)` exponential time constants at 59.73 Hz.
++    pub fn response_ms(self) -> (f32, f32) {
++        match self {
++            Self::Dmg => (61.0, 21.0),
++            Self::Gbc => (16.0, 8.0),
++            Self::Gba => (20.0, 10.0),
++        }
++    }
++
++    /// Convert `(rise_ms, fall_ms)` into per-frame retention weights `exp(-1000 / 59.73 / ms)`.
++    pub fn keep_factors(self) -> [f32; 2] {
++        let (rise_ms, fall_ms) = self.response_ms();
++        let frame_ms = 1000.0_f32 / 59.73_f32;
++        [(-frame_ms / rise_ms).exp(), (-frame_ms / fall_ms).exp()]
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+ pub enum PixelFormat {
+     #[default]
+@@ -580,7 +681,7 @@ pub fn blit_to_canvas_filtered(
+ 
+     let lcd_scale_x = dw / src_w;
+     let lcd_scale_y = dh / src_h;
+-    let lcd_active = filter == VideoFilter::LcdGrid && lcd_scale_x >= 2 && lcd_scale_y >= 2;
++    let lcd_active = matches!(filter, VideoFilter::LcdGrid | VideoFilter::Lcd3x | VideoFilter::Halftone | VideoFilter::Simpletex | VideoFilter::FourPass) && lcd_scale_x >= 2 && lcd_scale_y >= 2;
+ 
+     let mut sb_x_idx = [0usize; 2048];
+     let mut sb_x_frac = [0u16; 2048];
+@@ -638,7 +739,7 @@ pub fn blit_to_canvas_filtered(
+                     }
+                 }
+             }
+-            VideoFilter::LcdGrid => {
++            VideoFilter::LcdGrid | VideoFilter::Lcd3x | VideoFilter::Halftone | VideoFilter::Simpletex | VideoFilter::FourPass => {
+                 if lcd_active {
+                     let y_border = (row % lcd_scale_y) == (lcd_scale_y - 1);
+                     if y_border {
+diff --git a/crates/flux-mod/src/lib.rs b/crates/flux-mod/src/lib.rs
+index a43f3ab..ccadf95 100644
+--- a/crates/flux-mod/src/lib.rs
++++ b/crates/flux-mod/src/lib.rs
+@@ -14,7 +14,7 @@ pub use fan::{
+     FanPrefs, MAX_CUSTOM_FAN_PRESETS, MAX_FAN_HYSTERESIS_C, MIN_FAN_SPIN_DUTY_PCT,
+     ResolvedFanTarget, clamp_fan_curve, clamp_spin_duty, default_fan_curve,
+ };
+-pub use flux_libretro::VideoFilter;
++pub use flux_libretro::{FrameBlend, LcdResponse, VideoFilter};
+ pub use layout::{
+     CategoryHighlightStyle, CoverMode, ElementKind, GradientDir, ImageFit, LayoutElement,
+     LayoutRect, ListStyle, SelectionStyle, TextAlign, ThemeLayout, is_safe_theme_asset_rel,
+@@ -1516,6 +1516,12 @@ fn default_toggle_fps_trigger() -> HotkeyTrigger {
+     }
+ }
+ 
++fn default_shader_panel_trigger() -> HotkeyTrigger {
++    HotkeyTrigger::ModifierCombo {
++        key: HotkeyButton::A,
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(default)]
+ pub struct HotkeyConfig {
+@@ -1548,6 +1554,9 @@ pub struct HotkeyConfig {
+     /// Toggle FPS overlay trigger (default: Modifier + Y).
+     #[serde(default = "default_toggle_fps_trigger")]
+     pub toggle_fps: HotkeyTrigger,
++    /// Toggle non-pausing live shader & frame-blend overlay (default: Modifier + A).
++    #[serde(default = "default_shader_panel_trigger")]
++    pub shader_panel: HotkeyTrigger,
+ }
+ 
+ impl Default for HotkeyConfig {
+@@ -1586,6 +1595,7 @@ impl Default for HotkeyConfig {
+             rewind: default_rewind_trigger(),
+             open_guide: default_open_guide_trigger(),
+             toggle_fps: default_toggle_fps_trigger(),
++            shader_panel: default_shader_panel_trigger(),
+         }
+     }
+ }
+@@ -1956,6 +1966,10 @@ pub struct UserPrefs {
+     pub led_color_source: LedColorSource,
+     pub video_filter: VideoFilter,
+     pub platform_filters: BTreeMap<String, VideoFilter>,
++    #[serde(default)]
++    pub frame_blend: FrameBlend,
++    #[serde(default)]
++    pub platform_frame_blends: BTreeMap<String, FrameBlend>,
+     #[serde(default = "default_enabled")]
+     pub bezel_enabled: bool,
+     /// Optional per-platform bezel selection (`platform_id -> "off"` or `.png` filename inside `Bezels/<platform_id>/`).
+@@ -2054,6 +2068,8 @@ impl Default for UserPrefs {
+             led_color_source: LedColorSource::default(),
+             video_filter: VideoFilter::default(),
+             platform_filters: BTreeMap::new(),
++            frame_blend: FrameBlend::default(),
++            platform_frame_blends: BTreeMap::new(),
+             bezel_enabled: true,
+             platform_bezels: BTreeMap::new(),
+             reflective_bezel: true,
+@@ -2148,6 +2164,13 @@ impl UserPrefs {
+             .unwrap_or(self.video_filter)
+     }
+ 
++    pub fn effective_frame_blend(&self, platform_id: &str) -> FrameBlend {
++        self.platform_frame_blends
++            .get(platform_id)
++            .copied()
++            .unwrap_or(self.frame_blend)
++    }
++
+     /// Resolve per-platform bezel override (`None` = auto, `Some("off")` = disabled for platform,
+     /// `Some("<filename>.png")` = specific bezel file inside `Bezels/<platform_id>/`).
+     pub fn effective_platform_bezel(&self, platform_id: &str) -> Option<&str> {
+diff --git a/crates/flux-web/src/assets/index.html b/crates/flux-web/src/assets/index.html
+index 84f3e89..b9e682b 100644
+--- a/crates/flux-web/src/assets/index.html
++++ b/crates/flux-web/src/assets/index.html
+@@ -591,7 +591,7 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
+ <div class="toast" id="toast"></div>
+ <script>
+ const BUTTONS=["back","home","start","select","a","b","x","y","l1","r1","l2","r2","l3","r3","up","down","left","right"];
+-const ACTIONS=[["pause_menu","暂停菜单"],["exit_game","退出游戏"],["suspend_home","HOME 挂起"],["quick_save","即时存档"],["quick_load","即时读档"],["slot_prev","上一槽位"],["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],["open_guide","打开攻略"],["toggle_fps","切换 FPS"]];
++const ACTIONS=[["pause_menu","暂停菜单"],["exit_game","退出游戏"],["suspend_home","HOME 挂起"],["quick_save","即时存档"],["quick_load","即时读档"],["slot_prev","上一槽位"],["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],["open_guide","打开攻略"],["toggle_fps","切换 FPS"],["shader_panel","实时着色器预览"]];
+ let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=null,gFsPath='',gFan=null,gServices=null,gHardware=null,gCurrentSection='overview';
+ function setUiTheme(theme){const t=theme==='paper'?'paper':'dark';document.documentElement.setAttribute('data-theme',t);document.getElementById('theme-btn-dark').classList.toggle('active',t==='dark');document.getElementById('theme-btn-paper').classList.toggle('active',t==='paper');try{localStorage.setItem('fluxui_web_theme',t);}catch(_){}}
+ (function initUiTheme(){try{const s=localStorage.getItem('fluxui_web_theme');if(s==='paper'||s==='dark')setUiTheme(s);}catch(_){}})();
