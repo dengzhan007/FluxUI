@@ -1,0 +1,943 @@
+diff --git a/crates/flux-app/src/ui/network.rs b/crates/flux-app/src/ui/network.rs
+index 75a7973..d2b5409 100644
+--- a/crates/flux-app/src/ui/network.rs
++++ b/crates/flux-app/src/ui/network.rs
+@@ -38,6 +38,15 @@ impl WifiNetwork {
+     }
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct SavedWifiNetwork {
++    pub ssid: String,
++    pub secured: bool,
++    pub connected: bool,
++    pub in_range: bool,
++    pub signal: u8,
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct BtDevice {
+     pub mac: String,
+@@ -54,6 +63,7 @@ pub struct NetworkSnapshot {
+     pub wifi_ssid: Option<String>,
+     pub wifi_ip: Option<String>,
+     pub wifi_networks: Vec<WifiNetwork>,
++    pub saved_networks: Vec<SavedWifiNetwork>,
+     pub bt_available: bool,
+     pub bt_powered: bool,
+     pub bt_devices: Vec<BtDevice>,
+@@ -90,6 +100,7 @@ struct WifiStateUpdate {
+     ssid: Option<String>,
+     ip: Option<String>,
+     networks: Vec<WifiNetwork>,
++    saved_networks: Vec<SavedWifiNetwork>,
+ }
+ 
+ struct BtStateUpdate {
+@@ -281,6 +292,7 @@ impl NetworkManager {
+                     self.snapshot.wifi_ssid = w.ssid;
+                     self.snapshot.wifi_ip = w.ip;
+                     self.snapshot.wifi_networks = w.networks;
++                    self.snapshot.saved_networks = w.saved_networks;
+                 }
+                 WorkerEvent::BtState(b) => {
+                     self.snapshot.bt_available = b.available;
+@@ -428,22 +440,356 @@ pub fn persist_wpa_conf_from(run_conf: &Path, data_conf: &Path) -> bool {
+     false
+ }
+ 
++/// Decode `wpa_cli` / `wpa_supplicant` escaped SSID bytes (e.g. `\xe5\xae\xa2\xe5\x8e\x85`, `\"`, `\\`).
++pub fn decode_wpa_escaped_bytes(raw: &str) -> String {
++    let bytes = raw.as_bytes();
++    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
++    let mut i = 0;
++    while i < bytes.len() {
++        if bytes[i] == b'\\' && i + 1 < bytes.len() {
++            match bytes[i + 1] {
++                b'x' | b'X' if i + 3 < bytes.len() => {
++                    if let (Some(hi), Some(lo)) = (
++                        (bytes[i + 2] as char).to_digit(16),
++                        (bytes[i + 3] as char).to_digit(16),
++                    ) {
++                        out.push(((hi << 4) | lo) as u8);
++                        i += 4;
++                        continue;
++                    }
++                }
++                b'\\' => {
++                    out.push(b'\\');
++                    i += 2;
++                    continue;
++                }
++                b'"' => {
++                    out.push(b'"');
++                    i += 2;
++                    continue;
++                }
++                b'n' => {
++                    out.push(b'\n');
++                    i += 2;
++                    continue;
++                }
++                b'r' => {
++                    out.push(b'\r');
++                    i += 2;
++                    continue;
++                }
++                b't' => {
++                    out.push(b'\t');
++                    i += 2;
++                    continue;
++                }
++                b'e' => {
++                    out.push(0x1b);
++                    i += 2;
++                    continue;
++                }
++                _ => {}
++            }
++        }
++        out.push(bytes[i]);
++        i += 1;
++    }
++    String::from_utf8_lossy(&out).into_owned()
++}
++
++/// Decode an `ssid=...` value from `wpa_supplicant.conf` (supports quoted strings with escapes
++/// and unquoted even-length hex UTF-8 strings written by `wpa_supplicant save_config`).
++pub fn decode_wpa_conf_ssid(val: &str) -> Option<String> {
++    let trimmed = val.trim();
++    if trimmed.is_empty() {
++        return None;
++    }
++    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
++        let decoded = decode_wpa_escaped_bytes(&trimmed[1..trimmed.len() - 1]);
++        return (!decoded.is_empty()).then_some(decoded);
++    }
++    if trimmed.len() >= 2
++        && trimmed.len() % 2 == 0
++        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
++    {
++        let mut bytes = Vec::with_capacity(trimmed.len() / 2);
++        let raw = trimmed.as_bytes();
++        let mut i = 0;
++        while i < raw.len() {
++            let hi = (raw[i] as char).to_digit(16)?;
++            let lo = (raw[i + 1] as char).to_digit(16)?;
++            bytes.push(((hi << 4) | lo) as u8);
++            i += 2;
++        }
++        let decoded = String::from_utf8_lossy(&bytes).into_owned();
++        return (!decoded.is_empty()).then_some(decoded);
++    }
++    Some(trimmed.to_string())
++}
++
++fn strip_wpa_conf_comment(line: &str) -> &str {
++    let mut in_quotes = false;
++    let mut escaped = false;
++    for (idx, ch) in line.char_indices() {
++        if escaped {
++            escaped = false;
++            continue;
++        }
++        if ch == '\\' && in_quotes {
++            escaped = true;
++        } else if ch == '"' {
++            in_quotes = !in_quotes;
++        } else if ch == '#' && !in_quotes {
++            return &line[..idx];
++        }
++    }
++    line
++}
++
++fn is_wpa_network_block_start(trimmed: &str) -> bool {
++    let Some(rest) = trimmed.strip_prefix("network") else {
++        return false;
++    };
++    let rest = rest.trim_start();
++    let Some(rest) = rest.strip_prefix('=') else {
++        return false;
++    };
++    rest.trim_start().starts_with('{')
++}
++
++/// Parse saved `(ssid, secured)` entries directly from a `wpa_supplicant.conf` payload.
++pub fn parse_wpa_conf_saved_networks(raw: &str) -> Vec<(String, bool)> {
++    let mut out: Vec<(String, bool)> = Vec::new();
++    let mut in_block = false;
++    let mut cur_ssid: Option<String> = None;
++    let mut cur_secured = false;
++
++    for line in raw.lines() {
++        let code = strip_wpa_conf_comment(line).trim();
++        if code.is_empty() {
++            continue;
++        }
++        if !in_block {
++            if is_wpa_network_block_start(code) {
++                in_block = true;
++                cur_ssid = None;
++                cur_secured = false;
++                if code.ends_with('}') {
++                    in_block = false;
++                }
++            }
++            continue;
++        }
++
++        if code == "}" || code.starts_with('}') {
++            if let Some(ssid) = cur_ssid.take() {
++                if let Some(existing) = out.iter_mut().find(|(s, _)| s == &ssid) {
++                    existing.1 |= cur_secured;
++                } else {
++                    out.push((ssid, cur_secured));
++                }
++            }
++            in_block = false;
++            continue;
++        }
++
++        if let Some((k, v)) = code.split_once('=') {
++            let key = k.trim();
++            let val = v.trim();
++            match key {
++                "ssid" => {
++                    cur_ssid = decode_wpa_conf_ssid(val);
++                }
++                "psk" | "sae_password" | "wep_key0" | "wep_key1" | "wep_key2" | "wep_key3" => {
++                    if !val.is_empty() {
++                        cur_secured = true;
++                    }
++                }
++                "key_mgmt" => {
++                    if !val.eq_ignore_ascii_case("NONE") {
++                        cur_secured = true;
++                    }
++                }
++                _ => {}
++            }
++        }
++    }
++
++    out
++}
++
++/// Remove every `network={ ... }` block matching `target_ssid` from a `wpa_supplicant.conf` string.
++pub fn remove_ssid_from_wpa_conf(raw: &str, target_ssid: &str) -> (String, bool) {
++    let mut kept_lines: Vec<String> = Vec::new();
++    let mut in_block = false;
++    let mut block_lines: Vec<String> = Vec::new();
++    let mut block_ssid: Option<String> = None;
++    let mut removed = false;
++
++    for line in raw.lines() {
++        let code = strip_wpa_conf_comment(line).trim();
++        if !in_block {
++            if is_wpa_network_block_start(code) {
++                in_block = true;
++                block_lines.clear();
++                block_ssid = None;
++                block_lines.push(line.to_string());
++                if code.ends_with('}') {
++                    kept_lines.extend(block_lines.drain(..));
++                    in_block = false;
++                }
++            } else {
++                kept_lines.push(line.to_string());
++            }
++            continue;
++        }
++
++        block_lines.push(line.to_string());
++        if let Some((k, v)) = code.split_once('=') {
++            if k.trim() == "ssid" {
++                block_ssid = decode_wpa_conf_ssid(v.trim());
++            }
++        }
++        if code == "}" || code.starts_with('}') {
++            if block_ssid.as_deref() == Some(target_ssid) {
++                removed = true;
++            } else {
++                kept_lines.extend(block_lines.drain(..));
++            }
++            block_lines.clear();
++            block_ssid = None;
++            in_block = false;
++        }
++    }
++    if in_block {
++        kept_lines.extend(block_lines);
++    }
++
++    let joined = kept_lines.join("\n");
++    (sanitize_wpa_conf_for_autoconnect(&joined), removed)
++}
++
++fn remove_ssid_from_wpa_conf_file(path: &Path, target_ssid: &str, restrict_mode: bool) -> bool {
++    let Ok(raw) = fs::read_to_string(path) else {
++        return false;
++    };
++    let (updated, removed) = remove_ssid_from_wpa_conf(&raw, target_ssid);
++    if !removed {
++        return false;
++    }
++    if fs::write(path, &updated).is_ok() {
++        #[cfg(unix)]
++        if restrict_mode {
++            use std::os::unix::fs::PermissionsExt;
++            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
++        }
++        return true;
++    }
++    false
++}
++
++/// Ensure runtime `wpa_supplicant.conf` is synchronized from persistent `/data/wpa_supplicant.conf`
++/// (with `disabled=1` stripped) before starting or reconfiguring `wpa_supplicant`.
++pub fn sync_wpa_conf_for_runtime(data_conf: &Path, run_conf: &Path) -> bool {
++    if let Ok(data_raw) = fs::read_to_string(data_conf) {
++        let clean = sanitize_wpa_conf_for_autoconnect(&data_raw);
++        if let Some(parent) = run_conf.parent() {
++            if parent.is_dir() && fs::write(run_conf, &clean).is_ok() {
++                return true;
++            }
++        }
++        return false;
++    }
++    if run_conf.exists() {
++        return persist_wpa_conf_from(run_conf, data_conf);
++    }
++    if let Some(parent) = run_conf.parent() {
++        if parent.is_dir() && fs::write(run_conf, WPA_DEFAULT_HEADER).is_ok() {
++            return true;
++        }
++    }
++    false
++}
++
++fn read_saved_networks_from_conf_files() -> Vec<(String, bool)> {
++    let mut entries: Vec<(String, bool)> = Vec::new();
++    for path in [
++        BASEOS_WPA_DATA_CONF_PATH,
++        BASEOS_WPA_RUN_CONF_PATH,
++        FLUXUI_WPA_FALLBACK_CONF_PATH,
++    ] {
++        if let Ok(raw) = fs::read_to_string(path) {
++            for (ssid, secured) in parse_wpa_conf_saved_networks(&raw) {
++                if let Some(existing) = entries.iter_mut().find(|(s, _)| s == &ssid) {
++                    existing.1 |= secured;
++                } else {
++                    entries.push((ssid, secured));
++                }
++            }
++        }
++    }
++    entries
++}
++
++/// Merge saved Wi-Fi entries with live scan results and active connection status.
++pub fn build_saved_wifi_list(
++    saved_entries: &[(String, bool)],
++    scanned: &[WifiNetwork],
++    connected_ssid: Option<&str>,
++) -> Vec<SavedWifiNetwork> {
++    let mut by_ssid: BTreeMap<String, SavedWifiNetwork> = BTreeMap::new();
++    for (ssid, secured) in saved_entries {
++        if ssid.trim().is_empty() {
++            continue;
++        }
++        let scan_match = scanned.iter().find(|n| n.ssid == *ssid);
++        let connected =
++            connected_ssid == Some(ssid.as_str()) || scan_match.is_some_and(|n| n.connected);
++        let in_range = connected || scan_match.is_some();
++        let signal = scan_match.map(|n| n.signal).unwrap_or(0);
++        let is_secured = scan_match.map(|n| n.is_secured()).unwrap_or(*secured);
++
++        by_ssid
++            .entry(ssid.clone())
++            .and_modify(|e| {
++                e.secured |= is_secured;
++                e.connected |= connected;
++                e.in_range |= in_range;
++                e.signal = e.signal.max(signal);
++            })
++            .or_insert(SavedWifiNetwork {
++                ssid: ssid.clone(),
++                secured: is_secured,
++                connected,
++                in_range,
++                signal,
++            });
++    }
++
++    let mut list: Vec<SavedWifiNetwork> = by_ssid.into_values().collect();
++    list.sort_by(|a, b| {
++        b.connected
++            .cmp(&a.connected)
++            .then_with(|| b.in_range.cmp(&a.in_range))
++            .then_with(|| b.signal.cmp(&a.signal))
++            .then_with(|| a.ssid.cmp(&b.ssid))
++    });
++    list
++}
++
+ fn active_wpa_conf_path() -> &'static str {
+     let run_path = Path::new(BASEOS_WPA_RUN_CONF_PATH);
+     let data_path = Path::new(BASEOS_WPA_DATA_CONF_PATH);
+-    if run_path.exists() {
+-        return BASEOS_WPA_RUN_CONF_PATH;
+-    }
+     if Path::new("/run").is_dir() {
+-        let initial = fs::read_to_string(data_path)
+-            .map(|s| sanitize_wpa_conf_for_autoconnect(&s))
+-            .unwrap_or_else(|_| WPA_DEFAULT_HEADER.to_string());
+-        if fs::write(run_path, initial).is_ok() {
++        if run_path.exists() || sync_wpa_conf_for_runtime(data_path, run_path) {
+             return BASEOS_WPA_RUN_CONF_PATH;
+         }
+     }
+     if !Path::new(FLUXUI_WPA_FALLBACK_CONF_PATH).exists() {
+-        let _ = fs::write(FLUXUI_WPA_FALLBACK_CONF_PATH, WPA_DEFAULT_HEADER);
++        let initial = fs::read_to_string(data_path)
++            .map(|s| sanitize_wpa_conf_for_autoconnect(&s))
++            .unwrap_or_else(|_| WPA_DEFAULT_HEADER.to_string());
++        let _ = fs::write(FLUXUI_WPA_FALLBACK_CONF_PATH, initial);
+     }
+     FLUXUI_WPA_FALLBACK_CONF_PATH
+ }
+@@ -508,8 +854,9 @@ fn query_wpa_connected_status() -> (bool, Option<String>, Option<String>) {
+         if trimmed == "wpa_state=COMPLETED" {
+             completed = true;
+         } else if let Some(v) = trimmed.strip_prefix("ssid=") {
+-            if !v.trim().is_empty() {
+-                ssid = Some(v.trim().to_string());
++            let decoded = decode_wpa_escaped_bytes(v.trim());
++            if !decoded.is_empty() {
++                ssid = Some(decoded);
+             }
+         } else if let Some(v) = trimmed.strip_prefix("ip_address=") {
+             if super::sysinfo::is_usable_lan_ip(v.trim()) {
+@@ -521,7 +868,9 @@ fn query_wpa_connected_status() -> (bool, Option<String>, Option<String>) {
+ }
+ 
+ fn wait_for_wpa_autoconnect(max_wait: Duration) -> Option<(String, Option<String>)> {
+-    let deadline = Instant::now() + max_wait;
++    let start = Instant::now();
++    let deadline = start + max_wait;
++    let mut retried_scan = false;
+     while Instant::now() < deadline {
+         let (completed, ssid_opt, wpa_ip) = query_wpa_connected_status();
+         if completed {
+@@ -534,6 +883,14 @@ fn wait_for_wpa_autoconnect(max_wait: Duration) -> Option<(String, Option<String
+                 return Some((ssid, ip));
+             }
+         }
++        // `aic8800_fdrv` occasionally misses the initial scan right after rfkill unblock;
++        // issue a single mid-wait scan + reconnect retry.
++        if !retried_scan && start.elapsed() >= Duration::from_secs(4) {
++            let _ = run_cmd("wpa_cli", &["-i", "wlan0", "enable_network", "all"]);
++            let _ = run_cmd("wpa_cli", &["-i", "wlan0", "scan"]);
++            let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconnect"]);
++            retried_scan = true;
++        }
+         thread::sleep(Duration::from_millis(400));
+     }
+     None
+@@ -559,6 +916,48 @@ fn ensure_wpa_supplicant_running() -> bool {
+     false
+ }
+ 
++/// Bring up `wlan0`, settle the `aic8800_fdrv` radio, sync `/data/wpa_supplicant.conf` into
++/// `/run/wpa_supplicant.conf`, and make sure `wpa_supplicant` has reloaded all saved networks.
++/// Returns `Ok(has_saved_networks)` on success.
++fn bring_up_wifi_and_sync_wpa() -> Result<bool, String> {
++    ensure_wlan_interface_loaded();
++    set_wlan_rfkill_blocked(false);
++    let _ = run_cmd("ip", &["link", "set", "wlan0", "up"]);
++    thread::sleep(Duration::from_millis(350));
++
++    if !is_iface_up("wlan0") || is_wlan_rfkill_blocked() {
++        return Err("Wi-Fi 开启失败".to_string());
++    }
++
++    let _ = sync_wpa_conf_for_runtime(
++        Path::new(BASEOS_WPA_DATA_CONF_PATH),
++        Path::new(BASEOS_WPA_RUN_CONF_PATH),
++    );
++
++    if !ensure_wpa_supplicant_running() {
++        return Err("无法启动 Wi-Fi 服务 (wpa_supplicant)".to_string());
++    }
++
++    // Wake up an already-running daemon after `rfkill block` / `ip link down` and reload conf.
++    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconfigure"]);
++
++    let mut live_saved = query_wpa_networks();
++    if live_saved.is_empty() && !read_saved_networks_from_conf_files().is_empty() {
++        let _ = run_cmd("wpa_cli", &["-i", "wlan0", "terminate"]);
++        thread::sleep(Duration::from_millis(250));
++        let _ = sync_wpa_conf_for_runtime(
++            Path::new(BASEOS_WPA_DATA_CONF_PATH),
++            Path::new(BASEOS_WPA_RUN_CONF_PATH),
++        );
++        if !ensure_wpa_supplicant_running() {
++            return Err("无法重启 Wi-Fi 服务 (wpa_supplicant)".to_string());
++        }
++        live_saved = query_wpa_networks();
++    }
++
++    Ok(!live_saved.is_empty())
++}
++
+ fn is_wifi_radio_enabled() -> bool {
+     if let Some((true, radio)) = run_cmd("nmcli", &["radio", "wifi"]) {
+         return radio.trim().eq_ignore_ascii_case("enabled");
+@@ -643,11 +1042,6 @@ where
+         return Err("未检测到 Wi-Fi 硬件或网络接口，无法连接云端".to_string());
+     }
+ 
+-    if was_off {
+-        ensure_wlan_interface_loaded();
+-        set_wlan_rfkill_blocked(false);
+-        let _ = run_cmd("ip", &["link", "set", "wlan0", "up"]);
+-    }
+     let mut guard = AutoWifiGuard {
+         turned_on_by_us: was_off,
+         connected_ssid: None,
+@@ -655,13 +1049,11 @@ where
+     };
+ 
+     let suffix = if was_off { "（已自动关闭 Wi-Fi）" } else { "" };
+-    if !is_iface_up("wlan0") || is_wlan_rfkill_blocked() {
+-        return Err(format!("自动开启 Wi-Fi 失败{suffix}"));
+-    }
+-    if !ensure_wpa_supplicant_running() {
+-        return Err(format!("无法启动 Wi-Fi 服务 (wpa_supplicant){suffix}"));
+-    }
+-    if query_wpa_networks().is_empty() {
++    let has_saved = match bring_up_wifi_and_sync_wpa() {
++        Ok(v) => v,
++        Err(e) => return Err(format!("{e}{suffix}")),
++    };
++    if !has_saved {
+         return Err(format!(
+             "尚未保存任何 Wi-Fi 网络，请先在系统设置中连接一次 Wi-Fi{suffix}"
+         ));
+@@ -712,6 +1104,7 @@ fn finalize_wifi_list(by_ssid: BTreeMap<String, WifiNetwork>) -> Vec<WifiNetwork
+     list.sort_by(|a, b| {
+         b.connected
+             .cmp(&a.connected)
++            .then_with(|| b.saved.cmp(&a.saved))
+             .then_with(|| b.signal.cmp(&a.signal))
+             .then_with(|| a.ssid.cmp(&b.ssid))
+     });
+@@ -799,8 +1192,12 @@ pub fn parse_wpa_cli_scan_results(
+         if cols.len() < 5 {
+             continue;
+         }
+-        let ssid = cols[4].trim().to_string();
+-        if ssid.is_empty() || ssid.starts_with("\\x00") {
++        let raw_ssid = cols[4].trim();
++        if raw_ssid.is_empty() || raw_ssid.starts_with("\\x00") {
++            continue;
++        }
++        let ssid = decode_wpa_escaped_bytes(raw_ssid);
++        if ssid.is_empty() {
+             continue;
+         }
+         let dbm = cols[2].trim().parse::<f32>().unwrap_or(-90.0);
+@@ -1023,9 +1420,9 @@ fn query_wpa_networks() -> Vec<(String, String)> {
+             let cols: Vec<&str> = line.split('\t').collect();
+             if cols.len() >= 2 {
+                 let id = cols[0].trim();
+-                let ssid = cols[1].trim();
++                let ssid = decode_wpa_escaped_bytes(cols[1].trim());
+                 if !id.is_empty() && !ssid.is_empty() {
+-                    return Some((id.to_string(), ssid.to_string()));
++                    return Some((id.to_string(), ssid));
+                 }
+             }
+             None
+@@ -1033,6 +1430,16 @@ fn query_wpa_networks() -> Vec<(String, String)> {
+         .collect()
+ }
+ 
++fn collect_all_saved_wpa_entries() -> Vec<(String, bool)> {
++    let mut entries = read_saved_networks_from_conf_files();
++    for (_, ssid) in query_wpa_networks() {
++        if !entries.iter().any(|(s, _)| s == &ssid) {
++            entries.push((ssid, true));
++        }
++    }
++    entries
++}
++
+ fn query_wifi_state() -> WifiStateUpdate {
+     if let Some((ok, radio)) = run_cmd("nmcli", &["radio", "wifi"]) {
+         if ok {
+@@ -1059,12 +1466,17 @@ fn query_wifi_state() -> WifiStateUpdate {
+             } else {
+                 None
+             };
++            let saved_entries: Vec<(String, bool)> =
++                saved.iter().map(|s| (s.clone(), true)).collect();
++            let saved_networks =
++                build_saved_wifi_list(&saved_entries, &networks, ssid.as_deref());
+             return WifiStateUpdate {
+                 available: true,
+                 enabled,
+                 ssid,
+                 ip,
+                 networks,
++                saved_networks,
+             };
+         }
+     }
+@@ -1077,12 +1489,15 @@ fn query_wifi_state() -> WifiStateUpdate {
+             && !is_wlan_rfkill_blocked()
+             && is_iface_up("wlan0");
+         if !enabled {
++            let saved_entries = read_saved_networks_from_conf_files();
++            let saved_networks = build_saved_wifi_list(&saved_entries, &[], None);
+             return WifiStateUpdate {
+                 available: true,
+                 enabled: false,
+                 ssid: None,
+                 ip: None,
+                 networks: Vec::new(),
++                saved_networks,
+             };
+         }
+ 
+@@ -1095,16 +1510,25 @@ fn query_wifi_state() -> WifiStateUpdate {
+             ip = query_wlan_ipv4();
+         }
+ 
+-        let saved_ssids: Vec<String> = query_wpa_networks().into_iter().map(|(_, s)| s).collect();
++        let saved_entries = collect_all_saved_wpa_entries();
++        let saved_ssids: Vec<String> = saved_entries.iter().map(|(s, _)| s.clone()).collect();
+         let mut networks = if run_cmd("wpa_cli", &["-i", "wlan0", "ping"])
+             .is_some_and(|(ok, out)| ok && out.trim().eq_ignore_ascii_case("PONG"))
+         {
+             let _ = run_cmd("wpa_cli", &["-i", "wlan0", "scan"]);
+-            thread::sleep(Duration::from_millis(400));
++            thread::sleep(Duration::from_millis(450));
+             let scan_raw = run_cmd("wpa_cli", &["-i", "wlan0", "scan_results"])
+                 .map(|(_, s)| s)
+                 .unwrap_or_default();
+-            parse_wpa_cli_scan_results(&scan_raw, ssid.as_deref(), &saved_ssids)
++            let mut parsed = parse_wpa_cli_scan_results(&scan_raw, ssid.as_deref(), &saved_ssids);
++            if parsed.is_empty() {
++                thread::sleep(Duration::from_millis(400));
++                let retry_raw = run_cmd("wpa_cli", &["-i", "wlan0", "scan_results"])
++                    .map(|(_, s)| s)
++                    .unwrap_or_default();
++                parsed = parse_wpa_cli_scan_results(&retry_raw, ssid.as_deref(), &saved_ssids);
++            }
++            parsed
+         } else {
+             Vec::new()
+         };
+@@ -1115,12 +1539,14 @@ fn query_wifi_state() -> WifiStateUpdate {
+             }
+         }
+ 
++        let saved_networks = build_saved_wifi_list(&saved_entries, &networks, ssid.as_deref());
+         return WifiStateUpdate {
+             available: true,
+             enabled: true,
+             ssid,
+             ip,
+             networks,
++            saved_networks,
+         };
+     }
+ 
+@@ -1130,12 +1556,16 @@ fn query_wifi_state() -> WifiStateUpdate {
+         ssid: None,
+         ip: None,
+         networks: Vec::new(),
++        saved_networks: Vec::new(),
+     }
+ }
+ 
+ fn toggle_wifi_radio(on: bool) -> String {
+     let arg = if on { "on" } else { "off" };
+     if let Some((ok, _)) = run_cmd("nmcli", &["radio", "wifi", arg]) {
++        if ok && on {
++            let _ = run_cmd("nmcli", &["dev", "wifi", "rescan"]);
++        }
+         return if ok {
+             if on { "Wi-Fi 已开启" } else { "Wi-Fi 已关闭" }.to_string()
+         } else {
+@@ -1145,25 +1575,22 @@ fn toggle_wifi_radio(on: bool) -> String {
+ 
+     // BusyBox BaseOS fallback
+     if on {
+-        ensure_wlan_interface_loaded();
+-        set_wlan_rfkill_blocked(false);
+-        let _ = run_cmd("ip", &["link", "set", "wlan0", "up"]);
+-        if !is_iface_up("wlan0") || is_wlan_rfkill_blocked() {
+-            return "Wi-Fi 开启失败".to_string();
+-        }
+-        if ensure_wpa_supplicant_running() {
+-            let saved = query_wpa_networks();
+-            if !saved.is_empty() {
++        match bring_up_wifi_and_sync_wpa() {
++            Ok(true) => {
+                 let _ = run_cmd("wpa_cli", &["-i", "wlan0", "enable_network", "all"]);
+                 let _ = run_cmd("wpa_cli", &["-i", "wlan0", "scan"]);
+                 let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconnect"]);
+-                if let Some((ssid, _)) = wait_for_wpa_autoconnect(Duration::from_secs(8)) {
+-                    return format!("Wi-Fi 已开启 · 已自动连接 {ssid}");
++                if let Some((ssid, ip)) = wait_for_wpa_autoconnect(Duration::from_secs(12)) {
++                    return match ip {
++                        Some(ip) => format!("Wi-Fi 已开启 · 已自动连接 {ssid} ({ip})"),
++                        None => format!("Wi-Fi 已开启 · 已自动连接 {ssid}"),
++                    };
+                 }
+-                return "Wi-Fi 已开启（范围内无已保存网络）".to_string();
++                "Wi-Fi 已开启（范围内无已保存网络）".to_string()
+             }
++            Ok(false) => "Wi-Fi 已开启".to_string(),
++            Err(e) => e,
+         }
+-        "Wi-Fi 已开启".to_string()
+     } else {
+         let _ = run_cmd("wpa_cli", &["-i", "wlan0", "disconnect"]);
+         let _ = run_cmd("ip", &["link", "set", "wlan0", "down"]);
+@@ -1194,11 +1621,8 @@ fn connect_wifi(ssid: &str, password: Option<&str>) -> String {
+     }
+ 
+     // BusyBox BaseOS fallback: wpa_supplicant + wpa_cli + udhcpc
+-    ensure_wlan_interface_loaded();
+-    set_wlan_rfkill_blocked(false);
+-    let _ = run_cmd("ip", &["link", "set", "wlan0", "up"]);
+-    if !ensure_wpa_supplicant_running() {
+-        return "无法启动 wpa_supplicant".to_string();
++    if let Err(e) = bring_up_wifi_and_sync_wpa() {
++        return e;
+     }
+ 
+     let (net_id, is_existing) = if let Some((existing_id, _)) = query_wpa_networks()
+@@ -1240,15 +1664,20 @@ fn connect_wifi(ssid: &str, password: Option<&str>) -> String {
+     let _ = run_cmd("wpa_cli", &["-i", "wlan0", "enable_network", &net_id]);
+ 
+     let mut completed = false;
+-    for _ in 0..14 {
++    for _ in 0..16 {
+         thread::sleep(Duration::from_millis(500));
+-        let (ok, _, _) = query_wpa_connected_status();
+-        if ok {
++        let (ok, cur_ssid, _) = query_wpa_connected_status();
++        if ok && cur_ssid.as_deref() == Some(ssid) {
+             completed = true;
+             break;
+         }
+     }
+ 
++    if !completed && !is_existing {
++        // Avoid polluting saved Wi-Fi list with a failed new/wrong-password profile.
++        let _ = run_cmd("wpa_cli", &["-i", "wlan0", "remove_network", &net_id]);
++    }
++
+     // Re-enable all saved networks before saving so other remembered Wi-Fi profiles
+     // are not left `disabled=1`, and persist to `/data/wpa_supplicant.conf`.
+     save_and_persist_wpa_config();
+@@ -1283,20 +1712,37 @@ fn forget_wifi(ssid: &str) -> String {
+             format!("无法删除网络 {ssid}")
+         };
+     }
+-    let mut removed = false;
++
++    let mut removed_cli = false;
+     for (id, saved_ssid) in query_wpa_networks() {
+         if saved_ssid == ssid
+             && run_cmd("wpa_cli", &["-i", "wlan0", "remove_network", &id])
+                 .is_some_and(|(ok, _)| ok)
+         {
+-            removed = true;
++            removed_cli = true;
+         }
+     }
+-    if removed {
++    if removed_cli {
+         save_and_persist_wpa_config();
++    }
++
++    // Also remove directly from persistent & runtime conf files so forgetting works
++    // reliably even when Wi-Fi is OFF or wpa_supplicant is not running.
++    let removed_run =
++        remove_ssid_from_wpa_conf_file(Path::new(BASEOS_WPA_RUN_CONF_PATH), ssid, false);
++    let removed_data =
++        remove_ssid_from_wpa_conf_file(Path::new(BASEOS_WPA_DATA_CONF_PATH), ssid, true);
++    let removed_fallback =
++        remove_ssid_from_wpa_conf_file(Path::new(FLUXUI_WPA_FALLBACK_CONF_PATH), ssid, false);
++
++    if (removed_run || removed_data) && !removed_cli {
++        let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconfigure"]);
++    }
++
++    if removed_cli || removed_run || removed_data || removed_fallback {
+         format!("已忘记网络 {ssid}")
+     } else {
+-        format!("无法删除网络 {ssid}")
++        format!("未找到已保存网络 {ssid}")
+     }
+ }
+ 
+@@ -1483,11 +1929,12 @@ aa:bb:cc:dd:ee:04	5200	-48	[WPA2-SAE-CCMP][ESS]	Office5G
+         assert!(list[0].connected);
+         assert_eq!(list[0].signal, 96);
+         assert_eq!(list[0].security, "WPA2");
+-        assert_eq!(list[1].ssid, "Office5G");
+-        assert_eq!(list[1].security, "WPA3");
+-        assert_eq!(list[2].ssid, "CafeFree");
+-        assert!(!list[2].is_secured());
+-        assert!(list[2].saved);
++        // Saved networks sort ahead of unsaved neighbor networks
++        assert_eq!(list[1].ssid, "CafeFree");
++        assert!(!list[1].is_secured());
++        assert!(list[1].saved);
++        assert_eq!(list[2].ssid, "Office5G");
++        assert_eq!(list[2].security, "WPA3");
+     }
+ 
+     #[test]
+@@ -1551,4 +1998,134 @@ Device 98:76:54:32:10:FE 8BitDo Pro 2
+         assert_eq!(parsed[0].name, "Sony WH-1000XM5");
+         assert_eq!(parsed[1].name, "8BitDo Pro 2");
+     }
++
++    #[test]
++    fn decode_wpa_ssid_handles_quoted_escaped_and_hex_cjk() {
++        assert_eq!(
++            decode_wpa_conf_ssid("\"Home5G\""),
++            Some("Home5G".to_string())
++        );
++        // UTF-8 hex for "客厅Wi-Fi"
++        assert_eq!(
++            decode_wpa_conf_ssid("e5aea2e58e8557692d4669"),
++            Some("客厅Wi-Fi".to_string())
++        );
++        // wpa_cli \xHH escaped UTF-8 for "客厅"
++        assert_eq!(
++            decode_wpa_escaped_bytes("\\xe5\\xae\\xa2\\xe5\\x8e\\x855G"),
++            "客厅5G"
++        );
++    }
++
++    #[test]
++    fn parse_and_remove_wpa_conf_saved_networks_works_offline() {
++        let raw = "\
++ctrl_interface=/run/wpa_supplicant
++update_config=1
++
++network={
++\tssid=\"Home5G\"
++\tpsk=\"secret123\"
++\tdisabled=1
++}
++
++network={
++\tssid=e5aea2e58e8557692d4669
++\tpsk=\"cjkpass\"
++}
++
++network={
++\tssid=\"CafeOpen\"
++\tkey_mgmt=NONE
++}
++";
++        let parsed = parse_wpa_conf_saved_networks(raw);
++        assert_eq!(
++            parsed,
++            vec![
++                ("Home5G".to_string(), true),
++                ("客厅Wi-Fi".to_string(), true),
++                ("CafeOpen".to_string(), false),
++            ]
++        );
++
++        let (after, removed) = remove_ssid_from_wpa_conf(raw, "客厅Wi-Fi");
++        assert!(removed);
++        assert!(!after.contains("e5aea2e58e8557692d4669"));
++        assert!(!after.contains("disabled=1"));
++        assert_eq!(
++            parse_wpa_conf_saved_networks(&after),
++            vec![
++                ("Home5G".to_string(), true),
++                ("CafeOpen".to_string(), false),
++            ]
++        );
++
++        let (_, removed_again) = remove_ssid_from_wpa_conf(&after, "客厅Wi-Fi");
++        assert!(!removed_again);
++    }
++
++    #[test]
++    fn build_saved_wifi_list_merges_in_range_and_out_of_range_and_sorts() {
++        let saved_entries = vec![
++            ("FarAway".to_string(), true),
++            ("NearbySaved".to_string(), true),
++            ("ActiveNet".to_string(), false),
++        ];
++        let scanned = vec![
++            WifiNetwork {
++                ssid: "ActiveNet".to_string(),
++                signal: 72,
++                security: "--".to_string(),
++                connected: true,
++                saved: true,
++            },
++            WifiNetwork {
++                ssid: "NearbySaved".to_string(),
++                signal: 88,
++                security: "WPA2".to_string(),
++                connected: false,
++                saved: true,
++            },
++        ];
++
++        // Wi-Fi ON: connected -> in_range -> out_of_range
++        let list_on = build_saved_wifi_list(&saved_entries, &scanned, Some("ActiveNet"));
++        assert_eq!(list_on.len(), 3);
++        assert_eq!(list_on[0].ssid, "ActiveNet");
++        assert!(list_on[0].connected && list_on[0].in_range && !list_on[0].secured);
++        assert_eq!(list_on[1].ssid, "NearbySaved");
++        assert!(!list_on[1].connected && list_on[1].in_range && list_on[1].signal == 88);
++        assert_eq!(list_on[2].ssid, "FarAway");
++        assert!(!list_on[2].connected && !list_on[2].in_range && list_on[2].secured);
++
++        // Wi-Fi OFF: all saved networks remain visible & manageable
++        let list_off = build_saved_wifi_list(&saved_entries, &[], None);
++        assert_eq!(list_off.len(), 3);
++        assert!(list_off.iter().all(|n| !n.connected && !n.in_range));
++    }
++
++    #[test]
++    fn sync_wpa_conf_for_runtime_copies_data_and_strips_disabled() {
++        let dir = std::env::temp_dir().join(format!("fluxui_wpa_sync_test_{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        let data_conf = dir.join("data_wpa.conf");
++        let run_conf = dir.join("run_wpa.conf");
++
++        fs::write(
++            &data_conf,
++            "network={\n\tssid=\"Home5G\"\n\tpsk=\"abc\"\n\tdisabled=1\n}\n",
++        )
++        .unwrap();
++        fs::write(&run_conf, "ctrl_interface=/run/wpa_supplicant\n").unwrap();
++
++        assert!(sync_wpa_conf_for_runtime(&data_conf, &run_conf));
++        let synced = fs::read_to_string(&run_conf).unwrap();
++        assert!(synced.contains("ssid=\"Home5G\""));
++        assert!(!synced.contains("disabled=1"));
++        assert!(synced.contains("update_config=1"));
++
++        let _ = fs::remove_dir_all(&dir);
++    }
+ }
