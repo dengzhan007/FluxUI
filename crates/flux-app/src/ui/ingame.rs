@@ -843,6 +843,7 @@ pub fn run_ingame_loop(
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
     let mut shader_panel = ShaderPanelState::default();
+    let mut shader_panel_wait_release = false;
     let mut prev_shader_panel_key: Option<(usize, flux_libretro::VideoFilter, flux_libretro::FrameBlend)> = None;
     let mut reset_blend = true;
     let lcd_response = flux_libretro::LcdResponse::for_platform(&platform.id);
@@ -1881,6 +1882,7 @@ pub fn run_ingame_loop(
 
             // Data-driven hotkey evaluation (always evaluated on raw physical buttons so remapping never locks out hotkeys)
             let hk = hotkeys.update(joy, sys_btns, now);
+            let mut shader_panel_toggled = false;
             for cmd in hk.commands {
                 match cmd {
                     HotkeyCommand::PauseMenu => {
@@ -2044,6 +2046,8 @@ pub fn run_ingame_loop(
                     }
                     HotkeyCommand::ShaderPanel => {
                         shader_panel.open = !shader_panel.open;
+                        shader_panel_toggled = true;
+                        shader_panel_wait_release = shader_panel.open;
                         overlay_dirty = true;
                         if !shader_panel.open {
                             resume_mask = true;
@@ -2063,54 +2067,62 @@ pub fn run_ingame_loop(
             }
             if paused {
                 shader_panel.open = false;
+                shader_panel_wait_release = false;
                 reset_blend = true;
                 continue;
             }
 
             // Non-pausing live Shader & Frame-Blend preview panel (game keeps running behind it)
-            if shader_panel.open {
-                for &action in &actions {
-                    match action {
-                        InputAction::Up | InputAction::Down => {
-                            shader_panel.row = 1 - shader_panel.row;
-                            overlay_dirty = true;
-                            trigger_sfx(state, audio, SfxKind::Tick);
-                        }
-                        InputAction::Left | InputAction::Right => {
-                            let dir = if action == InputAction::Left { -1 } else { 1 };
-                            if shader_panel.row == 0 {
-                                let next = state
-                                    .user_prefs
-                                    .effective_video_filter(&platform.id)
-                                    .cycle(dir);
-                                state
-                                    .user_prefs
-                                    .platform_filters
-                                    .insert(platform.id.clone(), next);
-                                state.save_user_prefs();
-                            } else {
-                                let next = state
-                                    .user_prefs
-                                    .effective_frame_blend(&platform.id)
-                                    .cycle(dir);
-                                state
-                                    .user_prefs
-                                    .platform_frame_blends
-                                    .insert(platform.id.clone(), next);
-                                state.save_user_prefs();
-                                reset_blend = true;
+            if shader_panel.open && !shader_panel_toggled {
+                if shader_panel_wait_release {
+                    if !joy.a && !joy.b {
+                        shader_panel_wait_release = false;
+                    }
+                } else {
+                    for &action in &actions {
+                        match action {
+                            InputAction::Up | InputAction::Down => {
+                                shader_panel.row = 1 - shader_panel.row;
+                                overlay_dirty = true;
+                                trigger_sfx(state, audio, SfxKind::Tick);
                             }
-                            overlay_dirty = true;
-                            trigger_sfx(state, audio, SfxKind::Toggle);
+                            InputAction::Left | InputAction::Right => {
+                                let dir = if action == InputAction::Left { -1 } else { 1 };
+                                if shader_panel.row == 0 {
+                                    let next = state
+                                        .user_prefs
+                                        .effective_video_filter(&platform.id)
+                                        .cycle(dir);
+                                    state
+                                        .user_prefs
+                                        .platform_filters
+                                        .insert(platform.id.clone(), next);
+                                    state.save_user_prefs();
+                                } else {
+                                    let next = state
+                                        .user_prefs
+                                        .effective_frame_blend(&platform.id)
+                                        .cycle(dir);
+                                    state
+                                        .user_prefs
+                                        .platform_frame_blends
+                                        .insert(platform.id.clone(), next);
+                                    state.save_user_prefs();
+                                    reset_blend = true;
+                                }
+                                overlay_dirty = true;
+                                trigger_sfx(state, audio, SfxKind::Toggle);
+                            }
+                            InputAction::Confirm | InputAction::Back => {
+                                shader_panel.open = false;
+                                shader_panel_wait_release = false;
+                                overlay_dirty = true;
+                                resume_mask = true;
+                                trigger_sfx(state, audio, SfxKind::Back);
+                                break;
+                            }
+                            _ => {}
                         }
-                        InputAction::Confirm | InputAction::Back => {
-                            shader_panel.open = false;
-                            overlay_dirty = true;
-                            resume_mask = true;
-                            trigger_sfx(state, audio, SfxKind::Back);
-                            break;
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -2534,8 +2546,8 @@ fn render_shader_panel_overlay(
     let txt_main = parse_hex_color(&theme.text_primary, 0xFFF1_F5F9);
     let txt_dim = parse_hex_color(&theme.text_muted, 0xFF94_A3B8);
 
-    // Translucent dark glass backdrop + accent rim
-    canvas.fill_round_rect(px, py, pw, ph, 16, 0xCC0C_121E);
+    // Translucent dark glass backdrop (write raw ARGB alpha directly because Canvas::blend_pixel forces alpha=0xFF) + accent rim
+    fill_round_rect_raw(canvas, px, py, pw, ph, 16, 0xCC0C_121E);
     canvas.stroke_round_rect(px, py, pw, ph, 16, with_alpha(accent, 190));
 
     // Header row
@@ -2612,6 +2624,37 @@ fn render_shader_panel_overlay(
             vw + 8,
             value,
         );
+    }
+}
+
+fn fill_round_rect_raw(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = r.min(w / 2).min(h / 2).max(0);
+    let r2 = (r * r) as f32;
+    let y0 = y.max(0);
+    let y1 = (y + h).min(SCREEN_H as i32);
+    for py in y0..y1 {
+        let inset = if r == 0 {
+            0
+        } else if py < y + r {
+            let dy = ((y + r) - py) as f32;
+            let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+            (r - span).max(0)
+        } else if py >= y + h - r {
+            let dy = (py - (y + h - r - 1)) as f32;
+            let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+            (r - span).max(0)
+        } else {
+            0
+        };
+        let sx0 = (x + inset).max(0) as usize;
+        let sx1 = (x + w - inset).min(SCREEN_W as i32).max(0) as usize;
+        if sx0 < sx1 {
+            let row = py as usize * SCREEN_W;
+            canvas.pixels[row + sx0..row + sx1].fill(color);
+        }
     }
 }
 
