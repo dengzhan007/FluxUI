@@ -4281,13 +4281,14 @@ fn render_network_modal(
         canvas.draw_text_ellipsis(mx + mw - 28 - sw, my + 24, hint_sz, accent, 420, &status_txt);
         canvas.fill_rect(mx + 28, my + 62, mw - 56, 1, with_alpha(divider, 160));
 
-        let total = 2 + snap.wifi_networks.len();
-        let (ws, we) = visible_window(total, state.wifi_idx, 7);
+        let total = 3 + snap.wifi_networks.len();
+        let wifi_idx = state.wifi_idx.min(total.saturating_sub(1));
+        let (ws, we) = visible_window(total, wifi_idx, 7);
         let row_h = 52;
         let start_y = my + 74;
         for (vis_i, idx) in (ws..we).enumerate() {
             let ry = start_y + vis_i as i32 * row_h;
-            let sel = idx == state.wifi_idx;
+            let sel = idx == wifi_idx;
             if sel {
                 draw_borderless_selection_row(
                     canvas,
@@ -4311,8 +4312,13 @@ fn render_network_modal(
                     if snap.wifi_enabled { "开启 (A 切换)" } else { "关闭 (A 切换)" }.to_string(),
                 ),
                 1 => (false, "重新扫描附近网络".to_string(), "A 扫描".to_string()),
+                2 => (
+                    false,
+                    format!("已保存的网络 ({})", snap.saved_networks.len()),
+                    "A 管理".to_string(),
+                ),
                 _ => {
-                    let net_item = &snap.wifi_networks[idx - 2];
+                    let net_item = &snap.wifi_networks[idx - 3];
                     let tag = if net_item.connected {
                         "✓ 已连接 (Y 断开)"
                     } else if net_item.saved {
@@ -4387,6 +4393,103 @@ fn render_network_modal(
             .last_result
             .as_deref()
             .unwrap_or("A 确认 · X 忘记已保存 · Y 断开 · B 返回");
+        canvas.draw_text_ellipsis(mx + 28, my + mh - 38, hint_sz, txt_subtle, mw - 56, foot);
+    } else if state.network_page == NetworkPage::WifiSaved {
+        canvas.draw_text(mx + 28, my + 20, title_sz, txt_main, 280, "已保存的 Wi-Fi");
+        let status_txt = if let Some(busy) = &snap.busy_msg {
+            busy.clone()
+        } else if let Some(ssid) = &snap.wifi_ssid {
+            match &snap.wifi_ip {
+                Some(ip) => format!("已连 {ssid} ({ip})"),
+                None => format!("已连 {ssid}"),
+            }
+        } else if !snap.wifi_enabled {
+            format!("Wi-Fi 已关闭 · 共 {} 个", snap.saved_networks.len())
+        } else {
+            format!("共 {} 个已保存网络", snap.saved_networks.len())
+        };
+        let sw = canvas.measure_text(hint_sz, &status_txt).min(420);
+        canvas.draw_text_ellipsis(mx + mw - 28 - sw, my + 24, hint_sz, accent, 420, &status_txt);
+        canvas.fill_rect(mx + 28, my + 62, mw - 56, 1, with_alpha(divider, 160));
+
+        if snap.saved_networks.is_empty() {
+            let empty_msg = "暂无已保存的 Wi-Fi 网络";
+            let sub_msg = "在上一页连接 Wi-Fi 后会自动保存并支持开启自动连接";
+            let ew = canvas.measure_text(lbl_sz, empty_msg);
+            let sw2 = canvas.measure_text(hint_sz, sub_msg);
+            canvas.draw_text(mx + (mw - ew) / 2, my + 210, lbl_sz, txt_main, mw - 64, empty_msg);
+            canvas.draw_text(
+                mx + (mw - sw2) / 2,
+                my + 252,
+                hint_sz,
+                txt_subtle,
+                mw - 64,
+                sub_msg,
+            );
+        } else {
+            let total = snap.saved_networks.len();
+            let saved_idx = state.wifi_saved_idx.min(total.saturating_sub(1));
+            let (ws, we) = visible_window(total, saved_idx, 8);
+            let row_h = 52;
+            let start_y = my + 74;
+            for (vis_i, idx) in (ws..we).enumerate() {
+                let ry = start_y + vis_i as i32 * row_h;
+                let sel = idx == saved_idx;
+                if sel {
+                    draw_borderless_selection_row(
+                        canvas,
+                        mx + 24,
+                        ry,
+                        mw - 48,
+                        row_h - 6,
+                        accent,
+                        is_light,
+                        false,
+                        false,
+                        None,
+                        0,
+                        false,
+                    );
+                }
+                let item = &snap.saved_networks[idx];
+                let right = if item.connected {
+                    if item.signal > 0 {
+                        format!("✓ 已连接 · {}% (A/Y 断开)", item.signal)
+                    } else {
+                        "✓ 已连接 (A/Y 断开)".to_string()
+                    }
+                } else if !snap.wifi_enabled {
+                    "Wi-Fi 已关闭 (A 开启并连接)".to_string()
+                } else if item.in_range {
+                    format!("附近可用 · {}% (A 连接)", item.signal)
+                } else {
+                    "不在附近 (X 忘记)".to_string()
+                };
+                let lcol = if sel { txt_main } else { txt_subtle };
+                let rcol = if sel { accent } else { txt_subtle };
+                let text_x = if item.secured {
+                    draw_padlock_icon(
+                        canvas,
+                        mx + 42,
+                        ry + 15,
+                        lcol,
+                        if sel { surface } else { card_bg },
+                    );
+                    mx + 62
+                } else {
+                    mx + 42
+                };
+                let max_left_w = if item.secured { 330 } else { 350 };
+                canvas.draw_text_ellipsis(text_x, ry + 11, lbl_sz, lcol, max_left_w, &item.ssid);
+                let rw = canvas.measure_text(val_sz, &right).min(320);
+                canvas.draw_text_ellipsis(mx + mw - 42 - rw, ry + 13, val_sz, rcol, 320, &right);
+            }
+        }
+
+        let foot = snap
+            .last_result
+            .as_deref()
+            .unwrap_or("A 连接/断开 · X 忘记网络 · Y 断开 · B 返回");
         canvas.draw_text_ellipsis(mx + 28, my + mh - 38, hint_sz, txt_subtle, mw - 56, foot);
     } else if state.network_page == NetworkPage::Bluetooth {
         canvas.draw_text(mx + 28, my + 20, title_sz, txt_main, 240, "蓝牙设备");

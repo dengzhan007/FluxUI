@@ -1,177 +1,91 @@
-# FluxUI Handoff — WebUI 摇杆灯开机白灯切色时间微调 & 一键预览
+# Handoff: Wi-Fi 已保存网络查看/管理与开启自动连接 (`feat/wifi-saved-manage-autoconnect`)
 
-- **Active Owner**: `Gemini-Web`
-- **Repository**: `dengzhan007/FluxUI`（联动 `dengzhan007/BaseOS-MultiFrontend-PocketAIS` 同名分支 `feat/led-boot-cycle-tuning`）
-- **Branch**: `feat/led-boot-cycle-tuning`
-- **Review / Merge Owner**: `Gemini-Web`（PR 仅在用户明确批准后合并）
-- **安全红线**：全程**严禁**写入内部 eMMC `/dev/mmcblk0` 或 TF 卡 U-Boot（LBA `64..32767`）；所有 `aarch64` 编译由 GitHub Actions CI 完成，不得本地交叉编译或自行合并 PR。
+- **Active Owner**: Gemini-Web
+- **From**: Gemini-Web
+- **Date**: 2026-12-22
+- **Repo / Branch**: `dengzhan007/FluxUI` / `feat/wifi-saved-manage-autoconnect` (based on `main` `6e8b0512`)
+- **BaseOS 改动**: **无需改动 BaseOS**（`overlay/usr/sbin/baseos-wifi-connect` 已正确清理 `disabled=1` 并从 `/data/wpa_supplicant.conf` 同步启动，本次纯 FluxUI 变更即可解决全部问题）
 
----
+## 1. 背景与根因分析
 
-## 1. 本次功能设计（已完成本地 `cargo test` 34/34 验证）
+用户反馈三项诉求：
+1. **能看到所有已保存的 Wi-Fi**（包括当前不在附近、或 Wi-Fi 处于关闭状态时）。
+2. **能直接管理已保存的 Wi-Fi**（连接、断开、忘记/删除，无论 Wi-Fi 开关与否都能删除）。
+3. **打开 Wi-Fi 开关时能可靠自动连接已保存的 Wi-Fi**。
 
-1. **`crates/flux-led/src/lib.rs`（已直接推送至本分支）**：
-   - 新增 `/data/led.conf`（支持 `FLUXUI_LED_CONF` 环境变量覆写便于单测）的 `BOOT_CYCLE_MS` 读写：`read_boot_cycle_ms()` / `write_boot_cycle_ms()`（默认 `4250`，安全钳位 `3800..4800`，原子写入且完整保留 `MODE=` / `BRI=`）。
-   - 新增 `LedClient::set_boot_cycle_ms(ms)`（发送 `boot_cycle <ms>`）与 `LedClient::test_boot(Option<u32>)`（发送 `test_boot [ms]`）。
-   - 4 项 `flux-led` 单元测试已全部通过。
-2. **`crates/flux-web/src/lib.rs` & `crates/flux-web/src/assets/index.html`（请 Antigravity 应用下方已验证补丁并推送）**：
-   - `GET /api/system/hardware` 返回 `led_boot_cycle_ms`、`led_boot_cycle_default_ms`（`4250`）、`led_boot_cycle_min_ms`（`3800`）、`led_boot_cycle_max_ms`（`4800`）。
-   - `POST /api/system/hardware` 接收可选 `led_boot_cycle_ms`，原子写入 `/data/led.conf` 并通过 `/run/baseos-led.sock` 热更新 `baseos-ledd`。
-   - 新增 `POST /api/system/led/test-boot`（可选 `{ "boot_cycle_ms": 4250 }`），触发一次实时开机白灯单次呼吸→谷底切入当前主题色预览，免重启即可调准个体 MCU 频偏。
-   - WebUI「壁纸与灯效 → 摇杆灯硬件参数」新增「开机白灯切色时间」滑块（`3800–4800 ms`，步进 `25 ms`）、「预览开机切色」按钮与「恢复默认 (4250ms)」按钮。
+代码排查定位到的根因：
+1. **打开 Wi-Fi 不自动连**：
+   - `toggle_wifi_radio(false)` 仅执行 `wpa_cli disconnect` + `ip link set wlan0 down` + `rfkill block`，`wpa_supplicant` 进程仍在后台处于 `INTERFACE_DISABLED` 陈旧状态。
+   - `toggle_wifi_radio(true)` 在 `rfkill unblock` + `ip link set wlan0 up` 后**没有 `aic8800_fdrv` 就绪等待**；`ensure_wpa_supplicant_running()` 只做 `wpa_cli ping -> PONG`，从未调用 `wpa_cli reconfigure` 重新加载 `/data/wpa_supplicant.conf`。
+   - `active_wpa_conf_path()` 只要 `/run/wpa_supplicant.conf` 存在就直接返回，不会从 `/data/wpa_supplicant.conf` 同步最新已保存列表。
+   - `wait_for_wpa_autoconnect(8s)` 在 `aic8800_fdrv` 刚解封错过首轮扫描时不会重试 `scan + reconnect`。
+2. **看不到/管不了已保存 Wi-Fi**：
+   - Wi-Fi 关闭时 `query_wifi_state()` 直接返回空列表，已保存网络完全不可见。
+   - Wi-Fi 开启时只显示附近扫描结果，不在附近的已保存网络不可见；且 `saved_ssids` 只从 `wpa_cli list_networks` 读取，未直接解析 `/data/wpa_supplicant.conf`（也未解码 `wpa_supplicant` 对中文 SSID 的十六进制 / `\xHH` 编码）。
+   - `forget_wifi()` 仅调用 `wpa_cli remove_network`，Wi-Fi 关闭或 `wpa_supplicant` 未运行时直接报“无法删除网络”。
+   - `Wi-Fi 网络` 页缺少专门的 `已保存的网络 (N)` 管理入口，且附近列表未将已保存网络排在未保存邻近网络之前。
 
----
+## 2. 本次实现内容（已本地 `cargo test -p flux-app` 94/94 全绿）
 
-## 2. Antigravity 待执行步骤
+补丁已拆分为两份已验证可干净应用的标准 git diff（基于 `main` `6e8b0512`）：
+- `docs/patches/01-wifi-saved-ui.patch`（`state.rs`、`mod.rs`、`render.rs`）
+  - 新增 `NetworkPage::WifiSaved` 与 `AppState.wifi_saved_idx`，并在 `net_mgr.poll()` 中安全钳制 `wifi_idx` / `wifi_saved_idx`。
+  - `Wi-Fi 网络` 页新增第 3 行入口：`已保存的网络 (N) · A 管理`；附近列表索引顺移至 `idx - 3`。
+  - 新增 `已保存的 Wi-Fi` 管理子页：展示所有已保存网络（含锁图标、状态标记 `✓ 已连接 · XX%` / `附近可用 · XX%` / `不在附近` / `Wi-Fi 已关闭`），支持 `A` 连接/断开（Wi-Fi 关闭时按 `A` 会自动开启 Wi-Fi 并连接）、`X` 忘记网络（开关状态均可用）、`Y` 断开、`B` 返回。
+- `docs/patches/02-wifi-saved-network.patch`（`network.rs`）
+  - 新增 `SavedWifiNetwork`、`decode_wpa_escaped_bytes`、`decode_wpa_conf_ssid`（支持引号转义及无引号 hex UTF-8 中文 SSID）、`parse_wpa_conf_saved_networks`、`remove_ssid_from_wpa_conf`、`sync_wpa_conf_for_runtime`、`build_saved_wifi_list`。
+  - `query_wifi_state()` 在 Wi-Fi 开启和关闭状态下都填充 `saved_networks`；`finalize_wifi_list()` 按 `已连接 > 已保存 > 信号强度 > SSID` 排序。
+  - 新增 `bring_up_wifi_and_sync_wpa()`：`rfkill unblock` -> `ip link set wlan0 up` -> `350ms` `aic8800_fdrv` 就绪等待 -> 同步 `/data/wpa_supplicant.conf` 至 `/run/wpa_supplicant.conf`（剥离 `disabled=1`）-> 启动或 `reconfigure` `wpa_supplicant`（若已保存列表为空则干净重启守护进程）。
+  - `wait_for_wpa_autoconnect(12s)` 在 4 秒未连上时自动重试一次 `enable_network all` + `scan` + `reconnect`，连上后自动 `udhcpc` 获取 IPv4。
+  - `forget_wifi()` 同步执行 `wpa_cli remove_network` 与直接清理 `/run/wpa_supplicant.conf` + `/data/wpa_supplicant.conf`（保持 `0600` 权限），关机/关 Wi-Fi 也能可靠删除。
+  - `connect_wifi()` 连接全新网络失败（如输错密码）时自动移除临时失败配置块，避免污染已保存列表。
+  - 新增 4 项单元测试（CJK/hex SSID 解码、离线解析与忘记、在线/离线已保存列表合并排序、`/data` -> `/run` 同步剥离 `disabled=1`），`flux-app` 全部 94 项测试通过、无新增告警。
 
-### Step A：应用 `flux-web` 补丁并推送触发 CI
-在 `FluxUI` 仓库检出 `feat/led-boot-cycle-tuning`，将下方补丁保存后执行 `git apply`，跑一遍 `cargo test -p flux-led -p flux-web`（34/34 绿），提交并推送至 `feat/led-boot-cycle-tuning`：
+## 3. Antigravity 执行步骤
 
-```diff
-diff --git a/crates/flux-web/src/assets/index.html b/crates/flux-web/src/assets/index.html
-index ff9098b..84f3e89 100644
---- a/crates/flux-web/src/assets/index.html
-+++ b/crates/flux-web/src/assets/index.html
-@@ -301,6 +301,10 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
- <div><label>摇杆灯效</label><select id="hw-led-effect"><option value="solid">常亮</option><option value="breath">硬件呼吸</option><option value="rainbow">彩虹流光</option><option value="rainbow_breath">彩虹呼吸</option></select></div>
- <div style="display:flex;align-items:flex-end"><button class="btn-primary" onclick="saveHardware()">应用灯效硬件设置</button></div>
- </div>
-+<div class="form-grid" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--hairline)">
-+<div style="grid-column:span 2"><label>开机白灯切色时间: <strong id="hw-led-boot-ms-val">4250 ms</strong></label><input type="range" id="hw-led-boot-ms" min="3800" max="4800" step="25" value="4250" oninput="document.getElementById('hw-led-boot-ms-val').textContent=this.value+' ms'"><div style="font-size:12px;color:var(--text-muted);margin-top:4px">微调开机单次白灯呼吸在最暗谷底切入主题色的时机（3800–4800 ms，默认 4250 ms，用于抵消不同机身 MCU 晶振频偏）。</div></div>
-+<div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap"><button onclick="previewLedBootCycle()">预览开机切色</button><button onclick="resetLedBootCycle()">恢复默认 (4250ms)</button></div>
-+</div>
- </div>
- </div>
- <div class="card"><h2>TF 卡壁纸库 <span class="badge overlay" id="wp-count">0</span></h2><div class="grid" id="wp-grid"></div></div>
-@@ -620,10 +624,12 @@ function renderDisplayColor(dc){if(!dc)return;const bri=dc.brightness??0,con=dc.
- async function saveDisplayColor(){const dc=await api('/api/system/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brightness:Number(document.getElementById('dc-bri').value),contrast:Number(document.getElementById('dc-con').value),saturation:Number(document.getElementById('dc-sat').value),hue:Number(document.getElementById('dc-hue').value),color_temp:Number(document.getElementById('dc-temp').value),blue_light:document.getElementById('dc-bluelight').value,handheld_color:document.getElementById('dc-handheld').value,gb_palette:document.getElementById('dc-gbpal').value})});renderDisplayColor(dc);toast('屏幕色彩校准已热更新');}
- async function applyDisplayPreset(preset){const dc=await api('/api/system/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})});renderDisplayColor(dc);toast('已应用色彩预设');}
- async function resetDisplayColor(){const dc=await api('/api/system/display/reset',{method:'POST'});renderDisplayColor(dc);toast('已恢复默认屏幕色彩设置');}
--function renderHardware(hw){if(!hw)return;gHardware=hw;const bri=hw.brightness_pct??80;document.getElementById('hw-bri').value=bri;document.getElementById('hw-bri-val').textContent=bri+'%';document.getElementById('ov-bri').value=bri;document.getElementById('ov-bri-val').textContent=bri+'%';document.getElementById('hw-sleep').value=String(hw.sleep_timeout_secs??180);document.getElementById('hw-led-on').value=hw.led_enabled===false?'false':'true';document.getElementById('hw-led-bri').value=String(hw.led_brightness??3);document.getElementById('hw-led-effect').value=hw.led_effect||'solid';document.getElementById('hw-dpad').value=hw.dpad_debounce||'off';const perf=hw.perf_profile||'balanced';document.getElementById('hw-perf').value=perf;document.querySelectorAll('#ov-perf-btns button').forEach(b=>b.classList.toggle('btn-primary',b.dataset.perf===perf));document.getElementById('hw-ff').value=String(hw.fast_forward_speed??4);document.getElementById('hw-rewind-mode').value=hw.rewind_mode||'auto';const rmb=hw.rewind_buffer_mb??48;document.getElementById('hw-rewind-mb').value=rmb;document.getElementById('hw-rewind-mb-val').textContent=rmb+' MB';document.getElementById('hw-bgm').value=hw.bgm_enabled?'true':'false';const bvol=hw.bgm_volume??55;document.getElementById('hw-bgm-vol').value=bvol;document.getElementById('hw-bgm-vol-val').textContent=bvol+'%';document.getElementById('hw-fast-resume').value=hw.fast_resume===false?'false':'true';document.getElementById('hw-auto-load').value=hw.auto_load_state===false?'false':'true';document.getElementById('hw-auto-save').value=hw.auto_save_state===false?'false':'true';const cpuTxt=`${hw.cpu_governor||'unknown'}${hw.cpu_freq_mhz?` · ${hw.cpu_freq_mhz} MHz`:''}`;document.getElementById('hw-cpu-badge').textContent=cpuTxt;document.getElementById('ov-cpu-badge').textContent=cpuTxt;}
-+function renderHardware(hw){if(!hw)return;gHardware=hw;const bri=hw.brightness_pct??80;document.getElementById('hw-bri').value=bri;document.getElementById('hw-bri-val').textContent=bri+'%';document.getElementById('ov-bri').value=bri;document.getElementById('ov-bri-val').textContent=bri+'%';document.getElementById('hw-sleep').value=String(hw.sleep_timeout_secs??180);document.getElementById('hw-led-on').value=hw.led_enabled===false?'false':'true';document.getElementById('hw-led-bri').value=String(hw.led_brightness??3);document.getElementById('hw-led-effect').value=hw.led_effect||'solid';const lbm=hw.led_boot_cycle_ms??4250;document.getElementById('hw-led-boot-ms').value=String(lbm);document.getElementById('hw-led-boot-ms-val').textContent=lbm+' ms';document.getElementById('hw-dpad').value=hw.dpad_debounce||'off';const perf=hw.perf_profile||'balanced';document.getElementById('hw-perf').value=perf;document.querySelectorAll('#ov-perf-btns button').forEach(b=>b.classList.toggle('btn-primary',b.dataset.perf===perf));document.getElementById('hw-ff').value=String(hw.fast_forward_speed??4);document.getElementById('hw-rewind-mode').value=hw.rewind_mode||'auto';const rmb=hw.rewind_buffer_mb??48;document.getElementById('hw-rewind-mb').value=rmb;document.getElementById('hw-rewind-mb-val').textContent=rmb+' MB';document.getElementById('hw-bgm').value=hw.bgm_enabled?'true':'false';const bvol=hw.bgm_volume??55;document.getElementById('hw-bgm-vol').value=bvol;document.getElementById('hw-bgm-vol-val').textContent=bvol+'%';document.getElementById('hw-fast-resume').value=hw.fast_resume===false?'false':'true';document.getElementById('hw-auto-load').value=hw.auto_load_state===false?'false':'true';document.getElementById('hw-auto-save').value=hw.auto_save_state===false?'false':'true';const cpuTxt=`${hw.cpu_governor||'unknown'}${hw.cpu_freq_mhz?` · ${hw.cpu_freq_mhz} MHz`:''}`;document.getElementById('hw-cpu-badge').textContent=cpuTxt;document.getElementById('ov-cpu-badge').textContent=cpuTxt;}
- async function quickSetPerf(profile){document.getElementById('hw-perf').value=profile;await saveHardware();}
- async function quickSetBrightness(val){document.getElementById('hw-bri').value=val;document.getElementById('hw-bri-val').textContent=val+'%';await saveHardware();}
--async function saveHardware(){const body={brightness_pct:Number(document.getElementById('hw-bri').value),sleep_timeout_secs:Number(document.getElementById('hw-sleep').value),led_enabled:document.getElementById('hw-led-on').value==='true',led_brightness:Number(document.getElementById('hw-led-bri').value),led_effect:document.getElementById('hw-led-effect').value,dpad_debounce:document.getElementById('hw-dpad').value,perf_profile:document.getElementById('hw-perf').value,fast_forward_speed:Number(document.getElementById('hw-ff').value),rewind_mode:document.getElementById('hw-rewind-mode').value,rewind_buffer_mb:Number(document.getElementById('hw-rewind-mb').value),bgm_enabled:document.getElementById('hw-bgm').value==='true',bgm_volume:Number(document.getElementById('hw-bgm-vol').value),fast_resume:document.getElementById('hw-fast-resume').value==='true',auto_load_state:document.getElementById('hw-auto-load').value==='true',auto_save_state:document.getElementById('hw-auto-save').value==='true'};const hw=await api('/api/system/hardware',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});renderHardware(hw);refreshFanStatus(false);toast('硬件控制设置已热更新');}
-+async function previewLedBootCycle(){const ms=Number(document.getElementById('hw-led-boot-ms').value)||4250;try{const r=await api('/api/system/led/test-boot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({boot_cycle_ms:ms})});toast(`已触发开机白灯切色预览 (${r.boot_cycle_ms||ms} ms)`);}catch(e){toast('预览触发失败: '+e.message);}}
-+async function resetLedBootCycle(){document.getElementById('hw-led-boot-ms').value='4250';document.getElementById('hw-led-boot-ms-val').textContent='4250 ms';await saveHardware();}
-+async function saveHardware(){const body={brightness_pct:Number(document.getElementById('hw-bri').value),sleep_timeout_secs:Number(document.getElementById('hw-sleep').value),led_enabled:document.getElementById('hw-led-on').value==='true',led_brightness:Number(document.getElementById('hw-led-bri').value),led_effect:document.getElementById('hw-led-effect').value,led_boot_cycle_ms:Number(document.getElementById('hw-led-boot-ms').value),dpad_debounce:document.getElementById('hw-dpad').value,perf_profile:document.getElementById('hw-perf').value,fast_forward_speed:Number(document.getElementById('hw-ff').value),rewind_mode:document.getElementById('hw-rewind-mode').value,rewind_buffer_mb:Number(document.getElementById('hw-rewind-mb').value),bgm_enabled:document.getElementById('hw-bgm').value==='true',bgm_volume:Number(document.getElementById('hw-bgm-vol').value),fast_resume:document.getElementById('hw-fast-resume').value==='true',auto_load_state:document.getElementById('hw-auto-load').value==='true',auto_save_state:document.getElementById('hw-auto-save').value==='true'};const hw=await api('/api/system/hardware',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});renderHardware(hw);refreshFanStatus(false);toast('硬件控制设置已热更新');}
- const FAN_PRESET_HINTS={auto:'自动温控（默认均衡曲线）：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',follow_perf:'跟随性能模式：根据当前 RK3562 性能档位自动套用下方映射的风扇模式',quiet:'静音曲线：50°C→0% · 60°C→25% · 70°C→55% · 80°C→100%',balanced:'均衡曲线：45°C→0% · 55°C→35% · 65°C→65% · 75°C→100%',performance:'强冷曲线：40°C→25% · 50°C→55% · 60°C→80% · 70°C→100%',turbo:'疾风曲线：35°C→45% · 45°C→70% · 55°C→90% · 65°C→100%',off:'关闭风扇：强制输出 PWM 0%，由内核自动切断 fan-vcc 供电',custom_fixed:'临时固定转速：恒定维持下方 PWM 占空比（1–15% 死区自动抬升至 16%）',custom_curve:''};
- const FAN_BUILTIN_LABELS={auto:'自动温控',follow_perf:'跟随性能模式',quiet:'静音模式',balanced:'均衡模式',performance:'强冷模式',turbo:'疾风模式',off:'关闭风扇',custom_fixed:'临时固定转速',custom_curve:'临时温控曲线'};
- const PERF_LABELS={power_save:'省电',balanced:'均衡',performance:'性能',max:'满血'};
-diff --git a/crates/flux-web/src/lib.rs b/crates/flux-web/src/lib.rs
-index eb64dd5..5974b63 100644
---- a/crates/flux-web/src/lib.rs
-+++ b/crates/flux-web/src/lib.rs
-@@ -495,6 +495,7 @@ struct HardwarePrefsPatch {
-     led_enabled: Option<bool>,
-     led_brightness: Option<u8>,
-     led_effect: Option<flux_mod::LedEffect>,
-+    led_boot_cycle_ms: Option<u32>,
-     dpad_debounce: Option<DpadDebounceTier>,
-     perf_profile: Option<PerfProfile>,
-     fast_forward_speed: Option<u8>,
-@@ -590,6 +591,10 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
-         "led_enabled": prefs.led_enabled,
-         "led_brightness": prefs.effective_led_brightness(),
-         "led_effect": prefs.led_effect.as_str(),
-+        "led_boot_cycle_ms": flux_led::read_boot_cycle_ms(&flux_led::led_conf_path()),
-+        "led_boot_cycle_default_ms": flux_led::DEFAULT_BOOT_CYCLE_MS,
-+        "led_boot_cycle_min_ms": flux_led::MIN_BOOT_CYCLE_MS,
-+        "led_boot_cycle_max_ms": flux_led::MAX_BOOT_CYCLE_MS,
-         "dpad_debounce": prefs.dpad_debounce,
-         "perf_profile": prefs.perf_profile,
-         "fast_forward_speed": prefs.effective_fast_forward_speed(),
-@@ -1550,6 +1555,14 @@ fn handle_request(
-                     if let Some(le) = patch.led_effect {
-                         prefs.led_effect = le;
-                     }
-+                    if let Some(boot_ms) = patch.led_boot_cycle_ms {
-+                        let clamped = flux_led::clamp_boot_cycle_ms(boot_ms);
-+                        let conf_path = flux_led::led_conf_path();
-+                        if conf_path.parent().is_some_and(|p| p.exists()) {
-+                            let _ = flux_led::write_boot_cycle_ms(&conf_path, clamped);
-+                        }
-+                        flux_led::LedClient::from_env().set_boot_cycle_ms(clamped);
-+                    }
-                     if let Some(dd) = patch.dpad_debounce {
-                         prefs.dpad_debounce = dd;
-                     }
-@@ -1602,6 +1615,33 @@ fn handle_request(
-             },
-             Err(e) => err_response(400, e),
-         },
-+        (Method::Post, "/api/system/led/test-boot") => match read_body_limited(&mut req, 4 * 1024) {
-+            Ok(body) => {
-+                #[derive(Deserialize, Default)]
-+                struct LedTestBootReq {
-+                    boot_cycle_ms: Option<u32>,
-+                }
-+                let parsed: Result<LedTestBootReq, _> = if body.is_empty() {
-+                    Ok(LedTestBootReq::default())
-+                } else {
-+                    serde_json::from_slice(&body)
-+                };
-+                match parsed {
-+                    Ok(req_body) => {
-+                        let effective = req_body
-+                            .boot_cycle_ms
-+                            .map(flux_led::clamp_boot_cycle_ms)
-+                            .unwrap_or_else(|| {
-+                                flux_led::read_boot_cycle_ms(&flux_led::led_conf_path())
-+                            });
-+                        flux_led::LedClient::from_env().test_boot(Some(effective));
-+                        json_response(200, json!({ "ok": true, "boot_cycle_ms": effective }))
-+                    }
-+                    Err(e) => err_response(400, &format!("invalid test-boot json: {e}")),
-+                }
-+            }
-+            Err(e) => err_response(400, e),
-+        },
-         (Method::Get, "/api/system/display") => {
-             let prefs = UserPrefs::load(&ctx.user_prefs_path);
-             json_response(200, display_color_json(&prefs))
-@@ -3916,6 +3956,19 @@ args = ["--mod", "{mod_dir}", "{rom}"]
-         assert_eq!(hw_post_v["rewind_mode"], "on");
-         assert_eq!(hw_post_v["rewind_buffer_mb"], 64);
-         assert_eq!(hw_post_v["sleep_timeout_secs"], 300);
-+        assert_eq!(hw_post_v["led_boot_cycle_default_ms"], 4250);
-+
-+        let (code, tb_body) = http_call(
-+            port,
-+            "POST",
-+            "/api/system/led/test-boot",
-+            &[("Content-Type", "application/json")],
-+            br#"{"boot_cycle_ms":4325}"#,
-+        );
-+        assert_eq!(code, 200);
-+        let tb_v: serde_json::Value = serde_json::from_str(&tb_body).unwrap();
-+        assert_eq!(tb_v["ok"], true);
-+        assert_eq!(tb_v["boot_cycle_ms"], 4325);
- 
-         let png_bytes = make_solid_png(34, 197, 94);
-         let (code, body) = http_call(
-```
-
-### Step B：联动实机联调（需先刷入 BaseOS `feat/led-boot-cycle-tuning` 最新 `.aisupd`，再用 `tools/adb-update.ps1` 部署本分支 FluxUI CI 产物）
-1. **CLI 与配置持久化**：`baseos-led boot-cycle` 默认返回 `4250`；`baseos-led status` 显示 `BOOT_CYCLE_MS=4250`；执行 `baseos-led mode cyan` 后确认 `/data/led.conf` 不丢失 `BOOT_CYCLE_MS`。
-2. **WebUI 读写与保存**：访问 WebUI「外观 → 壁纸与灯效 → 摇杆灯硬件参数」，调节「开机白灯切色时间」（如 `4300 ms`）点击「应用灯效硬件设置」，确认 `/data/led.conf` 更新为 `BOOT_CYCLE_MS=4300` 且刷新网页后回显 `4300 ms`。
-3. **免重启一键预览**：拖动滑块点击「预览开机切色」（`POST /api/system/led/test-boot`），实机目视确认白灯完整呼吸 1 次后在最暗谷底无缝切回当前 FluxUI 颜色/灯效；点击「恢复默认 (4250ms)」确认回写 `4250`。
-4. **实机重启验证**：使用默认 `4250 ms` 或用户满意值执行 1 次完整重启，确认开机单次白灯呼吸切色顺滑无双呼吸。
+1. **应用补丁、清理临时补丁目录并验证测试**：
+   ```bash
+   git fetch origin && git checkout feat/wifi-saved-manage-autoconnect && git pull
+   git apply docs/patches/01-wifi-saved-ui.patch docs/patches/02-wifi-saved-network.patch
+   git rm -r docs/patches
+   cargo test -p flux-app
+   ```
+2. **提交并推送，等待 GitHub Actions `aarch64` CI 构建绿灯**：
+   ```bash
+   git add crates/flux-app/src/ui/
+   git commit -m "feat(wifi): add saved Wi-Fi manager and reliable auto-connect on toggle"
+   git push origin feat/wifi-saved-manage-autoconnect
+   ```
+3. **部署到 Pocket AIS 实机验收**（使用 `tools/adb-update.ps1` 或从 CI Artifact 更新 `fluxui`）：
+   - **测试 1（查看已保存）**：系统设置 -> `Wi-Fi 网络` -> 确认出现 `已保存的网络 (N)` -> 按 `A` 进入 `已保存的 Wi-Fi` 页，核对所有历史网络（含不在附近及中文 SSID）均正常显示。
+   - **测试 2（打开 Wi-Fi 自动连接）**：在 `Wi-Fi 网络` 页关闭 Wi-Fi（确认顶部显示 `Wi-Fi 已关闭`，且进入 `已保存的网络` 仍能看到全部已保存项）-> 再次开启 Wi-Fi 开关 -> 观察 3–12 秒内是否自动连上范围内已保存 Wi-Fi 并拿到 IPv4（顶部显示 `已连 <SSID> (<IP>)`）。
+   - **测试 3（已保存页面直接连接/断开/忘记）**：
+     - Wi-Fi 关闭状态下，进入 `已保存的网络` 对范围内网络按 `A`，确认能自动打开 Wi-Fi 并连上。
+     - 对某已保存测试热点按 `X` 忘记，分别在 Wi-Fi 开启与关闭状态下验证 `/data/wpa_supplicant.conf` 中对应 `network={...}` 已被移除且不再重连。
+   - 辅助检查单行 `adb` 命令：
+     `adb shell 'cat /data/wpa_supplicant.conf; echo "---"; wpa_cli -i wlan0 status; ip -4 addr show wlan0'`
+4. **回写本文件验证结论**（将 `Active Owner` 改回 `Gemini-Web` 并附上实机验收结果，待用户确认后再合并 PR）。
 
 ---
 
-## 3. Verification Report（Antigravity 回填区）
+## 4. Verification Report（Antigravity 回填区）
 
-- **CI Run / Artifact**：
-  - FluxUI PR #62：Run [`51064541701`](https://github.com/dengzhan007/FluxUI/actions/runs/51064541701) / Commit `98a374c766e5aefe9841d55fa6d9c62e7754fe80`（`Host Check & Test` 46s + `Build Pocket AIS (aarch64)` 1m52s 双绿）
-  - 部署产物 `bin/fluxui` SHA-256：`214d94305a58d57d5738b7d24a635e1355714ffd96f86ed88689c5cea1e6124a`（`tools/adb-update.ps1 -RunId 51064541701 -NoReboot`）
-  - 联动 BaseOS PR #29：Run [`51063917514`](https://github.com/dengzhan007/BaseOS-MultiFrontend-PocketAIS/actions/runs/51063917514) / Commit `3c3ace6c2c023d1cc5019bb595150346649f0030`（`baseos-pocket-ais-update-173`，`BASEOS_BUILD=f4cc8953eac4c090c2013f4dff51971e8e3ff021`，`.aisupd` SHA-256 `9434f920c04932f289f36e3268dd5d0a9ad6c544626c470315279bd79490a2bb`）
+- **Commits**：
+  - `9b8ef44`：`feat(wifi): add saved Wi-Fi manager and reliable auto-connect on toggle`（应用 `docs/patches/01-wifi-saved-ui.patch` 与 `02-wifi-saved-network.patch` 并清理 `docs/patches/`）
+  - `5d1436b`：`fix(wifi): restart wpa_supplicant cleanly from off state and retry connect scan`（实机复测发现关闭状态下首次按 `A` 仅开启 Wi-Fi 未连上的竞态后补修）
+- **CI Runs / Artifact**：
+  - 初版 CI Run [`51073994242`](https://github.com/dengzhan007/FluxUI/actions/runs/51073994242)（commit `9b8ef44`）：`Host Check & Test` 40s + `Build Pocket AIS (aarch64)` 5m21s 双绿
+  - 最终 CI Run [`51077567561`](https://github.com/dengzhan007/FluxUI/actions/runs/51077567561)（commit `5d1436b`）：`Host Check & Test` 42s + `Build Pocket AIS (aarch64)` 2m22s 双绿
+  - 部署产物 `bin/fluxui` SHA-256：`cd1aa1b2d2230df3c9d2d464858b5c406a1d10b418e46fb9c46c227f35973144`（`tools/adb-update.ps1 -RunId 51077567561 -DeviceName pocket-ais-baseos -NoReboot` + 整机重启，`boot_id: 3c0f4f9b-699d-4fdc-b248-1c753d3e17b6`）
+  - 本地说明：Windows GNU 环境缺少 `gcc.exe` / `dlltool.exe` 无法本地编译 `ring` / `parking_lot_core`，全量 `cargo test --workspace` 与 `aarch64` 交叉编译均由 GitHub Actions Linux CI 验证通过。
+- **实机发现并修复的问题（`5d1436b`）**：
+  - **现象**：用户实机复测初版（`9b8ef44`）时，Wi-Fi 关闭状态下进入 `已保存的 Wi-Fi` 按第 1 次 `A` 只开启了 Wi-Fi 并显示正在连接但连不上，按第 2 次 `A` 才能连上。
+  - **修复**：
+    1. `sync_wpa_conf_for_runtime()` 对同步后的 `/run/wpa_supplicant.conf` 维持 `0600` 权限。
+    2. `bring_up_wifi_and_sync_wpa()` 在唤醒前记录 `was_off = !is_wifi_radio_enabled()`；若 `was_off` 且旧 `wpa_supplicant` 仍在运行，则对齐 `baseos-wifi-connect` 做法先干净终止并按新配置重启，避免残留 `INTERFACE_DISABLED` 状态导致首轮连接丢失；同时在唤醒后等待接口离开 `INTERFACE_DISABLED` 状态。
+    3. `connect_wifi()` 对 `is_existing` 已保存网络不再重复执行 `set_network <id> ssid`；`select_network` + `enable_network` 后补发 `scan` + `reconnect`；等待超时由 8s 提升至 12s，并在 4s 若尚未进入关联/握手阶段自动重试一次；连上后仅在缺少 IPv4 时调用 `udhcpc` 并在状态栏回显 IP。
 - **实机验收结果（`pocket-ais-baseos`）**：
-  - **补丁与 CI**：按 `docs/HANDOFF.md` 应用 `crates/flux-web/src/assets/index.html` 与 `crates/flux-web/src/lib.rs` 补丁并推送触发 PR #62 CI；因本地 Windows GNU 缺 `gcc.exe` 编译 `ring`/`luajit-src`，全量 `cargo test --workspace` 与 `aarch64` 编译均由 Linux CI Run `51064541701` 验证通过。
-  - **BaseOS A/B 升级与安全校验**：PASS — Slot `B` (`e37a7039`) → Slot `A` (`f4cc8953`)，33.18s 写入校验后自动切换并 commit（`trial: none (committed)`），`/mnt/sdcard/*.aisupd` 已自动清理；零触碰 `/dev/mmcblk0` 与 U-Boot。
-  - **CLI 与持久化**：PASS — `baseos-led boot-cycle` 默认返回 `4250`；`baseos-led status` 输出 `BOOT_CYCLE_MS=4250`；设置 `4300` 后执行 `baseos-led mode cyan`，`/data/led.conf` 保留 `BOOT_CYCLE_MS=4300`；越界 `9999` 钳位至 `4800`；`default` 恢复 `4250`。
-  - **WebUI 滑块读写与保存**：PASS — 经 `adb forward tcp:18080 tcp:8080` 验证主页 HTML 含 `hw-led-boot-ms` 滑块、`previewLedBootCycle`、`resetLedBootCycle`、「预览开机切色」与「恢复默认 (4250ms)」；`GET /api/system/hardware` 返回 `led_boot_cycle_ms=4250, default=4250, min=3800, max=4800`；`POST` `4300` 后重读及 `/data/led.conf` 均为 `4300`；`POST` `1000` 钳位至 `3800`；恢复 `4250` 后 `/data/led.conf` 回写 `BOOT_CYCLE_MS=4250`。
-  - **免重启「预览开机切色」**：PASS — `POST /api/system/led/test-boot` `{"boot_cycle_ms":4300}` 返回 `200 {"ok":true,"boot_cycle_ms":4300}`；CLI `baseos-led test-boot 4250` 返回 `exit=0`，结束后 `baseos-ledd` 状态正常。（**注**：开机/预览白灯呼吸切色肉眼观感建议用户实机顺眼确认一次。）
-  - **实机重启回归（2 次）**：PASS — `2c7d3945...` → `61429735...` → `9c7754bb...`，两次重启后均保持 Slot `A` committed、`MODE=white BRI=4 BOOT_CYCLE_MS=4250`、`/run/baseos-ledd-boot-done` 存在、`baseos-ledd --daemon` 与 `fluxui` 正常运行。
-  - **清理状态**：已移除 `adb forward tcp:18080`，`/data/led.conf` 已还原为 `MODE=white / BRI=4 / BOOT_CYCLE_MS=4250`。
-  - **备注**：第 1 次重启后数分钟读取 `baseos-led status` 曾见 `VCC_LED=0`（与升级前基线一致），第 2 次重启刚进入 FluxUI 时为 `VCC_LED=1`，守护进程与 socket 均在线。
+  - **开机自动连接与运行态（ADB）**：PASS — 重启后 `fluxui`（PID `281`）与 GLES2 1024×768 正常运行，`/tmp/fluxui.log` 无报错，自动连上已保存 5G 网络并获取 IPv4（`wpa_state=COMPLETED`）。
+  - **开关自动重连 & 配置持久化（ADB）**：PASS — `rfkill` sysfs 路径（`/sys/class/rfkill/rfkill0/soft`）生效；关闭→开启 2s 恢复 `COMPLETED`；临时写入含 `disabled=1` 的测试网络经剥离同步 `/run/wpa_supplicant.conf`（`0600`）并 `reconfigure` 后 `list_networks` 立即可见，测试后已完整恢复原始 2 条已保存网络并清理临时文件。
+  - **用户实机按键验收（测试 1–3，含修复版复测）**：PASS — 已保存网络列表查看、开关 Wi-Fi 自动重连、关闭状态进入 `已保存的 Wi-Fi` 首次按 `A` 直接开启并连接、以及忘记网络流程，用户确认全部正常。
+- **安全与交接状态**：全程零触碰 `/dev/mmcblk0` 与 U-Boot；未在文档/日志提交任何 Wi-Fi 密码；PR #63 未合并，交回 `Gemini-Web` 审阅并待用户确认后合并。
