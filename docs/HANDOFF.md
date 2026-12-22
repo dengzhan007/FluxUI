@@ -1,6 +1,6 @@
 # Handoff: Wi-Fi 已保存网络查看/管理与开启自动连接 (`feat/wifi-saved-manage-autoconnect`)
 
-- **Active Owner**: Antigravity
+- **Active Owner**: Gemini-Web
 - **From**: Gemini-Web
 - **Date**: 2026-12-22
 - **Repo / Branch**: `dengzhan007/FluxUI` / `feat/wifi-saved-manage-autoconnect` (based on `main` `6e8b0512`)
@@ -65,3 +65,27 @@
    - 辅助检查单行 `adb` 命令：
      `adb shell 'cat /data/wpa_supplicant.conf; echo "---"; wpa_cli -i wlan0 status; ip -4 addr show wlan0'`
 4. **回写本文件验证结论**（将 `Active Owner` 改回 `Gemini-Web` 并附上实机验收结果，待用户确认后再合并 PR）。
+
+---
+
+## 4. Verification Report（Antigravity 回填区）
+
+- **Commits**：
+  - `9b8ef44`：`feat(wifi): add saved Wi-Fi manager and reliable auto-connect on toggle`（应用 `docs/patches/01-wifi-saved-ui.patch` 与 `02-wifi-saved-network.patch` 并清理 `docs/patches/`）
+  - `5d1436b`：`fix(wifi): restart wpa_supplicant cleanly from off state and retry connect scan`（实机复测发现关闭状态下首次按 `A` 仅开启 Wi-Fi 未连上的竞态后补修）
+- **CI Runs / Artifact**：
+  - 初版 CI Run [`51073994242`](https://github.com/dengzhan007/FluxUI/actions/runs/51073994242)（commit `9b8ef44`）：`Host Check & Test` 40s + `Build Pocket AIS (aarch64)` 5m21s 双绿
+  - 最终 CI Run [`51077567561`](https://github.com/dengzhan007/FluxUI/actions/runs/51077567561)（commit `5d1436b`）：`Host Check & Test` 42s + `Build Pocket AIS (aarch64)` 2m22s 双绿
+  - 部署产物 `bin/fluxui` SHA-256：`cd1aa1b2d2230df3c9d2d464858b5c406a1d10b418e46fb9c46c227f35973144`（`tools/adb-update.ps1 -RunId 51077567561 -DeviceName pocket-ais-baseos -NoReboot` + 整机重启，`boot_id: 3c0f4f9b-699d-4fdc-b248-1c753d3e17b6`）
+  - 本地说明：Windows GNU 环境缺少 `gcc.exe` / `dlltool.exe` 无法本地编译 `ring` / `parking_lot_core`，全量 `cargo test --workspace` 与 `aarch64` 交叉编译均由 GitHub Actions Linux CI 验证通过。
+- **实机发现并修复的问题（`5d1436b`）**：
+  - **现象**：用户实机复测初版（`9b8ef44`）时，Wi-Fi 关闭状态下进入 `已保存的 Wi-Fi` 按第 1 次 `A` 只开启了 Wi-Fi 并显示正在连接但连不上，按第 2 次 `A` 才能连上。
+  - **修复**：
+    1. `sync_wpa_conf_for_runtime()` 对同步后的 `/run/wpa_supplicant.conf` 维持 `0600` 权限。
+    2. `bring_up_wifi_and_sync_wpa()` 在唤醒前记录 `was_off = !is_wifi_radio_enabled()`；若 `was_off` 且旧 `wpa_supplicant` 仍在运行，则对齐 `baseos-wifi-connect` 做法先干净终止并按新配置重启，避免残留 `INTERFACE_DISABLED` 状态导致首轮连接丢失；同时在唤醒后等待接口离开 `INTERFACE_DISABLED` 状态。
+    3. `connect_wifi()` 对 `is_existing` 已保存网络不再重复执行 `set_network <id> ssid`；`select_network` + `enable_network` 后补发 `scan` + `reconnect`；等待超时由 8s 提升至 12s，并在 4s 若尚未进入关联/握手阶段自动重试一次；连上后仅在缺少 IPv4 时调用 `udhcpc` 并在状态栏回显 IP。
+- **实机验收结果（`pocket-ais-baseos`）**：
+  - **开机自动连接与运行态（ADB）**：PASS — 重启后 `fluxui`（PID `281`）与 GLES2 1024×768 正常运行，`/tmp/fluxui.log` 无报错，自动连上已保存 5G 网络并获取 IPv4（`wpa_state=COMPLETED`）。
+  - **开关自动重连 & 配置持久化（ADB）**：PASS — `rfkill` sysfs 路径（`/sys/class/rfkill/rfkill0/soft`）生效；关闭→开启 2s 恢复 `COMPLETED`；临时写入含 `disabled=1` 的测试网络经剥离同步 `/run/wpa_supplicant.conf`（`0600`）并 `reconfigure` 后 `list_networks` 立即可见，测试后已完整恢复原始 2 条已保存网络并清理临时文件。
+  - **用户实机按键验收（测试 1–3，含修复版复测）**：PASS — 已保存网络列表查看、开关 Wi-Fi 自动重连、关闭状态进入 `已保存的 Wi-Fi` 首次按 `A` 直接开启并连接、以及忘记网络流程，用户确认全部正常。
+- **安全与交接状态**：全程零触碰 `/dev/mmcblk0` 与 U-Boot；未在文档/日志提交任何 Wi-Fi 密码；PR #63 未合并，交回 `Gemini-Web` 审阅并待用户确认后合并。
