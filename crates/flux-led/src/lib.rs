@@ -1,5 +1,6 @@
 //! Non-blocking Unix datagram client for BaseOS `/run/baseos-led.sock`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -7,6 +8,69 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::os::unix::net::UnixDatagram;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/baseos-led.sock";
+pub const DEFAULT_LED_CONF_PATH: &str = "/data/led.conf";
+pub const DEFAULT_BOOT_CYCLE_MS: u32 = 4250;
+pub const MIN_BOOT_CYCLE_MS: u32 = 3800;
+pub const MAX_BOOT_CYCLE_MS: u32 = 4800;
+
+pub fn led_conf_path() -> PathBuf {
+    std::env::var("FLUXUI_LED_CONF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_LED_CONF_PATH))
+}
+
+pub fn clamp_boot_cycle_ms(ms: u32) -> u32 {
+    ms.clamp(MIN_BOOT_CYCLE_MS, MAX_BOOT_CYCLE_MS)
+}
+
+/// Read `BOOT_CYCLE_MS` from BaseOS `/data/led.conf`, falling back to `DEFAULT_BOOT_CYCLE_MS` (4250 ms).
+pub fn read_boot_cycle_ms(path: &Path) -> u32 {
+    let Ok(content) = fs::read_to_string(path) else {
+        return DEFAULT_BOOT_CYCLE_MS;
+    };
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("BOOT_CYCLE_MS=") {
+            if let Ok(ms) = val.trim().parse::<u32>() {
+                if ms > 0 {
+                    return clamp_boot_cycle_ms(ms);
+                }
+            }
+        }
+    }
+    DEFAULT_BOOT_CYCLE_MS
+}
+
+/// Persist `BOOT_CYCLE_MS` to BaseOS `/data/led.conf`, preserving existing `MODE=` / `BRI=` lines.
+pub fn write_boot_cycle_ms(path: &Path, ms: u32) -> Result<u32, String> {
+    let clamped = clamp_boot_cycle_ms(ms);
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in existing.lines() {
+        if line.trim_start().starts_with("BOOT_CYCLE_MS=") {
+            if !replaced {
+                lines.push(format!("BOOT_CYCLE_MS={clamped}"));
+                replaced = true;
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.push(format!("BOOT_CYCLE_MS={clamped}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+
+    let tmp = path.with_extension("conf.tmp");
+    if fs::write(&tmp, &out).is_ok() && fs::rename(&tmp, path).is_ok() {
+        return Ok(clamped);
+    }
+    let _ = fs::remove_file(&tmp);
+    fs::write(path, &out).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(clamped)
+}
 
 pub struct LedClient {
     socket_path: PathBuf,
@@ -126,6 +190,17 @@ impl LedClient {
     pub fn restore(&self) {
         if self.is_enabled() {
             self.send_raw("restore");
+        }
+    }
+
+    pub fn set_boot_cycle_ms(&self, ms: u32) {
+        self.send_raw(&format!("boot_cycle {}", clamp_boot_cycle_ms(ms)));
+    }
+
+    pub fn test_boot(&self, ms: Option<u32>) {
+        match ms {
+            Some(v) => self.send_raw(&format!("test_boot {}", clamp_boot_cycle_ms(v))),
+            None => self.send_raw("test_boot"),
         }
     }
 }
@@ -290,5 +365,57 @@ mod tests {
             let (r, g, b) = extract_dominant_color_argb(&pixels, 64, 64);
             assert_eq!(nearest_led_color(r, g, b), expected, "failed for {expected}");
         }
+    }
+
+    #[test]
+    fn boot_cycle_conf_roundtrip_preserves_existing_keys() {
+        let dir = std::env::temp_dir().join(format!("flux_led_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let conf = dir.join("led.conf");
+        assert_eq!(read_boot_cycle_ms(&conf), DEFAULT_BOOT_CYCLE_MS);
+
+        fs::write(&conf, "MODE=LED_G_B\nBRI=3\n").unwrap();
+        assert_eq!(read_boot_cycle_ms(&conf), DEFAULT_BOOT_CYCLE_MS);
+
+        assert_eq!(write_boot_cycle_ms(&conf, 4375).unwrap(), 4375);
+        assert_eq!(read_boot_cycle_ms(&conf), 4375);
+        let content = fs::read_to_string(&conf).unwrap();
+        assert!(content.contains("MODE=LED_G_B"));
+        assert!(content.contains("BRI=3"));
+        assert!(content.contains("BOOT_CYCLE_MS=4375"));
+
+        // Clamping checks
+        assert_eq!(write_boot_cycle_ms(&conf, 2000).unwrap(), MIN_BOOT_CYCLE_MS);
+        assert_eq!(read_boot_cycle_ms(&conf), MIN_BOOT_CYCLE_MS);
+        assert_eq!(write_boot_cycle_ms(&conf, 9999).unwrap(), MAX_BOOT_CYCLE_MS);
+        assert_eq!(read_boot_cycle_ms(&conf), MAX_BOOT_CYCLE_MS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boot_cycle_and_test_boot_send_socket_commands() {
+        let dir = std::env::temp_dir().join(format!("flux_led_sock_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock_path = dir.join("led.sock");
+        let _ = fs::remove_file(&sock_path);
+        let server = UnixDatagram::bind(&sock_path).unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        let client = LedClient::new(&sock_path);
+        client.set_boot_cycle_ms(4150);
+        client.test_boot(Some(4325));
+        client.test_boot(None);
+
+        let mut buf = [0u8; 64];
+        let n1 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"boot_cycle 4150");
+        let n2 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"test_boot 4325");
+        let n3 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"test_boot");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
