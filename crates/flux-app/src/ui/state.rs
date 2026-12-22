@@ -380,12 +380,21 @@ impl LedPulseState {
     }
 
     pub fn set_color(&mut self, led: &LedClient, color: &str) {
+        if led.is_animated() {
+            self.pulse_until = None;
+            if color != self.last_led.as_str() {
+                led.mode(color);
+                self.last_led.clear();
+                self.last_led.push_str(color);
+            }
+            return;
+        }
         if color == self.last_led.as_str() {
             led.brightness(1);
             self.pulse_until = Some(Instant::now() + Duration::from_millis(70));
         } else {
             if self.pulse_until.take().is_some() {
-                led.brightness(4);
+                led.brightness(led.user_brightness());
             }
             led.mode(color);
             self.last_led.clear();
@@ -393,10 +402,17 @@ impl LedPulseState {
         }
     }
 
+    pub fn sync_now(&mut self, led: &LedClient, color: &str) {
+        self.pulse_until = None;
+        led.mode(color);
+        self.last_led.clear();
+        self.last_led.push_str(color);
+    }
+
     pub fn tick(&mut self, led: &LedClient) {
         if let Some(deadline) = self.pulse_until {
             if Instant::now() >= deadline {
-                led.brightness(4);
+                led.brightness(led.user_brightness());
                 self.pulse_until = None;
             }
         }
@@ -1613,6 +1629,11 @@ impl AppState {
         let cur = self.user_prefs.effective_led_brightness() as i8;
         let next = (cur + dir).clamp(1, 4) as u8;
         self.user_prefs.led_brightness = next;
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_led_effect(&mut self, dir: i8) {
+        self.user_prefs.led_effect = self.user_prefs.led_effect.cycle(dir);
         self.save_user_prefs();
     }
 

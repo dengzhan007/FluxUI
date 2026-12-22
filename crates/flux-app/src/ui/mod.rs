@@ -410,11 +410,12 @@ pub fn run_ui(
     };
     let web_port = _web_handle.as_ref().map(|h| h.port);
 
-    let mut led_state = LedPulseState::new(&led, state.active_led_color());
     hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
     hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    led.set_effect_code(state.user_prefs.led_effect.as_u8());
     led.set_user_brightness(state.user_prefs.effective_led_brightness());
     led.set_enabled(state.user_prefs.led_enabled);
+    let mut led_state = LedPulseState::new(&led, state.active_led_color());
     sdl_slot
         .as_mut()
         .unwrap()
@@ -551,6 +552,7 @@ pub fn run_ui(
                 hwctrl::PerfContext::Menu,
             );
             sync_theme_bgm(&state, &mut audio);
+            led.set_effect_code(state.user_prefs.led_effect.as_u8());
             led.set_user_brightness(state.user_prefs.effective_led_brightness());
             led.set_enabled(state.user_prefs.led_enabled);
             sdl_slot
@@ -562,7 +564,7 @@ pub fn run_ui(
                 .unwrap()
                 .set_display_color(state.display_color_uniforms(None));
             let lcol = state.active_led_color().to_string();
-            led_state.set_color(&led, &lcol);
+            led_state.sync_now(&led, &lcol);
             dirty_frames = dirty_frames.max(2);
         }
         if let Ok(mut guard) = web_suspended.lock() {
@@ -840,7 +842,6 @@ pub fn run_ui(
                                     drop(old);
                                     state.suspended_game = None;
                                 }
-                                led.restore();
                                 audio.pause_and_release();
                                 drop(sdl_slot.take());
                                 if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
@@ -856,7 +857,6 @@ pub fn run_ui(
                                     drop(old);
                                     state.suspended_game = None;
                                 }
-                                led.restore();
                                 audio.pause_and_release();
                                 drop(sdl_slot.take());
                                 if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
@@ -1883,6 +1883,15 @@ pub fn run_ui(
                                         led.set_user_brightness(state.user_prefs.effective_led_brightness());
                                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                     }
+                                }
+                                SysMenuItem::LedEffect => {
+                                    state.cycle_led_effect(dir);
+                                    led.set_effect_code(state.user_prefs.led_effect.as_u8());
+                                    if state.user_prefs.led_enabled {
+                                        let lcol = state.active_led_color().to_string();
+                                        led.mode(&lcol);
+                                    }
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::ModsManager if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
