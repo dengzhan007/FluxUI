@@ -695,6 +695,11 @@ pub fn sync_wpa_conf_for_runtime(data_conf: &Path, run_conf: &Path) -> bool {
         let clean = sanitize_wpa_conf_for_autoconnect(&data_raw);
         if let Some(parent) = run_conf.parent() {
             if parent.is_dir() && fs::write(run_conf, &clean).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(run_conf, fs::Permissions::from_mode(0o600));
+                }
                 return true;
             }
         }
@@ -896,37 +901,80 @@ fn wait_for_wpa_autoconnect(max_wait: Duration) -> Option<(String, Option<String
     None
 }
 
-fn ensure_wpa_supplicant_running() -> bool {
-    if let Some((true, out)) = run_cmd("wpa_cli", &["-i", "wlan0", "ping"]) {
-        if out.trim().eq_ignore_ascii_case("PONG") {
-            return true;
+fn query_wpa_state_name() -> Option<String> {
+    let (_, status) = run_cmd("wpa_cli", &["-i", "wlan0", "status"])?;
+    for line in status.lines() {
+        if let Some(v) = line.trim().strip_prefix("wpa_state=") {
+            let state = v.trim();
+            if !state.is_empty() {
+                return Some(state.to_string());
+            }
         }
+    }
+    None
+}
+
+fn wpa_supplicant_is_alive() -> bool {
+    run_cmd("wpa_cli", &["-i", "wlan0", "ping"])
+        .is_some_and(|(ok, out)| ok && out.trim().eq_ignore_ascii_case("PONG"))
+}
+
+fn stop_wpa_supplicant_cleanly() {
+    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "terminate"]);
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(100));
+        if !wpa_supplicant_is_alive() {
+            break;
+        }
+    }
+}
+
+fn ensure_wpa_supplicant_running() -> bool {
+    if wpa_supplicant_is_alive() {
+        return true;
     }
     let _ = fs::create_dir_all(BASEOS_WPA_CTRL_DIR);
     let conf_path = active_wpa_conf_path();
     let _ = run_cmd("wpa_supplicant", &["-B", "-i", "wlan0", "-c", conf_path]);
-    for _ in 0..8 {
-        thread::sleep(Duration::from_millis(250));
-        if let Some((true, out)) = run_cmd("wpa_cli", &["-i", "wlan0", "ping"]) {
-            if out.trim().eq_ignore_ascii_case("PONG") {
-                return true;
-            }
+    for _ in 0..12 {
+        thread::sleep(Duration::from_millis(200));
+        if wpa_supplicant_is_alive() {
+            return true;
         }
     }
     false
 }
 
 /// Bring up `wlan0`, settle the `aic8800_fdrv` radio, sync `/data/wpa_supplicant.conf` into
-/// `/run/wpa_supplicant.conf`, and make sure `wpa_supplicant` has reloaded all saved networks.
+/// `/run/wpa_supplicant.conf`, and make sure `wpa_supplicant` has cleanly loaded all saved
+/// networks without getting stuck in a stale `INTERFACE_DISABLED` state.
 /// Returns `Ok(has_saved_networks)` on success.
 fn bring_up_wifi_and_sync_wpa() -> Result<bool, String> {
+    let was_off = !is_wifi_radio_enabled();
     ensure_wlan_interface_loaded();
     set_wlan_rfkill_blocked(false);
     let _ = run_cmd("ip", &["link", "set", "wlan0", "up"]);
     thread::sleep(Duration::from_millis(350));
 
-    if !is_iface_up("wlan0") || is_wlan_rfkill_blocked() {
+    let mut ready = is_iface_up("wlan0") && !is_wlan_rfkill_blocked();
+    if !ready {
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(150));
+            if is_iface_up("wlan0") && !is_wlan_rfkill_blocked() {
+                ready = true;
+                break;
+            }
+        }
+    }
+    if !ready {
         return Err("Wi-Fi 开启失败".to_string());
+    }
+
+    // Match `baseos-wifi-connect`: when waking from an OFF state, cleanly restart any stale
+    // `wpa_supplicant` daemon so `aic8800_fdrv` does not miss the first `select_network` / scan
+    // while transitioning out of `INTERFACE_DISABLED`.
+    if was_off && wpa_supplicant_is_alive() {
+        stop_wpa_supplicant_cleanly();
     }
 
     let _ = sync_wpa_conf_for_runtime(
@@ -938,13 +986,20 @@ fn bring_up_wifi_and_sync_wpa() -> Result<bool, String> {
         return Err("无法启动 Wi-Fi 服务 (wpa_supplicant)".to_string());
     }
 
-    // Wake up an already-running daemon after `rfkill block` / `ip link down` and reload conf.
-    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconfigure"]);
+    if !was_off {
+        let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconfigure"]);
+    }
+
+    for _ in 0..10 {
+        if query_wpa_state_name().as_deref() != Some("INTERFACE_DISABLED") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
 
     let mut live_saved = query_wpa_networks();
     if live_saved.is_empty() && !read_saved_networks_from_conf_files().is_empty() {
-        let _ = run_cmd("wpa_cli", &["-i", "wlan0", "terminate"]);
-        thread::sleep(Duration::from_millis(250));
+        stop_wpa_supplicant_cleanly();
         let _ = sync_wpa_conf_for_runtime(
             Path::new(BASEOS_WPA_DATA_CONF_PATH),
             Path::new(BASEOS_WPA_RUN_CONF_PATH),
@@ -1637,11 +1692,13 @@ fn connect_wifi(ssid: &str, password: Option<&str>) -> String {
         }
     };
 
-    let quoted_ssid = wpa_quote(ssid);
-    let _ = run_cmd(
-        "wpa_cli",
-        &["-i", "wlan0", "set_network", &net_id, "ssid", &quoted_ssid],
-    );
+    if !is_existing {
+        let quoted_ssid = wpa_quote(ssid);
+        let _ = run_cmd(
+            "wpa_cli",
+            &["-i", "wlan0", "set_network", &net_id, "ssid", &quoted_ssid],
+        );
+    }
     match password {
         Some(pw) if !pw.is_empty() => {
             let quoted_pw = wpa_quote(pw);
@@ -1657,19 +1714,39 @@ fn connect_wifi(ssid: &str, password: Option<&str>) -> String {
             );
         }
         _ => {
-            // Reconnecting to an already-saved secured network: preserve stored PSK.
+            // Reconnecting to an already-saved secured network: preserve stored SSID/PSK.
         }
     }
     let _ = run_cmd("wpa_cli", &["-i", "wlan0", "select_network", &net_id]);
     let _ = run_cmd("wpa_cli", &["-i", "wlan0", "enable_network", &net_id]);
+    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "scan"]);
+    let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconnect"]);
 
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(12);
+    let mut retried = false;
     let mut completed = false;
-    for _ in 0..16 {
-        thread::sleep(Duration::from_millis(500));
-        let (ok, cur_ssid, _) = query_wpa_connected_status();
+    let mut wpa_ip_opt = None;
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(450));
+        let (ok, cur_ssid, wpa_ip) = query_wpa_connected_status();
         if ok && cur_ssid.as_deref() == Some(ssid) {
             completed = true;
+            wpa_ip_opt = wpa_ip;
             break;
+        }
+        if !retried && start.elapsed() >= Duration::from_secs(4) {
+            let st = query_wpa_state_name().unwrap_or_default();
+            if !matches!(
+                st.as_str(),
+                "ASSOCIATING" | "ASSOCIATED" | "4WAY_HANDSHAKE" | "GROUP_HANDSHAKE"
+            ) {
+                let _ = run_cmd("wpa_cli", &["-i", "wlan0", "select_network", &net_id]);
+                let _ = run_cmd("wpa_cli", &["-i", "wlan0", "enable_network", &net_id]);
+                let _ = run_cmd("wpa_cli", &["-i", "wlan0", "scan"]);
+                let _ = run_cmd("wpa_cli", &["-i", "wlan0", "reconnect"]);
+            }
+            retried = true;
         }
     }
 
@@ -1683,8 +1760,15 @@ fn connect_wifi(ssid: &str, password: Option<&str>) -> String {
     save_and_persist_wpa_config();
 
     if completed {
-        run_udhcpc_lease();
-        format!("已连接 {ssid}")
+        let mut ip = wpa_ip_opt.or_else(query_wlan_ipv4);
+        if ip.is_none() {
+            run_udhcpc_lease();
+            ip = query_wlan_ipv4();
+        }
+        match ip {
+            Some(ip) => format!("已连接 {ssid} ({ip})"),
+            None => format!("已连接 {ssid}"),
+        }
     } else {
         format!("连接 {ssid} 失败")
     }
