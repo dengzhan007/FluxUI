@@ -489,6 +489,7 @@ pub struct AppState {
     pub status_msg: Option<(String, Instant)>,
     pub network_page: NetworkPage,
     pub wifi_idx: usize,
+    pub wifi_saved_idx: usize,
     pub bt_idx: usize,
     pub wifi_osk: Option<WifiOskState>,
     pub sleeping: bool,
@@ -504,6 +505,7 @@ pub enum NetworkPage {
     #[default]
     None,
     Wifi,
+    WifiSaved,
     WifiOsk,
     Bluetooth,
 }
@@ -712,6 +714,7 @@ impl AppState {
             status_msg: None,
             network_page: NetworkPage::None,
             wifi_idx: 0,
+            wifi_saved_idx: 0,
             bt_idx: 0,
             wifi_osk: None,
             sleeping: false,
@@ -867,6 +870,7 @@ impl AppState {
             status_msg: None,
             network_page: NetworkPage::None,
             wifi_idx: 0,
+            wifi_saved_idx: 0,
             bt_idx: 0,
             wifi_osk: None,
             sleeping: false,

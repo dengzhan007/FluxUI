@@ -538,6 +538,14 @@ pub fn run_ui(
         }
 
         if net_mgr.poll() {
+            let wifi_total = 3 + net_mgr.snapshot.wifi_networks.len();
+            if state.wifi_idx >= wifi_total {
+                state.wifi_idx = wifi_total.saturating_sub(1);
+            }
+            let saved_total = net_mgr.snapshot.saved_networks.len();
+            if state.wifi_saved_idx >= saved_total {
+                state.wifi_saved_idx = saved_total.saturating_sub(1);
+            }
             dirty_frames = dirty_frames.max(2);
         }
 
@@ -1451,7 +1459,7 @@ pub fn run_ui(
                         }
                     }
                     NetworkPage::Wifi => {
-                        let total = 2 + net_mgr.snapshot.wifi_networks.len();
+                        let total = 3 + net_mgr.snapshot.wifi_networks.len();
                         match action {
                             InputAction::Back | InputAction::Menu => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -1476,8 +1484,12 @@ pub fn run_ui(
                                         !net_mgr.snapshot.wifi_enabled,
                                     )),
                                     1 => net_mgr.send(NetworkCommand::RefreshWifi),
+                                    2 => {
+                                        state.wifi_saved_idx = 0;
+                                        state.network_page = NetworkPage::WifiSaved;
+                                    }
                                     idx => {
-                                        if let Some(net) = net_mgr.snapshot.wifi_networks.get(idx - 2) {
+                                        if let Some(net) = net_mgr.snapshot.wifi_networks.get(idx - 3) {
                                             if net.connected {
                                                 net_mgr.send(NetworkCommand::DisconnectWifi);
                                             } else if net.saved || !net.is_secured() {
@@ -1495,18 +1507,76 @@ pub fn run_ui(
                                 }
                             }
                             InputAction::ToggleTheme => {
-                                if state.wifi_idx >= 2 {
+                                if state.wifi_idx >= 3 {
                                     if let Some(net) =
-                                        net_mgr.snapshot.wifi_networks.get(state.wifi_idx - 2)
+                                        net_mgr.snapshot.wifi_networks.get(state.wifi_idx - 3)
                                     {
-                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                        net_mgr.send(NetworkCommand::ForgetWifi(net.ssid.clone()));
+                                        if net.saved {
+                                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                            net_mgr
+                                                .send(NetworkCommand::ForgetWifi(net.ssid.clone()));
+                                        }
                                     }
                                 }
                             }
                             InputAction::PlatformMenu => {
                                 trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 net_mgr.send(NetworkCommand::DisconnectWifi);
+                            }
+                            _ => {}
+                        }
+                    }
+                    NetworkPage::WifiSaved => {
+                        let total = net_mgr.snapshot.saved_networks.len();
+                        match action {
+                            InputAction::Back | InputAction::Menu => {
+                                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                state.network_page = NetworkPage::Wifi;
+                            }
+                            InputAction::Up => {
+                                if total > 0 {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    state.wifi_saved_idx = if state.wifi_saved_idx == 0 {
+                                        total.saturating_sub(1)
+                                    } else {
+                                        state.wifi_saved_idx - 1
+                                    };
+                                }
+                            }
+                            InputAction::Down => {
+                                if total > 0 {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    state.wifi_saved_idx = (state.wifi_saved_idx + 1) % total;
+                                }
+                            }
+                            InputAction::Confirm => {
+                                if let Some(saved_net) =
+                                    net_mgr.snapshot.saved_networks.get(state.wifi_saved_idx)
+                                {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    if saved_net.connected {
+                                        net_mgr.send(NetworkCommand::DisconnectWifi);
+                                    } else {
+                                        net_mgr.send(NetworkCommand::ConnectWifi {
+                                            ssid: saved_net.ssid.clone(),
+                                            password: None,
+                                        });
+                                    }
+                                }
+                            }
+                            InputAction::ToggleTheme => {
+                                if let Some(saved_net) =
+                                    net_mgr.snapshot.saved_networks.get(state.wifi_saved_idx)
+                                {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    net_mgr.send(NetworkCommand::ForgetWifi(saved_net.ssid.clone()));
+                                }
+                            }
+                            InputAction::PlatformMenu => {
+                                if net_mgr.snapshot.wifi_ssid.is_some() {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    net_mgr.send(NetworkCommand::DisconnectWifi);
+                                }
                             }
                             _ => {}
                         }
