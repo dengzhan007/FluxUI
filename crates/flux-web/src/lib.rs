@@ -495,6 +495,7 @@ struct HardwarePrefsPatch {
     led_enabled: Option<bool>,
     led_brightness: Option<u8>,
     led_effect: Option<flux_mod::LedEffect>,
+    led_boot_cycle_ms: Option<u32>,
     dpad_debounce: Option<DpadDebounceTier>,
     perf_profile: Option<PerfProfile>,
     fast_forward_speed: Option<u8>,
@@ -590,6 +591,10 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "led_enabled": prefs.led_enabled,
         "led_brightness": prefs.effective_led_brightness(),
         "led_effect": prefs.led_effect.as_str(),
+        "led_boot_cycle_ms": flux_led::read_boot_cycle_ms(&flux_led::led_conf_path()),
+        "led_boot_cycle_default_ms": flux_led::DEFAULT_BOOT_CYCLE_MS,
+        "led_boot_cycle_min_ms": flux_led::MIN_BOOT_CYCLE_MS,
+        "led_boot_cycle_max_ms": flux_led::MAX_BOOT_CYCLE_MS,
         "dpad_debounce": prefs.dpad_debounce,
         "perf_profile": prefs.perf_profile,
         "fast_forward_speed": prefs.effective_fast_forward_speed(),
@@ -1550,6 +1555,14 @@ fn handle_request(
                     if let Some(le) = patch.led_effect {
                         prefs.led_effect = le;
                     }
+                    if let Some(boot_ms) = patch.led_boot_cycle_ms {
+                        let clamped = flux_led::clamp_boot_cycle_ms(boot_ms);
+                        let conf_path = flux_led::led_conf_path();
+                        if conf_path.parent().is_some_and(|p| p.exists()) {
+                            let _ = flux_led::write_boot_cycle_ms(&conf_path, clamped);
+                        }
+                        flux_led::LedClient::from_env().set_boot_cycle_ms(clamped);
+                    }
                     if let Some(dd) = patch.dpad_debounce {
                         prefs.dpad_debounce = dd;
                     }
@@ -1600,6 +1613,33 @@ fn handle_request(
                 }
                 Err(e) => err_response(400, &format!("invalid hardware json: {e}")),
             },
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/system/led/test-boot") => match read_body_limited(&mut req, 4 * 1024) {
+            Ok(body) => {
+                #[derive(Deserialize, Default)]
+                struct LedTestBootReq {
+                    boot_cycle_ms: Option<u32>,
+                }
+                let parsed: Result<LedTestBootReq, _> = if body.is_empty() {
+                    Ok(LedTestBootReq::default())
+                } else {
+                    serde_json::from_slice(&body)
+                };
+                match parsed {
+                    Ok(req_body) => {
+                        let effective = req_body
+                            .boot_cycle_ms
+                            .map(flux_led::clamp_boot_cycle_ms)
+                            .unwrap_or_else(|| {
+                                flux_led::read_boot_cycle_ms(&flux_led::led_conf_path())
+                            });
+                        flux_led::LedClient::from_env().test_boot(Some(effective));
+                        json_response(200, json!({ "ok": true, "boot_cycle_ms": effective }))
+                    }
+                    Err(e) => err_response(400, &format!("invalid test-boot json: {e}")),
+                }
+            }
             Err(e) => err_response(400, e),
         },
         (Method::Get, "/api/system/display") => {
@@ -3916,6 +3956,19 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(hw_post_v["rewind_mode"], "on");
         assert_eq!(hw_post_v["rewind_buffer_mb"], 64);
         assert_eq!(hw_post_v["sleep_timeout_secs"], 300);
+        assert_eq!(hw_post_v["led_boot_cycle_default_ms"], 4250);
+
+        let (code, tb_body) = http_call(
+            port,
+            "POST",
+            "/api/system/led/test-boot",
+            &[("Content-Type", "application/json")],
+            br#"{"boot_cycle_ms":4325}"#,
+        );
+        assert_eq!(code, 200);
+        let tb_v: serde_json::Value = serde_json::from_str(&tb_body).unwrap();
+        assert_eq!(tb_v["ok"], true);
+        assert_eq!(tb_v["boot_cycle_ms"], 4325);
 
         let png_bytes = make_solid_png(34, 197, 94);
         let (code, body) = http_call(
