@@ -1,0 +1,312 @@
+RK3562 / Pocket AIS Refresh-Rate & VRR Capability Probe
+Timestamp: Tue Dec 22 14:59:16 UTC 2026
+
+================================================================
+ 1. Kernel, Cmdline & Display Config
+================================================================
+Linux pocket-ais 5.10.226 #1 SMP Tue Dec 22 05:17:20 UTC 2026 aarch64 Linux
+Linux version 5.10.226 (runner@runnervm0bzw9) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP Tue Dec 22 05:17:20 UTC 2026
+
+[cmdline]
+root=PARTUUID=614e0000-0000 rootfstype=ext4 ro rootwait quiet loglevel=0 consoleblank=0 vt.global_cursor_default=0 fbcon=rotate:0 net.ifnames=0 console=ttyFIQ0 rw androidboot.fwver=ddr-v1.10-64f5be0109,bl31-v1.23,bl32-v1.10,uboot-698ce1a-di-12/21/2026 uboot.charge=v4-pmic,enabled:1,auto-exit:0,pmic:0,t_pmic:0,gauge:0,t_fg:54,key:1,soc:100,t_soc:63,led-low:-19,led-high:-19,display:0,battery:1,lowpower:0,mode:0,return:0 baseos.uboot_gpio=1:0:1:1 baseos.uboot_ts=0,51,83,171,177,557,567,616,623 baseos.uboot_abs_bi=449 baseos.uboot_kdtb_ts=39,12
+
+[kernel config (DRM / VOP / DSI / Panel / Modules)]
+# CONFIG_DEBUG_FS_ALLOW_NONE is not set
+# CONFIG_DEBUG_FS_DISALLOW_MOUNT is not set
+# CONFIG_DRM_FBDEV_LEAK_PHYS_SMEM is not set
+# CONFIG_DRM_PANEL_ARM_VERSATILE is not set
+# CONFIG_DRM_PANEL_ASUS_Z00T_TM5P5_NT35596 is not set
+# CONFIG_DRM_PANEL_BOE_HIMAX8279D is not set
+# CONFIG_DRM_PANEL_BOE_TV101WUM_NL6 is not set
+# CONFIG_DRM_PANEL_ELIDA_KD35T133 is not set
+# CONFIG_DRM_PANEL_FEIXIN_K101_IM2BA02 is not set
+# CONFIG_DRM_PANEL_FEIYANG_FY07024DI26A30D is not set
+# CONFIG_DRM_PANEL_ILITEK_IL9322 is not set
+# CONFIG_DRM_PANEL_ILITEK_ILI9881C is not set
+# CONFIG_DRM_PANEL_INNOLUX_P079ZCA is not set
+# CONFIG_DRM_PANEL_JDI_LT070ME05000 is not set
+# CONFIG_DRM_PANEL_KINGDISPLAY_KD097D04 is not set
+# CONFIG_DRM_PANEL_LEADTEK_LTK050H3146W is not set
+# CONFIG_DRM_PANEL_LEADTEK_LTK500HD1829 is not set
+# CONFIG_DRM_PANEL_LG_LB035Q02 is not set
+# CONFIG_DRM_PANEL_LG_LG4573 is not set
+# CONFIG_DRM_PANEL_LVDS is not set
+# CONFIG_DRM_PANEL_MANTIX_MLAF057WE51 is not set
+# CONFIG_DRM_PANEL_MAXIM_MAX96752F is not set
+# CONFIG_DRM_PANEL_MAXIM_MAX96772 is not set
+# CONFIG_DRM_PANEL_NEC_NL8048HL11 is not set
+# CONFIG_DRM_PANEL_NEWVISION_NV3051D is not set
+# CONFIG_DRM_PANEL_NOVATEK_NT35510 is not set
+# CONFIG_DRM_PANEL_NOVATEK_NT39016 is not set
+# CONFIG_DRM_PANEL_OLIMEX_LCD_OLINUXINO is not set
+# CONFIG_DRM_PANEL_ORISETECH_OTM8009A is not set
+# CONFIG_DRM_PANEL_OSD_OSD101T2587_53TS is not set
+# CONFIG_DRM_PANEL_PANASONIC_VVX10F034N00 is not set
+# CONFIG_DRM_PANEL_RASPBERRYPI_TOUCHSCREEN is not set
+# CONFIG_DRM_PANEL_RAYDIUM_RM67191 is not set
+# CONFIG_DRM_PANEL_RAYDIUM_RM68200 is not set
+# CONFIG_DRM_PANEL_RONBO_RB070D30 is not set
+# CONFIG_DRM_PANEL_SAMSUNG_LD9040 is not set
+# CONFIG_DRM_PANEL_SAMSUNG_S6D16D0 is not set
+# CONFIG_DRM_PANEL_SAMSUNG_S6E3HA2 is not set
+# CONFIG_DRM_PANEL_SAMSUNG_S6E63J0X03 is not set
+# CONFIG_DRM_PANEL_SAMSUNG_S6E63M0 is not set
+# CONFIG_DRM_PANEL_SAMSUNG_S6E88A0_AMS452EF01 is not set
+# CONFIG_DRM_PANEL_SAMSUNG_S6E8AA0 is not set
+# CONFIG_DRM_PANEL_SEIKO_43WVF1G is not set
+# CONFIG_DRM_PANEL_SHARP_LQ101R1SX01 is not set
+# CONFIG_DRM_PANEL_SHARP_LS037V7DW01 is not set
+# CONFIG_DRM_PANEL_SHARP_LS043T1LE01 is not set
+# CONFIG_DRM_PANEL_SITRONIX_ST7701 is not set
+# CONFIG_DRM_PANEL_SITRONIX_ST7703 is not set
+# CONFIG_DRM_PANEL_SITRONIX_ST7789V is not set
+# CONFIG_DRM_PANEL_SONY_ACX424AKP is not set
+# CONFIG_DRM_PANEL_SONY_ACX565AKM is not set
+# CONFIG_DRM_PANEL_TPO_TD028TTEC1 is not set
+# CONFIG_DRM_PANEL_TPO_TD043MTEA1 is not set
+# CONFIG_DRM_PANEL_TPO_TPG110 is not set
+# CONFIG_DRM_PANEL_TRULY_NT35597_WQXGA is not set
+# CONFIG_DRM_PANEL_VISIONOX_RM69299 is not set
+# CONFIG_DRM_PANEL_XINPENG_XPP055C272 is not set
+# CONFIG_DRM_ROCKCHIP_VVOP is not set
+CONFIG_DEBUG_FS=y
+CONFIG_DEBUG_FS_ALLOW_ALL=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_DRM_FBDEV_OVERALLOC=100
+CONFIG_DRM_PANEL=y
+CONFIG_DRM_PANEL_BRIDGE=y
+CONFIG_DRM_PANEL_ORIENTATION_QUIRKS=y
+CONFIG_DRM_PANEL_SIMPLE=y
+CONFIG_DRM_ROCKCHIP=y
+CONFIG_MODULES=y
+CONFIG_MODULES_TREE_LOOKUP=y
+CONFIG_MODULES_USE_ELF_RELA=y
+CONFIG_ROCKCHIP_DW_MIPI_DSI=y
+CONFIG_ROCKCHIP_VOP2=y
+CONFIG_ROCKCHIP_VOP=y
+
+[loaded display/gpu modules]
+(none matched — likely built-in)
+
+================================================================
+ 2. DRM Sysfs Connectors & Modes (/sys/class/drm)
+================================================================
+
+--- /sys/class/drm/card0-DSI-1 ---
+status:
+  connected
+enabled:
+  enabled
+dpms:
+  On
+modes:
+  1024x768
+
+--- /sys/class/drm/card0-Writeback-1 ---
+status:
+  unknown
+enabled:
+  disabled
+dpms:
+  On
+modes:
+
+[fb0 sysfs]
+fb0/name: rockchipdrmfb 
+fb0/mode: 
+fb0/modes: U:1024x768p-0 
+fb0/virtual_size: 1024,768 
+fb0/stride: 4096 
+fb0/bits_per_pixel: 32 
+
+[custom panel sysfs check]
+/sys/kernel/baseos_panel: not present (expected on RK3562)
+
+================================================================
+ 3. DebugFS DRI Summary & Atomic State
+================================================================
+debugfs dri entries:
+total 0
+drwxr-xr-x    4 root     root             0 Jan  1  1970 .
+drwx------   35 root     root             0 Jan  1  1970 ..
+drwxr-xr-x    6 root     root             0 Jan  1  1970 0
+drwxr-xr-x    3 root     root             0 Jan  1  1970 128
+
+--- /sys/kernel/debug/dri/0/summary ---
+Video Port0: ACTIVE
+    Connector:DSI-1	Encoder: DSI-127
+	bus_format[100a]: RGB888_1X24
+	overlay_mode[0] output_mode[0] color_space[0], eotf:0
+    Display mode: 1024x768p60
+	clk[61000] real_clk[61000] type[48] flag[a]
+	H: 1024 1114 1194 1274
+	V: 768 784 792 800
+    Esmart0-win0: ACTIVE
+	win_id: 0
+	format: XR24 little-endian (0x34325258) SDR[0] color_space[0] glb_alpha[0xff]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 0
+	src: pos[0, 0] rect[1024 x 768]
+	dst: pos[0, 0] rect[1024 x 768]
+	buf[0]: addr: 0x0000000000904000 pitch: 4096 offset: 0
+
+--- /sys/kernel/debug/dri/0/state (CRTC & Connector excerpt) ---
+plane[57]: Esmart0-win0
+plane[79]: Esmart1-win0
+plane[93]: Esmart2-win0
+plane[107]: Esmart3-win0
+crtc[71]: video_port0
+	enable=1
+	active=1
+	self_refresh_active=0
+	color_mgmt_changed=0
+connector[126]: Writeback-1
+connector[128]: DSI-1
+
+--- /sys/kernel/debug/dri/128/summary ---
+Video Port0: ACTIVE
+    Connector:DSI-1	Encoder: DSI-127
+	bus_format[100a]: RGB888_1X24
+	overlay_mode[0] output_mode[0] color_space[0], eotf:0
+    Display mode: 1024x768p60
+	clk[61000] real_clk[61000] type[48] flag[a]
+	H: 1024 1114 1194 1274
+	V: 768 784 792 800
+    Esmart0-win0: ACTIVE
+	win_id: 0
+	format: XR24 little-endian (0x34325258) SDR[0] color_space[0] glb_alpha[0xff]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 0
+	src: pos[0, 0] rect[1024 x 768]
+	dst: pos[0, 0] rect[1024 x 768]
+	buf[0]: addr: 0x0000000000904000 pitch: 4096 offset: 0
+
+--- /sys/kernel/debug/dri/128/state (CRTC & Connector excerpt) ---
+plane[57]: Esmart0-win0
+plane[79]: Esmart1-win0
+plane[93]: Esmart2-win0
+plane[107]: Esmart3-win0
+crtc[71]: video_port0
+	enable=1
+	active=1
+	self_refresh_active=0
+	color_mgmt_changed=0
+connector[126]: Writeback-1
+connector[128]: DSI-1
+
+================================================================
+ 4. modetest Connectors, Modes & VRR Properties
+================================================================
+modetest not found in PATH
+
+================================================================
+ 5. Rockchip Clock Tree (VOP / DCLK / DSI / PLLs)
+================================================================
+[clk_summary filtered for pll / vop / dclk / dsi / lcd]
+                                 enable  prepare  protect                                duty
+   clock                          count    count    count        rate   accuracy phase  cycle
+---------------------------------------------------------------------------------------------
+    clk_mipidsiphy_xin24m             1        1        0    24000000          0     0  50000
+       clk_mipidsiphy_ref             1        1        0    24000000          0     0  50000
+    dclk_peri_gpio                    2        2        0    24000000          0     0  50000
+       dclk_peri_gpio2                1        1        0    24000000          0     0  50000
+       dclk_peri_gpio1                1        1        0    24000000          0     0  50000
+    dclk_bus_gpio                     2        2        0    24000000          0     0  50000
+       dclk_bus_gpio4                 1        1        0    24000000          0     0  50000
+       dclk_bus_gpio3                 1        1        0    24000000          0     0  50000
+    pll_dpll                          1        1        0   399000000          0     0  50000
+       dpll                           0        0        0   399000000          0     0  50000
+    pll_cpll                          1        1        0  1000000000          0     0  50000
+       cpll                           6        7        0  1000000000          0     0  50000
+          dclk_vicap                  0        0        0   333333334          0     0  50000
+    pll_hpll                          1        1        0   983039999          0     0  50000
+       hpll                           1        1        0   983039999          0     0  50000
+    pll_vpll                          1        1        0   610000000          0     0  50000
+       vpll                           1        1        0   610000000          0     0  50000
+          dclk_vop1                   0        0        0   152500000          0     0  50000
+          dclk_vop                    1        2        0    61000000          0     0  50000
+    pll_gpll                          1        1        0  1188000000          0     0  50000
+       gpll                          15       21        0  1188000000          0     0  50000
+                   hclk_vop           1        3        0   198000000          0     0  50000
+                aclk_vop              1        3        0   396000000          0     0  50000
+          clk_gpll_mux_to_ddr         2        2        0   297000000          0     0  50000
+             pclk_dsitx               1        1        0    99000000          0     0  50000
+             pclk_dsiphy              1        1        0    99000000          0     0  50000
+    pll_apll                          0        0        0   600000000          0     0  50000
+       apll                           0        0        0   600000000          0     0  50000
+
+================================================================
+ 6. Device Tree: VOP2, MIPI-DSI & Panel Timings
+================================================================
+[display/vop/dsi/panel DT nodes]
+
+[compatible strings & status]
+
+[panel-timing / display-timings decoded]
+
+[MIPI-DSI panel flags / lanes / format]
+
+================================================================
+ 7. Live Hardware VBlank IRQ Rate Measurement (2s sample)
+================================================================
+[t=0s]
+ 36:       7852          0          0          0     GICv2 167 Level     ff407e00.iommu, ff400000.vop
+[t=2s]
+ 36:       7852          0          0          0     GICv2 167 Level     ff407e00.iommu, ff400000.vop
+
+[estimated IRQ rate over 2s]
+  VOP IRQ delta=0 in 2s => ~0.00 Hz
+
+================================================================
+ 8. Available Userspace Tools on Device
+================================================================
+  [missing] modetest
+  [missing] kmstest
+  [missing] fbset
+  [missing] dtc
+  [missing] python3
+  [OK]      insmod -> /sbin/insmod
+  [OK]      modprobe -> /sbin/modprobe
+  [OK]      dmesg -> /bin/dmesg
+  [OK]      awk -> /usr/bin/awk
+  [OK]      sed -> /bin/sed
+  [OK]      od -> /usr/bin/od
+  [OK]      hexdump -> /usr/bin/hexdump
+
+[dmesg DRM / VOP / DSI / panel init log]
+[    1.102402] OF: fdt: Reserved memory: failed to reserve memory for node 'drm-logo@00000000': base 0x0000000000000000, size 0 MiB
+[    1.102429] OF: fdt: Reserved memory: failed to reserve memory for node 'drm-cubic-lut@00000000': base 0x0000000000000000, size 0 MiB
+[    1.358350] pwm-backlight backlight: supply power not found, using dummy regulator
+[    1.374308] rockchip-vop2 ff400000.vop: Adding to iommu group 2
+[    1.374968] dw-mipi-dsi-rockchip ffb10000.dsi: rockchip DW-MIPI-DSI probe() called
+[    1.375890] panel-simple-dsi ffb10000.dsi.0: supply power not found, using dummy regulator
+[    1.375988] panel-simple-dsi ffb10000.dsi.0: supply vsp not found, using dummy regulator
+[    1.376020] panel-simple-dsi ffb10000.dsi.0: supply vsn not found, using dummy regulator
+[    1.380873] rockchip-vop2 ff400000.vop: [drm:vop2_bind] vp0 assign plane mask: 0x30c, primary plane phy id: 2
+[    1.381195] rockchip-drm display-subsystem: bound ff400000.vop (ops 0xffffffc008a3b608)
+[    1.381209] dw-mipi-dsi-rockchip ffb10000.dsi: rockchip DSI bind for /dsi@ffb10000
+[    1.381280] rockchip-drm display-subsystem: bound ffb10000.dsi (ops 0xffffffc008a48fb8)
+[    1.381609] rockchip-drm display-subsystem: failed to parse loader memory
+[    1.384740] rockchip-vop2 ff400000.vop: [drm:vop2_crtc_atomic_enable] Update mode to 1024x768p60, type: 16(if:20, flag:0x0) for vp0 dclk: 61000000
+[    1.401001] rockchip-drm display-subsystem: [drm] fb0: rockchipdrmfb frame buffer device
+[    1.401483] [drm] Initialized rockchip 3.0.0 20140818 for display-subsystem on minor 0
+[    1.401650] rockchip-drm display-subsystem: [drm] run display error_event monitor
+[    1.772865] rockchip-dmc dmc: failed to get vop bandwidth to dmc rate
+[    1.772872] rockchip-dmc dmc: failed to get vop pn to msch rl
+[    1.864382] dw-mipi-dsi-rockchip ffb10000.dsi: [drm:dw_mipi_dsi_bridge_atomic_enable] final DSI-Link bandwidth: 408 x 4 Mbps
+
+================================================================
+ 9. Quick Feasibility Summary
+================================================================
+  debugfs_dri_accessible : 1
+  modetest_vrr_props     : (modetest missing — check section 3 debugfs state)
+
+Interpretation Guide:
+  1) Check Section 5 (clk_summary): Is dclk_vop0 parented to a dedicated PLL (e.g. vpll/hpll) or shared (gpll/cpll)?
+     - Dedicated fractional PLL => dynamic pixel-clock Hz (59.73Hz GBA / 50Hz PAL) is much more feasible.
+     - Shared PLL => prefer VFP (vertical front porch) stretching if MIPI-DSI video mode supports it.
+  2) Check Section 6 (panel-timing + dsi,flags): Note nominal_hz, vfront-porch, and whether panel is Video Mode.
+  3) Check Section 2/3/4: If only 1 fixed mode is exposed and vrr_capable=0, custom Hz requires either
+     atomic DRM custom mode testing or a Rockchip DSI/panel kernel driver patch.
