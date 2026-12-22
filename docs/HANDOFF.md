@@ -2,10 +2,10 @@
 
 - **Active Owner**: `Antigravity`
 - **Branch**: `feat/shaders-frame-blend-rework`
-- **Goal**: Full rework of FluxUI GPU shaders, frame blending (`GhostPass`), 2-pass bezel-masked screen glow (`GlowPass`), and non-pausing in-game live shader/frame-blend preview overlay, adapted from `linkslot` v1.4.5 for Pocket AIS (RK3562 / Mali-G52 GLES2 / 1024×768).
+- **Goal**: Full rework of FluxUI GPU shaders, frame blending (`GhostPass`), 2-pass bezel-masked screen glow (`GlowPass`), and non-pausing in-game live shader/frame-blend preview overlay, adapted from `linkslot` v1.4.5 for Pocket AIS (RK3562 / Mali-G52 GLES2 / 1024×768), plus read-only RK3562 display refresh-rate / VRR feasibility probing.
 
 ## Step 0: Apply Verified Handoff Patch (1 Command)
-All 4 RetroArch GLSL assets, `licenses/luckluck-slot-glow-NOTICE.txt`, and `crates/flux-app/src/sdl2/gles2.rs` are already committed directly on this branch. Apply the remaining verified patch (tested locally with `cargo test --workspace`: **240 passed, 0 failed**) and push to this same PR branch to trigger GitHub Actions `aarch64` build:
+All 4 RetroArch GLSL assets, `licenses/luckluck-slot-glow-NOTICE.txt`, `crates/flux-app/src/sdl2/gles2.rs`, and `tools/probe_rk3562_vrr.sh` are already committed directly on this branch. Apply the remaining verified patch (tested locally with `cargo test --workspace`: **240 passed, 0 failed**) and push to this same PR branch to trigger GitHub Actions `aarch64` build:
 
 ```bash
 git checkout feat/shaders-frame-blend-rework && git pull
@@ -37,6 +37,8 @@ git push
 5. **Settings & Persistence (`crates/flux-mod/src/lib.rs`, `menu.rs`, `mod.rs`, `render.rs`)**
    - Added `SysMenuItem::FrameBlend` (`GPU 帧混合`) under Display → 画面效果 alongside `画面着色器`.
    - Added `frame_blend` & `platform_frame_blends` to `UserPrefs` (`#[serde(default)]`).
+6. **RK3562 Refresh-Rate / VRR Probe Script (`tools/probe_rk3562_vrr.sh`)**
+   - Read-only POSIX `sh` diagnostic script inspecting kernel DRM/VOP2/MIPI-DSI config, `debugfs/dri/*/summary` & `state`, `modetest` properties, `clk_summary` PLL parenting for `dclk_vop0`, decoded device-tree `panel-timing` + `dsi,flags`, and a 2-second `/proc/interrupts` VOP IRQ refresh-rate sample.
 
 ## Real-Device Verification Checklist (for Antigravity)
 1. **CI Build & Deploy**: Wait for GitHub Actions `aarch64` build on `feat/shaders-frame-blend-rework`, deploy binary to Pocket AIS, and confirm zero shader compile/link errors in `stderr` (`GhostPass`, `GlowPass`, `FourPass` should NOT log `init disabled`).
@@ -56,3 +58,11 @@ git push
      - Confirm soft color spill glows cleanly around the game viewport / through transparent bezel glass areas without bleeding over opaque bezel art or over the HUD/shader panel.
 5. **Persistence Check**:
    - Exit and relaunch the same platform game; confirm per-platform shader and frame-blend settings persist in `user.toml`.
+6. **RK3562 Refresh-Rate / VRR Feasibility Probe (Read-Only)**:
+   - Run the probe script on Pocket AIS via ADB and attach or summarize the output in `docs/HANDOFF.md` when handing back:
+     ```bash
+     adb push tools/probe_rk3562_vrr.sh /tmp/
+     adb shell "sh /tmp/probe_rk3562_vrr.sh /tmp/rk3562_vrr_report.txt"
+     adb pull /tmp/rk3562_vrr_report.txt docs/rk3562_vrr_report.txt
+     ```
+   - Key items to report back: `dclk_vop0` parent PLL, decoded `panel-timing` & `nominal_hz`, `dsi,flags` (Video vs Command mode), `vrr_capable` / exposed DRM modes, and measured VOP IRQ Hz.
