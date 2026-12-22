@@ -4,6 +4,19 @@
 - **Branch**: `feat/shaders-frame-blend-rework`
 - **Goal**: Full rework of FluxUI GPU shaders, frame blending (`GhostPass`), 2-pass bezel-masked screen glow (`GlowPass`), and non-pausing in-game live shader/frame-blend preview overlay, adapted from `linkslot` v1.4.5 for Pocket AIS (RK3562 / Mali-G52 GLES2 / 1024×768).
 
+## Step 0: Apply Verified Handoff Patch (1 Command)
+All 4 RetroArch GLSL assets, `licenses/luckluck-slot-glow-NOTICE.txt`, and `crates/flux-app/src/sdl2/gles2.rs` are already committed directly on this branch. Apply the remaining verified patch (tested locally with `cargo test --workspace`: **240 passed, 0 failed**) and push to this same PR branch to trigger GitHub Actions `aarch64` build:
+
+```bash
+git checkout feat/shaders-frame-blend-rework && git pull
+git apply docs/patches/01-ui-and-core.patch
+rm -rf docs/patches
+cargo test --workspace
+git add -A
+git commit -m "feat(shaders): wire full shader set, GPU frame blending, glow pass, and live preview overlay"
+git push
+```
+
 ## What Changed
 1. **GPU Frame Blending (`GhostPass`, `crates/flux-app/src/sdl2/gles2.rs`)**
    - Source-resolution ping-pong double-buffered FBO pass before the main game shader (`FrameBlend::Off | Mix | Ghosting`).
@@ -24,9 +37,6 @@
 5. **Settings & Persistence (`crates/flux-mod/src/lib.rs`, `menu.rs`, `mod.rs`, `render.rs`)**
    - Added `SysMenuItem::FrameBlend` (`GPU 帧混合`) under Display → 画面效果 alongside `画面着色器`.
    - Added `frame_blend` & `platform_frame_blends` to `UserPrefs` (`#[serde(default)]`).
-
-## Verification Done Locally
-- `cargo test --workspace`: **240 passed, 0 failed** (including new unit tests for `filter_to_uniform`, `strip_pragmas` on all 4 GLSL assets, `generate_paper_grain_rgba`, and `FrameBlend::keep_factors` / `LcdResponse::for_platform`).
 
 ## Real-Device Verification Checklist (for Antigravity)
 1. **CI Build & Deploy**: Wait for GitHub Actions `aarch64` build on `feat/shaders-frame-blend-rework`, deploy binary to Pocket AIS, and confirm zero shader compile/link errors in `stderr` (`GhostPass`, `GlowPass`, `FourPass` should NOT log `init disabled`).
