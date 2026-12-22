@@ -1,8 +1,20 @@
 //! Dynamic Mali-G52 / GLES2 fullscreen & native-texture GPU pipeline.
 //! Uses `libloading` at runtime so cross-compilation requires zero target `-dev` headers,
 //! and caches all GLES2 function pointers in `GlFns` to eliminate per-frame `dlsym`.
+//!
+//! Pipeline stages for a game frame:
+//! 1. Upload native-resolution `ARGB8888` frame to `game_tex_id` (`[B, G, R, A]` in `GL_RGBA`).
+//! 2. Optional `GhostPass` (ping-pong source-resolution FBO): 50/50 Mix or exponential LCD
+//!    rise/fall Ghosting, outputting in the same `[B, G, R, A]` channel layout.
+//! 3. Main game shader: either single-pass `GAME_FRAGMENT_SHADER_SRC` (`None`, `SharpBilinear`,
+//!    `Scanline`, analytic-AA `LcdGrid`, `Lcd3x`, `Halftone`, `Simpletex`) or the 4-pass
+//!    RetroArch handheld LCD chain (`FourPass`: `gba-color` -> `nds-color` -> `zfast_lcd` -> `lcd1x`).
+//! 4. Optional bezel artwork overlay (`bezel_tex_id`).
+//! 5. Optional `GlowPass` (2-pass 3x3 blur + bezel-masked edge-spill glow, adapted from
+//!    LUCKLUCK-SLOT MIT, drawn after bezel so glow illuminates transparent bezel holes or open margins).
+//! 6. Optional HUD / live shader-panel overlay (`overlay_tex_id`).
 
-use flux_libretro::{AspectMode, VideoFilter, compute_dest_rect};
+use flux_libretro::{AspectMode, FrameBlend, LcdResponse, VideoFilter, compute_dest_rect};
 
 /// GPU uniform parameters for display panel BCSH, color temperature, eye-care blue-light filter,
 /// handheld LCD color correction, and monochrome GB 4-shade palette.
@@ -102,6 +114,85 @@ void main() {\n\
   gl_FragColor = vec4(rgb, c.a);\n\
 }\n";
 
+/// Source-resolution ping-pong frame blending pass (`FrameBlend::Mix` / `FrameBlend::Ghosting`).
+/// Operates directly in raw `[B, G, R, A]` channel order so output matches `game_tex_id`.
+pub const GHOST_FRAGMENT_SHADER_SRC: &str = "\
+precision mediump float;\n\
+uniform sampler2D u_tex;\n\
+uniform sampler2D u_prev;\n\
+uniform vec2 u_keep;\n\
+varying vec2 v_uv;\n\
+void main() {\n\
+  vec3 now = texture2D(u_tex, v_uv).rgb;\n\
+  vec3 was = texture2D(u_prev, v_uv).rgb;\n\
+  vec3 keep = mix(vec3(u_keep.y), vec3(u_keep.x), step(was, now));\n\
+  vec3 c = mix(now, was, keep);\n\
+  c = mix(c, now, step(abs(now - was), vec3(1.5 / 255.0)));\n\
+  gl_FragColor = vec4(c, 1.0);\n\
+}\n";
+
+/// GlowPass stage 1: 3x3 box blur of the active game texture at native source resolution.
+pub const GLOW_BLUR_FRAGMENT_SHADER_SRC: &str = "\
+precision mediump float;\n\
+uniform sampler2D u_tex;\n\
+uniform vec2 u_texel;\n\
+varying vec2 v_uv;\n\
+void main() {\n\
+  vec3 s = vec3(0.0);\n\
+  for (int y = -1; y <= 1; y++) {\n\
+    for (int x = -1; x <= 1; x++) {\n\
+      s += texture2D(u_tex, v_uv + vec2(float(x), float(y)) * u_texel).rgb;\n\
+    }\n\
+  }\n\
+  gl_FragColor = vec4(s / 9.0, 1.0);\n\
+}\n";
+
+/// GlowPass stage 2 (adapted from LUCKLUCK-SLOT, MIT):
+/// Draws edge-color spill with squared falloff outside `u_win` (`x, y, w, h` in pixels),
+/// masked by `u_mask` (`alpha < 0.5` transparent holes in bezel art, or 1x1 transparent open mask).
+pub const GLOW_REFLECT_FRAGMENT_SHADER_SRC: &str = "\
+#ifdef GL_FRAGMENT_PRECISION_HIGH\n\
+precision highp float;\n\
+#else\n\
+precision mediump float;\n\
+#endif\n\
+uniform sampler2D u_tex;\n\
+uniform sampler2D u_mask;\n\
+uniform vec4 u_win;\n\
+uniform vec2 u_canvas;\n\
+uniform float u_margin;\n\
+uniform float u_gain;\n\
+uniform vec4 u_bcsh;\n\
+uniform vec4 u_color_tint;\n\
+varying vec2 v_uv;\n\
+vec3 apply_bcsh_tint(vec3 col) {\n\
+  col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  col = mix(vec3(luma), col, u_bcsh.z);\n\
+  float angle = u_bcsh.w;\n\
+  if (abs(angle) > 0.001) {\n\
+    float ca = cos(angle);\n\
+    float sa = sin(angle);\n\
+    vec3 k = vec3(0.57735027);\n\
+    col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
+  }\n\
+  col *= u_color_tint.rgb;\n\
+  return clamp(col, 0.0, 1.0);\n\
+}\n\
+void main() {\n\
+  vec2 panel = v_uv * u_canvas;\n\
+  vec2 t = (panel - u_win.xy) / max(u_win.zw, vec2(1.0));\n\
+  vec2 m = clamp(t, 0.0, 1.0);\n\
+  vec2 d = max(vec2(0.0), max(-t, t - 1.0)) * u_win.zw;\n\
+  float fade = clamp(1.0 - max(d.x, d.y) / max(u_margin, 1.0), 0.0, 1.0);\n\
+  fade *= fade;\n\
+  float outside = step(0.0, max(max(-t.x, t.x - 1.0), max(-t.y, t.y - 1.0)));\n\
+  float hole = step(texture2D(u_mask, v_uv).a, 0.5);\n\
+  vec4 raw = texture2D(u_tex, m);\n\
+  vec3 c = apply_bcsh_tint(vec3(raw.b, raw.g, raw.r));\n\
+  gl_FragColor = vec4(c, fade * outside * hole * u_gain);\n\
+}\n";
+
 pub const GAME_FRAGMENT_SHADER_SRC: &str = "\
 #ifdef GL_FRAGMENT_PRECISION_HIGH\n\
 precision highp float;\n\
@@ -109,6 +200,7 @@ precision highp float;\n\
 precision mediump float;\n\
 #endif\n\
 uniform sampler2D u_tex;\n\
+uniform sampler2D u_paper;\n\
 uniform int u_filter;\n\
 uniform vec2 u_src_size;\n\
 uniform vec2 u_dst_size;\n\
@@ -117,6 +209,14 @@ uniform vec4 u_color_tint;\n\
 uniform int u_handheld_mode;\n\
 uniform int u_gb_palette;\n\
 varying vec2 v_uv;\n\
+const float PI = 3.141592654;\n\
+vec3 sample_rgb(vec2 uv) {\n\
+  vec4 raw = texture2D(u_tex, clamp(uv, 0.0, 1.0));\n\
+  return vec3(raw.b, raw.g, raw.r);\n\
+}\n\
+vec2 grid_band(vec2 x) {\n\
+  return floor(x) / 3.0 + min(fract(x), vec2(1.0 / 3.0));\n\
+}\n\
 vec3 sample_gb_palette(float g, int pal) {\n\
   vec3 c0 = vec3(0.059, 0.220, 0.059);\n\
   vec3 c1 = vec3(0.188, 0.384, 0.188);\n\
@@ -128,48 +228,48 @@ vec3 sample_gb_palette(float g, int pal) {\n\
     c2 = vec3(0.604, 0.651, 0.588);\n\
     c3 = vec3(0.863, 0.894, 0.839);\n\
   } else if (pal == 3) {\n\
-    c0 = vec3(0.039, 0.165, 0.176);\n\
-    c1 = vec3(0.114, 0.369, 0.388);\n\
-    c2 = vec3(0.314, 0.647, 0.620);\n\
-    c3 = vec3(0.608, 0.898, 0.831);\n\
+    c0 = vec3(0.024, 0.196, 0.251);\n\
+    c1 = vec3(0.059, 0.388, 0.443);\n\
+    c2 = vec3(0.165, 0.675, 0.690);\n\
+    c3 = vec3(0.420, 0.878, 0.871);\n\
   } else if (pal == 4) {\n\
-    c0 = vec3(0.149, 0.071, 0.016);\n\
-    c1 = vec3(0.431, 0.204, 0.039);\n\
-    c2 = vec3(0.788, 0.471, 0.102);\n\
-    c3 = vec3(0.973, 0.800, 0.400);\n\
+    c0 = vec3(0.165, 0.086, 0.016);\n\
+    c1 = vec3(0.459, 0.251, 0.039);\n\
+    c2 = vec3(0.784, 0.510, 0.098);\n\
+    c3 = vec3(0.980, 0.816, 0.420);\n\
   } else if (pal == 5) {\n\
-    c0 = vec3(0.137, 0.090, 0.063);\n\
-    c1 = vec3(0.420, 0.298, 0.208);\n\
-    c2 = vec3(0.722, 0.580, 0.431);\n\
-    c3 = vec3(0.949, 0.894, 0.788);\n\
+    c0 = vec3(0.196, 0.129, 0.086);\n\
+    c1 = vec3(0.478, 0.314, 0.204);\n\
+    c2 = vec3(0.769, 0.592, 0.412);\n\
+    c3 = vec3(0.961, 0.902, 0.784);\n\
   }\n\
-  float t = clamp(g, 0.0, 1.0) * 3.0;\n\
+  float t = clamp(g * 3.0, 0.0, 3.0);\n\
   if (t < 1.0) return mix(c0, c1, t);\n\
   if (t < 2.0) return mix(c1, c2, t - 1.0);\n\
   return mix(c2, c3, t - 2.0);\n\
 }\n\
-vec3 apply_handheld_color(vec3 rgb, int mode) {\n\
+vec3 apply_handheld_color(vec3 col, int mode) {\n\
   if (mode == 1) {\n\
-    vec3 lin = pow(max(clamp(rgb, 0.0, 1.0), vec3(0.00001)), vec3(2.6));\n\
-    vec3 corr = vec3(\n\
-      0.84 * lin.r + 0.14 * lin.g + 0.02 * lin.b,\n\
-      0.08 * lin.r + 0.78 * lin.g + 0.14 * lin.b,\n\
-      0.06 * lin.r + 0.16 * lin.g + 0.78 * lin.b\n\
+    vec3 lin = pow(clamp(col, 0.0, 1.0), vec3(2.8));\n\
+    vec3 cor = vec3(\n\
+      dot(lin, vec3(0.84, 0.12, 0.04)),\n\
+      dot(lin, vec3(0.07, 0.76, 0.17)),\n\
+      dot(lin, vec3(0.04, 0.18, 0.78))\n\
     );\n\
-    return pow(max(clamp(corr, 0.0, 1.0), vec3(0.00001)), vec3(1.0 / 2.2));\n\
+    return pow(clamp(cor, 0.0, 1.0), vec3(1.0 / 2.2));\n\
   } else if (mode == 2) {\n\
-    vec3 lin = pow(max(clamp(rgb, 0.0, 1.0), vec3(0.00001)), vec3(2.4));\n\
-    vec3 corr = vec3(\n\
-      0.82 * lin.r + 0.16 * lin.g + 0.02 * lin.b,\n\
-      0.06 * lin.r + 0.76 * lin.g + 0.18 * lin.b,\n\
-      0.10 * lin.r + 0.14 * lin.g + 0.76 * lin.b\n\
+    vec3 lin = pow(clamp(col, 0.0, 1.0), vec3(2.4));\n\
+    vec3 cor = vec3(\n\
+      dot(lin, vec3(0.82, 0.14, 0.04)),\n\
+      dot(lin, vec3(0.06, 0.78, 0.16)),\n\
+      dot(lin, vec3(0.03, 0.14, 0.83))\n\
     );\n\
-    return pow(max(clamp(corr, 0.0, 1.0), vec3(0.00001)), vec3(1.0 / 2.2));\n\
+    return pow(clamp(cor, 0.0, 1.0), vec3(1.0 / 2.2));\n\
   } else if (mode == 3) {\n\
-    vec3 soft = pow(max(clamp(rgb, 0.0, 1.0), vec3(0.00001)), vec3(1.12));\n\
-    return mix(vec3(0.06, 0.07, 0.05), vec3(0.94, 0.96, 0.90), soft);\n\
+    float g = dot(col, vec3(0.299, 0.587, 0.114));\n\
+    return mix(vec3(0.09, 0.21, 0.07), vec3(0.62, 0.74, 0.24), g);\n\
   }\n\
-  return rgb;\n\
+  return col;\n\
 }\n\
 vec3 apply_bcsh_tint(vec3 col) {\n\
   col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
@@ -187,43 +287,73 @@ vec3 apply_bcsh_tint(vec3 col) {\n\
 }\n\
 void main() {\n\
   vec2 uv = v_uv;\n\
-  if (u_filter == 1 || u_filter == 3) {\n\
-    vec2 texel = uv * u_src_size - 0.5;\n\
-    vec2 f = fract(texel);\n\
-    vec2 scale = max(u_dst_size / max(u_src_size, vec2(1.0)), vec2(1.0));\n\
-    vec2 sharp = clamp((f - 0.5) * scale + 0.5, 0.0, 1.0);\n\
-    uv = (floor(texel) + 0.5 + sharp) / u_src_size;\n\
+  if (u_filter == 3) {\n\
+    vec2 texel = uv * u_src_size;\n\
+    vec2 f = fract(texel - 0.5);\n\
+    vec2 scale = max(floor(u_dst_size / max(u_src_size, vec2(1.0))), vec2(1.0));\n\
+    vec2 region = 0.5 / scale;\n\
+    vec2 w = smoothstep(vec2(0.5) - region, vec2(0.5) + region, f);\n\
+    uv = (floor(texel - 0.5) + 0.5 + w) / max(u_src_size, vec2(1.0));\n\
   }\n\
-  vec4 c = texture2D(u_tex, uv);\n\
-  vec3 rgb = vec3(c.b, c.g, c.r);\n\
+  vec3 rgb = sample_rgb(uv);\n\
+  if (u_filter == 1) {\n\
+    float phase = fract(v_uv.y * u_src_size.y);\n\
+    float wave = 0.5 - 0.5 * cos(phase * 6.2831853);\n\
+    float mask = mix(0.70, 1.04, wave);\n\
+    rgb = clamp(rgb * mask, 0.0, 1.0);\n\
+  } else if (u_filter == 2) {\n\
+    vec2 f = v_uv * u_src_size;\n\
+    vec2 hp = 0.5 * u_src_size / max(u_dst_size, vec2(1.0));\n\
+    vec2 edge = (grid_band(f + hp) - grid_band(f - hp)) / max(2.0 * hp, vec2(1e-5));\n\
+    rgb *= 1.0 - 0.75 * max(edge.x, edge.y);\n\
+  } else if (u_filter == 4) {\n\
+    vec2 angle = 2.0 * PI * (v_uv * u_src_size - 0.25);\n\
+    vec3 offsets = PI * vec3(0.5, 0.5 - 2.0 / 3.0, 0.5 - 4.0 / 3.0);\n\
+    float yfactor = (16.0 + sin(angle.y)) / 17.0;\n\
+    vec3 xfactors = (4.0 + sin(angle.x + offsets)) / 5.0;\n\
+    rgb *= yfactor * xfactors;\n\
+  } else if (u_filter == 5) {\n\
+    vec2 inv_src = 1.0 / max(u_src_size, vec2(1.0));\n\
+    vec2 f = fract(v_uv * u_src_size);\n\
+    vec2 base = (floor(v_uv * u_src_size) + 0.5) * inv_src;\n\
+    vec3 mid = pow(sample_rgb(base), vec3(2.4));\n\
+    vec3 sum = vec3(0.0);\n\
+    for (int dy = -1; dy <= 1; dy++) {\n\
+      for (int dx = -1; dx <= 1; dx++) {\n\
+        vec2 off = vec2(float(dx), float(dy));\n\
+        vec3 sc = pow(sample_rgb(base + off * inv_src), vec3(2.4));\n\
+        float lum = dot(sc, vec3(0.30, 0.59, 0.11));\n\
+        float bloom = mix(1.05, 0.95, lum);\n\
+        float dist = length(f - (off + 0.5));\n\
+        float w = exp(-2.4 * dist * bloom);\n\
+        sum += sc * w;\n\
+      }\n\
+    }\n\
+    vec3 blended = mix(1.2 * mid, sum, 0.65) + vec3(0.05 * 0.15);\n\
+    rgb = pow(clamp(blended, 0.0, 1.0), vec3(1.0 / 2.4));\n\
+  } else if (u_filter == 6) {\n\
+    vec3 c = pow(clamp(rgb, 0.0, 1.0), vec3(1.05));\n\
+    vec2 cell = fract(v_uv * u_src_size) - 0.5;\n\
+    vec2 x2 = cell * cell;\n\
+    vec2 x4 = x2 * x2;\n\
+    vec2 w = max(vec2(0.0), 48.0 * (x4 - (8.0 / 3.0) * x4 * x2));\n\
+    float lum = dot(c, vec3(0.299, 0.587, 0.114));\n\
+    float hi = clamp(0.65 * max(w.x, w.y) * (0.35 + 0.65 * lum), 0.0, 0.45);\n\
+    c = mix(c, vec3(1.0), hi);\n\
+    float grain = texture2D(u_paper, v_uv * (u_dst_size / 64.0)).r;\n\
+    rgb = clamp(c * grain, 0.0, 1.0);\n\
+  }\n\
   if (u_gb_palette > 0) {\n\
     float g = dot(rgb, vec3(0.299, 0.587, 0.114));\n\
     rgb = sample_gb_palette(g, u_gb_palette);\n\
   } else if (u_handheld_mode > 0) {\n\
     rgb = apply_handheld_color(rgb, u_handheld_mode);\n\
   }\n\
-  if (u_filter == 1) {\n\
-    float lum = dot(rgb, vec3(0.299, 0.587, 0.114));\n\
-    float fy = fract(v_uv.y * u_src_size.y) - 0.5;\n\
-    float beam = cos(clamp(fy * mix(2.8, 2.1, lum), -1.5707963, 1.5707963));\n\
-    beam = beam * beam;\n\
-    float scan = mix(0.62, 1.04, beam);\n\
-    rgb = min(rgb * scan, vec3(1.0));\n\
-  } else if (u_filter == 2) {\n\
-    vec2 scale = u_dst_size / max(u_src_size, vec2(1.0));\n\
-    if (scale.x >= 2.0 && scale.y >= 2.0) {\n\
-      vec2 f = fract(v_uv * u_src_size);\n\
-      vec2 dist_px = min(f, 1.0 - f) * scale;\n\
-      vec2 half_w = clamp(scale * 0.11, 0.45, 1.10);\n\
-      vec2 grid_xy = smoothstep(half_w - 0.5, half_w + 0.5, dist_px);\n\
-      float grid = min(grid_xy.x, grid_xy.y);\n\
-      rgb *= mix(0.76, 1.0, grid);\n\
-    }\n\
-  }\n\
   rgb = apply_bcsh_tint(rgb);\n\
   gl_FragColor = vec4(rgb, 1.0);\n\
 }\n";
 
+/// Kept for shader compatibility checks alongside the upgraded 2-pass `GlowPass`.
 pub const BEZEL_REFLECT_FRAGMENT_SHADER_SRC: &str = "\
 #ifdef GL_FRAGMENT_PRECISION_HIGH\n\
 precision highp float;\n\
@@ -235,10 +365,6 @@ uniform vec4 u_rect;\n\
 uniform vec4 u_bcsh;\n\
 uniform vec4 u_color_tint;\n\
 varying vec2 v_uv;\n\
-vec3 sample_swizzled(vec2 uv) {\n\
-  vec4 c = texture2D(u_tex, clamp(uv, 0.0, 1.0));\n\
-  return vec3(c.b, c.g, c.r);\n\
-}\n\
 vec3 apply_bcsh_tint(vec3 col) {\n\
   col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
   float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
@@ -254,25 +380,82 @@ vec3 apply_bcsh_tint(vec3 col) {\n\
   return clamp(col, 0.0, 1.0);\n\
 }\n\
 void main() {\n\
-  vec2 p = v_uv;\n\
-  vec2 size = max(u_rect.zw - u_rect.xy, vec2(0.0001));\n\
-  vec2 g = (p - u_rect.xy) / size;\n\
-  vec2 edge_dist = max(vec2(0.0), max(u_rect.xy - p, p - u_rect.zw));\n\
-  float dist = length(edge_dist);\n\
-  vec2 refl_uv = clamp(abs(g - 2.0 * floor((g + 1.0) * 0.5)), 0.0, 1.0);\n\
-  float blur_r = 0.025 + dist * 0.18;\n\
-  vec3 col = sample_swizzled(refl_uv);\n\
-  col += sample_swizzled(refl_uv + vec2(blur_r, blur_r));\n\
-  col += sample_swizzled(refl_uv + vec2(-blur_r, blur_r));\n\
-  col += sample_swizzled(refl_uv + vec2(blur_r, -blur_r));\n\
-  col += sample_swizzled(refl_uv + vec2(-blur_r, -blur_r));\n\
-  col *= 0.2;\n\
+  vec2 clamped = clamp(v_uv, u_rect.xy, u_rect.zw);\n\
+  vec2 span = max(u_rect.zw - u_rect.xy, vec2(0.001));\n\
+  vec2 guv = clamp((clamped - u_rect.xy) / span, vec2(0.015), vec2(0.985));\n\
+  vec2 delta = abs(v_uv - clamped);\n\
+  float dist = length(delta);\n\
+  vec2 tap = vec2(0.025, 0.032);\n\
+  vec4 c = texture2D(u_tex, guv) * 0.40\n\
+         + texture2D(u_tex, clamp(guv + vec2(tap.x, 0.0), vec2(0.01), vec2(0.99))) * 0.15\n\
+         + texture2D(u_tex, clamp(guv - vec2(tap.x, 0.0), vec2(0.01), vec2(0.99))) * 0.15\n\
+         + texture2D(u_tex, clamp(guv + vec2(0.0, tap.y), vec2(0.01), vec2(0.99))) * 0.15\n\
+         + texture2D(u_tex, clamp(guv - vec2(0.0, tap.y), vec2(0.01), vec2(0.99))) * 0.15;\n\
+  vec3 rgb = vec3(c.b, c.g, c.r);\n\
   float falloff = exp(-dist * 7.5);\n\
-  float rim = exp(-dist * 120.0) * 0.055;\n\
-  vec3 bezel_rgb = col * (0.24 * falloff) + vec3(0.015, 0.017, 0.022) + vec3(rim) * (0.35 + 0.65 * col);\n\
-  bezel_rgb = apply_bcsh_tint(bezel_rgb);\n\
-  gl_FragColor = vec4(bezel_rgb, 1.0);\n\
+  float glow = mix(0.04, 0.34, falloff);\n\
+  vec3 out_rgb = apply_bcsh_tint(rgb * glow);\n\
+  gl_FragColor = vec4(out_rgb, 1.0);\n\
 }\n";
+
+pub const FOUR_PASS_SOURCES: [&str; 4] = [
+    include_str!("../../assets/four-pass/gba-color.glsl"),
+    include_str!("../../assets/four-pass/nds-color.glsl"),
+    include_str!("../../assets/four-pass/zfast_lcd.glsl"),
+    include_str!("../../assets/four-pass/lcd1x.glsl"),
+];
+
+pub const FOUR_PASS_PARAMETERS: [(&str, f32); 5] = [
+    ("darken_screen", 1.0),
+    ("BORDERMULT", 10.0),
+    ("GBAGAMMA", 0.0),
+    ("BRIGHTEN_SCANLINES", 12.0),
+    ("BRIGHTEN_LCD", 5.0),
+];
+
+/// Strip RetroArch `#pragma` lines which are invalid in standard GLSL ES 1.00.
+pub fn strip_pragmas(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source
+        .lines()
+        .any(|line| line.trim_start().starts_with("#pragma"))
+    {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        if line.trim_start().starts_with("#pragma") {
+            continue;
+        }
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Generate a deterministic 64x64 tileable subtle paper-grain texture (`RGBA8`, range 236..=255)
+/// used by `VideoFilter::Simpletex`.
+pub fn generate_paper_grain_rgba() -> Vec<u8> {
+    const N: usize = 64;
+    let mut out = Vec::with_capacity(N * N * 4);
+    for y in 0..N {
+        for x in 0..N {
+            // Two-octave hash noise for soft organic paper fibers
+            let h1 = hash2d(x as u32, y as u32);
+            let h2 = hash2d((x / 2) as u32, (y / 2) as u32);
+            let combined = (h1 as u16 * 2 + h2 as u16) / 3;
+            let v = 236u8 + ((combined * 19) / 255) as u8;
+            out.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    out
+}
+
+fn hash2d(x: u32, y: u32) -> u8 {
+    let mut n = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263));
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    ((n ^ (n >> 16)) & 0xFF) as u8
+}
 
 pub fn filter_to_uniform(filter: VideoFilter) -> i32 {
     match filter {
@@ -280,62 +463,90 @@ pub fn filter_to_uniform(filter: VideoFilter) -> i32 {
         VideoFilter::Scanline => 1,
         VideoFilter::LcdGrid => 2,
         VideoFilter::SharpBilinear => 3,
+        VideoFilter::Lcd3x => 4,
+        VideoFilter::Halftone => 5,
+        VideoFilter::Simpletex => 6,
+        VideoFilter::FourPass => 7,
     }
 }
 
-/// Convert a pixel destination rect `(x, y, w, h)` inside `(win_w, win_h)` into
-/// 4 `TRIANGLE_STRIP` vertices `(ndc_x, ndc_y, u, v)` with top-left UV = `(0, 0)`.
-pub fn dest_rect_to_ndc(rect: (usize, usize, usize, usize), win_w: usize, win_h: usize) -> [f32; 16] {
-    if win_w == 0 || win_h == 0 || rect.2 == 0 || rect.3 == 0 {
-        return [
-            -1.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 1.0,
-        ];
-    }
-    let (x, y, w, h) = rect;
-    let left = (x as f32 / win_w as f32) * 2.0 - 1.0;
-    let right = ((x + w) as f32 / win_w as f32) * 2.0 - 1.0;
-    let top = 1.0 - (y as f32 / win_h as f32) * 2.0;
-    let bottom = 1.0 - ((y + h) as f32 / win_h as f32) * 2.0;
+/// Convert a pixel destination rectangle `(x, y, w, h)` inside a `win_w x win_h`
+/// viewport into a GLES2 triangle-strip quad `[x_ndc, y_ndc, u, v; 4]`.
+pub fn dest_rect_to_ndc(
+    rect: (usize, usize, usize, usize),
+    win_w: usize,
+    win_h: usize,
+) -> [f32; 16] {
+    let fw = win_w.max(1) as f32;
+    let fh = win_h.max(1) as f32;
+    let left = (rect.0 as f32 / fw) * 2.0 - 1.0;
+    let right = ((rect.0 + rect.2) as f32 / fw) * 2.0 - 1.0;
+    let top = 1.0 - (rect.1 as f32 / fh) * 2.0;
+    let bottom = 1.0 - ((rect.1 + rect.3) as f32 / fh) * 2.0;
     [
-        left, top, 0.0, 0.0, left, bottom, 0.0, 1.0, right, top, 1.0, 0.0, right, bottom, 1.0, 1.0,
+        left, top, 0.0, 0.0,
+        left, bottom, 0.0, 1.0,
+        right, top, 1.0, 0.0,
+        right, bottom, 1.0, 1.0,
     ]
 }
 
 #[cfg(unix)]
 mod unix_gles2 {
     use super::*;
-    use libc::{c_char, c_int, c_uint, c_void};
     use libloading::{Library, Symbol};
-    use std::ffi::{CStr, CString};
+    use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
     use std::ptr;
 
-    const GL_VENDOR: c_uint = 0x1F00;
-    const GL_RENDERER: c_uint = 0x1F01;
-    const GL_COLOR_BUFFER_BIT: c_uint = 0x0000_4000;
-    const GL_TRIANGLE_STRIP: c_uint = 0x0005;
-    const GL_BLEND: c_uint = 0x0BE2;
-    const GL_SRC_ALPHA: c_uint = 0x0302;
-    const GL_ONE_MINUS_SRC_ALPHA: c_uint = 0x0303;
+    const GL_VERTEX_SHADER: c_uint = 0x8B31;
+    const GL_FRAGMENT_SHADER: c_uint = 0x8B30;
+    const GL_COMPILE_STATUS: c_uint = 0x8B81;
+    const GL_LINK_STATUS: c_uint = 0x8B82;
+    const GL_TEXTURE_2D: c_uint = 0x0DE1;
+    const GL_TEXTURE0: c_uint = 0x84C0;
+    const GL_TEXTURE1: c_uint = 0x84C1;
+    const GL_RGBA: c_uint = 0x1908;
     const GL_UNSIGNED_BYTE: c_uint = 0x1401;
     const GL_FLOAT: c_uint = 0x1406;
-    const GL_RGBA: c_uint = 0x1908;
-    const GL_TEXTURE_2D: c_uint = 0x0DE1;
-    const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
+    const GL_TRIANGLE_STRIP: c_uint = 0x0005;
+    const GL_COLOR_BUFFER_BIT: c_uint = 0x0000_4000;
     const GL_TEXTURE_MIN_FILTER: c_uint = 0x2801;
+    const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
     const GL_TEXTURE_WRAP_S: c_uint = 0x2802;
     const GL_TEXTURE_WRAP_T: c_uint = 0x2803;
     const GL_NEAREST: c_int = 0x2600;
     const GL_LINEAR: c_int = 0x2601;
+    const GL_REPEAT: c_int = 0x2901;
     const GL_CLAMP_TO_EDGE: c_int = 0x812F;
-    const GL_TEXTURE0: c_uint = 0x84C0;
-    const GL_FRAGMENT_SHADER: c_uint = 0x8B30;
-    const GL_VERTEX_SHADER: c_uint = 0x8B31;
-    const GL_COMPILE_STATUS: c_uint = 0x8B81;
-    const GL_LINK_STATUS: c_uint = 0x8B82;
+    const GL_VENDOR: c_uint = 0x1F00;
+    const GL_RENDERER: c_uint = 0x1F01;
+    const GL_BLEND: c_uint = 0x0BE2;
+    const GL_SRC_ALPHA: c_uint = 0x0302;
+    const GL_ONE_MINUS_SRC_ALPHA: c_uint = 0x0303;
+    const GL_FRAMEBUFFER: c_uint = 0x8D40;
+    const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
+    const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8CD5;
+    const GL_FRAMEBUFFER_BINDING: c_uint = 0x8CA6;
+    const GL_VIEWPORT: c_uint = 0x0BA2;
 
-    static FULLSCREEN_VERTS: [f32; 16] = [
-        -1.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, 1.0, 1.0,
+    const FULLSCREEN_VERTS: [f32; 16] = [
+        -1.0, 1.0, 0.0, 0.0,
+        -1.0, -1.0, 0.0, 1.0,
+        1.0, 1.0, 1.0, 0.0,
+        1.0, -1.0, 1.0, 1.0,
     ];
+
+    /// Identity quad for offscreen FBO passes: preserves texture row 0 -> FBO row 0.
+    const FBO_COPY_VERTS: [f32; 16] = [
+        -1.0, -1.0, 0.0, 0.0,
+        -1.0, 1.0, 0.0, 1.0,
+        1.0, -1.0, 1.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+    ];
+
+    /// Default glow margin & gain scaled for Pocket AIS 1024x768 panel.
+    const GLOW_MARGIN_PX: f32 = 96.0;
+    const GLOW_GAIN: f32 = 0.75;
 
     type GlViewportFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int);
     type GlClearColorFn = unsafe extern "C" fn(f32, f32, f32, f32);
@@ -343,38 +554,34 @@ mod unix_gles2 {
     type GlUseProgramFn = unsafe extern "C" fn(c_uint);
     type GlActiveTextureFn = unsafe extern "C" fn(c_uint);
     type GlBindTextureFn = unsafe extern "C" fn(c_uint, c_uint);
-    type GlTexImage2DFn = unsafe extern "C" fn(
-        c_uint,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_uint,
-        c_uint,
-        *const c_void,
-    );
-    type GlTexSubImage2DFn = unsafe extern "C" fn(
-        c_uint,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_uint,
-        c_uint,
-        *const c_void,
-    );
+    type GlTexImage2dFn =
+        unsafe extern "C" fn(c_uint, c_int, c_int, c_int, c_int, c_int, c_uint, c_uint, *const c_void);
+    type GlTexSubImage2dFn =
+        unsafe extern "C" fn(c_uint, c_int, c_int, c_int, c_int, c_int, c_uint, c_uint, *const c_void);
     type GlTexParameteriFn = unsafe extern "C" fn(c_uint, c_uint, c_int);
     type GlUniform1iFn = unsafe extern "C" fn(c_int, c_int);
+    type GlUniform1fFn = unsafe extern "C" fn(c_int, f32);
     type GlUniform2fFn = unsafe extern "C" fn(c_int, f32, f32);
     type GlUniform4fFn = unsafe extern "C" fn(c_int, f32, f32, f32, f32);
-    type GlEnableAttribFn = unsafe extern "C" fn(c_uint);
-    type GlAttribPtrFn = unsafe extern "C" fn(c_uint, c_int, c_uint, u8, c_int, *const c_void);
+    type GlUniformMatrix4fvFn = unsafe extern "C" fn(c_int, c_int, u8, *const f32);
+    type GlEnableVertexAttribArrayFn = unsafe extern "C" fn(c_uint);
+    type GlDisableVertexAttribArrayFn = unsafe extern "C" fn(c_uint);
+    type GlVertexAttribPointerFn =
+        unsafe extern "C" fn(c_uint, c_int, c_uint, u8, c_int, *const c_void);
+    type GlVertexAttrib4fFn = unsafe extern "C" fn(c_uint, f32, f32, f32, f32);
     type GlDrawArraysFn = unsafe extern "C" fn(c_uint, c_int, c_int);
     type GlEnableFn = unsafe extern "C" fn(c_uint);
     type GlDisableFn = unsafe extern "C" fn(c_uint);
     type GlBlendFuncFn = unsafe extern "C" fn(c_uint, c_uint);
+    type GlGenTexturesFn = unsafe extern "C" fn(c_int, *mut c_uint);
+    type GlDeleteTexturesFn = unsafe extern "C" fn(c_int, *const c_uint);
+    type GlGenFramebuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
+    type GlDeleteFramebuffersFn = unsafe extern "C" fn(c_int, *const c_uint);
+    type GlBindFramebufferFn = unsafe extern "C" fn(c_uint, c_uint);
+    type GlFramebufferTexture2dFn = unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint, c_int);
+    type GlCheckFramebufferStatusFn = unsafe extern "C" fn(c_uint) -> c_uint;
+    type GlGetIntegervFn = unsafe extern "C" fn(c_uint, *mut c_int);
+    type GlDeleteProgramFn = unsafe extern "C" fn(c_uint);
 
     struct GlFns {
         viewport: GlViewportFn,
@@ -383,114 +590,990 @@ mod unix_gles2 {
         use_program: GlUseProgramFn,
         active_texture: GlActiveTextureFn,
         bind_texture: GlBindTextureFn,
-        tex_image_2d: GlTexImage2DFn,
-        tex_sub_image_2d: GlTexSubImage2DFn,
+        tex_image_2d: GlTexImage2dFn,
+        tex_sub_image_2d: GlTexSubImage2dFn,
         tex_parameteri: GlTexParameteriFn,
         uniform_1i: GlUniform1iFn,
+        uniform_1f: GlUniform1fFn,
         uniform_2f: GlUniform2fFn,
         uniform_4f: GlUniform4fFn,
-        enable_vertex_attrib_array: GlEnableAttribFn,
-        vertex_attrib_pointer: GlAttribPtrFn,
+        uniform_matrix_4fv: GlUniformMatrix4fvFn,
+        enable_vertex_attrib_array: GlEnableVertexAttribArrayFn,
+        disable_vertex_attrib_array: GlDisableVertexAttribArrayFn,
+        vertex_attrib_pointer: GlVertexAttribPointerFn,
+        vertex_attrib_4f: GlVertexAttrib4fFn,
         draw_arrays: GlDrawArraysFn,
         enable: GlEnableFn,
         disable: GlDisableFn,
         blend_func: GlBlendFuncFn,
+        gen_textures: GlGenTexturesFn,
+        delete_textures: GlDeleteTexturesFn,
+        gen_framebuffers: GlGenFramebuffersFn,
+        delete_framebuffers: GlDeleteFramebuffersFn,
+        bind_framebuffer: GlBindFramebufferFn,
+        framebuffer_texture_2d: GlFramebufferTexture2dFn,
+        check_framebuffer_status: GlCheckFramebufferStatusFn,
+        get_integerv: GlGetIntegervFn,
+        delete_program: GlDeleteProgramFn,
     }
 
     impl GlFns {
         unsafe fn load(lib: &Library) -> Result<Self, String> {
-            unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-                let s: Symbol<T> = lib.get(name).map_err(|e| e.to_string())?;
-                Ok(*s)
+            macro_rules! load_sym {
+                ($name:literal, $ty:ty) => {{
+                    let sym: Symbol<$ty> = lib
+                        .get($name)
+                        .map_err(|e| format!("missing GLES2 symbol: {e}"))?;
+                    *sym
+                }};
             }
             Ok(Self {
-                viewport: sym(lib, b"glViewport\0")?,
-                clear_color: sym(lib, b"glClearColor\0")?,
-                clear: sym(lib, b"glClear\0")?,
-                use_program: sym(lib, b"glUseProgram\0")?,
-                active_texture: sym(lib, b"glActiveTexture\0")?,
-                bind_texture: sym(lib, b"glBindTexture\0")?,
-                tex_image_2d: sym(lib, b"glTexImage2D\0")?,
-                tex_sub_image_2d: sym(lib, b"glTexSubImage2D\0")?,
-                tex_parameteri: sym(lib, b"glTexParameteri\0")?,
-                uniform_1i: sym(lib, b"glUniform1i\0")?,
-                uniform_2f: sym(lib, b"glUniform2f\0")?,
-                uniform_4f: sym(lib, b"glUniform4f\0")?,
-                enable_vertex_attrib_array: sym(lib, b"glEnableVertexAttribArray\0")?,
-                vertex_attrib_pointer: sym(lib, b"glVertexAttribPointer\0")?,
-                draw_arrays: sym(lib, b"glDrawArrays\0")?,
-                enable: sym(lib, b"glEnable\0")?,
-                disable: sym(lib, b"glDisable\0")?,
-                blend_func: sym(lib, b"glBlendFunc\0")?,
+                viewport: load_sym!(b"glViewport\0", GlViewportFn),
+                clear_color: load_sym!(b"glClearColor\0", GlClearColorFn),
+                clear: load_sym!(b"glClear\0", GlClearFn),
+                use_program: load_sym!(b"glUseProgram\0", GlUseProgramFn),
+                active_texture: load_sym!(b"glActiveTexture\0", GlActiveTextureFn),
+                bind_texture: load_sym!(b"glBindTexture\0", GlBindTextureFn),
+                tex_image_2d: load_sym!(b"glTexImage2D\0", GlTexImage2dFn),
+                tex_sub_image_2d: load_sym!(b"glTexSubImage2D\0", GlTexSubImage2dFn),
+                tex_parameteri: load_sym!(b"glTexParameteri\0", GlTexParameteriFn),
+                uniform_1i: load_sym!(b"glUniform1i\0", GlUniform1iFn),
+                uniform_1f: load_sym!(b"glUniform1f\0", GlUniform1fFn),
+                uniform_2f: load_sym!(b"glUniform2f\0", GlUniform2fFn),
+                uniform_4f: load_sym!(b"glUniform4f\0", GlUniform4fFn),
+                uniform_matrix_4fv: load_sym!(b"glUniformMatrix4fv\0", GlUniformMatrix4fvFn),
+                enable_vertex_attrib_array: load_sym!(
+                    b"glEnableVertexAttribArray\0",
+                    GlEnableVertexAttribArrayFn
+                ),
+                disable_vertex_attrib_array: load_sym!(
+                    b"glDisableVertexAttribArray\0",
+                    GlDisableVertexAttribArrayFn
+                ),
+                vertex_attrib_pointer: load_sym!(
+                    b"glVertexAttribPointer\0",
+                    GlVertexAttribPointerFn
+                ),
+                vertex_attrib_4f: load_sym!(b"glVertexAttrib4f\0", GlVertexAttrib4fFn),
+                draw_arrays: load_sym!(b"glDrawArrays\0", GlDrawArraysFn),
+                enable: load_sym!(b"glEnable\0", GlEnableFn),
+                disable: load_sym!(b"glDisable\0", GlDisableFn),
+                blend_func: load_sym!(b"glBlendFunc\0", GlBlendFuncFn),
+                gen_textures: load_sym!(b"glGenTextures\0", GlGenTexturesFn),
+                delete_textures: load_sym!(b"glDeleteTextures\0", GlDeleteTexturesFn),
+                gen_framebuffers: load_sym!(b"glGenFramebuffers\0", GlGenFramebuffersFn),
+                delete_framebuffers: load_sym!(b"glDeleteFramebuffers\0", GlDeleteFramebuffersFn),
+                bind_framebuffer: load_sym!(b"glBindFramebuffer\0", GlBindFramebufferFn),
+                framebuffer_texture_2d: load_sym!(
+                    b"glFramebufferTexture2D\0",
+                    GlFramebufferTexture2dFn
+                ),
+                check_framebuffer_status: load_sym!(
+                    b"glCheckFramebufferStatus\0",
+                    GlCheckFramebufferStatusFn
+                ),
+                get_integerv: load_sym!(b"glGetIntegerv\0", GlGetIntegervFn),
+                delete_program: load_sym!(b"glDeleteProgram\0", GlDeleteProgramFn),
             })
         }
     }
 
-    unsafe fn compile_program(lib: &Library, v_src: &str, f_src: &str) -> Result<c_uint, String> {
+    unsafe fn compile_shader(lib: &Library, kind: c_uint, src: &str) -> Result<c_uint, String> {
         type GlCreateShaderFn = unsafe extern "C" fn(c_uint) -> c_uint;
         type GlShaderSourceFn =
             unsafe extern "C" fn(c_uint, c_int, *const *const c_char, *const c_int);
         type GlCompileShaderFn = unsafe extern "C" fn(c_uint);
         type GlGetShaderivFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_int);
+        type GlGetShaderInfoLogFn = unsafe extern "C" fn(c_uint, c_int, *mut c_int, *mut c_char);
+
+        let create: Symbol<GlCreateShaderFn> =
+            lib.get(b"glCreateShader\0").map_err(|e| e.to_string())?;
+        let source: Symbol<GlShaderSourceFn> =
+            lib.get(b"glShaderSource\0").map_err(|e| e.to_string())?;
+        let compile: Symbol<GlCompileShaderFn> =
+            lib.get(b"glCompileShader\0").map_err(|e| e.to_string())?;
+        let get_iv: Symbol<GlGetShaderivFn> =
+            lib.get(b"glGetShaderiv\0").map_err(|e| e.to_string())?;
+        let get_log: Symbol<GlGetShaderInfoLogFn> =
+            lib.get(b"glGetShaderInfoLog\0").map_err(|e| e.to_string())?;
+
+        let shader = create(kind);
+        let ptr = src.as_ptr() as *const c_char;
+        let len = src.len() as c_int;
+        source(shader, 1, &ptr, &len);
+        compile(shader);
+
+        let mut ok: c_int = 0;
+        get_iv(shader, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            let mut buf = vec![0u8; 1024];
+            let mut out_len: c_int = 0;
+            get_log(
+                shader,
+                buf.len() as c_int,
+                &mut out_len,
+                buf.as_mut_ptr() as *mut c_char,
+            );
+            let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]).into_owned();
+            return Err(format!("shader compile error: {msg}"));
+        }
+        Ok(shader)
+    }
+
+    unsafe fn compile_program(lib: &Library, vert_src: &str, frag_src: &str) -> Result<c_uint, String> {
         type GlCreateProgramFn = unsafe extern "C" fn() -> c_uint;
         type GlAttachShaderFn = unsafe extern "C" fn(c_uint, c_uint);
         type GlLinkProgramFn = unsafe extern "C" fn(c_uint);
         type GlGetProgramivFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_int);
+        type GlGetProgramInfoLogFn = unsafe extern "C" fn(c_uint, c_int, *mut c_int, *mut c_char);
+        type GlDeleteShaderFn = unsafe extern "C" fn(c_uint);
 
-        let create_shader: Symbol<GlCreateShaderFn> =
-            lib.get(b"glCreateShader\0").map_err(|e| e.to_string())?;
-        let shader_src: Symbol<GlShaderSourceFn> =
-            lib.get(b"glShaderSource\0").map_err(|e| e.to_string())?;
-        let compile_shader: Symbol<GlCompileShaderFn> =
-            lib.get(b"glCompileShader\0").map_err(|e| e.to_string())?;
-        let get_shaderiv: Symbol<GlGetShaderivFn> =
-            lib.get(b"glGetShaderiv\0").map_err(|e| e.to_string())?;
         let create_prog: Symbol<GlCreateProgramFn> =
             lib.get(b"glCreateProgram\0").map_err(|e| e.to_string())?;
         let attach: Symbol<GlAttachShaderFn> =
             lib.get(b"glAttachShader\0").map_err(|e| e.to_string())?;
         let link: Symbol<GlLinkProgramFn> =
             lib.get(b"glLinkProgram\0").map_err(|e| e.to_string())?;
-        let get_progiv: Symbol<GlGetProgramivFn> =
+        let get_prog_iv: Symbol<GlGetProgramivFn> =
             lib.get(b"glGetProgramiv\0").map_err(|e| e.to_string())?;
+        let get_prog_log: Symbol<GlGetProgramInfoLogFn> =
+            lib.get(b"glGetProgramInfoLog\0").map_err(|e| e.to_string())?;
+        let del_shader: Symbol<GlDeleteShaderFn> =
+            lib.get(b"glDeleteShader\0").map_err(|e| e.to_string())?;
 
-        let vsrc = CString::new(v_src).unwrap();
-        let fsrc = CString::new(f_src).unwrap();
-
-        let vs = create_shader(GL_VERTEX_SHADER);
-        let vs_ptr = vsrc.as_ptr();
-        shader_src(vs, 1, &vs_ptr, ptr::null());
-        compile_shader(vs);
-        let mut ok = 0;
-        get_shaderiv(vs, GL_COMPILE_STATUS, &mut ok);
-        if ok == 0 {
-            return Err("GLES2 vertex shader compile failed".into());
-        }
-
-        let fs = create_shader(GL_FRAGMENT_SHADER);
-        let fs_ptr = fsrc.as_ptr();
-        shader_src(fs, 1, &fs_ptr, ptr::null());
-        compile_shader(fs);
-        get_shaderiv(fs, GL_COMPILE_STATUS, &mut ok);
-        if ok == 0 {
-            return Err("GLES2 fragment shader compile failed".into());
-        }
-
+        let vs = compile_shader(lib, GL_VERTEX_SHADER, vert_src)?;
+        let fs = compile_shader(lib, GL_FRAGMENT_SHADER, frag_src)?;
         let program = create_prog();
         attach(program, vs);
         attach(program, fs);
         link(program);
-        get_progiv(program, GL_LINK_STATUS, &mut ok);
-        if ok == 0 {
-            return Err("GLES2 program link failed".into());
+        del_shader(vs);
+        del_shader(fs);
+
+        let mut linked: c_int = 0;
+        get_prog_iv(program, GL_LINK_STATUS, &mut linked);
+        if linked == 0 {
+            let mut buf = vec![0u8; 1024];
+            let mut out_len: c_int = 0;
+            get_prog_log(
+                program,
+                buf.len() as c_int,
+                &mut out_len,
+                buf.as_mut_ptr() as *mut c_char,
+            );
+            let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]).into_owned();
+            return Err(format!("program link error: {msg}"));
         }
         Ok(program)
+    }
+
+    /// Ping-pong source-resolution FBO pass for GPU frame blending (`Mix` / `Ghosting`).
+    struct GhostPass {
+        program: c_uint,
+        loc_pos: c_int,
+        loc_uv: c_int,
+        loc_tex: c_int,
+        loc_prev: c_int,
+        loc_keep: c_int,
+        fbos: [c_uint; 2],
+        texs: [c_uint; 2],
+        w: i32,
+        h: i32,
+        read_idx: usize,
+        primed: bool,
+    }
+
+    impl GhostPass {
+        unsafe fn new(lib: &Library, gl: &GlFns) -> Result<Self, String> {
+            type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            let get_attrib: Symbol<GlGetAttribLocFn> =
+                lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
+            let get_unif: Symbol<GlGetUniformLocFn> =
+                lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
+
+            let program = compile_program(lib, VERTEX_SHADER_SRC, GHOST_FRAGMENT_SHADER_SRC)?;
+            let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
+            let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
+            let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
+            let loc_prev = get_unif(program, b"u_prev\0".as_ptr() as *const c_char);
+            let loc_keep = get_unif(program, b"u_keep\0".as_ptr() as *const c_char);
+
+            let mut fbos = [0 as c_uint; 2];
+            let mut texs = [0 as c_uint; 2];
+            (gl.gen_framebuffers)(2, fbos.as_mut_ptr());
+            (gl.gen_textures)(2, texs.as_mut_ptr());
+            for &tid in &texs {
+                (gl.bind_texture)(GL_TEXTURE_2D, tid);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            Ok(Self {
+                program,
+                loc_pos,
+                loc_uv,
+                loc_tex,
+                loc_prev,
+                loc_keep,
+                fbos,
+                texs,
+                w: 0,
+                h: 0,
+                read_idx: 0,
+                primed: false,
+            })
+        }
+
+        unsafe fn ensure_size(&mut self, gl: &GlFns, w: i32, h: i32) -> bool {
+            if self.w == w && self.h == h {
+                return true;
+            }
+            let mut prev_fb: c_int = 0;
+            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+            let mut ok = true;
+            for i in 0..2 {
+                (gl.bind_texture)(GL_TEXTURE_2D, self.texs[i]);
+                (gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as c_int,
+                    w,
+                    h,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr::null(),
+                );
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i]);
+                (gl.framebuffer_texture_2d)(
+                    GL_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    self.texs[i],
+                    0,
+                );
+                if (gl.check_framebuffer_status)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                    ok = false;
+                }
+            }
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
+            if ok {
+                self.w = w;
+                self.h = h;
+                self.primed = false;
+            }
+            ok
+        }
+
+        /// Blend `input_tex` against the previous frame and return the blended texture ID.
+        unsafe fn apply(
+            &mut self,
+            gl: &GlFns,
+            input_tex: c_uint,
+            w: i32,
+            h: i32,
+            keep: [f32; 2],
+            reset: bool,
+        ) -> Option<c_uint> {
+            if !self.ensure_size(gl, w, h) {
+                return None;
+            }
+            if reset {
+                self.primed = false;
+            }
+            let write_idx = 1 - self.read_idx;
+            let eff_keep = if self.primed { keep } else { [0.0, 0.0] };
+            let prev_tex = if self.primed {
+                self.texs[self.read_idx]
+            } else {
+                input_tex
+            };
+
+            let mut prev_fb: c_int = 0;
+            let mut prev_vp = [0 as c_int; 4];
+            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
+
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[write_idx]);
+            (gl.viewport)(0, 0, w, h);
+            (gl.disable)(GL_BLEND);
+            (gl.use_program)(self.program);
+
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, input_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            if self.loc_tex >= 0 {
+                (gl.uniform_1i)(self.loc_tex, 0);
+            }
+
+            (gl.active_texture)(GL_TEXTURE1);
+            (gl.bind_texture)(GL_TEXTURE_2D, prev_tex);
+            if self.loc_prev >= 0 {
+                (gl.uniform_1i)(self.loc_prev, 1);
+            }
+            if self.loc_keep >= 0 {
+                (gl.uniform_2f)(self.loc_keep, eff_keep[0], eff_keep[1]);
+            }
+
+            draw_quad_raw(gl, self.loc_pos, self.loc_uv, &FBO_COPY_VERTS);
+
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
+            (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+
+            self.read_idx = write_idx;
+            self.primed = true;
+            Some(self.texs[self.read_idx])
+        }
+
+        unsafe fn destroy(&self, gl: &GlFns) {
+            (gl.delete_program)(self.program);
+            (gl.delete_textures)(2, self.texs.as_ptr());
+            (gl.delete_framebuffers)(2, self.fbos.as_ptr());
+        }
+    }
+
+    /// Two-pass screen glow (3x3 box blur -> bezel-masked edge-spill reflection).
+    struct GlowPass {
+        blur_program: c_uint,
+        blur_loc_pos: c_int,
+        blur_loc_uv: c_int,
+        blur_loc_tex: c_int,
+        blur_loc_texel: c_int,
+        reflect_program: c_uint,
+        ref_loc_pos: c_int,
+        ref_loc_uv: c_int,
+        ref_loc_tex: c_int,
+        ref_loc_mask: c_int,
+        ref_loc_win: c_int,
+        ref_loc_canvas: c_int,
+        ref_loc_margin: c_int,
+        ref_loc_gain: c_int,
+        ref_loc_bcsh: c_int,
+        ref_loc_tint: c_int,
+        blur_fbo: c_uint,
+        blur_tex: c_uint,
+        open_mask_tex: c_uint,
+        w: i32,
+        h: i32,
+    }
+
+    impl GlowPass {
+        unsafe fn new(lib: &Library, gl: &GlFns) -> Result<Self, String> {
+            type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            let get_attrib: Symbol<GlGetAttribLocFn> =
+                lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
+            let get_unif: Symbol<GlGetUniformLocFn> =
+                lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
+
+            let blur_program =
+                compile_program(lib, VERTEX_SHADER_SRC, GLOW_BLUR_FRAGMENT_SHADER_SRC)?;
+            let blur_loc_pos = get_attrib(blur_program, b"a_pos\0".as_ptr() as *const c_char);
+            let blur_loc_uv = get_attrib(blur_program, b"a_uv\0".as_ptr() as *const c_char);
+            let blur_loc_tex = get_unif(blur_program, b"u_tex\0".as_ptr() as *const c_char);
+            let blur_loc_texel = get_unif(blur_program, b"u_texel\0".as_ptr() as *const c_char);
+
+            let reflect_program =
+                compile_program(lib, VERTEX_SHADER_SRC, GLOW_REFLECT_FRAGMENT_SHADER_SRC)?;
+            let ref_loc_pos = get_attrib(reflect_program, b"a_pos\0".as_ptr() as *const c_char);
+            let ref_loc_uv = get_attrib(reflect_program, b"a_uv\0".as_ptr() as *const c_char);
+            let ref_loc_tex = get_unif(reflect_program, b"u_tex\0".as_ptr() as *const c_char);
+            let ref_loc_mask = get_unif(reflect_program, b"u_mask\0".as_ptr() as *const c_char);
+            let ref_loc_win = get_unif(reflect_program, b"u_win\0".as_ptr() as *const c_char);
+            let ref_loc_canvas = get_unif(reflect_program, b"u_canvas\0".as_ptr() as *const c_char);
+            let ref_loc_margin = get_unif(reflect_program, b"u_margin\0".as_ptr() as *const c_char);
+            let ref_loc_gain = get_unif(reflect_program, b"u_gain\0".as_ptr() as *const c_char);
+            let ref_loc_bcsh = get_unif(reflect_program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let ref_loc_tint =
+                get_unif(reflect_program, b"u_color_tint\0".as_ptr() as *const c_char);
+
+            let mut blur_fbo: c_uint = 0;
+            let mut texs = [0 as c_uint; 2];
+            (gl.gen_framebuffers)(1, &mut blur_fbo);
+            (gl.gen_textures)(2, texs.as_mut_ptr());
+            let [blur_tex, open_mask_tex] = texs;
+
+            (gl.bind_texture)(GL_TEXTURE_2D, blur_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+            // 1x1 fully transparent mask (alpha = 0) when no bezel artwork is active.
+            let transparent_px: [u8; 4] = [0, 0, 0, 0];
+            (gl.bind_texture)(GL_TEXTURE_2D, open_mask_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                1,
+                1,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                transparent_px.as_ptr() as *const c_void,
+            );
+
+            Ok(Self {
+                blur_program,
+                blur_loc_pos,
+                blur_loc_uv,
+                blur_loc_tex,
+                blur_loc_texel,
+                reflect_program,
+                ref_loc_pos,
+                ref_loc_uv,
+                ref_loc_tex,
+                ref_loc_mask,
+                ref_loc_win,
+                ref_loc_canvas,
+                ref_loc_margin,
+                ref_loc_gain,
+                ref_loc_bcsh,
+                ref_loc_tint,
+                blur_fbo,
+                blur_tex,
+                open_mask_tex,
+                w: 0,
+                h: 0,
+            })
+        }
+
+        unsafe fn ensure_size(&mut self, gl: &GlFns, w: i32, h: i32) -> bool {
+            if self.w == w && self.h == h {
+                return true;
+            }
+            let mut prev_fb: c_int = 0;
+            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.blur_tex);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                w,
+                h,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                ptr::null(),
+            );
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.blur_fbo);
+            (gl.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.blur_tex,
+                0,
+            );
+            let ok = (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
+            if ok {
+                self.w = w;
+                self.h = h;
+            }
+            ok
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw(
+            &mut self,
+            gl: &GlFns,
+            src_tex: c_uint,
+            src_w: i32,
+            src_h: i32,
+            rect: (usize, usize, usize, usize),
+            win_w: i32,
+            win_h: i32,
+            mask_tex: Option<c_uint>,
+            color: DisplayColorUniforms,
+        ) {
+            if !self.ensure_size(gl, src_w, src_h) {
+                return;
+            }
+            let mut prev_fb: c_int = 0;
+            let mut prev_vp = [0 as c_int; 4];
+            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
+
+            // Pass 1: 3x3 box blur into source-resolution FBO.
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.blur_fbo);
+            (gl.viewport)(0, 0, src_w, src_h);
+            (gl.disable)(GL_BLEND);
+            (gl.use_program)(self.blur_program);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, src_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            if self.blur_loc_tex >= 0 {
+                (gl.uniform_1i)(self.blur_loc_tex, 0);
+            }
+            if self.blur_loc_texel >= 0 {
+                (gl.uniform_2f)(
+                    self.blur_loc_texel,
+                    1.0 / src_w.max(1) as f32,
+                    1.0 / src_h.max(1) as f32,
+                );
+            }
+            draw_quad_raw(gl, self.blur_loc_pos, self.blur_loc_uv, &FBO_COPY_VERTS);
+
+            // Pass 2: Edge-spill reflection blended onto main framebuffer (after bezel).
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
+            (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+            (gl.enable)(GL_BLEND);
+            (gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (gl.use_program)(self.reflect_program);
+
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.blur_tex);
+            if self.ref_loc_tex >= 0 {
+                (gl.uniform_1i)(self.ref_loc_tex, 0);
+            }
+            (gl.active_texture)(GL_TEXTURE1);
+            (gl.bind_texture)(GL_TEXTURE_2D, mask_tex.unwrap_or(self.open_mask_tex));
+            if self.ref_loc_mask >= 0 {
+                (gl.uniform_1i)(self.ref_loc_mask, 1);
+            }
+            if self.ref_loc_win >= 0 {
+                (gl.uniform_4f)(
+                    self.ref_loc_win,
+                    rect.0 as f32,
+                    rect.1 as f32,
+                    rect.2.max(1) as f32,
+                    rect.3.max(1) as f32,
+                );
+            }
+            if self.ref_loc_canvas >= 0 {
+                (gl.uniform_2f)(self.ref_loc_canvas, win_w.max(1) as f32, win_h.max(1) as f32);
+            }
+            if self.ref_loc_margin >= 0 {
+                (gl.uniform_1f)(self.ref_loc_margin, GLOW_MARGIN_PX);
+            }
+            if self.ref_loc_gain >= 0 {
+                (gl.uniform_1f)(self.ref_loc_gain, GLOW_GAIN);
+            }
+            set_bcsh_tint_raw(gl, self.ref_loc_bcsh, self.ref_loc_tint, color);
+            draw_quad_raw(gl, self.ref_loc_pos, self.ref_loc_uv, &FULLSCREEN_VERTS);
+
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.disable)(GL_BLEND);
+        }
+
+        unsafe fn destroy(&self, gl: &GlFns) {
+            (gl.delete_program)(self.blur_program);
+            (gl.delete_program)(self.reflect_program);
+            let texs = [self.blur_tex, self.open_mask_tex];
+            (gl.delete_textures)(2, texs.as_ptr());
+            (gl.delete_framebuffers)(1, &self.blur_fbo);
+        }
+    }
+
+    struct FourPassProgram {
+        program: c_uint,
+        loc_vertex_coord: c_int,
+        loc_tex_coord: c_int,
+        loc_color: c_int,
+        loc_mvp: c_int,
+        loc_texture: c_int,
+        loc_frame_dir: c_int,
+        loc_frame_count: c_int,
+        loc_tex_size: c_int,
+        loc_input_size: c_int,
+        loc_orig_input_size: c_int,
+        loc_output_size: c_int,
+        loc_bcsh: c_int,
+        loc_tint: c_int,
+        param_locs: [(c_int, f32); 5],
+    }
+
+    /// RetroArch-compatible 4-pass handheld LCD shader chain:
+    /// `gba-color` -> `nds-color` -> `zfast_lcd` -> `lcd1x`.
+    struct FourPass {
+        passes: Vec<FourPassProgram>,
+        fbos: [c_uint; 2],
+        texs: [c_uint; 2],
+        w: i32,
+        h: i32,
+    }
+
+    impl FourPass {
+        unsafe fn new(lib: &Library, gl: &GlFns) -> Result<Self, String> {
+            type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            let get_attrib: Symbol<GlGetAttribLocFn> =
+                lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
+            let get_unif: Symbol<GlGetUniformLocFn> =
+                lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
+
+            let mut passes = Vec::with_capacity(4);
+            for (idx, raw_src) in FOUR_PASS_SOURCES.iter().enumerate() {
+                let cleaned = strip_pragmas(raw_src);
+                let mut src = cleaned.replace(
+                    "varying COMPAT_PRECISION vec2 invSize;",
+                    "COMPAT_VARYING COMPAT_PRECISION vec2 invSize;",
+                );
+                // Pass 0 reads raw FluxUI ARGB8888 texture ([B,G,R,A] in GL_RGBA), so swizzle once.
+                if idx == 0 {
+                    src = src.replace(
+                        "#define texture(c, d) COMPAT_TEXTURE(c, d)",
+                        "#define texture(c, d) COMPAT_TEXTURE(c, d).bgra",
+                    );
+                }
+                let vert = format!("#version 100\n#define VERTEX\n#define PARAMETER_UNIFORM\n{src}");
+                let frag = if idx == 3 {
+                    format!(
+                        "#version 100\n#define FRAGMENT\n#define PARAMETER_UNIFORM\n#define main retro_main\n{src}\n#undef main\n\
+uniform vec4 u_bcsh;\n\
+uniform vec4 u_color_tint;\n\
+vec3 flux_apply_bcsh(vec3 col) {{\n\
+  col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  col = mix(vec3(luma), col, u_bcsh.z);\n\
+  float angle = u_bcsh.w;\n\
+  if (abs(angle) > 0.001) {{\n\
+    float ca = cos(angle); float sa = sin(angle);\n\
+    vec3 k = vec3(0.57735027);\n\
+    col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
+  }}\n\
+  col *= u_color_tint.rgb;\n\
+  return clamp(col, 0.0, 1.0);\n\
+}}\n\
+void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.0); }}\n"
+                    )
+                } else {
+                    format!("#version 100\n#define FRAGMENT\n#define PARAMETER_UNIFORM\n{src}")
+                };
+
+                let program = compile_program(lib, &vert, &frag)?;
+                let loc_vertex_coord =
+                    get_attrib(program, b"VertexCoord\0".as_ptr() as *const c_char);
+                let loc_tex_coord = get_attrib(program, b"TexCoord\0".as_ptr() as *const c_char);
+                let loc_color = get_attrib(program, b"COLOR\0".as_ptr() as *const c_char);
+                let loc_mvp = get_unif(program, b"MVPMatrix\0".as_ptr() as *const c_char);
+                let loc_texture = get_unif(program, b"Texture\0".as_ptr() as *const c_char);
+                let loc_frame_dir =
+                    get_unif(program, b"FrameDirection\0".as_ptr() as *const c_char);
+                let loc_frame_count =
+                    get_unif(program, b"FrameCount\0".as_ptr() as *const c_char);
+                let loc_tex_size = get_unif(program, b"TextureSize\0".as_ptr() as *const c_char);
+                let loc_input_size = get_unif(program, b"InputSize\0".as_ptr() as *const c_char);
+                let loc_orig_input_size =
+                    get_unif(program, b"OrigInputSize\0".as_ptr() as *const c_char);
+                let loc_output_size = get_unif(program, b"OutputSize\0".as_ptr() as *const c_char);
+                let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
+                let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
+
+                let mut param_locs = [(-1 as c_int, 0.0f32); 5];
+                for (pi, (name, val)) in FOUR_PASS_PARAMETERS.iter().enumerate() {
+                    let cname = std::ffi::CString::new(*name).unwrap();
+                    param_locs[pi] = (get_unif(program, cname.as_ptr()), *val);
+                }
+
+                passes.push(FourPassProgram {
+                    program,
+                    loc_vertex_coord,
+                    loc_tex_coord,
+                    loc_color,
+                    loc_mvp,
+                    loc_texture,
+                    loc_frame_dir,
+                    loc_frame_count,
+                    loc_tex_size,
+                    loc_input_size,
+                    loc_orig_input_size,
+                    loc_output_size,
+                    loc_bcsh,
+                    loc_tint,
+                    param_locs,
+                });
+            }
+
+            let mut fbos = [0 as c_uint; 2];
+            let mut texs = [0 as c_uint; 2];
+            (gl.gen_framebuffers)(2, fbos.as_mut_ptr());
+            (gl.gen_textures)(2, texs.as_mut_ptr());
+            for &tid in &texs {
+                (gl.bind_texture)(GL_TEXTURE_2D, tid);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+
+            Ok(Self {
+                passes,
+                fbos,
+                texs,
+                w: 0,
+                h: 0,
+            })
+        }
+
+        unsafe fn ensure_size(&mut self, gl: &GlFns, w: i32, h: i32) -> bool {
+            if self.w == w && self.h == h {
+                return true;
+            }
+            let mut prev_fb: c_int = 0;
+            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+            let mut ok = true;
+            for i in 0..2 {
+                (gl.bind_texture)(GL_TEXTURE_2D, self.texs[i]);
+                (gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as c_int,
+                    w,
+                    h,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr::null(),
+                );
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i]);
+                (gl.framebuffer_texture_2d)(
+                    GL_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    self.texs[i],
+                    0,
+                );
+                if (gl.check_framebuffer_status)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                    ok = false;
+                }
+            }
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
+            if ok {
+                self.w = w;
+                self.h = h;
+            }
+            ok
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw(
+            &mut self,
+            gl: &GlFns,
+            input_tex: c_uint,
+            src_w: i32,
+            src_h: i32,
+            rect: (usize, usize, usize, usize),
+            win_w: i32,
+            win_h: i32,
+            color: DisplayColorUniforms,
+        ) -> bool {
+            if !self.ensure_size(gl, src_w, src_h) {
+                return false;
+            }
+            let mut prev_fb: c_int = 0;
+            let mut prev_vp = [0 as c_int; 4];
+            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
+            (gl.disable)(GL_BLEND);
+            (gl.active_texture)(GL_TEXTURE0);
+
+            let sw = src_w.max(1) as f32;
+            let sh = src_h.max(1) as f32;
+            let fw = win_w.max(1) as f32;
+            let fh = win_h.max(1) as f32;
+
+            // VertexCoord in [0,1]x[0,1], TexCoord in [0,1]x[0,1]
+            let verts: [f32; 16] = [
+                0.0, 0.0, 0.0, 0.0,
+                1.0, 0.0, 1.0, 0.0,
+                0.0, 1.0, 0.0, 1.0,
+                1.0, 1.0, 1.0, 1.0,
+            ];
+
+            let mut cur_tex = input_tex;
+            for (i, pass) in self.passes.iter().enumerate() {
+                let last = i == 3;
+                let (out_w, out_h, mvp) = if last {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
+                    (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+                    let rx = rect.0 as f32;
+                    let ry = rect.1 as f32;
+                    let rw = rect.2.max(1) as f32;
+                    let rh = rect.3.max(1) as f32;
+                    // Maps (0,0) -> (left, top) and (1,1) -> (right, bottom) in screen NDC
+                    let m = [
+                        2.0 * rw / fw, 0.0, 0.0, 0.0,
+                        0.0, -2.0 * rh / fh, 0.0, 0.0,
+                        0.0, 0.0, 1.0, 0.0,
+                        2.0 * rx / fw - 1.0, 1.0 - 2.0 * ry / fh, 0.0, 1.0,
+                    ];
+                    (rw, rh, m)
+                } else {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i % 2]);
+                    (gl.viewport)(0, 0, src_w, src_h);
+                    // Maps (0,0) -> (-1,-1) and (1,1) -> (1,1) preserving row 0 in FBO
+                    let m = [
+                        2.0, 0.0, 0.0, 0.0,
+                        0.0, 2.0, 0.0, 0.0,
+                        0.0, 0.0, 1.0, 0.0,
+                        -1.0, -1.0, 0.0, 1.0,
+                    ];
+                    (sw, sh, m)
+                };
+
+                (gl.use_program)(pass.program);
+                (gl.bind_texture)(GL_TEXTURE_2D, cur_tex);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+                if pass.loc_texture >= 0 {
+                    (gl.uniform_1i)(pass.loc_texture, 0);
+                }
+                if pass.loc_frame_dir >= 0 {
+                    (gl.uniform_1i)(pass.loc_frame_dir, 1);
+                }
+                if pass.loc_frame_count >= 0 {
+                    (gl.uniform_1i)(pass.loc_frame_count, 0);
+                }
+                if pass.loc_tex_size >= 0 {
+                    (gl.uniform_2f)(pass.loc_tex_size, sw, sh);
+                }
+                if pass.loc_input_size >= 0 {
+                    (gl.uniform_2f)(pass.loc_input_size, sw, sh);
+                }
+                if pass.loc_orig_input_size >= 0 {
+                    (gl.uniform_2f)(pass.loc_orig_input_size, sw, sh);
+                }
+                if pass.loc_output_size >= 0 {
+                    (gl.uniform_2f)(pass.loc_output_size, out_w, out_h);
+                }
+                for &(loc, val) in &pass.param_locs {
+                    if loc >= 0 {
+                        (gl.uniform_1f)(loc, val);
+                    }
+                }
+                if pass.loc_mvp >= 0 {
+                    (gl.uniform_matrix_4fv)(pass.loc_mvp, 1, 0, mvp.as_ptr());
+                }
+                if last {
+                    set_bcsh_tint_raw(gl, pass.loc_bcsh, pass.loc_tint, color);
+                }
+
+                let stride = (4 * std::mem::size_of::<f32>()) as c_int;
+                if pass.loc_vertex_coord >= 0 {
+                    (gl.enable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
+                    (gl.vertex_attrib_pointer)(
+                        pass.loc_vertex_coord as c_uint,
+                        2,
+                        GL_FLOAT,
+                        0,
+                        stride,
+                        verts.as_ptr() as *const c_void,
+                    );
+                }
+                if pass.loc_tex_coord >= 0 {
+                    (gl.enable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
+                    (gl.vertex_attrib_pointer)(
+                        pass.loc_tex_coord as c_uint,
+                        2,
+                        GL_FLOAT,
+                        0,
+                        stride,
+                        verts.as_ptr().add(2) as *const c_void,
+                    );
+                }
+                if pass.loc_color >= 0 {
+                    (gl.disable_vertex_attrib_array)(pass.loc_color as c_uint);
+                    (gl.vertex_attrib_4f)(pass.loc_color as c_uint, 1.0, 1.0, 1.0, 1.0);
+                }
+                (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                if pass.loc_vertex_coord >= 0 {
+                    (gl.disable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
+                }
+                if pass.loc_tex_coord >= 0 {
+                    (gl.disable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
+                }
+
+                if !last {
+                    cur_tex = self.texs[i % 2];
+                }
+            }
+            true
+        }
+
+        unsafe fn destroy(&self, gl: &GlFns) {
+            for p in &self.passes {
+                (gl.delete_program)(p.program);
+            }
+            (gl.delete_textures)(2, self.texs.as_ptr());
+            (gl.delete_framebuffers)(2, self.fbos.as_ptr());
+        }
+    }
+
+    unsafe fn set_bcsh_tint_raw(
+        gl: &GlFns,
+        loc_bcsh: c_int,
+        loc_tint: c_int,
+        color: DisplayColorUniforms,
+    ) {
+        if loc_bcsh >= 0 {
+            (gl.uniform_4f)(
+                loc_bcsh,
+                color.bcsh[0],
+                color.bcsh[1],
+                color.bcsh[2],
+                color.bcsh[3],
+            );
+        }
+        if loc_tint >= 0 {
+            (gl.uniform_4f)(
+                loc_tint,
+                color.tint[0],
+                color.tint[1],
+                color.tint[2],
+                color.tint[3],
+            );
+        }
+    }
+
+    unsafe fn draw_quad_raw(gl: &GlFns, loc_pos: c_int, loc_uv: c_int, verts: &[f32; 16]) {
+        let stride = (4 * std::mem::size_of::<f32>()) as c_int;
+        if loc_pos >= 0 {
+            (gl.enable_vertex_attrib_array)(loc_pos as c_uint);
+            (gl.vertex_attrib_pointer)(
+                loc_pos as c_uint,
+                2,
+                GL_FLOAT,
+                0,
+                stride,
+                verts.as_ptr() as *const c_void,
+            );
+        }
+        if loc_uv >= 0 {
+            (gl.enable_vertex_attrib_array)(loc_uv as c_uint);
+            (gl.vertex_attrib_pointer)(
+                loc_uv as c_uint,
+                2,
+                GL_FLOAT,
+                0,
+                stride,
+                verts.as_ptr().add(2) as *const c_void,
+            );
+        }
+        (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+        if loc_pos >= 0 {
+            (gl.disable_vertex_attrib_array)(loc_pos as c_uint);
+        }
+        if loc_uv >= 0 {
+            (gl.disable_vertex_attrib_array)(loc_uv as c_uint);
+        }
     }
 
     pub struct Gles2Pipeline {
         _lib: Library,
         gl: GlFns,
-        // Fullscreen UI / pause menu pipeline
+        // UI full-canvas pipeline
         tex_id: c_uint,
         program: c_uint,
         loc_pos: c_int,
@@ -502,12 +1585,14 @@ mod unix_gles2 {
         height: i32,
         win_w: i32,
         win_h: i32,
-        // Native game texture + GPU filter + handheld color/palette pipeline
+        // Native game texture + GPU shader pipeline
         game_tex_id: c_uint,
+        paper_tex_id: c_uint,
         game_program: c_uint,
         game_loc_pos: c_int,
         game_loc_uv: c_int,
         game_loc_tex: c_int,
+        game_loc_paper: c_int,
         game_loc_filter: c_int,
         game_loc_src_size: c_int,
         game_loc_dst_size: c_int,
@@ -517,16 +1602,7 @@ mod unix_gles2 {
         game_loc_gb_palette: c_int,
         game_w: i32,
         game_h: i32,
-        game_linear: Option<bool>,
-        // Single-pass reflective bezel pipeline
-        bezel_reflect_program: c_uint,
-        br_loc_pos: c_int,
-        br_loc_uv: c_int,
-        br_loc_tex: c_int,
-        br_loc_rect: c_int,
-        br_loc_bcsh: c_int,
-        br_loc_tint: c_int,
-        // Bezel & overlay alpha-blended pipeline
+        // Alpha-blended bezel & overlay pipeline
         overlay_program: c_uint,
         ov_loc_pos: c_int,
         ov_loc_uv: c_int,
@@ -541,6 +1617,10 @@ mod unix_gles2 {
         overlay_w: i32,
         overlay_h: i32,
         has_overlay: bool,
+        // Optional FBO passes (gracefully degrade if a driver rejects FBO/shader)
+        ghost_pass: Option<GhostPass>,
+        glow_pass: Option<GlowPass>,
+        four_pass: Option<FourPass>,
     }
 
     impl Gles2Pipeline {
@@ -557,7 +1637,6 @@ mod unix_gles2 {
             type GlGetStringFn = unsafe extern "C" fn(c_uint) -> *const c_char;
             type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
-            type GlGenTexturesFn = unsafe extern "C" fn(c_int, *mut c_uint);
 
             if let Ok(get_str) = lib.get::<GlGetStringFn>(b"glGetString\0") {
                 let v = get_str(GL_VENDOR);
@@ -578,8 +1657,6 @@ mod unix_gles2 {
                 lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
-            let gen_tex: Symbol<GlGenTexturesFn> =
-                lib.get(b"glGenTextures\0").map_err(|e| e.to_string())?;
 
             let program = compile_program(&lib, VERTEX_SHADER_SRC, UI_FRAGMENT_SHADER_SRC)?;
             let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
@@ -592,6 +1669,7 @@ mod unix_gles2 {
             let game_loc_pos = get_attrib(game_program, b"a_pos\0".as_ptr() as *const c_char);
             let game_loc_uv = get_attrib(game_program, b"a_uv\0".as_ptr() as *const c_char);
             let game_loc_tex = get_unif(game_program, b"u_tex\0".as_ptr() as *const c_char);
+            let game_loc_paper = get_unif(game_program, b"u_paper\0".as_ptr() as *const c_char);
             let game_loc_filter = get_unif(game_program, b"u_filter\0".as_ptr() as *const c_char);
             let game_loc_src_size =
                 get_unif(game_program, b"u_src_size\0".as_ptr() as *const c_char);
@@ -604,17 +1682,6 @@ mod unix_gles2 {
             let game_loc_gb_palette =
                 get_unif(game_program, b"u_gb_palette\0".as_ptr() as *const c_char);
 
-            let bezel_reflect_program =
-                compile_program(&lib, VERTEX_SHADER_SRC, BEZEL_REFLECT_FRAGMENT_SHADER_SRC)?;
-            let br_loc_pos = get_attrib(bezel_reflect_program, b"a_pos\0".as_ptr() as *const c_char);
-            let br_loc_uv = get_attrib(bezel_reflect_program, b"a_uv\0".as_ptr() as *const c_char);
-            let br_loc_tex = get_unif(bezel_reflect_program, b"u_tex\0".as_ptr() as *const c_char);
-            let br_loc_rect = get_unif(bezel_reflect_program, b"u_rect\0".as_ptr() as *const c_char);
-            let br_loc_bcsh =
-                get_unif(bezel_reflect_program, b"u_bcsh\0".as_ptr() as *const c_char);
-            let br_loc_tint =
-                get_unif(bezel_reflect_program, b"u_color_tint\0".as_ptr() as *const c_char);
-
             let overlay_program =
                 compile_program(&lib, VERTEX_SHADER_SRC, OVERLAY_FRAGMENT_SHADER_SRC)?;
             let ov_loc_pos = get_attrib(overlay_program, b"a_pos\0".as_ptr() as *const c_char);
@@ -624,9 +1691,9 @@ mod unix_gles2 {
             let ov_loc_tint =
                 get_unif(overlay_program, b"u_color_tint\0".as_ptr() as *const c_char);
 
-            let mut tex_ids = [0 as c_uint; 4];
-            gen_tex(4, tex_ids.as_mut_ptr());
-            let [tex_id, game_tex_id, bezel_tex_id, overlay_tex_id] = tex_ids;
+            let mut tex_ids = [0 as c_uint; 5];
+            (gl.gen_textures)(5, tex_ids.as_mut_ptr());
+            let [tex_id, game_tex_id, paper_tex_id, bezel_tex_id, overlay_tex_id] = tex_ids;
 
             // UI texture
             (gl.bind_texture)(GL_TEXTURE_2D, tex_id);
@@ -653,6 +1720,25 @@ mod unix_gles2 {
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+            // Procedural 64x64 paper-grain texture for Simpletex
+            let paper_rgba = generate_paper_grain_rgba();
+            (gl.bind_texture)(GL_TEXTURE_2D, paper_tex_id);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                64,
+                64,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                paper_rgba.as_ptr() as *const c_void,
+            );
+
             // Bezel & overlay textures
             for &tid in &[bezel_tex_id, overlay_tex_id] {
                 (gl.bind_texture)(GL_TEXTURE_2D, tid);
@@ -661,6 +1747,28 @@ mod unix_gles2 {
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             }
+
+            let ghost_pass = match GhostPass::new(&lib, &gl) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("FluxUI GPU: GhostPass init disabled ({e})");
+                    None
+                }
+            };
+            let glow_pass = match GlowPass::new(&lib, &gl) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("FluxUI GPU: GlowPass init disabled ({e})");
+                    None
+                }
+            };
+            let four_pass = match FourPass::new(&lib, &gl) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("FluxUI GPU: FourPass init disabled ({e})");
+                    None
+                }
+            };
 
             Ok(Self {
                 _lib: lib,
@@ -677,10 +1785,12 @@ mod unix_gles2 {
                 win_w,
                 win_h,
                 game_tex_id,
+                paper_tex_id,
                 game_program,
                 game_loc_pos,
                 game_loc_uv,
                 game_loc_tex,
+                game_loc_paper,
                 game_loc_filter,
                 game_loc_src_size,
                 game_loc_dst_size,
@@ -690,14 +1800,6 @@ mod unix_gles2 {
                 game_loc_gb_palette,
                 game_w: 0,
                 game_h: 0,
-                game_linear: Some(false),
-                bezel_reflect_program,
-                br_loc_pos,
-                br_loc_uv,
-                br_loc_tex,
-                br_loc_rect,
-                br_loc_bcsh,
-                br_loc_tint,
                 overlay_program,
                 ov_loc_pos,
                 ov_loc_uv,
@@ -712,60 +1814,10 @@ mod unix_gles2 {
                 overlay_w: 0,
                 overlay_h: 0,
                 has_overlay: false,
+                ghost_pass,
+                glow_pass,
+                four_pass,
             })
-        }
-
-        unsafe fn set_bcsh_tint(
-            &self,
-            loc_bcsh: c_int,
-            loc_tint: c_int,
-            color: DisplayColorUniforms,
-        ) {
-            if loc_bcsh >= 0 {
-                (self.gl.uniform_4f)(
-                    loc_bcsh,
-                    color.bcsh[0],
-                    color.bcsh[1],
-                    color.bcsh[2],
-                    color.bcsh[3],
-                );
-            }
-            if loc_tint >= 0 {
-                (self.gl.uniform_4f)(
-                    loc_tint,
-                    color.tint[0],
-                    color.tint[1],
-                    color.tint[2],
-                    color.tint[3],
-                );
-            }
-        }
-
-        unsafe fn draw_quad(&self, loc_pos: c_int, loc_uv: c_int, verts: &[f32; 16]) {
-            let stride = (4 * std::mem::size_of::<f32>()) as c_int;
-            if loc_pos >= 0 {
-                (self.gl.enable_vertex_attrib_array)(loc_pos as c_uint);
-                (self.gl.vertex_attrib_pointer)(
-                    loc_pos as c_uint,
-                    2,
-                    GL_FLOAT,
-                    0,
-                    stride,
-                    verts.as_ptr() as *const c_void,
-                );
-            }
-            if loc_uv >= 0 {
-                (self.gl.enable_vertex_attrib_array)(loc_uv as c_uint);
-                (self.gl.vertex_attrib_pointer)(
-                    loc_uv as c_uint,
-                    2,
-                    GL_FLOAT,
-                    0,
-                    stride,
-                    verts.as_ptr().add(2) as *const c_void,
-                );
-            }
-            (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
         }
 
         pub unsafe fn draw_argb(
@@ -799,8 +1851,8 @@ mod unix_gles2 {
             if self.loc_tex >= 0 {
                 (self.gl.uniform_1i)(self.loc_tex, 0);
             }
-            self.set_bcsh_tint(self.loc_bcsh, self.loc_tint, color);
-            self.draw_quad(self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+            set_bcsh_tint_raw(&self.gl, self.loc_bcsh, self.loc_tint, color);
+            draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
             Ok(())
         }
 
@@ -906,6 +1958,9 @@ mod unix_gles2 {
             aspect_ratio: f32,
             aspect_mode: AspectMode,
             filter: VideoFilter,
+            frame_blend: FrameBlend,
+            lcd_response: LcdResponse,
+            reset_blend: bool,
             draw_bezel: bool,
             reflective_bezel: bool,
             draw_overlay: bool,
@@ -916,9 +1971,19 @@ mod unix_gles2 {
             (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
             (self.gl.clear)(GL_COLOR_BUFFER_BIT);
 
+            let dst_w = self.win_w.max(1) as usize;
+            let dst_h = self.win_h.max(1) as usize;
+            let mut active_tex: Option<c_uint> = None;
+            let mut active_rect: Option<(usize, usize, usize, usize)> = None;
+            let mut sw_i32: i32 = 0;
+            let mut sh_i32: i32 = 0;
+
             if src_w > 0 && src_h > 0 && src_pixels.len() >= src_w * src_h {
                 let sw = src_w as i32;
                 let sh = src_h as i32;
+                sw_i32 = sw;
+                sh_i32 = sh;
+
                 (self.gl.active_texture)(GL_TEXTURE0);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.game_tex_id);
 
@@ -950,76 +2015,102 @@ mod unix_gles2 {
                     );
                 }
 
-                let dst_w = self.win_w.max(1) as usize;
-                let dst_h = self.win_h.max(1) as usize;
+                // Stage 2: Optional source-resolution GPU frame blending (Mix / Ghosting).
+                let blended_tex = if let Some(keep) = frame_blend.keep_factors(lcd_response) {
+                    if let Some(ghost) = self.ghost_pass.as_mut() {
+                        ghost
+                            .apply(&self.gl, self.game_tex_id, sw, sh, keep, reset_blend)
+                            .unwrap_or(self.game_tex_id)
+                    } else {
+                        self.game_tex_id
+                    }
+                } else {
+                    if let Some(ghost) = self.ghost_pass.as_mut() {
+                        ghost.primed = false;
+                    }
+                    self.game_tex_id
+                };
+
                 let rect = compute_dest_rect(src_w, src_h, aspect_ratio, dst_w, dst_h, aspect_mode);
-                let has_margins =
-                    rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
+                active_tex = Some(blended_tex);
+                active_rect = Some(rect);
 
-                if reflective_bezel && has_margins {
-                    if self.game_linear != Some(true) {
-                        (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                        (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                        self.game_linear = Some(true);
+                // Stage 3: Main game shader (FourPass or single-pass GAME_FRAGMENT_SHADER_SRC).
+                let drew_four_pass = if filter == VideoFilter::FourPass {
+                    if let Some(fp) = self.four_pass.as_mut() {
+                        fp.draw(
+                            &self.gl,
+                            blended_tex,
+                            sw,
+                            sh,
+                            rect,
+                            self.win_w,
+                            self.win_h,
+                            color,
+                        )
+                    } else {
+                        false
                     }
-                    (self.gl.use_program)(self.bezel_reflect_program);
-                    if self.br_loc_tex >= 0 {
-                        (self.gl.uniform_1i)(self.br_loc_tex, 0);
-                    }
-                    if self.br_loc_rect >= 0 {
-                        (self.gl.uniform_4f)(
-                            self.br_loc_rect,
-                            rect.0 as f32 / dst_w as f32,
-                            rect.1 as f32 / dst_h as f32,
-                            (rect.0 + rect.2) as f32 / dst_w as f32,
-                            (rect.1 + rect.3) as f32 / dst_h as f32,
-                        );
-                    }
-                    self.set_bcsh_tint(self.br_loc_bcsh, self.br_loc_tint, color);
-                    self.draw_quad(self.br_loc_pos, self.br_loc_uv, &FULLSCREEN_VERTS);
-                }
+                } else {
+                    false
+                };
 
-                let want_linear =
-                    matches!(filter, VideoFilter::SharpBilinear | VideoFilter::Scanline);
-                if self.game_linear != Some(want_linear) {
+                if !drew_four_pass {
+                    let eff_filter = if filter == VideoFilter::FourPass {
+                        VideoFilter::Lcd3x
+                    } else {
+                        filter
+                    };
+                    let want_linear =
+                        matches!(eff_filter, VideoFilter::SharpBilinear | VideoFilter::Scanline);
                     let mode = if want_linear { GL_LINEAR } else { GL_NEAREST };
+                    (self.gl.active_texture)(GL_TEXTURE0);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, blended_tex);
                     (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
                     (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
-                    self.game_linear = Some(want_linear);
-                }
 
-                (self.gl.use_program)(self.game_program);
-                let verts = dest_rect_to_ndc(rect, dst_w, dst_h);
+                    if eff_filter == VideoFilter::Simpletex {
+                        (self.gl.active_texture)(GL_TEXTURE1);
+                        (self.gl.bind_texture)(GL_TEXTURE_2D, self.paper_tex_id);
+                    }
+                    (self.gl.active_texture)(GL_TEXTURE0);
 
-                if self.game_loc_tex >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_tex, 0);
+                    (self.gl.use_program)(self.game_program);
+                    let verts = dest_rect_to_ndc(rect, dst_w, dst_h);
+
+                    if self.game_loc_tex >= 0 {
+                        (self.gl.uniform_1i)(self.game_loc_tex, 0);
+                    }
+                    if self.game_loc_paper >= 0 {
+                        (self.gl.uniform_1i)(self.game_loc_paper, 1);
+                    }
+                    if self.game_loc_filter >= 0 {
+                        (self.gl.uniform_1i)(self.game_loc_filter, filter_to_uniform(eff_filter));
+                    }
+                    if self.game_loc_src_size >= 0 {
+                        (self.gl.uniform_2f)(self.game_loc_src_size, src_w as f32, src_h as f32);
+                    }
+                    if self.game_loc_dst_size >= 0 {
+                        (self.gl.uniform_2f)(
+                            self.game_loc_dst_size,
+                            rect.2.max(1) as f32,
+                            rect.3.max(1) as f32,
+                        );
+                    }
+                    set_bcsh_tint_raw(&self.gl, self.game_loc_bcsh, self.game_loc_tint, color);
+                    if self.game_loc_handheld_mode >= 0 {
+                        (self.gl.uniform_1i)(self.game_loc_handheld_mode, color.handheld_mode);
+                    }
+                    if self.game_loc_gb_palette >= 0 {
+                        (self.gl.uniform_1i)(self.game_loc_gb_palette, color.gb_palette);
+                    }
+                    draw_quad_raw(&self.gl, self.game_loc_pos, self.game_loc_uv, &verts);
                 }
-                if self.game_loc_filter >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_filter, filter_to_uniform(filter));
-                }
-                if self.game_loc_src_size >= 0 {
-                    (self.gl.uniform_2f)(self.game_loc_src_size, src_w as f32, src_h as f32);
-                }
-                if self.game_loc_dst_size >= 0 {
-                    (self.gl.uniform_2f)(
-                        self.game_loc_dst_size,
-                        rect.2.max(1) as f32,
-                        rect.3.max(1) as f32,
-                    );
-                }
-                self.set_bcsh_tint(self.game_loc_bcsh, self.game_loc_tint, color);
-                if self.game_loc_handheld_mode >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_handheld_mode, color.handheld_mode);
-                }
-                if self.game_loc_gb_palette >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_gb_palette, color.gb_palette);
-                }
-                self.draw_quad(self.game_loc_pos, self.game_loc_uv, &verts);
             }
 
+            // Stage 4: Optional bezel artwork overlay.
             let show_bezel = draw_bezel && self.has_bezel && aspect_mode != AspectMode::Full;
-            let show_overlay = draw_overlay && self.has_overlay;
-            if show_bezel || show_overlay {
+            if show_bezel {
                 (self.gl.enable)(GL_BLEND);
                 (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 (self.gl.use_program)(self.overlay_program);
@@ -1027,19 +2118,83 @@ mod unix_gles2 {
                 if self.ov_loc_tex >= 0 {
                     (self.gl.uniform_1i)(self.ov_loc_tex, 0);
                 }
-                self.set_bcsh_tint(self.ov_loc_bcsh, self.ov_loc_tint, color);
-                if show_bezel {
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
-                    self.draw_quad(self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
+                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                (self.gl.disable)(GL_BLEND);
+            }
+
+            // Stage 5: Optional 2-pass screen glow (drawn AFTER bezel so glow spills through
+            // transparent bezel holes or open margins, BEFORE HUD/shader-panel overlay).
+            if let (Some(src_tex), Some(rect)) = (active_tex, active_rect) {
+                let has_margins =
+                    rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
+                if reflective_bezel && has_margins {
+                    if let Some(glow) = self.glow_pass.as_mut() {
+                        let mask = if show_bezel {
+                            Some(self.bezel_tex_id)
+                        } else {
+                            None
+                        };
+                        glow.draw(
+                            &self.gl,
+                            src_tex,
+                            sw_i32,
+                            sh_i32,
+                            rect,
+                            self.win_w,
+                            self.win_h,
+                            mask,
+                            color,
+                        );
+                    }
                 }
-                if show_overlay {
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.overlay_tex_id);
-                    self.draw_quad(self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+            }
+
+            // Stage 6: Optional HUD / live shader-panel overlay.
+            let show_overlay = draw_overlay && self.has_overlay;
+            if show_overlay {
+                (self.gl.enable)(GL_BLEND);
+                (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                (self.gl.use_program)(self.overlay_program);
+                (self.gl.active_texture)(GL_TEXTURE0);
+                if self.ov_loc_tex >= 0 {
+                    (self.gl.uniform_1i)(self.ov_loc_tex, 0);
                 }
+                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.overlay_tex_id);
+                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
                 (self.gl.disable)(GL_BLEND);
             }
 
             Ok(())
+        }
+    }
+
+    impl Drop for Gles2Pipeline {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(g) = self.ghost_pass.take() {
+                    g.destroy(&self.gl);
+                }
+                if let Some(glw) = self.glow_pass.take() {
+                    glw.destroy(&self.gl);
+                }
+                if let Some(fp) = self.four_pass.take() {
+                    fp.destroy(&self.gl);
+                }
+                (self.gl.delete_program)(self.program);
+                (self.gl.delete_program)(self.game_program);
+                (self.gl.delete_program)(self.overlay_program);
+                let texs = [
+                    self.tex_id,
+                    self.game_tex_id,
+                    self.paper_tex_id,
+                    self.bezel_tex_id,
+                    self.overlay_tex_id,
+                ];
+                (self.gl.delete_textures)(5, texs.as_ptr());
+            }
         }
     }
 }
@@ -1077,6 +2232,10 @@ mod tests {
         assert_eq!(filter_to_uniform(VideoFilter::Scanline), 1);
         assert_eq!(filter_to_uniform(VideoFilter::LcdGrid), 2);
         assert_eq!(filter_to_uniform(VideoFilter::SharpBilinear), 3);
+        assert_eq!(filter_to_uniform(VideoFilter::Lcd3x), 4);
+        assert_eq!(filter_to_uniform(VideoFilter::Halftone), 5);
+        assert_eq!(filter_to_uniform(VideoFilter::Simpletex), 6);
+        assert_eq!(filter_to_uniform(VideoFilter::FourPass), 7);
 
         assert!(VERTEX_SHADER_SRC.contains("a_pos"));
         assert!(VERTEX_SHADER_SRC.contains("a_uv"));
@@ -1085,6 +2244,8 @@ mod tests {
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("GL_FRAGMENT_PRECISION_HIGH"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("precision highp float;"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_filter"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_paper"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("grid_band"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_src_size"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_dst_size"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
@@ -1092,21 +2253,61 @@ mod tests {
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_handheld_mode"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_gb_palette"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("smoothstep"));
-        assert!(GAME_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("raw.b, raw.g, raw.r"));
+        assert!(GHOST_FRAGMENT_SHADER_SRC.contains("u_prev"));
+        assert!(GHOST_FRAGMENT_SHADER_SRC.contains("u_keep"));
+        assert!(GLOW_BLUR_FRAGMENT_SHADER_SRC.contains("u_texel"));
+        assert!(GLOW_REFLECT_FRAGMENT_SHADER_SRC.contains("u_mask"));
+        assert!(GLOW_REFLECT_FRAGMENT_SHADER_SRC.contains("u_margin"));
+        assert!(GLOW_REFLECT_FRAGMENT_SHADER_SRC.contains("u_gain"));
         assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("GL_FRAGMENT_PRECISION_HIGH"));
-        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_rect"));
-        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_tex"));
-        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
-        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("u_color_tint"));
-        assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
         assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
-        assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("u_color_tint"));
-        assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("c.b, c.g, c.r"));
 
         let u = DisplayColorUniforms::from_prefs(&flux_mod::DisplayColorPrefs::default(), Some("gba"));
         assert_eq!(u.handheld_mode, 1);
         assert_eq!(u.gb_palette, 0);
         assert_eq!(u.bcsh, [0.0, 1.0, 1.0, 0.0]);
         assert_eq!(u.tint, [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn four_pass_pragmas_stripped_and_paper_grain_valid() {
+        let mut stripped_any = false;
+        for src in FOUR_PASS_SOURCES {
+            let cleaned = strip_pragmas(src);
+            assert!(
+                !cleaned
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("#pragma")),
+                "a #pragma line survived stripping"
+            );
+            if cleaned.len() != src.len() {
+                stripped_any = true;
+            }
+        }
+        assert!(stripped_any, "expected at least one four-pass shader to have #pragma lines");
+
+        let grain = generate_paper_grain_rgba();
+        assert_eq!(grain.len(), 64 * 64 * 4);
+        for px in grain.chunks_exact(4) {
+            assert!(px[0] >= 236);
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    fn frame_blend_keep_factors_match_lcd_response_curves() {
+        assert_eq!(FrameBlend::Off.keep_factors(LcdResponse::Gba), None);
+        assert_eq!(FrameBlend::Mix.keep_factors(LcdResponse::Gba), Some([0.5, 0.5]));
+        let dmg = FrameBlend::Ghosting.keep_factors(LcdResponse::Dmg).unwrap();
+        let gbc = FrameBlend::Ghosting.keep_factors(LcdResponse::Gbc).unwrap();
+        let gba = FrameBlend::Ghosting.keep_factors(LcdResponse::Gba).unwrap();
+        assert!(dmg[0] > gba[0] && gba[0] > gbc[0]);
+        assert!(dmg[0] > dmg[1] && gba[0] > gba[1] && gbc[0] > gbc[1]);
+        assert_eq!(LcdResponse::for_platform("gb"), LcdResponse::Dmg);
+        assert_eq!(LcdResponse::for_platform("gbc"), LcdResponse::Gbc);
+        assert_eq!(LcdResponse::for_platform("gba"), LcdResponse::Gba);
     }
 }
