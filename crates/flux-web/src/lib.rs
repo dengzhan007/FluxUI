@@ -29,7 +29,7 @@ use flux_libretro::{
 use flux_mod::{
     ALL_PERMISSIONS, BlueLightFilter, DEFAULT_LUA_TIMEOUT_MS, DpadDebounceTier, GbPalette,
     HandheldColorMode, HotkeyConfig, LedColorSource, ModPermissionsStore, PerfProfile, RewindMode,
-    SandboxRuntimePaths, UserPrefs, discover_core_mods, discover_fonts, discover_script_mods,
+    SandboxRuntimePaths, UserPrefs, discover_all_core_mods, discover_fonts, discover_script_mods,
     discover_themes, discover_wallpapers, is_supported_font_ext, is_supported_wallpaper_ext,
     run_script_hook, trigger_hook_for_enabled_mods,
 };
@@ -2092,7 +2092,7 @@ fn handle_request(
             json_response(200, json!({ "themes": themes }))
         }
         (Method::Get, "/api/cores") => {
-            let core_mods: Vec<serde_json::Value> = discover_core_mods(&ctx.mods_roots)
+            let core_mods: Vec<serde_json::Value> = discover_all_core_mods(&ctx.mods_roots)
                 .into_iter()
                 .map(|m| {
                     json!({
@@ -2198,7 +2198,7 @@ fn handle_request(
             let catalog = load_effective_catalog(ctx).unwrap_or_default();
             let stats = PlayStatsStore::load(&ctx.play_stats_path);
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
-            let all_core_mods = discover_core_mods(&ctx.mods_roots);
+            let all_core_mods = discover_all_core_mods(&ctx.mods_roots);
             let mut platforms_json = Vec::new();
             for plat in &catalog.platforms {
                 if !plat_filter.is_empty() && plat.id != plat_filter {

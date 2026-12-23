@@ -180,8 +180,14 @@ theme_color = "#1E3799"
 led_color = "blue"
 rom_dir = "SATURN"
 extensions = ["chd", "m3u", "cue", "iso", "bin"]
-runner = "retroarch"
-core = "yabasanshiro_libretro.so"
+runner = "emmc_bridge"
+wayland = true
+# Stock eMMC ships standalone /usr/bin/yabasanshiro (Wayland Mali g24p0); yabasanshiro_libretro.so remains available as a RetroArch alt core
+core = "/usr/bin/yabasanshiro"
+args = ["-r", "2", "-i", "{chroot_rom}"]
+
+[platforms.env]
+SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
 id = "dc"

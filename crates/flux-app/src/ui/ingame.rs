@@ -550,13 +550,39 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
 }
 
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
-    "beetle_pce_fast_libretro.so",
-    "mame2003_plus_libretro.so",
+    // Host BaseOS libmvec.so.1 lacks GLIBC_2.40 required by eMMC fbneo_libretro.so.
     "fbneo_libretro.so",
+    // Segfaults inside retro_load_game / init prior to env callbacks on Pocket AIS.
+    "mame2003_plus_libretro.so",
+    // 3D HW_RENDER cores defer to RetroArch KMS/GLES3.
     "mupen64plus_next_libretro.so",
     "yabasanshiro_libretro.so",
     "flycast_libretro.so",
 ];
+
+pub(crate) fn should_skip_direct_core(platform_id: &str, core_name: &str, rom_path: &Path) -> bool {
+    if DIRECT_LIBRETRO_DENYLIST.contains(&core_name) {
+        return true;
+    }
+    // `beetle_pce_fast_libretro.so` passes `--smoke-core` cleanly for HuCard `.pce`
+    // (`REAL_OUTPUT`), but segfaults on PCE-CD disc images (`.cue`).
+    if core_name == "beetle_pce_fast_libretro.so" {
+        if platform_id.eq_ignore_ascii_case("pcecd") {
+            return true;
+        }
+        let ext = rom_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(
+            ext.as_deref(),
+            Some("cue" | "chd" | "ccd" | "toc" | "iso" | "bin" | "m3u")
+        ) {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn try_load_direct_core(
     platform: &PlatformDef,
@@ -568,7 +594,7 @@ pub fn try_load_direct_core(
             "disabled via FLUXUI_DIRECT_LIBRETRO=0".into(),
         ));
     }
-    if core_mod.is_none() && DIRECT_LIBRETRO_DENYLIST.contains(&platform.core.as_str()) {
+    if core_mod.is_none() && should_skip_direct_core(&platform.id, &platform.core, &game.rom_path) {
         return Err(LoadError::CoreNotFound(format!(
             "{} routed to RetroArch (direct-libretro denylist)",
             platform.core
@@ -4083,5 +4109,63 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (240, 160));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_libretro_denylist_allows_pce_cart_but_blocks_pcecd_and_incompatible_cores() {
+        // PCE HuCard cartridge passes smoke-core cleanly -> allow direct mode.
+        assert!(!should_skip_direct_core(
+            "pce",
+            "beetle_pce_fast_libretro.so",
+            Path::new("/mnt/sdcard/Roms/PCE/Soldier Blade (USA).pce"),
+        ));
+        assert!(!should_skip_direct_core(
+            "pce",
+            "beetle_pce_libretro.so",
+            Path::new("/mnt/sdcard/Roms/PCE/Soldier Blade (USA).pce"),
+        ));
+        // PCE-CD disc images segfault in direct mode -> route to RetroArch.
+        assert!(should_skip_direct_core(
+            "pcecd",
+            "beetle_pce_fast_libretro.so",
+            Path::new("/mnt/sdcard/Roms/PCECD/DraculaX.cue"),
+        ));
+        assert!(should_skip_direct_core(
+            "pce",
+            "beetle_pce_fast_libretro.so",
+            Path::new("/mnt/sdcard/Roms/PCE/DraculaX.chd"),
+        ));
+        // Incompatible / HW_RENDER cores stay on RetroArch.
+        assert!(should_skip_direct_core(
+            "fbneo",
+            "fbneo_libretro.so",
+            Path::new("/mnt/sdcard/Roms/FBNEO/sfiii3.zip"),
+        ));
+        assert!(should_skip_direct_core(
+            "mame",
+            "mame2003_plus_libretro.so",
+            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
+        ));
+        assert!(should_skip_direct_core(
+            "n64",
+            "mupen64plus_next_libretro.so",
+            Path::new("/mnt/sdcard/Roms/N64/sm64.z64"),
+        ));
+        assert!(should_skip_direct_core(
+            "ss",
+            "yabasanshiro_libretro.so",
+            Path::new("/mnt/sdcard/Roms/SATURN/panzer.chd"),
+        ));
+        assert!(should_skip_direct_core(
+            "dc",
+            "flycast_libretro.so",
+            Path::new("/mnt/sdcard/Roms/DC/sa2.chd"),
+        ));
+        // Verified MAME 2015 alternate core stays allowed for direct mode.
+        assert!(!should_skip_direct_core(
+            "mame",
+            "mame2015_libretro.so",
+            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
+        ));
     }
 }
