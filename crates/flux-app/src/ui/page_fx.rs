@@ -1,21 +1,33 @@
 //! Directional platform / category page-turn transition animation.
 //!
 //! Designed for solid 60 FPS on RK3562 (`1024×768` software `Canvas`):
-//! - Time-based blended quad/cubic ease-out horizontal slide with subtle left/right parallax.
+//! - Time-based blended quad/cubic ease-out slide along either horizontal (`Left`/`Right`/`L1`/`R1`)
+//!   or vertical (`Up`/`Down` in `ListStyle::Carousel` cover-gallery themes) axis with subtle parallax.
 //! - Smooth quadratic ease-out content opacity ramp and ARGB accent-color interpolation
 //!   (leaving `bg_cache` keyed on the target accent to avoid per-frame radial-glow rebuilds).
-//! - Interruptible on rapid `Left`/`Right`/`L1`/`R1` presses with continuous accent hue handoff.
+//! - Interruptible on rapid directional presses with continuous accent hue handoff.
 //! - Honors `AnimationSpeed::{Full, Fast, Off}`.
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W, blend_pixel};
 use flux_mod::AnimationSpeed;
 use std::time::Instant;
 
+/// Axis along which a page-turn transition slides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionAxis {
+    /// Horizontal slide (`Left`/`Right` platform turns in list/grid themes, `L1`/`R1` category tabs).
+    #[default]
+    Horizontal,
+    /// Vertical slide (`Up`/`Down` platform turns in `ListStyle::Carousel` cover-gallery themes).
+    Vertical,
+}
+
 /// Active directional page-turn transition state stored on `AppState`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageTransitionState {
-    /// `+1` = next platform/category (slides in from right), `-1` = previous (slides in from left).
+    /// `+1` = next platform/category (slides in from right/bottom), `-1` = previous (from left/top).
     pub dir: i8,
+    pub axis: TransitionAxis,
     pub started_at: Instant,
     pub duration_ms: u32,
     /// ARGB accent color captured at the moment the transition started (supports mid-flight interruption).
@@ -26,9 +38,12 @@ pub struct PageTransitionState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageTransitionFrame {
     pub active: bool,
+    pub axis: TransitionAxis,
     pub display_accent: u32,
     pub list_dx: i32,
     pub stage_dx: i32,
+    pub list_dy: i32,
+    pub stage_dy: i32,
     pub content_alpha: f32,
     pub sweep_dir: i8,
     pub sweep_progress: f32,
@@ -38,9 +53,12 @@ impl PageTransitionFrame {
     pub fn resting(target_accent: u32) -> Self {
         Self {
             active: false,
+            axis: TransitionAxis::Horizontal,
             display_accent: target_accent,
             list_dx: 0,
             stage_dx: 0,
+            list_dy: 0,
+            stage_dy: 0,
             content_alpha: 1.0,
             sweep_dir: 0,
             sweep_progress: 1.0,
@@ -72,6 +90,11 @@ impl PageTransitionState {
     pub const LIST_SLIDE_PX: f32 = 64.0;
     pub const STAGE_SLIDE_PX: f32 = 84.0;
 
+    /// Vertical slide distances for `ListStyle::Carousel` (`Up`/`Down` platform switching):
+    /// subtle `24px` header/detail travel and `48px` cover-stage travel with zero vertical clipping.
+    pub const VERTICAL_LIST_SLIDE_PX: f32 = 24.0;
+    pub const VERTICAL_STAGE_SLIDE_PX: f32 = 48.0;
+
     pub fn duration_for(speed: AnimationSpeed) -> u32 {
         match speed {
             AnimationSpeed::Full => 360,
@@ -81,16 +104,36 @@ impl PageTransitionState {
     }
 
     pub fn new(dir: i8, from_accent: u32, speed: AnimationSpeed) -> Option<Self> {
-        Self::new_at(dir, from_accent, speed, Instant::now())
+        Self::new_with_axis(dir, TransitionAxis::Horizontal, from_accent, speed)
+    }
+
+    pub fn new_with_axis(
+        dir: i8,
+        axis: TransitionAxis,
+        from_accent: u32,
+        speed: AnimationSpeed,
+    ) -> Option<Self> {
+        Self::new_at_with_axis(dir, axis, from_accent, speed, Instant::now())
     }
 
     pub fn new_at(dir: i8, from_accent: u32, speed: AnimationSpeed, now: Instant) -> Option<Self> {
+        Self::new_at_with_axis(dir, TransitionAxis::Horizontal, from_accent, speed, now)
+    }
+
+    pub fn new_at_with_axis(
+        dir: i8,
+        axis: TransitionAxis,
+        from_accent: u32,
+        speed: AnimationSpeed,
+        now: Instant,
+    ) -> Option<Self> {
         let duration_ms = Self::duration_for(speed);
         if duration_ms == 0 {
             return None;
         }
         Some(Self {
             dir: if dir < 0 { -1 } else { 1 },
+            axis,
             started_at: now,
             duration_ms,
             from_accent,
@@ -136,11 +179,28 @@ impl PageTransitionState {
         if p >= 1.0 {
             return PageTransitionFrame::resting(target_accent);
         }
+        let (list_dx, stage_dx, list_dy, stage_dy) = match self.axis {
+            TransitionAxis::Horizontal => (
+                self.slide_offset_px(p, Self::LIST_SLIDE_PX),
+                self.slide_offset_px(p, Self::STAGE_SLIDE_PX),
+                0,
+                0,
+            ),
+            TransitionAxis::Vertical => (
+                0,
+                0,
+                self.slide_offset_px(p, Self::VERTICAL_LIST_SLIDE_PX),
+                self.slide_offset_px(p, Self::VERTICAL_STAGE_SLIDE_PX),
+            ),
+        };
         PageTransitionFrame {
             active: true,
+            axis: self.axis,
             display_accent: lerp_argb(self.from_accent, target_accent, Self::color_ease(p)),
-            list_dx: self.slide_offset_px(p, Self::LIST_SLIDE_PX),
-            stage_dx: self.slide_offset_px(p, Self::STAGE_SLIDE_PX),
+            list_dx,
+            stage_dx,
+            list_dy,
+            stage_dy,
             content_alpha: Self::content_alpha(p),
             sweep_dir: self.dir,
             sweep_progress: p,
@@ -217,14 +277,18 @@ mod tests {
         let fast = PageTransitionState::new_at(-1, 0xFF38_BDF8, AnimationSpeed::Fast, t0).unwrap();
         assert_eq!(fast.duration_ms, 200);
         assert_eq!(fast.dir, -1);
+        assert_eq!(fast.axis, TransitionAxis::Horizontal);
 
         let full = PageTransitionState::new_at(1, 0xFFFF_0000, AnimationSpeed::Full, t0).unwrap();
         assert_eq!(full.duration_ms, 360);
 
         let f0 = full.sample_at(t0, 0xFF00_00FF);
         assert!(f0.active);
+        assert_eq!(f0.axis, TransitionAxis::Horizontal);
         assert_eq!(f0.list_dx, 64);
         assert_eq!(f0.stage_dx, 84);
+        assert_eq!(f0.list_dy, 0);
+        assert_eq!(f0.stage_dy, 0);
         assert!(f0.stage_dx > f0.list_dx);
         assert!((f0.content_alpha - 0.15).abs() < 0.01);
         assert_eq!(f0.display_accent, 0xFFFF_0000);
@@ -233,14 +297,58 @@ mod tests {
         assert!(f_mid.active);
         assert!(f_mid.list_dx > 0 && f_mid.list_dx < 64);
         assert!(f_mid.stage_dx > f_mid.list_dx);
+        assert_eq!(f_mid.list_dy, 0);
+        assert_eq!(f_mid.stage_dy, 0);
         assert!(f_mid.content_alpha > 0.7 && f_mid.content_alpha < 1.0);
 
         let f_end = full.sample_at(t0 + Duration::from_millis(380), 0xFF00_00FF);
         assert!(!f_end.active);
         assert_eq!(f_end.list_dx, 0);
         assert_eq!(f_end.stage_dx, 0);
+        assert_eq!(f_end.list_dy, 0);
+        assert_eq!(f_end.stage_dy, 0);
         assert_eq!(f_end.content_alpha, 1.0);
         assert_eq!(f_end.display_accent, 0xFF00_00FF);
+    }
+
+    #[test]
+    fn page_transition_vertical_axis_slides_y_only() {
+        let t0 = Instant::now();
+        let down = PageTransitionState::new_at_with_axis(
+            1,
+            TransitionAxis::Vertical,
+            0xFFFF_0000,
+            AnimationSpeed::Full,
+            t0,
+        )
+        .unwrap();
+        let f0 = down.sample_at(t0, 0xFF00_00FF);
+        assert!(f0.active);
+        assert_eq!(f0.axis, TransitionAxis::Vertical);
+        assert_eq!(f0.list_dx, 0);
+        assert_eq!(f0.stage_dx, 0);
+        assert_eq!(f0.list_dy, 24);
+        assert_eq!(f0.stage_dy, 48);
+        assert!(f0.stage_dy > f0.list_dy);
+
+        let up = PageTransitionState::new_at_with_axis(
+            -1,
+            TransitionAxis::Vertical,
+            0xFFFF_0000,
+            AnimationSpeed::Fast,
+            t0,
+        )
+        .unwrap();
+        let u0 = up.sample_at(t0, 0xFF00_00FF);
+        assert_eq!(u0.list_dx, 0);
+        assert_eq!(u0.stage_dx, 0);
+        assert_eq!(u0.list_dy, -24);
+        assert_eq!(u0.stage_dy, -48);
+
+        let u_end = up.sample_at(t0 + Duration::from_millis(220), 0xFF00_00FF);
+        assert!(!u_end.active);
+        assert_eq!(u_end.list_dy, 0);
+        assert_eq!(u_end.stage_dy, 0);
     }
 
     #[test]
@@ -257,7 +365,8 @@ mod tests {
         assert_ne!(mid_accent, blue);
 
         // Rapid second press starts from the in-flight blended accent rather than snapping
-        let second = PageTransitionState::new_at(1, mid_accent, AnimationSpeed::Full, mid_time).unwrap();
+        let second =
+            PageTransitionState::new_at(1, mid_accent, AnimationSpeed::Full, mid_time).unwrap();
         let s0 = second.sample_at(mid_time, green);
         assert_eq!(s0.display_accent, mid_accent);
         let s_end = second.sample_at(mid_time + Duration::from_millis(380), green);
@@ -269,15 +378,21 @@ mod tests {
         let mut canvas = Canvas::new();
         canvas.pixels.fill(0xFF00_0000);
         render_page_sweep_rail(&mut canvas, 55, 1, 0.35, 0xFF38_BDF8);
-        assert!(canvas.pixels[55 * SCREEN_W..57 * SCREEN_W].iter().any(|&p| p != 0xFF00_0000));
+        assert!(canvas.pixels[55 * SCREEN_W..57 * SCREEN_W]
+            .iter()
+            .any(|&p| p != 0xFF00_0000));
 
         canvas.pixels.fill(0xFF00_0000);
         render_page_sweep_rail(&mut canvas, 55, -1, 0.5, 0xFF22_C55E);
-        assert!(canvas.pixels[55 * SCREEN_W..57 * SCREEN_W].iter().any(|&p| p != 0xFF00_0000));
+        assert!(canvas.pixels[55 * SCREEN_W..57 * SCREEN_W]
+            .iter()
+            .any(|&p| p != 0xFF00_0000));
 
         // Finished progress draws nothing
         canvas.pixels.fill(0xFF00_0000);
         render_page_sweep_rail(&mut canvas, 55, 1, 1.0, 0xFF38_BDF8);
-        assert!(canvas.pixels[55 * SCREEN_W..57 * SCREEN_W].iter().all(|&p| p == 0xFF00_0000));
+        assert!(canvas.pixels[55 * SCREEN_W..57 * SCREEN_W]
+            .iter()
+            .all(|&p| p == 0xFF00_0000));
     }
 }
