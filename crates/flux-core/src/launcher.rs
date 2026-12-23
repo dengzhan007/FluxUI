@@ -110,6 +110,9 @@ pub fn ensure_bezel_overlay_cfg(png_path: &Path) -> Option<PathBuf> {
 }
 
 pub fn resolve_chroot_core_path(core: &str) -> String {
+    if let Some(rel) = core.strip_prefix("/run/emmc-sys/") {
+        return format!("/{rel}");
+    }
     if core.starts_with('/') {
         core.to_string()
     } else {
@@ -921,7 +924,7 @@ pub const YABASANSHIRO_RK3562_KEYMAP: &str = r#"{
     "left": { "id": 15, "type": "button", "value": 1 },
     "r": { "id": 7, "type": "button", "value": 1 },
     "right": { "id": 16, "type": "button", "value": 1 },
-    "select": { "id": 8, "type": "button", "value": 1 },
+    "select": { "id": 10, "type": "button", "value": 1 },
     "start": { "id": 9, "type": "button", "value": 1 },
     "up": { "id": 13, "type": "button", "value": 1 },
     "x": { "id": 2, "type": "button", "value": 1 },
@@ -945,6 +948,52 @@ pub fn yabasanshiro_keymap_needs_heal(raw: &str) -> bool {
         return true;
     }
     trimmed.matches("\"id\": -1").count() >= 8 || trimmed.matches("\"id\":-1").count() >= 8
+}
+
+/// EmulationStation XML `input.cfg` for standalone `yabasanshiro` so `rk3562-joystick`
+/// binds `hotkeyenable` (menu toggle) to Pocket AIS `HOME` (`button id="10"`).
+pub const YABASANSHIRO_RK3562_INPUT_CFG: &str = r#"<?xml version="1.0"?>
+<inputList>
+	<inputConfig type="joystick" deviceName="rk3562-joystick" deviceGUID="1900a4dd726b333536322d6a6f797300">
+		<input name="a" type="button" id="1" value="1" />
+		<input name="b" type="button" id="0" value="1" />
+		<input name="down" type="button" id="14" value="1" />
+		<input name="hotkeyenable" type="button" id="10" value="1" />
+		<input name="left" type="button" id="15" value="1" />
+		<input name="leftanalogdown" type="axis" id="1" value="1" />
+		<input name="leftanalogleft" type="axis" id="0" value="-1" />
+		<input name="leftanalogright" type="axis" id="0" value="1" />
+		<input name="leftanalogup" type="axis" id="1" value="-1" />
+		<input name="leftshoulder" type="button" id="4" value="1" />
+		<input name="leftthumb" type="button" id="11" value="1" />
+		<input name="lefttrigger" type="button" id="6" value="1" />
+		<input name="right" type="button" id="16" value="1" />
+		<input name="rightanalogdown" type="axis" id="4" value="1" />
+		<input name="rightanalogleft" type="axis" id="3" value="-1" />
+		<input name="rightanalogright" type="axis" id="3" value="1" />
+		<input name="rightanalogup" type="axis" id="4" value="-1" />
+		<input name="rightshoulder" type="button" id="5" value="1" />
+		<input name="rightthumb" type="button" id="12" value="1" />
+		<input name="righttrigger" type="button" id="7" value="1" />
+		<input name="select" type="button" id="10" value="1" />
+		<input name="start" type="button" id="9" value="1" />
+		<input name="up" type="button" id="13" value="1" />
+		<input name="x" type="button" id="3" value="1" />
+		<input name="y" type="button" id="2" value="1" />
+	</inputConfig>
+</inputList>
+"#;
+
+/// Returns `true` when `yabasanshiro`'s `input.cfg` is missing, doesn't reference
+/// `rk3562-joystick`, or omits the `hotkeyenable` binding required for the `HOME` menu.
+pub fn yabasanshiro_input_cfg_needs_heal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !trimmed.contains("rk3562-joystick")
+        || !trimmed.contains("name=\"hotkeyenable\"")
+        || trimmed.contains("name=\"select\" type=\"button\" id=\"8\"")
 }
 
 pub fn execute_launch_plan_cancellable(
@@ -1126,6 +1175,11 @@ pub fn execute_launch_plan_cancellable_with_opts(
                 let existing_km = std::fs::read_to_string(&keymap_path).unwrap_or_default();
                 if yabasanshiro_keymap_needs_heal(&existing_km) {
                     let _ = std::fs::write(&keymap_path, YABASANSHIRO_RK3562_KEYMAP);
+                }
+                let input_cfg_path = dst.join("input.cfg");
+                let existing_ic = std::fs::read_to_string(&input_cfg_path).unwrap_or_default();
+                if yabasanshiro_input_cfg_needs_heal(&existing_ic) {
+                    let _ = std::fs::write(&input_cfg_path, YABASANSHIRO_RK3562_INPUT_CFG);
                 }
                 #[cfg(unix)]
                 {
@@ -1936,5 +1990,30 @@ mod tests {
         assert!(!yabasanshiro_keymap_needs_heal(YABASANSHIRO_RK3562_KEYMAP));
         assert!(YABASANSHIRO_RK3562_KEYMAP.contains("0_rk3562-joystick_1900a4dd726b333536322d6a6f797300"));
         assert!(YABASANSHIRO_RK3562_KEYMAP.contains("\"start\": { \"id\": 9"));
+
+        assert!(yabasanshiro_input_cfg_needs_heal(""));
+        assert!(yabasanshiro_input_cfg_needs_heal("<inputList></inputList>"));
+        assert!(yabasanshiro_input_cfg_needs_heal(
+            "<inputConfig deviceName=\"rk3562-joystick\"></inputConfig>"
+        ));
+        assert!(!yabasanshiro_input_cfg_needs_heal(YABASANSHIRO_RK3562_INPUT_CFG));
+        assert!(YABASANSHIRO_RK3562_INPUT_CFG.contains("name=\"hotkeyenable\" type=\"button\" id=\"10\""));
+        assert!(YABASANSHIRO_RK3562_INPUT_CFG.contains("name=\"select\" type=\"button\" id=\"10\""));
+        assert!(yabasanshiro_input_cfg_needs_heal(
+            "<inputConfig deviceName=\"rk3562-joystick\"><input name=\"hotkeyenable\" id=\"10\"/><input name=\"select\" type=\"button\" id=\"8\" value=\"1\"/></inputConfig>"
+        ));
+
+        assert_eq!(
+            resolve_chroot_core_path("/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so"),
+            "/usr/lib/libretro/yabasanshiro_libretro.so"
+        );
+        assert_eq!(
+            resolve_chroot_core_path("/usr/lib/libretro/pcsx_rearmed_libretro.so"),
+            "/usr/lib/libretro/pcsx_rearmed_libretro.so"
+        );
+        assert_eq!(
+            resolve_chroot_core_path("mgba_libretro.so"),
+            "/usr/lib/libretro/mgba_libretro.so"
+        );
     }
 }
