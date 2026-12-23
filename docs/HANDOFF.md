@@ -1,6 +1,6 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity` (Read-Only Boot-Time & TF/eMMC Boot-Chain Probe for `FluxOS` 6.12 Single-Image Architecture)
+- **Active Owner**: `Gemini-Web` (Review Phase-0 Boot & Storage Probe Report for `FluxOS` 6.12 Design)
 - **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-2 PASS**, awaiting explicit user approval to merge)
 - **Safety Boundary**: **Strictly read-only.** Do **NOT** write to internal eMMC (`/dev/mmcblk0`) or modify partition tables, U-Boot env, or BaseOS boot scripts.
 
@@ -31,8 +31,89 @@ Before designing the PaperPlaneOS-style bound single-image `FluxOS` (Rockchip `d
    ```
    - Identify total disk footprint of RetroArch cores + standalone emulators, which binaries are `32-bit armhf` vs `64-bit aarch64`, and whether they depend on `libmali` / `Wayland` / `GBM/KMS`.
 
-## Phase-0 Boot & Storage Probe Report (`Antigravity`, Pending)
-- *(Antigravity: append probe results here and switch `Active Owner` back to `Gemini-Web`.)*
+## Phase-0 Boot & Storage Probe Report (`Antigravity`, **DONE — 全程严格只读，未写入 `/dev/mmcblk0` 或修改任何分区/引导**)
+
+### 1. 启动耗时拆解（Boot-Time Breakdown）
+- **实机历史启动统计**（来自 `/mnt/sdcard/baseos-boot.log` 连续 13 次启动记录及 `/run/boot-clock-handoff` = `0.89 1.221 0.899 2.119`）：
+  - **Linux 之前（BootROM → DDR → BL31/BL32 → U-Boot）**：稳态 **`1.22 s`**（偶发 `1.31 s`；cmdline `baseos.uboot_ts=0,51,83,171,177,557,567,616,623`、`baseos.uboot_abs_bi=449`、`baseos.uboot_kdtb_ts=39,12`）
+  - **Linux 内核 → FluxUI 首帧**：稳态 **`0.87–0.97 s`**（多数 **`0.89–0.90 s`**，偶发 `1.56 s`）
+  - **总冷启动时间（上电 → FluxUI 菜单可操作）**：稳态 **`2.09–2.19 s`**（当前本次开机为 `2.119 s`）
+- **Kernel `dmesg` 关键里程碑**（注意 dmesg 时间戳含约 `1.085 s` 偏移）：
+  - `1.085 s`：`Linux version 5.10.226` 启动
+  - `1.380–1.395 s`：`mali ff320000.gpu`（DDK `g25p0-00eac0`, arch `7.4.0 r1p0`）+ `rockchip-vop2`（`1024x768p60`）+ `fb0` 就绪
+  - `1.564 s`：`wlan_platdata_parse_dt: wifi_chip_type = aic8800D80`
+  - `1.615 s` / `1.716 s`：`mmcblk0`（3.69 GiB eMMC）/ `mmcblk1`（14.5 GiB TF）识别完毕
+  - `1.814 s`：根文件系统 `mmcblk1p2`（ext4 无日志，rw）挂载完成
+  - `1.845 s`：`/sbin/init` 启动（`/init -> /bin/busybox init`）
+  - `1.885 s` → `1.966 s`：`/etc/init.d/rcS` **仅耗时 `81 ms`**（挂载 `/usr/lib` squashfs、启动 `baseos-udevd`/`baseos-ledd`、挂载 `/data` ro 与 `/mnt/sdcard`、加载配置后立即拉起前端）
+  - `2.002 s`：`boot-selector-held keys=L1,R1 src=gpio-fast`
+  - **首帧后异步延迟项**：LZ4 ZRAM（512MB）、`aic8800` Wi-Fi（`2.55 s` 出现 `Unknown symbol consume_skb / kmem_cache_alloc_trace` 报错但最终 `4.14–5.26 s` 加载固件、`8.84 s` `wlan0` 连通）、`usb adb (ewdbd)`（`2.87 s`）。
+  - **观察到的小警告**：
+    - `FAT-fs (mmcblk1p4): Volume was not properly unmounted`（需注意断电/强制退出保护与 fsck 策略）
+    - `frontend path map could not be applied for fluxui--pocket-ais`（`baseos-boot.log` 每次启动均提示）
+- **`/tmp/fluxui.log`**：仅记录 `FluxUI GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0` 与离线 SNTP 跳过信息，无启动耗时打点。
+- **内存基线**：`MemTotal: 2027776 kB`（~2 GiB），`MemAvailable: 1877484 kB`。
+
+### 2. TF 卡与 eMMC 分区 / 挂载布局
+- **当前运行 TF 卡（`/dev/mmcblk1`，GPT，`30,375,936` 扇区 / `14.5 GiB`）**：
+  - `p1` (`boot`)：扇区 `32768–294911`（**128 MiB**），未运行时挂载（`/etc/fstab` 注释为 `vfat ro`, `BASEOS_BOOT`, 含 `Image` + `rk3562-ais.dtb` + `extlinux`）
+  - `p2` (`rootfs`, active A 槽)：扇区 `294912–819199`（**256 MiB**），ext4 **无日志**，`rw,relatime` 挂在 `/`（已用 `107.4M / 239.7M`, 48%）
+  - *(预留间隙 — inactive B 槽)*：扇区 `819200–1343487`（**256 MiB**）
+  - `p3` (`userdata`)：扇区 `1343488–1867775`（**256 MiB**），ext4，`/data`（rcS 初始 ro，首帧后 remount rw；已用 `1.3M / 223.7M`）
+  - `p4` (`BASEOS-AIS`)：扇区 `1867776–30375932`（**13.59 GiB**），**实测为 `vfat`（FAT32），并非 `/etc/fstab` 注释所写的 `exfat`**；挂在 `/mnt/sdcard`（已用 `4.2G / 13.6G`, 31%，`codepage=936,iocharset=utf8,shortname=mixed,utf8`）
+  - `/mnt/sdcard` 顶层目录：`.baseos`, `Bezels`, `Bios`, `Cheats`, `Config`, `Fonts`, `Frontends`, `Games`, `Mods`, `Overlays`, `Roms`, `Saves`, `Shaders`, `Wallpapers`, `backup-uboot-pr16`, `baseos-boot.log`, `fluxui`
+- **内置 eMMC（`/dev/mmcblk0`，GPT，`7,733,248` 扇区 / `3.69 GiB`，只读未改动）**：
+  - `p1` (`uboot`): `4 MiB`（`16384–24575`）
+  - `p2` (`trust`): `4 MiB`（`24576–32767`）
+  - `p3` (`aisos`): `2048 MiB`（`32768–4227071`），`vfat` 只读挂于 `/run/emmc-boot`（已用 `1.9G / 2.0G`, 93%）；含 `KERNEL`（37.5M）、`SYSTEM`（1.8G SquashFS）、`extlinux/extlinux.conf`、`device_trees/rk3562-ro520c-lp3x-v10-linux.dtb`（148KB）、`boot.mp4`（9.8M）、`logo.bmp`（2.3M）、`os-release`（`AisOS 1-9d1f78-20261205`, ROCKNIX `RK3562_RG43APRO_RGBox`）
+  - `p4` (`STORAGE`): `1280 MiB`（`4227072–6848511`），`ext4`
+  - `p5` (`rnroms`): `431 MiB`（`6848512–7733214`），`ext4`
+- **关键结论 — 原厂 eMMC（AisOS / ROCKNIX）并不写死 TF 卡 `p1`**：
+  - `/run/emmc-sys/usr/bin/automount` 规则：优先匹配 `LABEL="AISROMS"`；否则遍历所有 `mmcblk[0-9]` / `sd[a-z]` / `nvme[0-9]` 的 `ext4|btrfs|fat|ntfs` 分区（按 `sort -r` **倒序优先最大分区号**），跳过总容量 `<= 8 GiB` 的设备与带 `boot0` 的 eMMC。
+  - 因此 **`FluxOS` 把 `p1` 设为 FAT32/exFAT 共享游戏分区在原厂 eMMC 上完全兼容**（且 Windows 插卡直读友好）；若希望在多分区卡上被原厂系统绝对优先选中，可设为 `LABEL="AISROMS"`（或确保只有一个大于 8GB 的数据分区）。
+- **备注**：设备无 `lsblk`、`file`、`ldd`、`readelf`、`blkid`；本次通过 `/proc/mounts`、`fdisk -l`、`/sys/class/block`、`od` 与 `strings` 完成只读探测。
+
+### 3. 内核配置与引导链
+- **运行内核**：`Linux pocket-ais 5.10.226 #1 SMP Tue Dec 22 05:17:20 UTC 2026 aarch64`（BaseOS TF 自带，GCC 13.3.0 构建）
+- **关键 Kconfig 实测**：
+  - `CONFIG_ARM64_4K_PAGES=y`
+  - `CONFIG_COMPAT=y`（含 `CONFIG_COMPAT_BINFMT_ELF=y`、`CONFIG_COMPAT_32BIT_TIME=y` — **32 位 ARM 用户态已开启**）
+  - `CONFIG_SQUASHFS=y`、`CONFIG_SQUASHFS_ZLIB=y`、`CONFIG_SQUASHFS_LZ4=y`、`CONFIG_SQUASHFS_LZO=y`、`CONFIG_SQUASHFS_XZ=y`（**未启用 `SQUASHFS_ZSTD`**，但内核已编入 `CONFIG_ZSTD_COMPRESS=y`/`DECOMPRESS=y`）
+  - `CONFIG_OVERLAY_FS=y`、`CONFIG_FUSE_FS=y`、`CONFIG_VFAT_FS=y`、`CONFIG_EXFAT_FS=y`（utf8）
+  - `CONFIG_MALI_BIFROST=y`（`PLATFORM_NAME="rk"`；**未启用 `CONFIG_DRM_PANFROST`**）
+  - `CONFIG_BLK_DEV_INITRD=y`
+- **当前 BaseOS `libmali`**：`/usr/lib/aarch64-linux-gnu/libmali-bifrost-g52-g29p1.so`（`57.1M`，`/usr/lib` 来自 `/usr/share/baseos/usr-lib.sqfs` `68.7M` LZ4 SquashFS，解压占用 `179.9M`）；`/dev/dri/card0`, `/dev/dri/renderD128`, `/dev/mali0` 均就绪。
+- **当前引导方式**：
+  - **TF BaseOS**：U-Boot（`uboot-698ce1a-di-12/21/2026`，支持 `baseos.uboot_gpio` 与快速充电参数）→ `extlinux` 加载 TF `p1`（`BASEOS_BOOT`）→ `root=PARTUUID=614e0000-0000 rootfstype=ext4 ro rootwait ... console=ttyFIQ0`（`/mnt/boot` 运行时为空目录）。
+  - **eMMC AisOS**（`/run/emmc-boot/extlinux/extlinux.conf`）：
+    ```
+    LABEL AisOS
+      LINUX /KERNEL
+      FDT /device_trees/rk3562-ro520c-lp3x-v10-linux.dtb
+      APPEND boot=LABEL=AISROCK disk=LABEL=STORAGE quiet nopkmute console=ttyFIQ0,1500000 init=/init
+    ```
+
+### 4. eMMC 核心与独立模拟器体积、ABI 与图形依赖
+- **eMMC `SYSTEM` SquashFS 总体积**：**`1.8G`**（`1,940,615,168` bytes）
+- **解压后主要目录体积**（`/run/emmc-sys`）：
+  - `/usr/lib`：**`2.3G`**（其中 `/usr/lib/libretro` = **`1.1G` / 119 个 64 位 `.so`**；Top 6 大核心 `mame 372M` + `mame2015 116M` + `scummvm 105M` + `fbneo 81M` + `mame2010 66M` + `fbalpha2019 44M` ≈ **`784 MB`**，其余 ~113 个核心约 `~316 MB`）
+  - `/usr/lib32`：**`228.8M`**（含 32 位 `libmali.so.1.9.0` `38.1M`；`/usr/lib32/libretro` 仅 **`5.3M` / 3 个 `.so`**：`desmume 2.9M`, `gpsp 673K`, `pcsx_rearmed 1.3M`）
+  - `/usr/share`：**`924.9M`**（含 `retroarch` `2.8M`）
+  - `/usr/bin`：**`806.6M`**（含非模拟器大件如 `rclone 57M`, `syncthing 21M`, `box64 13.5M` 等）
+  - `/usr/config`：**`292.5M`**（含 `drastic` 目录 **`69.6M`**）
+  - `/usr/local`：**`13.6M`**（含 `mupen64plus` 插件 `8M`）
+- **关键二进制 ABI 与依赖（`od` ELF 头 + `strings` 检索 `.so`）**：
+  - **全部核心/主力独立模拟器均为 64 位 `aarch64` (`ELF64, machine=183`)**：
+    - `retroarch`（15.7M, **aarch64**）：`libEGL`, `libGL`, `libGLESv2/v3`, `libSDL2-2.0`, `libdrm`, `libgbm`, `libwayland-{client,cursor,egl}`, `libvulkan`, `libasound`, `libpulse`, `libpipewire-0.3`
+    - `ppsspp`（17.5M, **aarch64**）：`libEGL`, `libGLESv2`, `libSDL2-2.0`, `libSDL2_ttf-2.0`, `libvulkan`
+    - `flycast`（28.5M, **aarch64**）：`libEGL`, `libGL`, `libGLESv1/v2`, `libdrm`, `libgbm`, `libwayland-{client,cursor,egl}`, `libvulkan`, `libasound`, `libpulse`, `libpipewire-0.3`, `libcurl`
+    - `yabasanshiro`（3.7M, **aarch64**）：`libGLESv2`, `libSDL2-2.0`
+    - `mupen64plus`（82.5K + 8M plugins, **aarch64**）：`libSDL2-2.0`
+    - `drastic`（1.3M, 位于 `/usr/config/drastic/drastic`, **aarch64**）：`libSDL2-2.0`, `libasound`
+    - `duckstation-sa`（32.5M, **aarch64**）：头部特征 `static`（疑似静态链接或打包，未匹配到动态 `.so` 字符串）
+  - **唯一 32 位 `armhf` (`ELF32, machine=40`) 资产**：`retroarch32`（14.5M）与 3 个 lib32 核心（`desmume`, `gpsp`, `pcsx_rearmed`, 5.3M）—— 这些在 `libretro` 64 位侧大多已有替代，**`FluxOS` 6.12 可考虑纯 64 位轻量化镜像（省 ~243 MB）**，除非明确需要 `pcsx_rearmed` 32 位动态重编译性能。
+- **eMMC 图形栈关键提醒**：
+  - eMMC AisOS 使用的是 **`libmali-bifrost-g52-g24p0-wayland-gbm.so`（53.7M）+ `libwayland-*-0.23.1` + `libgbm.so.1`**（与 BaseOS `g29p1` DDK 版本不同，且 BaseOS 当前内核 DDK 为 `g25p0`）。**切至 `develop-6.12` 时需重点验证 Panfrost/Panthor vs 匹配内核版本的 `libmali` 驱动路线**。
 
 ---
 
