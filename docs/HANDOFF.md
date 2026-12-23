@@ -149,6 +149,6 @@
 
 - `211a1da` (`env 65/66`): CI Run `51352945684` **success**（SHA256 `8662ec6e1ea354a6d89a51fb3d3d0d61e3be84692875f147b699b720d5f568d9`）
 - `9092886` (`env 27/6`): CI Run `51358107368` **success**（SHA256 `e50fd973b1a359f524345efc1458e0ed4c2cf009ed95ffb34bade9c254e68afd`）
-- 最终 denylist 更新提交与 CI/部署 SHA256 将在推送后补记。
+- `568fd2a` (denylist 更新 + 排查表): CI Run `51359393787` **success**（Host Check & Test 55s + Build Pocket AIS 1m43s），已部署至 `/mnt/sdcard/Frontends/fluxui` 并重启（SHA256 `6e995e3e1dee30a6040ce6fcfd16471e1b281121b29d5dc236b73abfd960db93`）。
 - **零写入 `/dev/mmcblk0`**：全部部署仅写入 `/mnt/sdcard/Frontends/fluxui`。
 - **实机手操提示**：由于 `pce` / `pcecd` / `mame` 刚移出 denylist，建议在实机 UI 中实际进一次 `Soldier Blade`、`Akumajou Dracula X` 与 `ddonpach` 并验证暂停菜单/退出/快切恢复稳定性。
