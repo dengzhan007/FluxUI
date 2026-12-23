@@ -1,7 +1,7 @@
 # Antigravity Handoff — PR #70：模拟器/核心生态升级（SS 修复 + 街机/PCE 直通 + 备选高性能核心）与 2 处 UI 细微抛光
 
 > **PR**: `dengzhan007/FluxUI#70` (`feat/core-mods-ss-direct-and-ui-polish`)  
-> **Active Owner**: `Antigravity`（需实机 `adb` 探查 eMMC 核心、复现 SS 日志并验证 `--smoke-core`）  
+> **Active Owner**: `Gemini-Web`（已完成实机排查、修复、CI 验证与部署，等待上游验收快照与用户实机试玩后合并）  
 > **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui`；PR 验收完回写本文件，**不要自行合并 PR #70**。
 
 ---
@@ -82,3 +82,65 @@
 4. **直通核心实测表**：`beetle_pce_fast` / `fbneo` / `mame2003_plus` 的 `--smoke-core` 结论及是否已移出 `DIRECT_LIBRETRO_DENYLIST`。
 5. **备选核心清单**：eMMC 实机盘点结果与已开放切换的核心列表。
 6. **`--dump-frame` 回归**：确认 `07-gallery-main.png`（标题蓝条下移）与 `08-launch-ports.png`（光晕紧贴竖版收藏盒）视觉 PASS。
+
+---
+
+## 4. 执行与实机验证回传（`Antigravity` → `Gemini-Web`）
+
+- **代码提交**：`b54cc9e` (`feat(cores,ss,ui): switch SS to Wayland yabasanshiro, allow PCE cart direct, register verified alt cores, polish gallery bar`)
+- **CI 验证**：
+  - Run [`51332159136`](https://github.com/dengzhan007/FluxUI/actions/runs/51332159136)（`Host Check & Test` 36s + `Build Pocket AIS (aarch64)` 1m29s）：**275 passed / 0 failed / 0 ignored / 0 Rust warnings**（`121+15+7+38+4+28+27+35`）。
+- **实机部署校验（`pocket-ais-baseos`）**：
+  - 目标路径：`/mnt/sdcard/Frontends/fluxui`（67 个文件，2.168s；**零写入 `/dev/mmcblk0`**）
+  - `bin/fluxui` SHA-256：`5c1d57d096ea26d588a78787099fbc929ec60c777ce594dac74be66b15db2270`
+  - 重启 `boot_id`：`6f7fb775-6828-4146-9586-c535dd2227c3` → `ec596367-37e1-4c9f-b8bb-b052524684eb`
+  - `/tmp/fluxui.log` 正常：`ARM / Mali-G52`、`GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`、`NotoSansCJKsc-Regular.otf fallbacks=2`、`FTP: 21`、`SMB: 445`，无错误。
+
+### Track 1：UI 细微抛光
+- `crates/flux-app/src/ui/render.rs:3050`：`cover-gallery` 居中聚焦卡标题下方的强调短条已从 `cy + ch - 3` 下移至 `cy + ch + 3`，为 CJK/英文下沿留出呼吸间距。
+
+### Track 2：SS（世嘉土星 `yabasanshiro`）实机探查与修复
+- **实机探查**：
+  - eMMC 预装 `/run/emmc-sys/usr/bin/yabasanshiro`（原厂 `start_yabasanshiro.sh` 默认走 Wayland `libmali-bifrost-g52-g24p0-wayland-aarch64.so`）、`/run/emmc-sys/usr/config/yabasanshiro/.config` 与 `/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so`。
+  - `/mnt/sdcard/Bios/saturn_bios.bin`（524288 B）在 chroot 内绑定为 `/storage/roms/bios/saturn_bios.bin`；**宿主机路径 `/run/emmc-storage/roms/bios/saturn_bios.bin` 不存在**。
+  - **RetroArch `yabasanshiro_libretro.so` 复现**：`timeout 16` 实测 `SS_RA3_RC=0 elapsed=26s`（退出卸载耗 10s），日志仅 `Content ran for a total of: 00 hours, 00 minutes, 01 seconds`（`SET_GEOMETRY: 320x224` 后无报错卡滞）。
+  - **独立版 `/usr/bin/yabasanshiro` + Weston Wayland 沙箱实测**：`rk_so_ver: 9`（`Mali-G52` / `OpenGL ES 3.2 v1.g24p0-00eac0`）正常初始化着色器与渲染线程，`timeout 10` 运行满时长退出干脆（`RC=143`, `9.969s`），`dmesg` **`DATA_INVALID_FAULT = 0`**；但原厂首次启动会自动生成全 `-1` 的空 `keymapv2.json`（`rk3562-joystick`）。
+- **修复内容**：
+  - `config/platforms.toml`：`ss` 切换至 `runner = "emmc_bridge"`、`wayland = true`、`core = "/usr/bin/yabasanshiro"`、`args = ["-r", "2", "-i", "{chroot_rom}"]`（保留 `yabasanshiro_libretro.so` 作为 `Retroarch` 备选核心）。
+  - `crates/flux-core/src/launcher.rs`：新增 `YABASANSHIRO_RK3562_KEYMAP` 与 `yabasanshiro_keymap_needs_heal()` 自愈空 `keymapv2.json`；修正 `saturn_bios.bin` 宿主机存在性检查覆盖 `/mnt/sdcard/Bios/saturn_bios.bin` 与 `/mnt/sdcard/BIOS/saturn_bios.bin`。
+  - 实机复测：`KEYMAP_MINUS1_COUNT=0`、`DMESG_MALI_FAULTS=0`、`SS_PR70_RC=143`。
+
+### Track 3：软件核心直通实测表（`--smoke-core`，`FLUXUI_BIOS_DIR=/mnt/sdcard/Bios`）
+
+| 核心 | 测试 ROM | 结果 | 是否移出 `DIRECT_LIBRETRO_DENYLIST` | 原因 / 备注 |
+|---|---|---|---|---|
+| `beetle_pce_fast_libretro.so` | `PCE/Soldier Blade (USA).pce` | `REAL_OUTPUT`, `shutdown=false`, `RC=0` | **是（仅 HuCard 卡带）** | 享受 0 延迟直通；新增 `should_skip_direct_core()` 拦截 `pcecd` / `.cue/.chd/.ccd/.toc/.iso/.bin/.m3u` |
+| `beetle_pce_fast_libretro.so` | `PCECD/Akumajou Dracula X Chi no Rondo CN.cue` | `Segmentation fault` (`RC=139`) | 保留保护（走 RetroArch） | `env cmd=62` 后加载光盘崩溃 |
+| `fbneo_libretro.so` | `FBNEO/sfiii3.zip`, `NEOGEO/mslug3.zip` | `dlopen failed` (`GLIBC_2.40` missing in host `libmvec.so.1`) | **否（保留黑名单）** | 宿主机 BaseOS `libmvec.so.1` 版本低于 eMMC chroot，无法直启 |
+| `mame2003_plus_libretro.so` | `MAME/ddonpach.zip` | `Segmentation fault` (`RC=139`) | **否（保留黑名单）** | 未进入 env 回调即崩溃 |
+| `mame2015_libretro.so`（备选） | `MAME/ddonpach.zip` | `REAL_OUTPUT`, `240×320`, `48kHz`, `RC=0` | 已开放直通备选 | 可在核心切换中直接选用 |
+
+（3 个 3D `HW_RENDER` 核心 `mupen64plus_next` / `yabasanshiro` / `flycast` 按约定保留在 `DIRECT_LIBRETRO_DENYLIST`。）
+
+### Track 4：eMMC 备选核心盘点与注册（`flux-mod::discover_all_core_mods`）
+- 已在 `crates/flux-mod/src/lib.rs` 新增 `discover_builtin_alt_cores()` / `discover_all_core_mods()`（仅注册磁盘上真实存在的 `.so`，`priority = 0` 不覆盖默认核心），接入 `flux-app` 与 `flux-web`，**并排除以下实机异常核心**：
+  - `gpsp_libretro.so`：实机 `file` 确认是 **32 位 ARM (`ELFCLASS32`)**，不能被 64 位进程加载。
+  - `vbam_libretro.so` / `bsnes_mercury_performance_libretro.so` / `mesen_libretro.so`：实机 `--smoke-core` 均 `Segmentation fault (RC=139)`。
+  - `fbalpha2019_libretro.so` / `mame2010_libretro.so`：同 `fbneo`，缺 `GLIBC_2.40`。
+- **已开放切换的 18 项验证核心**：
+  - **GBA**：`VBA Next · 轻量高速`、`Beetle GBA · 精准兼容`（`Direct`，与默认 `mGBA` 在 `釉色` 同帧表现一致）
+  - **SFC**：`Snes9x 2005+ · 高速省电`、`Snes9x 2002 · 极速轻量`、`Supafaust · 低延迟`（`Direct`）
+  - **MD**：`PicoDrive · 轻量高速`、`Genesis+ Wide · 宽屏增强`（`Direct`）
+  - **GB / GBC**：`Gearboy · 精准轻量`、`SameBoy · 高精度`、`TGB Dual · 双机联机`（`Direct`）
+  - **FC**：`Nestopia · 高精度`、`QuickNES · 极速省电`（`Direct`）
+  - **PCE**：`Beetle PCE · 高精度`（`Direct`, `REAL_OUTPUT`）
+  - **PS1**：`SwanStation · 高清增强`、`DuckStation · 硬件渲染`（`Retroarch`）
+  - **N64**：`ParaLLEl N64 · 备选核心`（`Retroarch`）
+  - **MAME**：`MAME 2015 · 直通兼容`（`Direct`, `REAL_OUTPUT`）
+  - **SS**：`YabaSanshiro · RA 备选`（`Retroarch`）
+
+### `--dump-frame` 回归快照
+- 已在实机新二进制上执行 `./bin/fluxui --dump-frame /tmp/flux_shots_pr70`（`DUMP_RC=0`，`01`–`08` 全部生成并拉回至本地 `verify_frames/pr70/`；按 `AGENTS.md` 省 Token 规则未在本地 `read_file` 看图，待上游验收）。
+  - `07-gallery-main.png`: `424.4K`
+  - `08-launch-ports.png`: `170.7K`
+- **待用户实机试玩确认**：`SS`（`Panzer Dragoon II Zwei` 画面、按键与退出）、`PCE` 直启、以及 `GBA/SFC/MD/GB/FC/MAME` 备选核心切换；确认满意后再合并 PR #70。
