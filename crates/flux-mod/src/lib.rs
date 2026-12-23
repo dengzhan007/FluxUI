@@ -43,6 +43,23 @@ impl Default for AnimationSpeed {
     }
 }
 
+impl AnimationSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "流畅",
+            Self::Fast => "快速",
+            Self::Off => "关闭",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let all = [Self::Full, Self::Fast, Self::Off];
+        let idx = all.iter().position(|&v| v == self).unwrap_or(0) as i32;
+        let next = (idx + if dir < 0 { -1 } else { 1 }).rem_euclid(all.len() as i32) as usize;
+        all[next]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeVariant {
@@ -1928,6 +1945,8 @@ pub struct UserPrefs {
     #[serde(default)]
     pub cover_presentation: CoverPresentation,
     pub ui_sfx: Option<bool>,
+    #[serde(default)]
+    pub animation_speed: Option<AnimationSpeed>,
     pub hotkeys: HotkeyConfig,
     pub platform_cores: BTreeMap<String, String>,
     /// Per-game core override keyed by ROM path:
@@ -2052,6 +2071,7 @@ impl Default for UserPrefs {
             silhouette_style: None,
             cover_presentation: CoverPresentation::Framed,
             ui_sfx: None,
+            animation_speed: None,
             hotkeys: HotkeyConfig::default(),
             platform_cores: BTreeMap::new(),
             game_cores: BTreeMap::new(),
@@ -2616,6 +2636,7 @@ PS1 = "#22D3EE"
             silhouette_style: Some(SilhouetteStyle::RetroNeon),
             cover_presentation: CoverPresentation::Raw,
             ui_sfx: Some(false),
+            animation_speed: Some(AnimationSpeed::Fast),
             accent_mode: AccentColorMode::Custom,
             accent_color: Some("#F59E0B".into()),
             platform_wallpapers,

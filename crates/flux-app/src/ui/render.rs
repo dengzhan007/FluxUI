@@ -3690,7 +3690,10 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx - 4, cy - 4, 8, 6, with_alpha(color, 110));
             canvas.fill_rect(cx - 3, cy + 4, 6, 2, color);
         }
-        SysMenuItem::FontScale | SysMenuItem::ListLayout | SysMenuItem::ShowRecentTab => {
+        SysMenuItem::FontScale
+        | SysMenuItem::ListLayout
+        | SysMenuItem::ShowRecentTab
+        | SysMenuItem::AnimationSpeed => {
             canvas.fill_rect(cx - 7, cy - 5, 14, 2, color);
             canvas.fill_rect(cx - 7, cy - 1, 10, 2, with_alpha(color, 190));
             canvas.fill_rect(cx - 7, cy + 3, 12, 2, with_alpha(color, 150));
@@ -4110,6 +4113,7 @@ fn sys_item_value_label(
                 "◀  隐藏  ▶".into()
             }
         }
+        SysMenuItem::AnimationSpeed => format!("◀  {}  ▶", state.effective_anim_speed().label()),
         SysMenuItem::SystemVolume => format!("◀  {}%  ▶", state.system_volume),
         SysMenuItem::UiSfx => {
             if state.effective_ui_sfx() {

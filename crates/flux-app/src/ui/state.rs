@@ -1160,7 +1160,7 @@ impl AppState {
 
     /// Sample active page-turn transition parameters for the current frame.
     pub fn sample_page_transition(&self, now: Instant, target_accent: u32) -> PageTransitionFrame {
-        if self.theme().anim_speed == AnimationSpeed::Off {
+        if self.effective_anim_speed() == AnimationSpeed::Off {
             return PageTransitionFrame::resting(target_accent);
         }
         match self.page_transition {
@@ -1182,12 +1182,12 @@ impl AppState {
         from_accent: u32,
     ) {
         self.page_transition =
-            PageTransitionState::new_with_axis(dir, axis, from_accent, self.theme().anim_speed);
+            PageTransitionState::new_with_axis(dir, axis, from_accent, self.effective_anim_speed());
     }
 
     /// Advance page transition state; returns `true` while still animating, `false` once finished.
     pub fn tick_page_transition(&mut self, now: Instant) -> bool {
-        if self.theme().anim_speed == AnimationSpeed::Off {
+        if self.effective_anim_speed() == AnimationSpeed::Off {
             self.page_transition = None;
             return false;
         }
@@ -1217,7 +1217,7 @@ impl AppState {
     /// Positive `delta` (+1.0) shifts cards from the right into center (next game);
     /// negative `delta` (-1.0) shifts cards from the left into center (prev game).
     pub fn nudge_carousel(&mut self, delta: f32) {
-        if self.theme().anim_speed == AnimationSpeed::Off {
+        if self.effective_anim_speed() == AnimationSpeed::Off {
             self.carousel_offset = 0.0;
             return;
         }
@@ -1227,7 +1227,7 @@ impl AppState {
     /// Advance carousel glide animation with frame-rate-independent exponential decay.
     /// Returns `true` while still visibly animating, `false` once snapped to rest (`0.0`).
     pub fn tick_carousel_anim(&mut self, dt_secs: f32) -> bool {
-        if self.theme().anim_speed == AnimationSpeed::Off {
+        if self.effective_anim_speed() == AnimationSpeed::Off {
             self.carousel_offset = 0.0;
             return false;
         }
@@ -1236,7 +1236,7 @@ impl AppState {
             return false;
         }
         let dt = dt_secs.clamp(0.001, 0.06);
-        let lambda: f32 = match self.theme().anim_speed {
+        let lambda: f32 = match self.effective_anim_speed() {
             AnimationSpeed::Off => return false,
             AnimationSpeed::Fast => 22.0,
             AnimationSpeed::Full => 14.0,
@@ -1265,7 +1265,27 @@ impl AppState {
         if let Some(sfx) = self.user_prefs.ui_sfx {
             s.ui_sfx = sfx;
         }
+        if let Some(speed) = self.user_prefs.animation_speed {
+            s.anim_speed = speed;
+        }
         s
+    }
+
+    pub fn effective_anim_speed(&self) -> AnimationSpeed {
+        self.user_prefs
+            .animation_speed
+            .unwrap_or_else(|| self.theme().anim_speed)
+    }
+
+    pub fn cycle_animation_speed(&mut self, dir: i8) -> AnimationSpeed {
+        let next = self.effective_anim_speed().cycle(dir);
+        self.user_prefs.animation_speed = Some(next);
+        if next == AnimationSpeed::Off {
+            self.page_transition = None;
+            self.carousel_offset = 0.0;
+        }
+        self.save_user_prefs();
+        next
     }
 
     pub fn effective_ui_sfx(&self) -> bool {
