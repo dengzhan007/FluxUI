@@ -1371,14 +1371,6 @@ const BUILTIN_ALT_CORES: &[BuiltinAltCoreSpec] = &[
         so_file: "mame2015_libretro.so",
         runner: CoreRunnerPreference::Direct,
     },
-    // SS (default: standalone Wayland /usr/bin/yabasanshiro).
-    BuiltinAltCoreSpec {
-        id: "builtin-ss-yaba-ra",
-        name: "YabaSanshiro · RA 备选",
-        platforms: &["ss"],
-        so_file: "yabasanshiro_libretro.so",
-        runner: CoreRunnerPreference::Retroarch,
-    },
 ];
 
 const BUILTIN_CORE_SEARCH_DIRS: &[&str] = &[
@@ -3370,14 +3362,15 @@ priority = 200
         ] {
             fs::write(dir.join(f), b"stub").unwrap();
         }
-        // gpsp is ELF32 on Pocket AIS and must never appear in the builtin 64-bit list.
+        // gpsp is ELF32 and yabasanshiro_libretro is unusable on Pocket AIS; neither should appear.
         fs::write(dir.join("gpsp_libretro.so"), b"stub32").unwrap();
 
         let found = discover_builtin_alt_cores_in(&[dir.clone()]);
-        assert_eq!(found.len(), 5);
+        assert_eq!(found.len(), 4);
         assert!(found.iter().all(|m| m.mod_id == BUILTIN_ALT_CORE_MOD_ID));
         assert!(found.iter().all(|m| m.entry.priority == 0));
         assert!(!found.iter().any(|m| m.entry.core_so == "gpsp_libretro.so"));
+        assert!(!found.iter().any(|m| m.entry.core_so == "yabasanshiro_libretro.so"));
 
         let vba = found.iter().find(|m| m.entry.id == "builtin-gba-vba-next").unwrap();
         assert_eq!(vba.entry.runner, CoreRunnerPreference::Direct);

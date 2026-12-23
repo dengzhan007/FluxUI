@@ -127,7 +127,7 @@
   - `gpsp_libretro.so`：实机 `file` 确认是 **32 位 ARM (`ELFCLASS32`)**，不能被 64 位进程加载。
   - `vbam_libretro.so` / `bsnes_mercury_performance_libretro.so` / `mesen_libretro.so`：实机 `--smoke-core` 均 `Segmentation fault (RC=139)`。
   - `fbalpha2019_libretro.so` / `mame2010_libretro.so`：同 `fbneo`，缺 `GLIBC_2.40`。
-- **已开放切换的 18 项验证核心**：
+- **已开放切换的 17 项验证核心**：
   - **GBA**：`VBA Next · 轻量高速`、`Beetle GBA · 精准兼容`（`Direct`，与默认 `mGBA` 在 `釉色` 同帧表现一致）
   - **SFC**：`Snes9x 2005+ · 高速省电`、`Snes9x 2002 · 极速轻量`、`Supafaust · 低延迟`（`Direct`）
   - **MD**：`PicoDrive · 轻量高速`、`Genesis+ Wide · 宽屏增强`（`Direct`）
@@ -137,7 +137,7 @@
   - **PS1**：`SwanStation · 高清增强`、`DuckStation · 硬件渲染`（`Retroarch`）
   - **N64**：`ParaLLEl N64 · 备选核心`（`Retroarch`）
   - **MAME**：`MAME 2015 · 直通兼容`（`Direct`, `REAL_OUTPUT`）
-  - **SS**：`YabaSanshiro · RA 备选`（`Retroarch`）
+  - **SS**：仅保留独立版 Wayland `/usr/bin/yabasanshiro`（`HOME` 菜单已实机验证正常）；已移除实机极卡不可用的 `YabaSanshiro · RA 备选`（`yabasanshiro_libretro.so`）
 
 ### `--dump-frame` 回归快照
 - 已在实机新二进制上执行 `./bin/fluxui --dump-frame /tmp/flux_shots_pr70`（`DUMP_RC=0`，`01`–`08` 全部生成并拉回至本地 `verify_frames/pr70/`；按 `AGENTS.md` 省 Token 规则未在本地 `read_file` 看图，待上游验收）。
