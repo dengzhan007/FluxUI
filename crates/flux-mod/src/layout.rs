@@ -100,6 +100,17 @@ impl ThemeLayout {
         indices
     }
 
+    /// Return the `ListStyle` of the primary visible `GameList` element, if declared.
+    pub fn primary_list_style(&self) -> Option<ListStyle> {
+        self.elements.iter().find_map(|el| {
+            if el.visible && el.kind == ElementKind::GameList {
+                Some(el.list_style)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Find the effective `visible_rows` / cell window size from the primary `GameList` element,
     /// if declared, so scroll window helpers stay synchronized with the theme layout.
     pub fn primary_list_window_size(&self) -> Option<usize> {
@@ -697,6 +708,7 @@ align = "center"
         assert_eq!(layout.elements.len(), 3);
         assert_eq!(layout.sorted_element_indices(), vec![0, 2, 1]);
         assert_eq!(layout.primary_list_window_size(), Some(8));
+        assert_eq!(layout.primary_list_style(), Some(ListStyle::Grid));
 
         let scaled = layout.elements[1].rect.scaled_to(1280, 720, 1024, 768);
         assert_eq!(scaled, (32, 107, 960, 555));
@@ -709,6 +721,7 @@ align = "center"
         assert_eq!(preset.base_height, 768);
         assert!(preset.elements.len() >= 10);
         assert_eq!(preset.primary_list_window_size(), Some(5));
+        assert_eq!(preset.primary_list_style(), Some(ListStyle::Carousel));
         let order = preset.sorted_element_indices();
         assert_eq!(order.len(), preset.elements.len());
         assert_eq!(preset.elements[order[0]].kind, ElementKind::Wallpaper);
