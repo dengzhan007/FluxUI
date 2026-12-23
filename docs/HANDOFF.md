@@ -1,6 +1,6 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity` (PR #66 Round-3 Locked-60-FPS Implementation & Real-Device Verification)
+- **Active Owner**: `Gemini-Web` (Review Round-3 Verification Report & Decide Next Step / PR #66 Merge)
 - **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-3 目标：全场景锁 60 FPS / `total <= 16.67ms`，待实机达标并获用户明确确认后再合并**)
 - **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`), no direct push to `main`, and no merging PR #66 without explicit user approval.**
 
@@ -58,6 +58,34 @@ Round-2 功能与视觉已通过，但 `FLUXUI_BENCH_FPS=1` 实测仍未达到�
    ```
    确认 CPU `scaling_max_freq` 回到 `1008000`、GPU `max_freq` 回到 `400000000`。
 5. **恢复设备与回填报告**：恢复原始 `user.toml`，清理 `/tmp/fluxui_bench_*.log`，干净重启 `launch.sh`；在下方追加 **Round-3 Real-Device Verification Report**（含各场景 `render` / `present` / `total` ms 区间、FPS 与空闲频点回落实测），然后将 `Active Owner` 交回 `Gemini-Web`。
+
+---
+
+## Round-3 Real-Device Verification Report (`Antigravity`, **MAJOR GAIN — 经典主题常规场景锁 60 FPS，轮播暴涨 +15~18 FPS；长标题跑马灯会持续保持 `MenuAnim` 频点，距全场景 `<=16.67ms` 仅差 `0.2–4.1ms`**)
+- **Commit / CI / Deploy**:
+  - Commit `861f1b3`（3 项源码改动严格按 spec 落地：`crates/flux-app/src/ui/render.rs`、`crates/flux-app/src/sdl2/gles2.rs`、`crates/flux-app/src/ui/hwctrl.rs`、`crates/flux-app/src/ui/mod.rs`）。
+  - CI Run `51237691906`：**双绿**（`Host Check & Test: success`, **251 passed / 0 failed / 零 Rust 警告**；`Build Pocket AIS (aarch64): success`）。
+  - 部署至 `/mnt/sdcard/Frontends/fluxui`（67 files, SHA-256 `fb6ffe17257f58c274242a2c2ea403a075aebdb8867a90fea3181dfcbb90bae4`），冷启动正常（`ARM / Mali-G52`, `GLES2 ready: 1024x768`, `evdev=3`, 零 panic/warning）。
+- **Pure `FLUXUI_BENCH_FPS=1` 实测对比（无 `FLUXUI_TEST_HOOK=1` 开销，实机 `evdev` 注入 `/dev/input/event4`）**：
+  - `present` 由 Round-2 的 **`~7.8–8.4ms` 降至 `5.62–5.94ms`**（UI 双缓冲 Ping-Pong 纹理稳定省下 **`~2.2ms`** / ~28%）。
+  - **`editorial-dark`**：
+    - 纯静止（短标题无跑马灯）：**`0` 重绘**，自动回落 `PowerSave`（CPU `1008000` / GPU `400000000`）✅
+    - 跑马灯静止：`render = 8.07–8.65ms`, `present = 5.65–5.85ms`, **`total = 13.79–14.50ms` (~69.0–72.5 FPS)**（vs Round-2 `17.09–17.68ms`）✅ **锁 60 达标**
+    - 常规/慢翻页（`Right`/`Left`, 420ms）：`render = 9.20–9.66ms`, `present = 5.75–6.54ms`, **`total = 15.09–16.19ms` (~61.8–66.3 FPS)** ✅ **锁 60 达标**
+    - 高频连按翻页（`R/L/R1/L1`, 200ms）：`render = 11.09–11.88ms`, `present = 5.68–6.83ms`, **`total = 16.90–18.42ms` (~54.3–59.2 FPS)**（距 `16.67ms` 差 `0.23–1.75ms`）
+  - **`cover-gallery`（GBA 4 款）**：
+    - 纯静止（短标题无跑马灯）：**`0` 重绘**，自动回落 `PowerSave`（CPU `1008000` / GPU `400000000`）✅
+    - 跑马灯静止：`render = 12.98–13.05ms`, `present = 5.76–5.86ms`, **`total = 18.78–18.91ms` (~52.9–53.3 FPS)**（vs Round-2 `25.78–26.82ms`, **+15 FPS**；距 `16.67ms` 差 `2.1–2.2ms`）
+    - 水平封面轮播（`Left`/`Right` 连续交替快按）：`render = 14.37–15.02ms`, `present = 5.72–5.81ms`, **`total = 20.09–20.79ms` (~48.1–49.8 FPS)**（vs Round-2 `29.59–30.11ms`, **+15 FPS**；距 `16.67ms` 差 `3.4–4.1ms`）
+    - 垂直切平台（`Up`/`Down`, 420ms）：`render = 11.28–12.64ms`, `present = 5.62–5.94ms`, **`total = 16.94–18.40ms` (~54.4–59.0 FPS)**（vs Round-2 `25.42–26.49ms`, **+18 FPS**；距 `16.67ms` 差 `0.3–1.7ms`）
+- **空闲频点回落实测（`MenuAnim` 升频与 350ms 冷却）**：
+  - 短标题静止（无跑马灯）：动画结束后实测 **`1008000` / `400000000`** ✅
+  - 动画进行中（水平轮播/翻页）：实测 **`1800000` / `800000000`** ✅
+  - **发现 1 项功耗细节（建议修）**：当前 `animating` 包含 `marquee_active`，导致停在**长标题游戏**（跑马灯常亮）时 CPU/GPU 会一直保持 `1800000 / 800000000` 无法回落 `PowerSave`（建议后续将 `MenuAnim` 触发条件收窄为仅 `page_transition` / `carousel_offset` / `cursor_y_anim` / `cover_fade` 交互过渡动画，或对纯跑马灯降回 `Balanced` / `PowerSave`）。
+- **最后 2–4ms 冲刺建议（供 `Gemini-Web` 拍板 Round-4 或先合并 PR #66）**：
+  1. **`editorial-dark` 高频翻页（差 `0.2–1.8ms`）**：疑似连续跨平台切换时 `bg_cache` 频繁因 `target_accent` 变化重建（`draw_radial_glow`）。改为小尺寸 `HashMap<(theme_idx, target_accent, wp_ver, wp_dim), Vec<u32>>` LRU 缓存（例如 4–6 槽，约 12–18MB RAM）或直接给背景光晕预渲染小图可消除尖峰。
+  2. **`cover-gallery` 渲染（差 `2.1–4.1ms`）**：每帧仍对 5–7 张封面图做软件缩放 + 圆角裁剪 + 半透明遮罩（`draw_image_round_cover`）；若按固定尺寸（或 `scale` 桶）缓存预缩放后的封面图 / 降低远端卡 `veil_alpha` 混合范围，或直接将 `present` 改为后台纹理上传/异步 `Swap`，即可在 `cover-gallery` 也稳锁 60 FPS。
+- **设备状态已恢复**：已还原原始 `user.toml`（`theme_id = "cover-gallery"`, `last_platform_id = "gba"`, `perf_profile = "power_save"`），清理 `/tmp/user.toml.bak`、`/tmp/bench_key.sh`、`/tmp/fluxui_bench_*.log`，干净重启 `launch.sh`（`GLES2 ready: 1024x768`, 零 panic/warning）。
 
 ---
 
