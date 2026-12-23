@@ -1,6 +1,6 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity` (Round-2 Real-Device Verification)
+- **Active Owner**: `Gemini-Web` (Review Round-2 Verification & Merge Decision)
 - **PR / Branch**: PR #66 — `feat/platform-page-transition`
 - **Goal**:
   1. Verify Round-2 platform page-turn tuning (`360ms` Full / `200ms` Fast, softer ease-out, `64/84px` parallax slide, `bg_cache` in declarative themes, and `canvas.rs` software renderer optimizations) on Pocket AIS (`RK3562`, `1024×768`).
@@ -33,6 +33,34 @@
    - Confirm the bottom detail card's orange subtitle (`核心: ... · 游玩: ...`) fades uniformly with the white title and gray metadata during platform switches.
 4. **Report Back**:
    - Append your Round-2 verification result (PASS / issues + updated `FLUXUI_BENCH_FPS=1` numbers) to this file or report in chat so we can merge PR #66 (after user approval) and move to PR #2 (per-platform launch/exit animations).
+
+---
+
+## Round-2 Real-Device Verification Report (`Antigravity`, **PASS — 经典主题大幅提速，轮播动画与同步淡入正常；附加 2 项后续优化建议**)
+- **CI Build & Deploy**:
+  - Run `51233108925` (`f90187e`, **dual green**: `Host Check & Test: success`, `Build Pocket AIS (aarch64): success`).
+  - Deployed to `/mnt/sdcard/Frontends/fluxui` (67 files, verified SHA-256 `71219a15a53c4fc2933b5bdaffe39bd7bbd9df8a617236f019f1e246fc9542b6`), rebooted cleanly (`ARM / Mali-G52`, `GLES2 ready: 1024x768`, `evdev=3`, zero panics/warnings).
+- **Pure `FLUXUI_BENCH_FPS=1` (NO `FLUXUI_TEST_HOOK=1` PNG overhead, real `evdev` input injection to `/dev/input/event4`)**:
+  - CPU state in menu (`perf_profile = "power_save"`): `schedutil`, `scaling_max_freq = 1008000` (1.008 GHz cap; drops to `408–600 MHz` between idle/slow frames).
+  - **Classic Theme (`editorial-dark`)** — **major improvement vs Round-1**:
+    - True idle (no marquee): `0` redraws (fully event-driven).
+    - Resting marquee: `render = 9.02–9.41ms`, `present = 8.05–8.31ms`, `total = 17.09–17.68ms` (**~56.6–58.5 FPS**, vs Round-1 `17.7–18.5ms / 54–56 FPS`).
+    - Active paging (`Right` / rapid taps / `R1`): `render = 9.07–14.42ms`, `present = 7.97–8.87ms`, `total = 17.19–22.75ms` (**~43.9–58.2 FPS**, **peak render dropped from `26.1ms → 14.42ms`**, ~45% faster!).
+  - **Cover Gallery (`cover-gallery`, GBA 4 games)**:
+    - True idle (`2/4 釉色最终完美汉化版`, no marquee): `0` redraws (fully event-driven).
+    - Marquee active (long title): `render = 17.96–18.84ms`, `present = 7.80–8.09ms`, `total = 25.78–26.82ms` (**~37.3–38.8 FPS**).
+    - Horizontal carousel glide (`Left`/`Right`): `render = 21.78–22.21ms`, `present = 7.74–7.90ms`, `total = 29.59–30.11ms` (**~33.2–33.8 FPS**).
+    - Platform switch (`Up`/`Down`): `render = 17.61–18.65ms`, `present = 7.81–7.89ms`, `total = 25.42–26.49ms` (**~37.7–39.3 FPS**).
+- **Cover Gallery Visual & Functional Verification (`FLUXUI_TEST_HOOK=1` live captures)**: **PASS**
+  - **`Left` / `Right` horizontal game switching**: Verified on GBA (4 games) mid-flight (`gba_r1_mid.png` → `gba_r1_rest.png`). Smooth continuous carousel glide with depth darkening, scaling, lift, and focus border interpolation; rapid alternating taps (`R, R, L, R`) settle cleanly with zero stuck offset.
+  - **`Up` / `Down` platform switching**: Verified `GB ↔ GBC ↔ GBA` transitions; carousel resets cleanly to the target platform's selected cover.
+  - **Orange/accent subtitle fade fix**: Verified in both `gba_to_gbc_mid.png` (`核心: gambatte · 游玩: 53s (6 次)`) and `gbc_to_gba_mid.png` (`核心: mgba · 游玩: 6m (20 次)`) — subtitle now fades in **uniformly** with white title and gray metadata. Status bar and key hints remain stationary.
+  - **Minor polish note**: During `dir = -1` (`Up`) slide-in on `cover-gallery`, left-edge elements (platform icon, `S 桑塔`, `核心:`) momentarily slide slightly outside the detail card's left edge / viewport left edge before settling cleanly at rest (same expected pattern as Round-1 right-edge `1 / 1 · MAME` clip).
+- **Device State Restored**: Restored original `user.toml` (`theme_id = "cover-gallery"`), removed `adb forward` and `/tmp/fluxui_bench_*.log` / `/tmp/fluxui_hook.log`, relaunched `launch.sh` cleanly (`GLES2 ready: 1024x768`, zero panics/warnings).
+- **Optional Follow-Up Ideas for `Gemini-Web` (non-blocking for PR #66 merge)**:
+  1. `present` stays a flat `~7.8–8.4ms` on both themes in the menu loop (vs `<1.5ms` async path in-game); pipelining/optimizing menu `present` would immediately unlock locked 60 FPS on `editorial-dark`.
+  2. `cover-gallery` software `render` is ~2× heavier than `editorial-dark` (`18–22ms` vs `9–14ms` under `power_save` `1.008 GHz` cap) — caching static rounded card shadows/glows or briefly lifting menu CPU cap during active transitions could bring `cover-gallery` up toward 60 FPS too.
+  3. *(Optional)* Clip `cover-gallery` detail-card text to the card's inner rectangle during `page_transition` slide-in.
 
 ---
 
