@@ -2114,7 +2114,7 @@ fn render_layout_platform_icon(
         let oy = y + (h - side) / 2;
         render_platform_media_badge_for_platform(
             canvas,
-            plat,
+            &plat,
             ox,
             oy,
             side,

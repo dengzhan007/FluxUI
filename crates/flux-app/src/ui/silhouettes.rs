@@ -239,7 +239,7 @@ fn draw_cartridge_shell(
 
             let pill_w = ((cw as f32 * 0.42).round() as i32).clamp(24, (cw - 14).max(24));
             let pill_h = (18.0 * sc).round().clamp(10.0, 18.0) as i32;
-            let pill_y = oy + (20.0 * sc).round().clamp(8.0, (ch / 4).max(8)) as i32;
+            let pill_y = oy + (20.0 * sc).round().clamp(8.0, (ch / 4).max(8) as f32) as i32;
             canvas.fill_round_rect(cx - pill_w / 2, pill_y, pill_w, pill_h, pill_h / 2, with_alpha(shell_lo, 145));
             canvas.stroke_round_rect(
                 cx - pill_w / 2,
@@ -291,7 +291,7 @@ fn draw_cartridge_shell(
 
             let pill_w = ((cw as f32 * 0.56).round() as i32).clamp(24, (cw - 14).max(24));
             let pill_h = (19.0 * sc).round().clamp(10.0, 19.0) as i32;
-            let pill_y = oy + (27.0 * sc).round().clamp(10.0, (ch / 3).max(10)) as i32;
+            let pill_y = oy + (27.0 * sc).round().clamp(10.0, (ch / 3).max(10) as f32) as i32;
             canvas.fill_round_rect(cx - pill_w / 2, pill_y, pill_w, pill_h, pill_h / 2, with_alpha(shell_lo, 145));
             canvas.stroke_round_rect(
                 cx - pill_w / 2,
