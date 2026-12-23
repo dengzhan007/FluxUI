@@ -237,9 +237,9 @@ fn draw_cartridge_shell(
                 groove_hi,
             );
 
-            let pill_w = (cw as f32 * 0.42).round().max(76.0) as i32;
-            let pill_h = (18.0 * sc).round().max(13.0) as i32;
-            let pill_y = oy + (20.0 * sc).round().max(14.0) as i32;
+            let pill_w = ((cw as f32 * 0.42).round() as i32).clamp(24, (cw - 14).max(24));
+            let pill_h = (18.0 * sc).round().clamp(10.0, 18.0) as i32;
+            let pill_y = oy + (20.0 * sc).round().clamp(8.0, (ch / 4).max(8)) as i32;
             canvas.fill_round_rect(cx - pill_w / 2, pill_y, pill_w, pill_h, pill_h / 2, with_alpha(shell_lo, 145));
             canvas.stroke_round_rect(
                 cx - pill_w / 2,
@@ -249,27 +249,29 @@ fn draw_cartridge_shell(
                 pill_h / 2,
                 with_alpha(shell_hi, if is_light { 115 } else { 48 }),
             );
-            let emb_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+            let emb_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(8));
             canvas.draw_text_centered(
                 cx,
                 pill_y + (pill_h - emb_sz as i32) / 2,
                 emb_sz,
                 with_alpha(shell_hi, if is_light { 185 } else { 110 }),
-                pill_w - 14,
+                (pill_w - 8).max(8),
                 &plat_code,
             );
 
-            let rail_w = (10.0 * sc).round().max(5.0) as i32;
+            let rail_w = (10.0 * sc).round().max(3.0) as i32;
             for i in 0..2 {
-                let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(10.0) as i32;
-                draw_molded_groove(canvas, ox + 5, ry, rail_w, 3, 1, groove_dark, groove_hi);
-                draw_molded_groove(canvas, ox + cw - 5 - rail_w, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(8.0) as i32;
+                if ry + 4 < oy + ch - 16 {
+                    draw_molded_groove(canvas, ox + 4, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                    draw_molded_groove(canvas, ox + cw - 4 - rail_w, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                }
             }
-            (46.0 * sc).round().max(34.0) as i32
+            ((46.0 * sc).round() as i32).clamp(16, (ch / 3).max(16))
         }
         CartProfile::ClassicHandheld => {
-            let nw = (30.0 * sc).round().max(16.0) as i32;
-            let nh = (22.0 * sc).round().max(12.0) as i32;
+            let nw = (30.0 * sc).round().clamp(10.0, 30.0) as i32;
+            let nh = (22.0 * sc).round().clamp(8.0, 22.0) as i32;
             canvas.fill_round_rect(ox + cw - nw - 6, oy + 6, nw, nh, 4, with_alpha(shell_lo, 165));
             canvas.stroke_round_rect(
                 ox + cw - nw - 6,
@@ -280,16 +282,16 @@ fn draw_cartridge_shell(
                 with_alpha(shell_hi, if is_light { 95 } else { 40 }),
             );
 
-            let gx = ox + (18.0 * sc) as i32;
-            let gw = (cw - (36.0 * sc) as i32 - nw - 4).max(32);
+            let gx = ox + (18.0 * sc).round().max(6.0) as i32;
+            let gw = (cw - (36.0 * sc) as i32 - nw - 4).clamp(12, (cw - nw - 12).max(12));
             for i in 0..2 {
-                let gy = oy + (11.0 * sc) as i32 + i * (7.0 * sc).max(5.0) as i32;
+                let gy = oy + (11.0 * sc) as i32 + i * (7.0 * sc).max(4.0) as i32;
                 draw_molded_groove(canvas, gx, gy, gw, 2, 1, groove_dark, groove_hi);
             }
 
-            let pill_w = (cw as f32 * 0.56).round().max(84.0) as i32;
-            let pill_h = (19.0 * sc).round().max(13.0) as i32;
-            let pill_y = oy + (27.0 * sc).round().max(18.0) as i32;
+            let pill_w = ((cw as f32 * 0.56).round() as i32).clamp(24, (cw - 14).max(24));
+            let pill_h = (19.0 * sc).round().clamp(10.0, 19.0) as i32;
+            let pill_y = oy + (27.0 * sc).round().clamp(10.0, (ch / 3).max(10)) as i32;
             canvas.fill_round_rect(cx - pill_w / 2, pill_y, pill_w, pill_h, pill_h / 2, with_alpha(shell_lo, 145));
             canvas.stroke_round_rect(
                 cx - pill_w / 2,
@@ -299,39 +301,41 @@ fn draw_cartridge_shell(
                 pill_h / 2,
                 with_alpha(shell_hi, if is_light { 115 } else { 48 }),
             );
-            let emb_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+            let emb_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(8));
             canvas.draw_text_centered(
                 cx,
                 pill_y + (pill_h - emb_sz as i32) / 2,
                 emb_sz,
                 with_alpha(shell_hi, if is_light { 185 } else { 110 }),
-                pill_w - 14,
+                (pill_w - 8).max(8),
                 &plat_code,
             );
-            (54.0 * sc).round().max(38.0) as i32
+            ((54.0 * sc).round() as i32).clamp(18, (ch / 3).max(18))
         }
         CartProfile::ConsoleCart => {
-            let gx = ox + (24.0 * sc) as i32;
-            let gw = (cw - (48.0 * sc) as i32).max(40);
+            let gx = ox + (24.0 * sc).round().max(8.0) as i32;
+            let gw = (cw - (48.0 * sc) as i32).clamp(16, (cw - 16).max(16));
             for i in 0..2 {
-                let gy = oy + (12.0 * sc) as i32 + i * (8.0 * sc).max(5.0) as i32;
+                let gy = oy + (12.0 * sc) as i32 + i * (8.0 * sc).max(4.0) as i32;
                 draw_molded_groove(canvas, gx, gy, gw, 3, 1, groove_dark, groove_hi);
             }
 
-            let rail_w = (12.0 * sc).round().max(6.0) as i32;
+            let rail_w = (12.0 * sc).round().max(3.0) as i32;
             for i in 0..4 {
-                let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(9.0) as i32;
-                draw_molded_groove(canvas, ox + 5, ry, rail_w, 3, 1, groove_dark, groove_hi);
-                draw_molded_groove(canvas, ox + cw - 5 - rail_w, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(8.0) as i32;
+                if ry + 4 < oy + ch - 16 {
+                    draw_molded_groove(canvas, ox + 4, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                    draw_molded_groove(canvas, ox + cw - 4 - rail_w, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                }
             }
-            (38.0 * sc).round().max(28.0) as i32
+            ((38.0 * sc).round() as i32).clamp(14, (ch / 3).max(14))
         }
     };
 
-    let footer_h = (32.0 * sc).round().max(22.0) as i32;
-    let arrow_h = (10.0 * sc).round().clamp(6.0, 11.0) as i32;
-    let arrow_hw = (10.0 * sc).round().clamp(6.0, 12.0) as i32;
-    let arrow_y = oy + ch - footer_h + (footer_h - arrow_h) / 2 - 2;
+    let footer_h = ((32.0 * sc).round() as i32).clamp(12, (ch / 4).max(12));
+    let arrow_h = (10.0 * sc).round().clamp(4.0, 11.0) as i32;
+    let arrow_hw = (10.0 * sc).round().clamp(4.0, 12.0) as i32;
+    let arrow_y = oy + ch - footer_h + (footer_h - arrow_h) / 2 - 1;
     draw_embossed_down_arrow(
         canvas,
         cx,
@@ -342,20 +346,22 @@ fn draw_cartridge_shell(
         with_alpha(shell_hi, if is_light { 110 } else { 52 }),
     );
     let guide_y = arrow_y + arrow_h / 2;
-    let guide_w = ((cw as f32 * 0.16) as i32).max(14);
-    let guide_gap = arrow_hw + (14.0 * sc).max(8.0) as i32;
-    draw_molded_groove(canvas, cx - guide_gap - guide_w, guide_y, guide_w, 2, 1, groove_dark, groove_hi);
-    draw_molded_groove(canvas, cx + guide_gap, guide_y, guide_w, 2, 1, groove_dark, groove_hi);
+    let guide_w = ((cw as f32 * 0.16) as i32).max(6);
+    let guide_gap = arrow_hw + (14.0 * sc).max(5.0) as i32;
+    if cx - guide_gap - guide_w > ox + 4 {
+        draw_molded_groove(canvas, cx - guide_gap - guide_w, guide_y, guide_w, 2, 1, groove_dark, groove_hi);
+        draw_molded_groove(canvas, cx + guide_gap, guide_y, guide_w, 2, 1, groove_dark, groove_hi);
+    }
 
     let side_pad = match profile {
-        CartProfile::ConsoleCart => (22.0 * sc).round().max(14.0) as i32,
-        _ => (18.0 * sc).round().max(12.0) as i32,
+        CartProfile::ConsoleCart => ((22.0 * sc).round() as i32).clamp(6, 22),
+        _ => ((18.0 * sc).round() as i32).clamp(6, 18),
     };
     let lx = ox + side_pad;
     let ly = oy + header_h;
-    let lw = (cw - side_pad * 2).max(60);
-    let lh = (ch - header_h - footer_h).max(56);
-    let lrad = (10.0 * sc).round().clamp(6.0, 12.0) as i32;
+    let lw = (cw - side_pad * 2).max(24);
+    let lh = (ch - header_h - footer_h).max(24);
+    let lrad = (10.0 * sc).round().clamp(4.0, 12.0) as i32;
 
     canvas.fill_round_rect(
         lx - 2,
@@ -459,9 +465,9 @@ fn render_modern_port_cover(
     let base_h = (base_ih + 18.0).round() as i32;
     let sc = (pad_w as f32 / base_w as f32)
         .min(pad_h as f32 / base_h as f32)
-        .min(1.16);
-    let cw = ((base_w as f32 * sc).round() as i32).max(120);
-    let ch = ((base_h as f32 * sc).round() as i32).max(120);
+        .min(1.26);
+    let cw = ((base_w as f32 * sc).round() as i32).clamp(84.min(pad_w), pad_w.max(84));
+    let ch = ((base_h as f32 * sc).round() as i32).clamp(84.min(pad_h), pad_h.max(84));
     let ox = cx - cw / 2;
     let oy = cy - ch / 2;
     let rad = (14.0 * sc).round().clamp(8.0, 16.0) as i32;
@@ -521,9 +527,9 @@ fn render_modern_port_tactile(
     pad_w: i32,
     pad_h: i32,
 ) {
-    let sc = (pad_w as f32 / 276.0).min(pad_h as f32 / 336.0).min(1.06);
-    let cw = ((276.0 * sc).round() as i32).max(120);
-    let ch = ((336.0 * sc).round() as i32).max(140);
+    let sc = (pad_w as f32 / 276.0).min(pad_h as f32 / 336.0).min(1.26);
+    let cw = ((276.0 * sc).round() as i32).clamp(84.min(pad_w), pad_w.max(84));
+    let ch = ((336.0 * sc).round() as i32).clamp(84.min(pad_h), pad_h.max(84));
     let ox = cx - cw / 2;
     let oy = cy - ch / 2;
     let rad = (16.0 * sc).round().clamp(10.0, 18.0) as i32;
@@ -549,12 +555,12 @@ fn render_modern_port_tactile(
 
     // 薄亚克力外框 + 内层磨砂收藏卡面
     canvas.fill_round_rect(ox, oy, cw, ch, rad, outer_rim);
-    let inset = (6.0 * sc).round().clamp(4.0, 8.0) as i32;
+    let inset = (6.0 * sc).round().clamp(3.0, 8.0) as i32;
     let ix = ox + inset;
     let iy = oy + inset;
-    let iw = (cw - inset * 2).max(60);
-    let ih = (ch - inset * 2).max(80);
-    let irad = (rad - 4).max(6);
+    let iw = (cw - inset * 2).max(24);
+    let ih = (ch - inset * 2).max(24);
+    let irad = (rad - 4).max(4);
     canvas.fill_round_rect(ix, iy, iw, ih, irad, card_bg);
     let bot_h = (ih as f32 * 0.34) as i32;
     canvas.fill_round_rect(ix, iy + ih - bot_h, iw, bot_h, irad, with_alpha(card_deep, 130));
@@ -707,8 +713,8 @@ pub fn render_framed_cover(
 
     let cx = x + w / 2;
     let cy = y + h / 2;
-    let pad_w = (w - 16).max(80);
-    let pad_h = (h - 14).max(80);
+    let pad_w = (w - 8).max(72);
+    let pad_h = (h - 8).max(72);
     let plat_code = platform.id.to_uppercase();
     let badge_fg = contrast_text(eff_accent);
 
@@ -746,9 +752,9 @@ pub fn render_framed_cover(
             let base_h = (base_lh + 80.0).round() as i32;
             let sc = (pad_w as f32 / base_w as f32)
                 .min(pad_h as f32 / base_h as f32)
-                .min(1.18);
-            let cw = ((base_w as f32 * sc).round() as i32).max(120);
-            let ch = ((base_h as f32 * sc).round() as i32).max(120);
+                .min(1.26);
+            let cw = ((base_w as f32 * sc).round() as i32).clamp(84.min(pad_w), pad_w.max(84));
+            let ch = ((base_h as f32 * sc).round() as i32).clamp(84.min(pad_h), pad_h.max(84));
             let ox = cx - cw / 2;
             let oy = cy - ch / 2;
 
@@ -1037,8 +1043,8 @@ fn render_style_tactile(
 ) {
     let cx = x + w / 2;
     let cy = y + h / 2;
-    let pad_w = (w - 20).max(80);
-    let pad_h = (h - 16).max(80);
+    let pad_w = (w - 8).max(72);
+    let pad_h = (h - 8).max(72);
     let plat_code = platform.id.to_uppercase();
     let badge_fg = contrast_text(accent);
 
@@ -1072,9 +1078,9 @@ fn render_style_tactile(
             };
             let sc = (pad_w as f32 / base_w as f32)
                 .min(pad_h as f32 / base_h as f32)
-                .min(1.06);
-            let cw = ((base_w as f32 * sc).round() as i32).max(120);
-            let ch = ((base_h as f32 * sc).round() as i32).max(120);
+                .min(1.26);
+            let cw = ((base_w as f32 * sc).round() as i32).clamp(84.min(pad_w), pad_w.max(84));
+            let ch = ((base_h as f32 * sc).round() as i32).clamp(84.min(pad_h), pad_h.max(84));
             let ox = cx - cw / 2;
             let oy = cy - ch / 2;
 
@@ -1253,10 +1259,10 @@ fn render_style_tactile(
             );
         }
         MediaType::Disc => {
-            let max_r = (pad_w.min(pad_h) / 2).clamp(64, 168);
+            let max_r = (pad_w.min(pad_h) / 2).clamp(32, 188);
             let sc = max_r as f32 / 168.0;
-            let inner_ring_r = (46.0 * sc).round().max(24.0) as i32;
-            let hole_r = (18.0 * sc).round().max(10.0) as i32;
+            let inner_ring_r = ((46.0 * sc).round() as i32).clamp(10, (max_r / 2).max(10));
+            let hole_r = ((18.0 * sc).round() as i32).clamp(4, (inner_ring_r / 2).max(4));
 
             let rim_col = if is_light {
                 lerp_color(shell_bg, 0xFFD6_DCE4, 65)
@@ -1382,9 +1388,9 @@ fn render_style_tactile(
             }
         }
         MediaType::Arcade => {
-            let sc = (pad_w as f32 / 364.0).min(pad_h as f32 / 292.0).min(1.0);
-            let cw = ((364.0 * sc).round() as i32).max(160);
-            let ch = ((292.0 * sc).round() as i32).max(140);
+            let sc = (pad_w as f32 / 364.0).min(pad_h as f32 / 292.0).min(1.22);
+            let cw = ((364.0 * sc).round() as i32).clamp(84.min(pad_w), pad_w.max(84));
+            let ch = ((292.0 * sc).round() as i32).clamp(72.min(pad_h), pad_h.max(72));
             let ox = cx - cw / 2;
             let oy = cy - ch / 2;
             let rad = (18.0 * sc).round().clamp(10.0, 18.0) as i32;
@@ -1834,6 +1840,48 @@ pub fn render_platform_media_badge(
     }
 }
 
+/// 根据完整 `PlatformDef` 绘制平台介质图标；对 `ports`/`portmaster`/`flash`/`dos`/`scummvm`
+/// 渲染极简现代收藏盒图标（圆角外框 + 顶部色条 + 居中三角/菱形点），其余平台委托 `render_platform_media_badge`。
+pub fn render_platform_media_badge_for_platform(
+    canvas: &mut Canvas,
+    platform: &PlatformDef,
+    x: i32,
+    y: i32,
+    size: i32,
+    primary: u32,
+    secondary: u32,
+) {
+    if size < 14 {
+        return;
+    }
+    if is_modern_port_platform(platform) {
+        let cx = x + size / 2;
+        let cy = y + size / 2;
+        let cw = (size as f32 * 0.78).round() as i32;
+        let ch = (size as f32 * 0.90).round() as i32;
+        let ox = cx - cw / 2;
+        let oy = cy - ch / 2;
+        let r = (size / 7).clamp(3, 6);
+        canvas.fill_round_rect(ox, oy, cw, ch, r, secondary);
+        canvas.fill_round_rect(ox, oy, cw, ch, r, with_alpha(primary, 36));
+        canvas.stroke_round_rect(ox, oy, cw, ch, r, with_alpha(primary, 195));
+        // 顶部 2px 主题色条
+        let bar_w = (cw - 8).max(8);
+        canvas.fill_round_rect(cx - bar_w / 2, oy + 4, bar_w, 2, 1, primary);
+        // 居中极简播放三角（现代应用/移植启动感）
+        let tri_h = (size / 4).clamp(6, 12);
+        let tri_y0 = cy - tri_h / 2 + 1;
+        let tri_x0 = cx - tri_h / 3;
+        for row in 0..tri_h {
+            let dist = (row - tri_h / 2).abs();
+            let span = (tri_h / 2 - dist + 1).max(1);
+            canvas.fill_rect(tri_x0, tri_y0 + row, span + 1, 1, primary);
+        }
+        return;
+    }
+    render_platform_media_badge(canvas, platform.media_type, x, y, size, primary, secondary);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2159,6 +2207,68 @@ mod tests {
             "expected adaptive aspect ratio portrait < square < landscape for ports, got {:?}",
             spans
         );
+    }
+
+    #[test]
+    fn badge_for_platform_and_small_grid_cell_render_cleanly() {
+        let mut canvas = Canvas::new();
+        let theme = ThemeScheme::editorial_dark();
+        let ports = mock_platform("ports", "PortMaster", MediaType::Arcade, "#22C55E");
+        let gba = mock_platform("gba", "Game Boy Advance", MediaType::Cart, "#6366F1");
+        let ps1 = mock_platform("ps1", "PlayStation", MediaType::Disc, "#38BDF8");
+        let neogeo = mock_platform("neogeo", "Neo Geo", MediaType::Arcade, "#F59E0B");
+
+        // Modern ports badge differs from arcade badge
+        canvas.pixels.fill(0xFF10_141C);
+        render_platform_media_badge_for_platform(&mut canvas, &ports, 100, 100, 38, 0xFF22_C55E, 0xFF1B_212E);
+        let ports_buf = canvas.pixels.clone();
+        assert!(ports_buf.iter().filter(|&&p| p != 0xFF10_141C).count() > 80);
+
+        canvas.pixels.fill(0xFF10_141C);
+        render_platform_media_badge_for_platform(&mut canvas, &neogeo, 100, 100, 38, 0xFF22_C55E, 0xFF1B_212E);
+        assert_ne!(ports_buf, canvas.pixels, "ports badge should differ from arcade badge");
+
+        // Small Grid card size (96x112) must not panic or overflow stage bounds
+        let (gx, gy, gw, gh) = (120i32, 120i32, 96i32, 112i32);
+        let bg = 0xFF0D_1016u32;
+        for plat in [&gba, &ps1, &neogeo, &ports] {
+            canvas.pixels.fill(bg);
+            render_tactile_media(
+                &mut canvas,
+                &theme,
+                plat,
+                "小卡测试",
+                0xFF38_BDF8,
+                0xFF13_1720,
+                0xFF1B_212E,
+                0xFFF4_F6FA,
+                0xFF8B_96AC,
+                0x24FF_FFFF,
+                0.0,
+                false,
+                gx,
+                gy,
+                gw,
+                gh,
+            );
+            let mut changed = 0usize;
+            for y in 0..crate::canvas::SCREEN_H {
+                for x in 0..crate::canvas::SCREEN_W {
+                    if canvas.pixels[y * crate::canvas::SCREEN_W + x] != bg {
+                        changed += 1;
+                        assert!(
+                            x >= (gx - 4) as usize
+                                && x < (gx + gw + 4) as usize
+                                && y >= (gy - 4) as usize
+                                && y < (gy + gh + 4) as usize,
+                            "small grid render overflowed for {} at ({x},{y}) for rect ({gx},{gy},{gw},{gh})",
+                            plat.id
+                        );
+                    }
+                }
+            }
+            assert!(changed > 500, "small grid render drew too few pixels for {}", plat.id);
+        }
     }
 
     #[test]

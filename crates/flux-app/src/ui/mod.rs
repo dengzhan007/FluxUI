@@ -3555,6 +3555,66 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
         written.push(path);
     }
 
+    // 7. Cover Gallery main view (floating tactile cartridges in carousel)
+    state.theme_idx = 2;
+    state.cat_idx = 0;
+    state.platform_idx = 0;
+    state.game_idx = 2.min(
+        state
+            .active_library()
+            .map(|l| l.games.len().saturating_sub(1))
+            .unwrap_or(0),
+    );
+    state.carousel_offset = 0.0;
+    state.cursor_y_anim = 0.0;
+    render_frame(&mut canvas, &mut state, &sys);
+    let p7 = out_dir.join("07-gallery-main.png");
+    canvas.save_png(&p7)?;
+    written.push(p7);
+
+    // 8. Modern Ports launch FX keyframe (p = 0.55)
+    let ports_plat = state
+        .catalog
+        .platforms
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case("ports"))
+        .cloned()
+        .unwrap_or_else(|| flux_core::PlatformDef {
+            id: "ports".into(),
+            name: "PortMaster".into(),
+            rom_dir: "PORTS".into(),
+            category: flux_core::PlatformCategory::Ports,
+            media_type: flux_core::MediaType::Arcade,
+            theme_color: "#22C55E".into(),
+            led_color: "green".into(),
+            runner: flux_core::RunnerKind::EmmcBridge,
+            core: "start_portmaster.sh".into(),
+            extensions: vec!["sh".into()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            wayland: false,
+            save_rule: None,
+            perf_profile: None,
+        });
+    state.libraries.push(flux_core::PlatformLibrary {
+        platform: ports_plat.clone(),
+        games: vec![flux_core::GameEntry {
+            id: "ports-celeste64".into(),
+            title: "Celeste 64".into(),
+            rom_path: PathBuf::from("/mnt/sdcard/Roms/ports/Celeste64.sh"),
+            cover_path: None,
+            disc_paths: vec![],
+        }],
+    });
+    state.platform_idx = state.libraries.len() - 1;
+    state.game_idx = 0;
+    render_frame(&mut canvas, &mut state, &sys);
+    let theme = state.theme().clone();
+    render_launch_fx(&mut canvas, &theme, &ports_plat, "Celeste 64", None, 0.55);
+    let p8 = out_dir.join("08-launch-ports.png");
+    canvas.save_png(&p8)?;
+    written.push(p8);
+
     Ok(written)
 }
 
