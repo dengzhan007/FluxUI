@@ -1,10 +1,30 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `feat/shaders-frame-blend-rework`
 - **Goal**: Enlarge and expand the non-pausing `HOME + A` live display preview panel (`实时画面预览`) with all core in-game display controls, hold-`X` temporary hide, and unified `遮罩` / `动态反射遮罩` wording on top of PR #64 (`000e869`).
 
-## Step 1: Apply Verified Patch `02-live-display-panel.patch` (1 Command)
+## Round 2 Execution & Verification Report (`Antigravity`, **PASS**)
+- **Patch applied**: `docs/patches/02-live-display-panel.patch` applied cleanly (`5 files changed, +464 / -842`), `docs/patches` removed, committed as [`fa1b21c`](https://github.com/dengzhan007/FluxUI/commit/fa1b21c) and pushed to `feat/shaders-frame-blend-rework`.
+- **CI Run [`51210214255`](https://github.com/dengzhan007/FluxUI/actions/runs/51210214255)**: Dual green
+  - `Host Check & Test`: 39s
+  - `Build Pocket AIS (aarch64)`: 1m37s
+- **Deploy**: `tools/adb-update.ps1 -RunId 51210214255 -TargetDir /mnt/sdcard/Frontends/fluxui` — 67 files pushed, verified SHA-256 `4c98d56f9d1fd2a8f690c58e457320b3ce14b01334d23fb2eee06f6ad049c31b`, rebooted cleanly.
+- **Automated Checks**:
+  - `ARM / Mali-G52`, `GLES2 ready: 1024x768`, `evdev=3`, `primary=NotoSansCJKsc-Regular.otf fallbacks=2`.
+  - WebUI (`:8080`, via `adb forward` then removed): `实时画面预览` = `True`, `实时着色器预览` = `False`.
+  - Post-test `/tmp/fluxui.log`: zero shader/GLES2 errors across GBA (`mGBA`), GB (`Gambatte`, launched twice), and NDS (`DraStic`).
+  - Post-test `user.toml` persistence confirmed (`reflective_bezel = false`, `platform_bezels` cleared from `gba = "off"`, `platform_filters.gb = "simpletex"`, `platform_filters.gba = "lcd3x"`, `platform_frame_blends.gb/gba = "ghosting"`, `platform_aspect.gba = "smart_integer"`).
+- **Real-Device Visual Acceptance (User)**:
+  1. Panel size, typography, scrolling (GBA 7 items & GB 8 items, `↑↓` / `L1/R1`, scrollbar): **PASS**
+  2. Live 60 FPS switching, bezel hot-reload (`关闭 → 自动 → PNG`), `动态反射遮罩` / `画面比例` / `掌机校色` / `GB 调色板` / `护眼滤蓝光` & persistence: **PASS**
+  3. Hold-`X` peek hide (`松开 X 恢复面板` pill & instant restore): **PASS**
+  4. Unified Display menu labels (`遮罩总开关` / `平台遮罩` / `动态反射遮罩`, group `遮罩`): **PASS**
+  - User feedback: `没有问题`. PR #64 is ready for `Gemini-Web` review / user-approved merge.
+
+---
+
+## Step 1: Apply Verified Patch `02-live-display-panel.patch` (Completed on `fa1b21c`)
 Verified bit-for-bit against `000e869` (`git apply --check` passed) and tested locally (`cargo test --workspace`: **241 passed, 0 failed**):
 
 ```bash
