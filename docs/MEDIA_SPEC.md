@@ -6,9 +6,9 @@
 
 FluxUI 的默认封面展示为**实体化媒体渲染**（`silhouettes.rs`），封面并非全屏铺满，而是直接印制在**卡带凹槽贴纸**、**旋转光盘盘面**或**街机框体 CRT 屏幕**中，让每个游戏呈现真实卡带/光盘质感（仅在切换为「纯封面」样式时才按原图居中适应显示）。
 
-- **标准目录**：`/mnt/sdcard/Imgs/<平台ROM目录名>/<ROM文件名不含后缀>.<后缀>`
-  - 示例：ROM 为 `/mnt/sdcard/Roms/GBA/zelda_minish.gba`，封面为 `/mnt/sdcard/Imgs/GBA/zelda_minish.png`。
-- **支持格式**：`png`、`jpg`、`jpeg`、`webp`（单张建议 `< 300 KB`，保证 60 FPS 翻页零卡顿）。
+- **标准目录**：`/mnt/sdcard/Roms/<平台ROM目录名>/Imgs/<ROM文件名不含后缀>.<后缀>`
+  - 示例：ROM 为 `/mnt/sdcard/Roms/GBA/zelda_minish.gba`，封面为 `/mnt/sdcard/Roms/GBA/Imgs/zelda_minish.png`（同时兼容 `gamelist.xml` 指定的相对路径）。
+- **支持格式**：`png`、`jpg`、`jpeg`（单张建议 `< 300 KB`，保证 60 FPS 翻页零卡顿）。
 - **按实体载体分类的精确比例与构图建议**（均按居中裁剪铺满 `cover` 方式映射）：
 
 | 实体载体 | 适用平台 | 渲染贴图区比例 | 推荐像素尺寸 | 真实质感构图要点 |
@@ -21,7 +21,7 @@ FluxUI 的默认封面展示为**实体化媒体渲染**（`silhouettes.rs`）�
 
 ## 2. 中文标题与游戏简介（Metadata）
 
-- **天马 G 兼容元数据**：`/mnt/sdcard/Roms/<平台ROM目录名>/pegasus_meta.json`（由 FluxUI 天马 G 导入器自动生成或手动维护），按 ROM 文件名（不含后缀）索引：
+- **天马 G 兼容元数据**：`/mnt/sdcard/Roms/<平台ROM目录名>/pegasus_meta.json`（由 FluxUI 天马 G 导入器自动生成，扫描器 `scanner.rs` 自动读取），按 ROM 文件名（不含后缀）索引：
   ```json
   {
     "zelda_minish": {
@@ -65,4 +65,4 @@ FluxUI 的默认封面展示为**实体化媒体渲染**（`silhouettes.rs`）�
         └── ...
 ```
 
-导入时自动复制 ROM 到 `/mnt/sdcard/Roms/<PLAT>/`、提取封面到 `/mnt/sdcard/Imgs/<PLAT>/`，并将中文标题与简介合并写入 `pegasus_meta.json`（默认不覆盖已存在文件，可选强制覆盖）。
+导入时自动复制 ROM 到 `/mnt/sdcard/Roms/<PLAT>/`、提取封面到 `/mnt/sdcard/Roms/<PLAT>/Imgs/`，并将中文标题与简介合并写入 `pegasus_meta.json`（默认不覆盖已存在文件，可选强制覆盖）。
