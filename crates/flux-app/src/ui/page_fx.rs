@@ -255,7 +255,6 @@ pub fn render_page_sweep_rail(canvas: &mut Canvas, y: i32, dir: i8, progress: f3
 }
 
 /// Visual style of the per-platform game launch / exit transition.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchTransitionStyle {
     /// Classic CRT TV power-off / power-on deflection collapse & phosphor dot (home consoles, arcade, ports).
@@ -265,7 +264,6 @@ pub enum LaunchTransitionStyle {
 }
 
 impl LaunchTransitionStyle {
-    #[allow(dead_code)]
     pub fn for_platform_category(category: PlatformCategory) -> Self {
         match category {
             PlatformCategory::Handheld => Self::HandheldLcd,
@@ -278,7 +276,6 @@ impl LaunchTransitionStyle {
 }
 
 /// Direction of a game launch / exit transition.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchTransitionDir {
     /// UI -> game (`progress 0.0` = full UI snapshot, `1.0` = pure black).
@@ -288,7 +285,6 @@ pub enum LaunchTransitionDir {
 }
 
 /// Total duration in milliseconds for a game launch / exit transition.
-#[allow(dead_code)]
 pub fn launch_transition_duration_ms(speed: AnimationSpeed) -> u32 {
     match speed {
         AnimationSpeed::Full => 300,
@@ -302,7 +298,6 @@ pub fn launch_transition_duration_ms(speed: AnimationSpeed) -> u32 {
 /// `snapshot` must contain the full `SCREEN_W * SCREEN_H` ARGB8888 UI frame captured before
 /// launching (for `EnterGame`) or freshly rendered upon returning (for `ExitGame`).
 /// Zero heap allocations per frame; designed to stay well under 2 ms/frame on RK3562.
-#[allow(dead_code)]
 pub fn render_launch_transition_frame(
     canvas: &mut Canvas,
     snapshot: &[u32],

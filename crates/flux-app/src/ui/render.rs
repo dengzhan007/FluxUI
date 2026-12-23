@@ -21,8 +21,8 @@ use flux_core::{MediaType, PlatformDef};
 use flux_libretro::AspectMode;
 use flux_mod::{
     AnimationSpeed, BrowseMode, CategoryHighlightStyle, CoverMode, CoverPresentation, ElementKind,
-    GradientDir, ImageFit, LayoutElement, ListStyle, SelectionStyle, TextAlign, ThemeLayout,
-    ThemeScheme, ThemeVariant,
+    GradientDir, ImageFit, LayoutElement, LedEffect, ListStyle, SelectionStyle, TextAlign,
+    ThemeLayout, ThemeScheme, ThemeVariant,
 };
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -2067,15 +2067,13 @@ fn render_layout_status_bar(
         rx -= 16;
     }
 
-    if rx - 15 >= x {
+    if rx - 22 >= x {
         let wifi_col = if sys.wifi_up {
             pal.accent
         } else {
-            with_alpha(pal.txt_subtle, 90)
+            with_alpha(pal.txt_subtle, 105)
         };
-        canvas.fill_round_rect(rx - 15, cy + 1, 3, 7, 1, wifi_col);
-        canvas.fill_round_rect(rx - 10, cy - 4, 3, 12, 1, wifi_col);
-        canvas.fill_round_rect(rx - 5, cy - 9, 3, 17, 1, wifi_col);
+        draw_wifi_icon(canvas, rx - 11, cy + 8, 1.0, wifi_col, sys.wifi_up);
     }
 }
 
@@ -3509,11 +3507,87 @@ fn render_status_cluster(
         rx -= 16;
     }
 
-    let wifi_col = if sys.wifi_up { accent } else { with_alpha(txt_subtle, 90) };
-    canvas.fill_round_rect(rx - 15, 29, 3, 7, 1, wifi_col);
-    canvas.fill_round_rect(rx - 10, 24, 3, 12, 1, wifi_col);
-    canvas.fill_round_rect(rx - 5, 19, 3, 17, 1, wifi_col);
+    let wifi_col = if sys.wifi_up {
+        accent
+    } else {
+        with_alpha(txt_subtle, 105)
+    };
+    draw_wifi_icon(canvas, rx - 11, 35, 1.0, wifi_col, sys.wifi_up);
     let _ = (state, badge_bg);
+}
+
+/// Crisp anti-aliased fan-shaped Wi-Fi icon (bottom dot + 3 concentric 90° upward arcs).
+/// `cx` is horizontal center; `bottom_y` is the baseline near the bottom of the dot.
+/// When `connected == false`, draws a subtle diagonal slash across the muted fan.
+fn draw_wifi_icon(
+    canvas: &mut Canvas,
+    cx: i32,
+    bottom_y: i32,
+    scale: f32,
+    color: u32,
+    connected: bool,
+) {
+    let base_a = ((color >> 24) & 0xFF) as f32;
+    if base_a <= 0.5 || scale <= 0.1 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
+    let dot_cy = bottom_y - (2.0 * scale).round() as i32;
+    let dot_r = (1.9 * scale).max(1.2);
+    let radii = [5.4 * scale, 9.2 * scale, 13.0 * scale];
+    let half_thick = (1.05 * scale).max(0.85);
+    let max_r = (radii[2] + half_thick + 2.0).ceil() as i32;
+
+    let x0 = (cx - max_r).max(0);
+    let x1 = (cx + max_r).min(SCREEN_W as i32 - 1);
+    let y0 = (dot_cy - max_r).max(0);
+    let y1 = (dot_cy + (dot_r + 1.5).ceil() as i32).min(SCREEN_H as i32 - 1);
+
+    for py in y0..=y1 {
+        let dy = (py - dot_cy) as f32;
+        let row = py as usize * SCREEN_W;
+        for px in x0..=x1 {
+            let dx = (px - cx) as f32;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let mut cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
+            if dy < 0.0 {
+                let cone = ((-dy - dx.abs()) * 0.85 + 0.5).clamp(0.0, 1.0);
+                if cone > 0.0 {
+                    for &r in &radii {
+                        let arc_cov =
+                            (half_thick + 0.55 - (dist - r).abs()).clamp(0.0, 1.0) * cone;
+                        if arc_cov > cov {
+                            cov = arc_cov;
+                        }
+                    }
+                }
+            }
+            if cov > 0.01 {
+                let a = (base_a * cov).round().clamp(0.0, 255.0) as u32;
+                if a > 0 {
+                    let src = (a << 24) | rgb;
+                    canvas.pixels[row + px as usize] =
+                        blend_pixel(canvas.pixels[row + px as usize], src);
+                }
+            }
+        }
+    }
+
+    if !connected {
+        let s_r = (8.0 * scale).round() as i32;
+        let mid_y = dot_cy - (6.0 * scale).round() as i32;
+        for i in -s_r..=s_r {
+            let sx = cx + i;
+            let sy = mid_y + i;
+            for oy in 0..=1 {
+                let py = sy + oy;
+                if sx >= 0 && sx < SCREEN_W as i32 && py >= 0 && py < SCREEN_H as i32 {
+                    let idx = py as usize * SCREEN_W + sx as usize;
+                    canvas.pixels[idx] = blend_pixel(canvas.pixels[idx], with_alpha(rgb, 185));
+                }
+            }
+        }
+    }
 }
 
 fn draw_padlock_icon(canvas: &mut Canvas, x: i32, y: i32, color: u32, bg_col: u32) {
@@ -3560,10 +3634,7 @@ fn draw_category_icon(canvas: &mut Canvas, cat: SysCategory, x: i32, y: i32, siz
             canvas.fill_circle(cx + 7, cy + 2, 2, color);
         }
         SysCategory::Network => {
-            // 3 ascending Wi-Fi signal bars
-            canvas.fill_round_rect(cx - 8, cy + 2, 4, 6, 1, color);
-            canvas.fill_round_rect(cx - 2, cy - 3, 4, 11, 1, color);
-            canvas.fill_round_rect(cx + 4, cy - 8, 4, 16, 1, color);
+            draw_wifi_icon(canvas, cx, cy + 8, 0.95, color, true);
         }
         SysCategory::System => {
             // 3 horizontal hardware slider bars
@@ -3643,9 +3714,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_circle(cx + 6, cy + 2, 2, color);
         }
         SysMenuItem::WifiManager | SysMenuItem::NetworkServices => {
-            canvas.fill_rect(cx - 6, cy + 1, 3, 5, color);
-            canvas.fill_rect(cx - 1, cy - 2, 3, 8, color);
-            canvas.fill_rect(cx + 4, cy - 6, 3, 12, color);
+            draw_wifi_icon(canvas, cx, cy + 6, 0.72, color, true);
         }
         SysMenuItem::CloudSyncProfile | SysMenuItem::CloudSyncContent => {
             // Minimal cloud silhouette
@@ -3955,6 +4024,16 @@ fn color_luminance(argb: u32) -> u32 {
     (r * 299 + g * 587 + b * 114) / 1000
 }
 
+/// Measured Pocket AIS UART1 LED MCU breath cycle period per brightness level (`1..=4`).
+fn led_breath_period_label(brightness: u8) -> &'static str {
+    match brightness {
+        1 => "~1.3s",
+        2 => "~2.5s",
+        3 => "~4.3s",
+        _ => "~5.7s",
+    }
+}
+
 fn sys_item_value_label(
     state: &AppState,
     theme: &ThemeScheme,
@@ -4098,16 +4177,39 @@ fn sys_item_value_label(
         SysMenuItem::AutoSleep => format!("◀  {}  ▶", state.sleep_timeout_label()),
         SysMenuItem::LedControl => {
             if state.user_prefs.led_enabled {
-                format!(
-                    "◀  开 · {} · 亮度 {}/4  ▶",
-                    state.led_source_label(),
-                    state.user_prefs.effective_led_brightness()
-                )
+                let bri = state.user_prefs.effective_led_brightness();
+                if matches!(
+                    state.user_prefs.led_effect,
+                    LedEffect::Breath | LedEffect::RainbowBreath
+                ) {
+                    format!(
+                        "◀  开 · {} · 亮度 {}/4 (呼吸 {})  ▶",
+                        state.led_source_label(),
+                        bri,
+                        led_breath_period_label(bri)
+                    )
+                } else {
+                    format!("◀  开 · {} · 亮度 {}/4  ▶", state.led_source_label(), bri)
+                }
             } else {
                 "◀  已关闭  ▶".into()
             }
         }
-        SysMenuItem::LedEffect => format!("◀  {}  ▶", state.user_prefs.led_effect.label()),
+        SysMenuItem::LedEffect => {
+            if matches!(
+                state.user_prefs.led_effect,
+                LedEffect::Breath | LedEffect::RainbowBreath
+            ) {
+                let bri = state.user_prefs.effective_led_brightness();
+                format!(
+                    "◀  {} ({} · 随亮度调节)  ▶",
+                    state.user_prefs.led_effect.label(),
+                    led_breath_period_label(bri)
+                )
+            } else {
+                format!("◀  {}  ▶", state.user_prefs.led_effect.label())
+            }
+        }
         SysMenuItem::ModsManager => format!("{} 个核心 Mod · A 查看 ›", state.core_mods.len()),
         SysMenuItem::RescanLibrary => "A 立即扫描 ›".into(),
         SysMenuItem::EmmcRomsHook => format!("{} ›", state.emmc_hook_status.label()),
@@ -5473,5 +5575,39 @@ mod tests {
         assert!(!state.bg_cache_get(0, 2, 0, 0, &mut buf));
         assert!(state.bg_cache_get(0, 1, 0, 0, &mut buf));
         assert!(state.bg_cache_get(0, 7, 0, 0, &mut buf));
+    }
+
+    #[test]
+    fn wifi_icon_renders_fan_arcs_connected_and_disconnected() {
+        let mut connected = Canvas::new();
+        connected.pixels.fill(0xFF00_0000);
+        draw_wifi_icon(&mut connected, 100, 100, 1.0, 0xFF38_BDF8, true);
+
+        let mut disconnected = Canvas::new();
+        disconnected.pixels.fill(0xFF00_0000);
+        draw_wifi_icon(&mut disconnected, 100, 100, 1.0, 0x8094_A3B8, false);
+
+        // Both states must draw pixels for the bottom dot and the upper concentric arcs.
+        let dot_lit = connected.pixels[98 * SCREEN_W + 100] != 0xFF00_0000;
+        let arc_row_lit = (84..=94).all(|y| {
+            (86..=114).any(|x| connected.pixels[y * SCREEN_W + x] != 0xFF00_0000)
+        });
+        assert!(dot_lit, "connected Wi-Fi dot should be rendered");
+        assert!(arc_row_lit, "connected Wi-Fi fan arcs should span above dot");
+        assert_ne!(
+            connected.pixels, disconnected.pixels,
+            "disconnected Wi-Fi icon should include slash and muted styling"
+        );
+        // Diagonal slash writes pixels along the lower-right side outside the vertical dot center.
+        let slash_lit = (1..=6).any(|i| disconnected.pixels[(92 + i) * SCREEN_W + (100 + i)] != 0xFF00_0000);
+        assert!(slash_lit, "disconnected Wi-Fi icon should render diagonal slash");
+    }
+
+    #[test]
+    fn led_breath_period_label_maps_brightness_levels() {
+        assert_eq!(led_breath_period_label(1), "~1.3s");
+        assert_eq!(led_breath_period_label(2), "~2.5s");
+        assert_eq!(led_breath_period_label(3), "~4.3s");
+        assert_eq!(led_breath_period_label(4), "~5.7s");
     }
 }
