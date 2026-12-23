@@ -1,6 +1,6 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity` (Apply the 4 surgical hooks below on `feat/menu-ux-bgm-gallery-pegasus` / PR #69, verify CI green, deploy `fluxui-pocket-ais.zip` to Pocket AIS for real-device verification, then hand back to `Gemini-Web`)
+- **Active Owner**: `Gemini-Web` (4 surgical hooks implemented, CI green with zero warnings, deployed & verified on Pocket AIS; ready for PR #69 review & user merge approval)
 - **Branch**: `feat/menu-ux-bgm-gallery-pegasus` (PR #69, based on `main` @ `94fabf0d`, post-PR #68)
 - **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`). Never push directly to `main`; never merge PR without explicit user approval.**
 
@@ -83,3 +83,31 @@
    - 设置「主界面」仅留「背景音乐」开关（`开 (跟随系统音量)` / `已关闭`），无单独 BGM 音量项；「动画速度」位于「设置 → 画面」。
    - Web 页天马 G 整合包预演/导入正常，主界面正确显示中文标题与自适应实体封面。
 3. 在下方追加验证报告并将 `Active Owner` 交回 `Gemini-Web`。
+
+---
+
+## Execution Report & Real-Device Verification (`Antigravity`)
+
+- **Commits**:
+  - `e1415ca` — `feat(ui,web): wire adaptive shells, HOME exit, toggle-only BGM, gallery launch FX & Pegasus-G import`
+  - `1e1051c` — `fix(web,audio): fix raw string delimiter in pegasus test & clear unused_parens warnings`
+- **4 Hooks Completed**:
+  1. **Hook 1 (`crates/flux-app/src/ui/silhouettes.rs`)**: `MediaType::Cart` and `MediaType::Arcade` in `render_framed_cover` dynamically adapt shell/screen sizing to `img.width / img.height` (clamped `0.65..=1.60` / `0.68..=1.65`) while preserving hardware molding details and keeping `MediaType::Disc` as a 1:1 rotating circle. Added unit test `adaptive_framed_cover_matches_pegasus_aspect_ratios_without_overflow` (`200×300`, `256×256`, `320×200`).
+  2. **Hook 2 (`crates/flux-app/src/ui/mod.rs`, `menu.rs`, `render.rs`, `state.rs`)**: Pressing `InputAction::Home` with any overlay/submenu open closes all 12 overlays cleanly without resuming a suspended game; removed `SysMenuItem::BgmVolume` & `adjust_bgm_volume`; `sync_theme_bgm` uses fixed balanced gain `BGM_SYSTEM_FOLLOW_GAIN = 75`; `BgmToggle` renders `◀  开 (跟随系统音量)  ▶` / `◀  已关闭  ▶`.
+  3. **Hook 3 (`crates/flux-app/src/ui/mod.rs`, `launch_fx.rs`)**: Wired `GALLERY_CENTER_RECT` (when `ListStyle::Carousel`) vs `RIGHT_STAGE_RECT` into `render_disc_spin_frame_from_rect` and `render_launch_fx_from_rect`, removing `#[allow(dead_code)]`.
+  4. **Hook 4 (`crates/flux-web/src/lib.rs`, `assets/index.html`)**: Added `POST /api/pegasus/preview` & `POST /api/pegasus/import` (triggers `reload_seq` hot-reload), added「天马 G 整合包导入（metadata.pegasus.txt）」card in `sub-lib-col`, and added E2E test `pegasus_preview_and_import_endpoints_copy_roms_covers_and_chinese_meta`.
+- **CI Verification (run `51287582973`)**:
+  - `Host Check & Test`: **PASS** (53s, **268 passed, 0 failed, 0 compiler warnings**; local Windows host has no `gcc.exe` so full `cargo test` ran in CI).
+  - `Build Pocket AIS (aarch64)`: **PASS** (1m59s, **0 compiler warnings**), produced `fluxui-pocket-ais.zip`.
+- **Pocket AIS Real-Device Verification (`/mnt/sdcard/Frontends/fluxui/bin/fluxui`, zero writes to `/dev/mmcblk0`)**:
+  - Deployed `bin/fluxui` + `config/platforms.toml` from CI run `51287582973`; Mali-G52 GLES2 `1024x768`, `evdev=3`, fonts, FTP/SMB healthy.
+  - Web UI `/` serves「天马 G 整合包导入」card and `/api/pegasus/preview` + `/api/pegasus/import` handlers.
+  - Live `POST /api/pegasus/preview` against temp Pegasus-G pack in `/tmp/peg_verify_gba` returned Chinese title `塞尔达传说 缩小帽 (测试)`, mapped cover straight to `/mnt/sdcard/Roms/GBA/Imgs/test_zelda.png`, and reported `missing_roms: ["missing_test.gba"]` (temp dir cleaned).
+  - Live UI checks via `FLUXUI_TEST_HOOK=1` (`/api/debug/input` + `/api/debug/screenshot`):
+    - `设置 › 画面` shows `动画速度` (`◀ 流畅 ▶`) at the bottom of「主题与动效」.
+    - `设置 › 主界面` shows `系统音量` / `界面音效` / `背景音乐` (`◀ 已关闭 ▶`), no `BGM 音量`.
+    - `HOME` from inside `设置 › 画面` and `设置 › 主界面` exits all overlays straight back to `掌机 › Game Boy Advance` item `1 / 4`.
+    - Restored clean normal launch without `FLUXUI_TEST_HOOK=1`.
+- **Remaining / Follow-up Notes for `Gemini-Web`**:
+  - Real device currently had no `Imgs/*.png` boxFront covers under `/mnt/sdcard/Roms/`; adaptive Cart/Arcade cover framing is verified by unit tests in CI and ready for visual check once user imports a Pegasus-G pack with covers.
+  - Minor pre-existing observation: in `Carousel` mode, long titles without covers briefly clip on the left while marquee-scrolling.
