@@ -43,7 +43,10 @@ use launch_fx::{
 };
 use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
-use page_fx::TransitionAxis;
+use page_fx::{
+    LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_transition_duration_ms,
+    render_launch_transition_frame,
+};
 use render::{render_frame, render_frame_with_net};
 use state::{
     ActiveGameRow, AppState, BrowseItem, CategoryTab, CloudSyncStage, DiscSelectState,
@@ -652,7 +655,7 @@ pub fn run_ui(
         last_tick = now_tick;
 
         let target_row = visible_selected_row(&state) as f32;
-        let linear_step = match state.theme().anim_speed {
+        let linear_step = match state.effective_anim_speed() {
             AnimationSpeed::Off => 100.0,
             AnimationSpeed::Fast => 0.22,
             AnimationSpeed::Full => 0.14,
@@ -720,7 +723,7 @@ pub fn run_ui(
             state.cursor_y_anim = target_row;
         }
         if state.cover_fade < 0.99 {
-            let fade_step = match state.theme().anim_speed {
+            let fade_step = match state.effective_anim_speed() {
                 AnimationSpeed::Off => 1.0,
                 AnimationSpeed::Fast => 0.35,
                 AnimationSpeed::Full => 0.25,
@@ -756,7 +759,7 @@ pub fn run_ui(
             && state.start_modal.is_none()
             && state.cloud_sync_overlay.is_none()
             && state.marquee_active
-            && state.theme().anim_speed != AnimationSpeed::Off
+            && state.effective_anim_speed() != AnimationSpeed::Off
         {
             animating = true;
         }
@@ -1941,6 +1944,11 @@ pub fn run_ui(
                                     state.toggle_show_recent_tab();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::AnimationSpeed => {
+                                    let speed = state.cycle_animation_speed(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("动画速度: {}", speed.label()));
+                                }
                                 SysMenuItem::SystemVolume => {
                                     state.adjust_volume(dir * 5);
                                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
@@ -2560,6 +2568,15 @@ pub fn run_ui(
                             &state,
                         );
                         let play_start = Instant::now();
+                        play_launch_transition_with_style(
+                            sdl_slot.as_mut().unwrap(),
+                            &mut canvas,
+                            LaunchTransitionStyle::HandheldLcd,
+                            state.effective_anim_speed(),
+                            LaunchTransitionDir::EnterGame,
+                            state.current_display_accent(Instant::now()),
+                            false,
+                        );
                         let run_res = run_ingame_loop(
                             sdl_slot.as_mut().unwrap(),
                             &mut canvas,
@@ -2578,6 +2595,8 @@ pub fn run_ui(
                             &mut suspended_session,
                             &mut state,
                             sdl_slot.as_mut().unwrap(),
+                            &mut canvas,
+                            &sys,
                             &mut axis_state,
                             &mut led_throttler,
                             &mut led_state,
@@ -2701,6 +2720,15 @@ fn launch_or_resume_row(
                 state,
             );
             let play_start = Instant::now();
+            play_launch_transition_with_style(
+                sdl_slot.as_mut().unwrap(),
+                canvas,
+                LaunchTransitionStyle::HandheldLcd,
+                state.effective_anim_speed(),
+                LaunchTransitionDir::EnterGame,
+                state.current_display_accent(Instant::now()),
+                false,
+            );
             let run_res = run_ingame_loop(
                 sdl_slot.as_mut().unwrap(),
                 canvas,
@@ -2719,6 +2747,8 @@ fn launch_or_resume_row(
                 suspended_session,
                 state,
                 sdl_slot.as_mut().unwrap(),
+                canvas,
+                sys,
                 axis_state,
                 led_throttler,
                 led_state,
@@ -2920,7 +2950,7 @@ fn launch_game_now_opts(
             .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
 
     // Pre-capture the main UI once and clone cover once so launch animations run at solid 60fps.
-    let anim_speed = state.theme().anim_speed;
+    let anim_speed = state.effective_anim_speed();
     let total_ms = if fast_resume_mode {
         0
     } else {
@@ -3043,6 +3073,14 @@ fn launch_game_now_opts(
         let start = Instant::now();
         let mut beat_sent = false;
         let cover_pres = state.user_prefs.cover_presentation;
+        let handoff_cap = if !fast_resume_mode && launch_transition_duration_ms(anim_speed) > 0 {
+            match platform.media_type {
+                MediaType::Arcade => 0.76,
+                MediaType::Cart | MediaType::Disc => 0.82,
+            }
+        } else {
+            1.0
+        };
         loop {
             let frame_t0 = Instant::now();
             let elapsed = start.elapsed().as_millis() as u64;
@@ -3059,7 +3097,7 @@ fn launch_game_now_opts(
                 &game.title,
                 cover_owned.as_ref(),
                 cover_pres,
-                p,
+                p * handoff_cap,
             );
             let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
             if elapsed >= total_ms {
@@ -3097,6 +3135,20 @@ fn launch_game_now_opts(
                     &default_fast_resume_dir(),
                     &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, "direct"),
                 );
+                if !fast_resume_mode {
+                    // Always dim out UI / launch card smoothly to pure black first;
+                    // `run_ingame_loop` then plays LCD fade-in (handhelds) or CRT power-ON (consoles/arcade)
+                    // directly on the live first game frame.
+                    play_launch_transition_with_style(
+                        sdl_slot.as_mut().unwrap(),
+                        canvas,
+                        LaunchTransitionStyle::HandheldLcd,
+                        anim_speed,
+                        LaunchTransitionDir::EnterGame,
+                        state.current_display_accent(Instant::now()),
+                        false,
+                    );
+                }
                 let run_res = run_ingame_loop(
                     sdl_slot.as_mut().unwrap(),
                     canvas,
@@ -3119,6 +3171,8 @@ fn launch_game_now_opts(
                     suspended_session,
                     state,
                     sdl_slot.as_mut().unwrap(),
+                    canvas,
+                    sys,
                     axis_state,
                     led_throttler,
                     led_state,
@@ -3137,6 +3191,17 @@ fn launch_game_now_opts(
         }
     }
 
+    if !fast_resume_mode {
+        play_launch_transition_with_style(
+            sdl_slot.as_mut().unwrap(),
+            canvas,
+            LaunchTransitionStyle::HandheldLcd,
+            anim_speed,
+            LaunchTransitionDir::EnterGame,
+            state.current_display_accent(Instant::now()),
+            false,
+        );
+    }
     audio.pause_and_release();
     clear_linux_fb0();
     drop(sdl_slot.take());
@@ -3258,7 +3323,65 @@ fn launch_game_now_opts(
             state.set_toast(format!("启动失败: {err}"));
         }
     }
+    let exit_anim_speed = state.effective_anim_speed();
+    if launch_transition_duration_ms(exit_anim_speed) > 0 {
+        render_frame(canvas, state, sys);
+        play_launch_transition_with_style(
+            sdl_slot.as_mut().unwrap(),
+            canvas,
+            LaunchTransitionStyle::HandheldLcd,
+            exit_anim_speed,
+            LaunchTransitionDir::ExitGame,
+            state.current_display_accent(Instant::now()),
+            true,
+        );
+    }
     Ok(())
+}
+
+/// Play a CRT or Handheld LCD transition using the current `canvas.pixels` as the snapshot.
+/// When `warmup_black` is `true`, flushes one pure-black frame before starting the animation
+/// timer so KMSDRM mode-set latency never consumes the fade-in / power-ON window.
+pub(super) fn play_launch_transition_with_style(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    style: LaunchTransitionStyle,
+    anim_speed: AnimationSpeed,
+    dir: LaunchTransitionDir,
+    accent: u32,
+    warmup_black: bool,
+) {
+    let duration_ms = launch_transition_duration_ms(anim_speed);
+    if duration_ms == 0 {
+        return;
+    }
+    let snapshot = canvas.pixels.clone();
+    if warmup_black {
+        canvas.pixels.fill(0xFF00_0000);
+        let _ = sdl.present(&canvas.pixels);
+    }
+    let mut elapsed_ms = 0.0f32;
+    let mut last_frame = Instant::now();
+    loop {
+        let frame_t0 = Instant::now();
+        let dt_ms = frame_t0
+            .duration_since(last_frame)
+            .as_secs_f32()
+            .mul_add(1000.0, 0.0)
+            .clamp(0.0, 33.4);
+        last_frame = frame_t0;
+        elapsed_ms += dt_ms;
+        let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
+        render_launch_transition_frame(canvas, &snapshot, style, dir, progress, accent);
+        let _ = sdl.present(&canvas.pixels);
+        if progress >= 1.0 {
+            break;
+        }
+        let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+        if elapsed_us < 16_600 {
+            std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3269,6 +3392,8 @@ fn finish_ingame_return(
     suspended_slot: &mut Option<SuspendedSession>,
     state: &mut AppState,
     sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    sys: &SystemStatus,
     axis_state: &mut (i8, i8),
     led_throttler: &mut LedAudioThrottler,
     led_state: &mut LedPulseState,
@@ -3284,6 +3409,7 @@ fn finish_ingame_return(
     state.reset_marquee();
     let lcol = state.active_led_color().to_string();
     led_state.set_color(led, &lcol);
+    let platform_category = sess.platform.category;
     state.record_play_session(&sess.platform.id, &sess.game, play_secs);
     match run_res {
         Ok(InGameExit::Suspended) => {
@@ -3308,6 +3434,20 @@ fn finish_ingame_return(
             state.set_toast(format!("运行异常: {err}"));
         }
     }
+    let exit_anim_speed = state.effective_anim_speed();
+    if launch_transition_duration_ms(exit_anim_speed) > 0 {
+        render_frame(canvas, state, sys);
+        play_launch_transition_with_style(
+            sdl,
+            canvas,
+            LaunchTransitionStyle::HandheldLcd,
+            exit_anim_speed,
+            LaunchTransitionDir::ExitGame,
+            state.current_display_accent(Instant::now()),
+            true,
+        );
+    }
+    let _ = platform_category;
 }
 
 /// Headless 1024×768 PNG snapshot exporter (`--dump-frame <dir>`).
