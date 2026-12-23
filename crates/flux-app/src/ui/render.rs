@@ -2101,8 +2101,12 @@ fn render_layout_platform_icon(
             canvas.fill_round_rect(x, y, w, h, el.radius.max(0), apply_alpha_mul(c, el.alpha));
         }
     }
-    if let Some(icon) = state.get_platform_icon(&plat.id).cloned() {
-        canvas.draw_image_fit(&icon, x, y, w, h);
+    let icon_ptr = state
+        .get_platform_icon(&plat.id)
+        .map(|img| img as *const DecodedImage);
+    if let Some(ptr) = icon_ptr {
+        let icon = unsafe { &*ptr };
+        canvas.draw_image_fit(icon, x, y, w, h);
     } else {
         let side = w.min(h).max(20);
         let ox = x + (w - side) / 2;
@@ -2369,13 +2373,14 @@ fn render_layout_media_stage(
                 CoverMode::Auto => state.user_prefs.cover_presentation == CoverPresentation::Framed,
             };
 
-            let cover_img = game
+            let cover_ptr = game
                 .cover_path
                 .as_ref()
                 .and_then(|p| state.get_cover(p))
-                .cloned();
+                .map(|img| img as *const DecodedImage);
 
-            if let Some(img) = cover_img.as_ref() {
+            if let Some(ptr) = cover_ptr {
+                let img = unsafe { &*ptr };
                 if use_framed {
                     render_framed_cover(
                         canvas,
@@ -2636,7 +2641,7 @@ fn draw_cover_card_content(
     let footer_h = (title_sz as i32 + 16).clamp(32, 48);
     let art_h = (ch - footer_h).max(24);
 
-    canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, if selected { 246 } else { 220 }));
+    canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, 255));
 
     match item {
         BrowseItem::Folder {
@@ -2668,13 +2673,14 @@ fn draw_cover_card_content(
             let game = &row.game;
             let plat = &row.platform;
             let pcol = parse_hex_color(&plat.theme_color, pal.accent);
-            let cover_img = game
+            let cover_ptr = game
                 .cover_path
                 .as_ref()
                 .and_then(|p| state.get_cover(p))
-                .cloned();
+                .map(|img| img as *const DecodedImage);
 
-            if let Some(img) = cover_img.as_ref() {
+            if let Some(ptr) = cover_ptr {
+                let img = unsafe { &*ptr };
                 canvas.draw_image_round_cover(img, cx + 4, cy + 4, cw - 8, art_h - 4, (radius - 3).max(4));
             } else {
                 // Sleek stylized cartridge/disc cover card placeholder when no cover PNG exists
@@ -2909,8 +2915,10 @@ fn render_layout_game_list_carousel(
 
         let focus_weight = (1.0 - abs_d).clamp(0.0, 1.0);
         let selected = abs_d < 0.5;
-        let shadow = theme.shadow_strength * (0.45 + 0.55 * focus_weight);
-        canvas.draw_drop_shadow(cx, cy, cw, ch, radius, shadow);
+        if abs_d < 1.5 {
+            let shadow = theme.shadow_strength * (0.45 + 0.55 * focus_weight);
+            canvas.draw_drop_shadow(cx, cy, cw, ch, radius, shadow);
+        }
 
         draw_cover_card_content(
             canvas,

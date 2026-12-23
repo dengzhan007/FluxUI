@@ -493,6 +493,8 @@ pub fn run_ui(
     }
 
     let mut last_tick = Instant::now();
+    let mut menu_anim_boosted = false;
+    let mut menu_anim_hold_until: Option<Instant> = None;
     loop {
         if state.sleeping {
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
@@ -532,6 +534,8 @@ pub fn run_ui(
                 }
                 audio.resume();
                 sync_theme_bgm(&state, &mut audio);
+                menu_anim_boosted = false;
+                menu_anim_hold_until = None;
                 dirty_frames = 2;
             } else {
                 sdl_slot.as_ref().unwrap().delay(50);
@@ -562,6 +566,8 @@ pub fn run_ui(
                 None,
                 hwctrl::PerfContext::Menu,
             );
+            menu_anim_boosted = false;
+            menu_anim_hold_until = None;
             sync_theme_bgm(&state, &mut audio);
             led.set_effect_code(state.user_prefs.led_effect.as_u8());
             led.set_user_brightness(state.user_prefs.effective_led_brightness());
@@ -733,6 +739,29 @@ pub fn run_ui(
             animating = true;
         }
 
+        let boost_now = Instant::now();
+        if animating {
+            if !menu_anim_boosted {
+                hwctrl::apply_perf_profile_for_context(
+                    state.user_prefs.perf_profile,
+                    None,
+                    hwctrl::PerfContext::MenuAnim,
+                );
+                menu_anim_boosted = true;
+            }
+            menu_anim_hold_until = Some(boost_now + std::time::Duration::from_millis(350));
+        } else if menu_anim_boosted
+            && menu_anim_hold_until.is_none_or(|until| boost_now >= until)
+        {
+            hwctrl::apply_perf_profile_for_context(
+                state.user_prefs.perf_profile,
+                None,
+                hwctrl::PerfContext::Menu,
+            );
+            menu_anim_boosted = false;
+            menu_anim_hold_until = None;
+        }
+
         let mut frame_started: Option<Instant> = None;
         if dirty_frames > 0 || animating {
             let frame_t0 = Instant::now();
@@ -798,6 +827,8 @@ pub fn run_ui(
                 &mut dirty_frames,
                 allow_deep_sleep,
             );
+            menu_anim_boosted = false;
+            menu_anim_hold_until = None;
             if state.sleeping {
                 sleep_was_on_external_power =
                     !allow_deep_sleep || hwctrl::is_external_power_or_charging();
@@ -821,6 +852,8 @@ pub fn run_ui(
                         &mut dirty_frames,
                         true,
                     );
+                    menu_anim_boosted = false;
+                    menu_anim_hold_until = None;
                     if state.sleeping {
                         sleep_was_on_external_power = hwctrl::is_external_power_or_charging();
                         last_sleep_power_poll = Instant::now();
@@ -905,6 +938,8 @@ pub fn run_ui(
                                     &mut dirty_frames,
                                     true,
                                 );
+                                menu_anim_boosted = false;
+                                menu_anim_hold_until = None;
                                 if state.sleeping {
                                     sleep_was_on_external_power = hwctrl::is_external_power_or_charging();
                                     last_sleep_power_poll = Instant::now();
@@ -1041,6 +1076,8 @@ pub fn run_ui(
                                 &web_active_platform,
                                 &mut dirty_frames,
                             )?;
+                            menu_anim_boosted = false;
+                            menu_anim_hold_until = None;
                         }
                     }
                     _ => {}
@@ -1110,6 +1147,8 @@ pub fn run_ui(
                                 &web_active_platform,
                                 &mut dirty_frames,
                             )?;
+                            menu_anim_boosted = false;
+                            menu_anim_hold_until = None;
                         }
                     }
                     _ => {}
@@ -1388,6 +1427,8 @@ pub fn run_ui(
                         &web_active_platform,
                         &mut dirty_frames,
                     )?;
+                    menu_anim_boosted = false;
+                    menu_anim_hold_until = None;
                 }
                 continue;
             }
@@ -2432,6 +2473,8 @@ pub fn run_ui(
                             &led,
                             &mut dirty_frames,
                         );
+                        menu_anim_boosted = false;
+                        menu_anim_hold_until = None;
                     }
                 }
                 InputAction::Confirm => {
@@ -2456,6 +2499,8 @@ pub fn run_ui(
                                 &web_active_platform,
                                 &mut dirty_frames,
                             )?;
+                            menu_anim_boosted = false;
+                            menu_anim_hold_until = None;
                         }
                         None if !state.is_virtual_tab() => {
                             if state.grid_platforms().is_empty() {

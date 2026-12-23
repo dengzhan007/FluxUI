@@ -495,6 +495,7 @@ pub fn dest_rect_to_ndc(
 mod unix_gles2 {
     use super::*;
     use libloading::{Library, Symbol};
+    use std::cell::Cell;
     use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
     use std::ptr;
 
@@ -1573,8 +1574,9 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
     pub struct Gles2Pipeline {
         _lib: Library,
         gl: GlFns,
-        // UI full-canvas pipeline
-        tex_id: c_uint,
+        // UI full-canvas pipeline (ping-pong textures avoid Mali-G52 upload stalls)
+        tex_ids: [c_uint; 2],
+        tex_idx: Cell<usize>,
         program: c_uint,
         loc_pos: c_int,
         loc_uv: c_int,
@@ -1691,27 +1693,36 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let ov_loc_tint =
                 get_unif(overlay_program, b"u_color_tint\0".as_ptr() as *const c_char);
 
-            let mut tex_ids = [0 as c_uint; 5];
-            (gl.gen_textures)(5, tex_ids.as_mut_ptr());
-            let [tex_id, game_tex_id, paper_tex_id, bezel_tex_id, overlay_tex_id] = tex_ids;
+            let mut tex_ids = [0 as c_uint; 6];
+            (gl.gen_textures)(6, tex_ids.as_mut_ptr());
+            let [
+                ui_tex_0,
+                ui_tex_1,
+                game_tex_id,
+                paper_tex_id,
+                bezel_tex_id,
+                overlay_tex_id,
+            ] = tex_ids;
 
-            // UI texture
-            (gl.bind_texture)(GL_TEXTURE_2D, tex_id);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            (gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as c_int,
-                width,
-                height,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                ptr::null(),
-            );
+            // Ping-pong UI textures
+            for &tid in &[ui_tex_0, ui_tex_1] {
+                (gl.bind_texture)(GL_TEXTURE_2D, tid);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                (gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as c_int,
+                    width,
+                    height,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr::null(),
+                );
+            }
 
             // Native game texture
             (gl.bind_texture)(GL_TEXTURE_2D, game_tex_id);
@@ -1773,7 +1784,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             Ok(Self {
                 _lib: lib,
                 gl,
-                tex_id,
+                tex_ids: [ui_tex_0, ui_tex_1],
+                tex_idx: Cell::new(0),
                 program,
                 loc_pos,
                 loc_uv,
@@ -1836,7 +1848,9 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
             (self.gl.use_program)(self.program);
             (self.gl.active_texture)(GL_TEXTURE0);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_id);
+            let idx = self.tex_idx.get();
+            self.tex_idx.set(idx ^ 1);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
             (self.gl.tex_sub_image_2d)(
                 GL_TEXTURE_2D,
                 0,
@@ -2187,13 +2201,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 (self.gl.delete_program)(self.game_program);
                 (self.gl.delete_program)(self.overlay_program);
                 let texs = [
-                    self.tex_id,
+                    self.tex_ids[0],
+                    self.tex_ids[1],
                     self.game_tex_id,
                     self.paper_tex_id,
                     self.bezel_tex_id,
                     self.overlay_tex_id,
                 ];
-                (self.gl.delete_textures)(5, texs.as_ptr());
+                (self.gl.delete_textures)(6, texs.as_ptr());
             }
         }
     }
