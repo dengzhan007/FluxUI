@@ -1332,22 +1332,6 @@ const BUILTIN_ALT_CORES: &[BuiltinAltCoreSpec] = &[
         so_file: "quicknes_libretro.so",
         runner: CoreRunnerPreference::Direct,
     },
-    // PCE (default: beetle_pce_fast).
-    BuiltinAltCoreSpec {
-        id: "builtin-pce-beetle",
-        name: "Beetle PCE · 高精度",
-        platforms: &["pce"],
-        so_file: "beetle_pce_libretro.so",
-        runner: CoreRunnerPreference::Direct,
-    },
-    // N64 (default: mupen64plus_next).
-    BuiltinAltCoreSpec {
-        id: "builtin-n64-parallel",
-        name: "ParaLLEl N64 · 备选核心",
-        platforms: &["n64"],
-        so_file: "parallel_n64_libretro.so",
-        runner: CoreRunnerPreference::Retroarch,
-    },
 ];
 
 const BUILTIN_CORE_SEARCH_DIRS: &[&str] = &[
@@ -3333,18 +3317,20 @@ priority = 200
         for f in [
             "vba_next_libretro.so",
             "picodrive_libretro.so",
-            "parallel_n64_libretro.so",
+            "quicknes_libretro.so",
         ] {
             fs::write(dir.join(f), b"stub").unwrap();
         }
-        // gpsp is ELF32; yabasanshiro_libretro, swanstation, duckstation, and mame2015
-        // are removed after real-device failures on Pocket AIS.
+        // gpsp is ELF32; yabasanshiro_libretro, swanstation, duckstation, mame2015,
+        // beetle_pce, and parallel_n64 are removed after real-device failures on Pocket AIS.
         for f in [
             "gpsp_libretro.so",
             "yabasanshiro_libretro.so",
             "swanstation_libretro.so",
             "duckstation_libretro.so",
             "mame2015_libretro.so",
+            "beetle_pce_libretro.so",
+            "parallel_n64_libretro.so",
         ] {
             fs::write(dir.join(f), b"stub_excluded").unwrap();
         }
@@ -3359,14 +3345,16 @@ priority = 200
             "swanstation_libretro.so",
             "duckstation_libretro.so",
             "mame2015_libretro.so",
+            "beetle_pce_libretro.so",
+            "parallel_n64_libretro.so",
         ] {
             assert!(!found.iter().any(|m| m.entry.core_so == excluded));
         }
 
         let vba = found.iter().find(|m| m.entry.id == "builtin-gba-vba-next").unwrap();
         assert_eq!(vba.entry.runner, CoreRunnerPreference::Direct);
-        let n64 = found.iter().find(|m| m.entry.id == "builtin-n64-parallel").unwrap();
-        assert_eq!(n64.entry.runner, CoreRunnerPreference::Retroarch);
+        let qnes = found.iter().find(|m| m.entry.id == "builtin-fc-quicknes").unwrap();
+        assert_eq!(qnes.entry.runner, CoreRunnerPreference::Direct);
 
         let _ = fs::remove_dir_all(&dir);
     }

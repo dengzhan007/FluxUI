@@ -550,6 +550,9 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
 }
 
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
+    // Real-device report: crashed frontend to diagnostic page during gameplay/fast-resume;
+    // keep on RetroArch for safety (even though headless 180-frame smoke-core passed on HuCard).
+    "beetle_pce_fast_libretro.so",
     // Host BaseOS libmvec.so.1 lacks GLIBC_2.40 required by eMMC fbneo_libretro.so.
     "fbneo_libretro.so",
     // Segfaults inside retro_load_game / init prior to env callbacks on Pocket AIS.
@@ -560,28 +563,8 @@ const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
     "flycast_libretro.so",
 ];
 
-pub(crate) fn should_skip_direct_core(platform_id: &str, core_name: &str, rom_path: &Path) -> bool {
-    if DIRECT_LIBRETRO_DENYLIST.contains(&core_name) {
-        return true;
-    }
-    // `beetle_pce_fast_libretro.so` passes `--smoke-core` cleanly for HuCard `.pce`
-    // (`REAL_OUTPUT`), but segfaults on PCE-CD disc images (`.cue`).
-    if core_name == "beetle_pce_fast_libretro.so" {
-        if platform_id.eq_ignore_ascii_case("pcecd") {
-            return true;
-        }
-        let ext = rom_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if matches!(
-            ext.as_deref(),
-            Some("cue" | "chd" | "ccd" | "toc" | "iso" | "bin" | "m3u")
-        ) {
-            return true;
-        }
-    }
-    false
+pub(crate) fn should_skip_direct_core(_platform_id: &str, core_name: &str, _rom_path: &Path) -> bool {
+    DIRECT_LIBRETRO_DENYLIST.contains(&core_name)
 }
 
 pub fn try_load_direct_core(
@@ -4112,28 +4095,17 @@ mod tests {
     }
 
     #[test]
-    fn direct_libretro_denylist_allows_pce_cart_but_blocks_pcecd_and_incompatible_cores() {
-        // PCE HuCard cartridge passes smoke-core cleanly -> allow direct mode.
-        assert!(!should_skip_direct_core(
+    fn direct_libretro_denylist_blocks_unstable_and_hw_render_cores() {
+        // PCE (fast) returned to denylist after real-device fast-resume crash to diagnostic page.
+        assert!(should_skip_direct_core(
             "pce",
             "beetle_pce_fast_libretro.so",
             Path::new("/mnt/sdcard/Roms/PCE/Soldier Blade (USA).pce"),
         ));
-        assert!(!should_skip_direct_core(
-            "pce",
-            "beetle_pce_libretro.so",
-            Path::new("/mnt/sdcard/Roms/PCE/Soldier Blade (USA).pce"),
-        ));
-        // PCE-CD disc images segfault in direct mode -> route to RetroArch.
         assert!(should_skip_direct_core(
             "pcecd",
             "beetle_pce_fast_libretro.so",
             Path::new("/mnt/sdcard/Roms/PCECD/DraculaX.cue"),
-        ));
-        assert!(should_skip_direct_core(
-            "pce",
-            "beetle_pce_fast_libretro.so",
-            Path::new("/mnt/sdcard/Roms/PCE/DraculaX.chd"),
         ));
         // Incompatible / HW_RENDER cores stay on RetroArch.
         assert!(should_skip_direct_core(
@@ -4161,11 +4133,16 @@ mod tests {
             "flycast_libretro.so",
             Path::new("/mnt/sdcard/Roms/DC/sa2.chd"),
         ));
-        // Verified MAME 2015 alternate core stays allowed for direct mode.
+        // Known-good 2D software cores remain allowed for direct mode.
         assert!(!should_skip_direct_core(
-            "mame",
-            "mame2015_libretro.so",
-            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
+            "gba",
+            "mgba_libretro.so",
+            Path::new("/mnt/sdcard/Roms/GBA/test.gba"),
+        ));
+        assert!(!should_skip_direct_core(
+            "sfc",
+            "snes9x2010_libretro.so",
+            Path::new("/mnt/sdcard/Roms/SFC/test.sfc"),
         ));
     }
 }
