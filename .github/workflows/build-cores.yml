@@ -1,0 +1,73 @@
+name: Build Compatible Libretro Cores (Pocket AIS aarch64 / GLIBC 2.39)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/build-cores.yml"
+      - "tools/build-cores/**"
+
+concurrency:
+  group: build-cores-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-fbneo-aarch64:
+    name: Build fbneo_libretro.so (aarch64 glibc 2.39)
+    # Pinned to ubuntu-24.04 so linked libc/libmvec stay <= GLIBC_2.39 (matching Pocket AIS BaseOS).
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 C/C++ cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/FBNeo
+        run: |
+          git clone --depth 1 https://github.com/libretro/FBNeo.git /tmp/FBNeo
+
+      - name: Cross-compile fbneo_libretro.so for RK3562 Cortex-A53 (aarch64)
+        working-directory: /tmp/FBNeo/src/burner/libretro
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=unix \
+            ARCH=arm64 \
+            CC=aarch64-linux-gnu-gcc \
+            CXX=aarch64-linux-gnu-g++ \
+            AR=aarch64-linux-gnu-ar \
+            USE_CYCLONE=0 \
+            profile=performance \
+            EXTRA_CFLAGS="-mcpu=cortex-a53" \
+            EXTRA_CXXFLAGS="-mcpu=cortex-a53"
+          aarch64-linux-gnu-strip --strip-unneeded fbneo_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/FBNeo/src/burner/libretro
+        run: |
+          set -euo pipefail
+          ls -lh fbneo_libretro.so
+          file fbneo_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d fbneo_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V fbneo_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V fbneo_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: fbneo_libretro.so requires GLIBC >= 2.40 (incompatible with Pocket AIS BaseOS 2.39)!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp fbneo_libretro.so /tmp/cores-out/fbneo_libretro.so
+          (cd /tmp/cores-out && sha256sum fbneo_libretro.so > fbneo_libretro.so.sha256 && zip -9 fbneo-libretro-aarch64.zip fbneo_libretro.so fbneo_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fbneo-libretro-aarch64
+          path: /tmp/cores-out/fbneo-libretro-aarch64.zip
+          retention-days: 14
