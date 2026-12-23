@@ -131,11 +131,11 @@ fn default_fan_hysteresis_c() -> u8 {
 pub fn default_fan_curve() -> Vec<FanCurvePoint> {
     vec![
         FanCurvePoint {
-            temp_c: 45,
+            temp_c: 50,
             duty_pct: 0,
         },
         FanCurvePoint {
-            temp_c: 55,
+            temp_c: 58,
             duty_pct: 35,
         },
         FanCurvePoint {
@@ -170,11 +170,11 @@ const FAN_CURVE_QUIET: [FanCurvePoint; 4] = [
 
 const FAN_CURVE_BALANCED: [FanCurvePoint; 4] = [
     FanCurvePoint {
-        temp_c: 45,
+        temp_c: 50,
         duty_pct: 0,
     },
     FanCurvePoint {
-        temp_c: 55,
+        temp_c: 58,
         duty_pct: 35,
     },
     FanCurvePoint {
@@ -887,8 +887,9 @@ mod tests {
         assert_eq!(def.hysteresis_c, DEFAULT_FAN_HYSTERESIS_C);
         assert_eq!(def.evaluate_duty_pct(Some(40.0)), 0);
         assert_eq!(def.evaluate_duty_pct(Some(45.0)), 0);
-        assert_eq!(def.evaluate_duty_pct(Some(50.0)), 18);
-        assert_eq!(def.evaluate_duty_pct(Some(55.0)), 35);
+        assert_eq!(def.evaluate_duty_pct(Some(50.0)), 0);
+        assert_eq!(def.evaluate_duty_pct(Some(54.0)), 18);
+        assert_eq!(def.evaluate_duty_pct(Some(58.0)), 35);
         assert_eq!(def.evaluate_duty_pct(Some(65.0)), 65);
         assert_eq!(def.evaluate_duty_pct(Some(75.0)), 100);
         assert_eq!(def.evaluate_duty_pct(Some(90.0)), 100);
@@ -991,27 +992,27 @@ mod tests {
         };
         assert_eq!(low_fixed.evaluate_duty_pct(Some(40.0)), MIN_FAN_SPIN_DUTY_PCT);
 
-        // Stop-spin hysteresis on Balanced curve (45°C->0%, 55°C->35%, default hyst=4°C)
+        // Stop-spin hysteresis on Balanced curve (50°C->0%, 58°C->35%, default hyst=4°C)
         let bal = FanPrefs {
             mode: FanMode::Balanced,
             hysteresis_c: 4,
             ..FanPrefs::default()
         };
-        // Stopped at 43°C -> stays off
+        // Stopped at 48°C -> stays off
         assert_eq!(
-            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(43.0), false)
+            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(48.0), false)
                 .0,
             0
         );
-        // Running at 43°C (43 + 4 = 47°C > 45°C) -> holds at MIN_FAN_SPIN_DUTY_PCT (16%)
+        // Running at 48°C (48 + 4 = 52°C > 50°C) -> holds at MIN_FAN_SPIN_DUTY_PCT (16%)
         assert_eq!(
-            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(43.0), true)
+            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(48.0), true)
                 .0,
             MIN_FAN_SPIN_DUTY_PCT
         );
-        // Running at 41°C (41 + 4 = 45°C -> 0%) -> stops cleanly
+        // Running at 46°C (46 + 4 = 50°C -> 0%) -> stops cleanly
         assert_eq!(
-            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(41.0), true)
+            bal.evaluate_duty_pct_for_with_hysteresis(None, PerfProfile::Balanced, Some(46.0), true)
                 .0,
             0
         );
