@@ -1165,6 +1165,52 @@ fn extra_log_dirs(ctx: &WebServerContext) -> Vec<PathBuf> {
     dirs
 }
 
+fn emmc_hook_status_json() -> serde_json::Value {
+    const BIN: &str = "/usr/sbin/baseos-emmc-roms-hook";
+    const PROMPT_MARKER: &str = "/run/baseos-emmc-roms-prompt-pending";
+    let pending_prompt = Path::new(PROMPT_MARKER).exists();
+    if !Path::new(BIN).exists() {
+        return json!({
+            "available": false,
+            "status": "unavailable",
+            "pending_prompt": pending_prompt,
+        });
+    }
+    let status = match Command::new(BIN).arg("status").output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let raw = if stdout.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("not_installed") || lower.contains("not-installed") || lower == "absent"
+            {
+                "not_installed"
+            } else if lower.contains("installed") {
+                "installed"
+            } else if lower.contains("unsupported") {
+                "unsupported_emmc"
+            } else if lower.contains("storage") && lower.contains("unavail") {
+                "storage_unavailable"
+            } else if raw.is_empty() {
+                "unavailable"
+            } else {
+                raw
+            }
+            .to_string()
+        }
+        Err(_) => "unavailable".to_string(),
+    };
+    json!({
+        "available": true,
+        "status": status,
+        "pending_prompt": pending_prompt,
+    })
+}
+
 pub(crate) fn handle_ops_request(
     mut req: Request,
     ctx: &WebServerContext,
@@ -1173,6 +1219,60 @@ pub(crate) fn handle_ops_request(
 ) {
     let method = req.method().clone();
     let resp = match (method, path) {
+        // ---- eMMC Stock ROMs Hook (`baseos-emmc-roms-hook`) ----
+        (Method::Get, "/api/ops/emmc-hook") => {
+            let st = emmc_hook_status_json();
+            json_resp(200, st)
+        }
+        (Method::Post, "/api/ops/emmc-hook") => {
+            #[derive(Deserialize)]
+            struct EmmcHookReq {
+                action: String,
+            }
+            match read_json_body::<EmmcHookReq>(&mut req) {
+                Ok(body) => {
+                    let args: &[&str] = match body.action.trim() {
+                        "install" => &["install"],
+                        "uninstall" => &["uninstall"],
+                        "skip" => &["prompt-first-boot", "--choice", "no"],
+                        other => {
+                            let _ = req.respond(err_resp(
+                                400,
+                                &format!("unsupported action: {other}"),
+                            ));
+                            return;
+                        }
+                    };
+                    let bin = "/usr/sbin/baseos-emmc-roms-hook";
+                    if !Path::new(bin).exists() {
+                        err_resp(400, "baseos-emmc-roms-hook not available on this host")
+                    } else {
+                        match Command::new(bin).args(args).output() {
+                            Ok(out) => {
+                                let stdout =
+                                    String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                let stderr =
+                                    String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                let mut st = emmc_hook_status_json();
+                                if let Some(obj) = st.as_object_mut() {
+                                    obj.insert("ok".into(), json!(out.status.success()));
+                                    obj.insert("action".into(), json!(body.action));
+                                    obj.insert(
+                                        "output".into(),
+                                        json!(if stdout.is_empty() { stderr } else { stdout }),
+                                    );
+                                }
+                                let code = if out.status.success() { 200 } else { 400 };
+                                json_resp(code, st)
+                            }
+                            Err(e) => err_resp(500, &format!("exec hook failed: {e}")),
+                        }
+                    }
+                }
+                Err(e) => err_resp(400, &e),
+            }
+        }
+
         // ---- Combined System Health Summary (Clock + Storage) ----
         (Method::Get, "/api/ops/health") => {
             let cfg_path = syshealth::ClockConfig::path_for_prefs(&ctx.user_prefs_path);
@@ -2207,6 +2307,14 @@ mod tests {
         let sv: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert!(sv["status"].is_string());
         assert!(sv["target_path"].is_string());
+
+        // 3b. eMMC stock ROMs hook status probe
+        let (code, raw) = http_call_raw(port, "GET", "/api/ops/emmc-hook", &[], &[]);
+        assert_eq!(code, 200);
+        let ev: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert!(ev["available"].is_boolean());
+        assert!(ev["status"].is_string());
+        assert!(ev["pending_prompt"].is_boolean());
 
         // 4. Logs list, tail, export zip
         let (code, raw) = http_call_raw(port, "GET", "/api/ops/logs", &[], &[]);
