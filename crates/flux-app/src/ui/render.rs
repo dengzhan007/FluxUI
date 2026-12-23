@@ -9,9 +9,8 @@ use super::network::NetworkSnapshot;
 use super::page_fx::{PageTransitionFrame, render_page_sweep_rail};
 use super::silhouettes::{render_framed_cover, render_platform_media_badge, render_tactile_media};
 use super::state::{
-    AppState, BgCache, BrowseItem, CategoryTab, CloudSyncOverlayState, CloudSyncStage,
-    DiscSelectState, NetworkPage, SearchFocus, SearchModalState, StartQuickModalState,
-    visible_window,
+    AppState, BrowseItem, CategoryTab, CloudSyncOverlayState, CloudSyncStage, DiscSelectState,
+    NetworkPage, SearchFocus, SearchModalState, StartQuickModalState, visible_window,
 };
 use super::sysinfo::SystemStatus;
 use crate::canvas::{
@@ -108,17 +107,15 @@ pub fn render_frame_with_net(
         // Keyed on `target_accent` (not interpolated `display_accent`) so page-turn transitions
         // hit the memcpy fast path on every frame and hold a steady 60 FPS on RK3562.
         let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
-        let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
-            c.theme_idx == state.theme_idx
-                && c.accent_argb == target_accent
-                && c.wallpaper_version == state.wallpaper_version
-                && c.wallpaper_dim_pct == wallpaper_dim_pct
-        });
-        if cache_hit {
-            if let Some(c) = state.bg_cache.as_ref() {
-                canvas.pixels.copy_from_slice(&c.pixels);
-            }
-        } else {
+        let theme_idx = state.theme_idx;
+        let wp_ver = state.wallpaper_version;
+        if !state.bg_cache_get(
+            theme_idx,
+            target_accent,
+            wp_ver,
+            wallpaper_dim_pct,
+            &mut canvas.pixels,
+        ) {
             if let Some(wp) = state.wallpaper_image.as_ref() {
                 canvas.draw_image_cover(wp, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
                 let dim_alpha = (state.user_prefs.effective_wallpaper_dim() * 255.0).round() as u8;
@@ -142,13 +139,13 @@ pub fn render_frame_with_net(
             }
             canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
             canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
-            state.bg_cache = Some(BgCache {
-                theme_idx: state.theme_idx,
-                accent_argb: target_accent,
-                wallpaper_version: state.wallpaper_version,
+            state.bg_cache_put(
+                theme_idx,
+                target_accent,
+                wp_ver,
                 wallpaper_dim_pct,
-                pixels: canvas.pixels.clone(),
-            });
+                &canvas.pixels,
+            );
         }
 
         // 2. Top Editorial Bar (y = 0..56)
@@ -1462,33 +1459,31 @@ fn render_declarative_layout(
         .iter()
         .any(|el| el.visible && el.kind == ElementKind::Wallpaper);
 
-    // Cache static declarative gradient + radial ambient glow in `state.bg_cache` keyed on
+    // Cache static declarative gradient + radial ambient glow in `state.bg_cache` LRU keyed on
     // `target_accent`, avoiding per-frame 1024x768 radial glow recomputation during paging.
     if !has_wallpaper_el {
         let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
-        let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
-            c.theme_idx == state.theme_idx
-                && c.accent_argb == target_accent
-                && c.wallpaper_version == state.wallpaper_version
-                && c.wallpaper_dim_pct == wallpaper_dim_pct
-        });
-        if cache_hit {
-            if let Some(c) = state.bg_cache.as_ref() {
-                canvas.pixels.copy_from_slice(&c.pixels);
-            }
-        } else {
+        let theme_idx = state.theme_idx;
+        let wp_ver = state.wallpaper_version;
+        if !state.bg_cache_get(
+            theme_idx,
+            target_accent,
+            wp_ver,
+            wallpaper_dim_pct,
+            &mut canvas.pixels,
+        ) {
             canvas.clear_gradient(pal.bg_top, pal.bg_bot);
             if layout.ambient_glow && theme.ambient_glow > 0.005 {
                 canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
                 canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
             }
-            state.bg_cache = Some(BgCache {
-                theme_idx: state.theme_idx,
-                accent_argb: target_accent,
-                wallpaper_version: state.wallpaper_version,
+            state.bg_cache_put(
+                theme_idx,
+                target_accent,
+                wp_ver,
                 wallpaper_dim_pct,
-                pixels: canvas.pixels.clone(),
-            });
+                &canvas.pixels,
+            );
         }
     } else {
         canvas.clear_gradient(pal.bg_top, pal.bg_bot);
@@ -1695,19 +1690,12 @@ fn render_layout_wallpaper(
     let dim_pct = (dim * 100.0).round() as u8;
     let is_fullscreen = x == 0 && y == 0 && w == SCREEN_W as i32 && h == SCREEN_H as i32 && el.radius <= 0;
 
-    if is_fullscreen {
-        let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
-            c.theme_idx == state.theme_idx
-                && c.accent_argb == target_accent
-                && c.wallpaper_version == state.wallpaper_version
-                && c.wallpaper_dim_pct == dim_pct
-        });
-        if cache_hit {
-            if let Some(c) = state.bg_cache.as_ref() {
-                canvas.pixels.copy_from_slice(&c.pixels);
-                return;
-            }
-        }
+    let theme_idx = state.theme_idx;
+    let wp_ver = state.wallpaper_version;
+    if is_fullscreen
+        && state.bg_cache_get(theme_idx, target_accent, wp_ver, dim_pct, &mut canvas.pixels)
+    {
+        return;
     }
 
     if let Some(wp) = state.wallpaper_image.as_ref() {
@@ -1737,13 +1725,7 @@ fn render_layout_wallpaper(
     }
 
     if is_fullscreen {
-        state.bg_cache = Some(BgCache {
-            theme_idx: state.theme_idx,
-            accent_argb: target_accent,
-            wallpaper_version: state.wallpaper_version,
-            wallpaper_dim_pct: dim_pct,
-            pixels: canvas.pixels.clone(),
-        });
+        state.bg_cache_put(theme_idx, target_accent, wp_ver, dim_pct, &canvas.pixels);
     }
 }
 
@@ -2617,6 +2599,20 @@ fn render_layout_game_list_vertical(
     }
 }
 
+#[inline(always)]
+fn dim_color_toward_black(color: u32, darken_alpha: u8) -> u32 {
+    if darken_alpha == 0 {
+        return color;
+    }
+    let a = (color >> 24) & 0xFF;
+    let inv = 255u32 - darken_alpha as u32;
+    let r = (((color >> 16) & 0xFF) * inv + 127) / 255;
+    let g = (((color >> 8) & 0xFF) * inv + 127) / 255;
+    let b = ((color & 0xFF) * inv + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Returns `true` if `veil_alpha` was fused directly into the opaque card draw (skipping a second full-card pass).
 #[allow(clippy::too_many_arguments)]
 fn draw_cover_card_content(
     canvas: &mut Canvas,
@@ -2635,18 +2631,18 @@ fn draw_cover_card_content(
     ch: i32,
     radius: i32,
     title_sz: u16,
-) {
+    veil_alpha: u8,
+) -> bool {
     let gold_star = 0xFFFA_CC15;
     let green_live = 0xFF22_C55E;
     let footer_h = (title_sz as i32 + 16).clamp(32, 48);
     let art_h = (ch - footer_h).max(24);
 
-    canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, 255));
-
     match item {
         BrowseItem::Folder {
             name, game_count, ..
         } => {
+            canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, 255));
             canvas.fill_round_rect(cx + 6, cy + 6, cw - 12, art_h - 6, (radius - 4).max(4), with_alpha(pal.surface, 220));
             let icon_sz = theme.scaled_font(44);
             canvas.draw_text_centered(
@@ -2668,6 +2664,7 @@ fn draw_cover_card_content(
             );
             let ty = cy + art_h + (footer_h - title_sz as i32) / 2;
             canvas.draw_text_centered(cx + cw / 2, ty, title_sz, if selected { pal.txt_main } else { pal.txt_subtle }, cw - 16, name);
+            false
         }
         BrowseItem::Game(row) => {
             let game = &row.game;
@@ -2679,63 +2676,94 @@ fn draw_cover_card_content(
                 .and_then(|p| state.get_cover(p))
                 .map(|img| img as *const DecodedImage);
 
-            if let Some(ptr) = cover_ptr {
+            let fused_opaque_dark = cover_ptr.is_some_and(|ptr| {
                 let img = unsafe { &*ptr };
-                canvas.draw_image_round_cover(img, cx + 4, cy + 4, cw - 8, art_h - 4, (radius - 3).max(4));
+                img.is_opaque && (!is_light || veil_alpha == 0)
+            });
+
+            if fused_opaque_dark {
+                let img = unsafe { &*cover_ptr.unwrap() };
+                let foot_overlap = radius.min(art_h);
+                let footer_bg = dim_color_toward_black(with_alpha(pal.card_bg, 255), veil_alpha);
+                canvas.fill_round_rect(
+                    cx,
+                    cy + art_h - foot_overlap,
+                    cw,
+                    footer_h + foot_overlap,
+                    radius,
+                    footer_bg,
+                );
+                canvas.draw_image_round_cover_dimmed(img, cx, cy, cw, art_h, radius, veil_alpha);
             } else {
-                // Sleek stylized cartridge/disc cover card placeholder when no cover PNG exists
-                let art_x = cx + 4;
-                let art_y = cy + 4;
-                let art_w = (cw - 8).max(12);
-                let art_inner_h = (art_h - 4).max(16);
-                let art_r = (radius - 3).max(4);
-                let tint = if is_light {
-                    with_alpha(pcol, 42)
+                canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, 255));
+                if let Some(ptr) = cover_ptr {
+                    let img = unsafe { &*ptr };
+                    canvas.draw_image_round_cover(img, cx + 4, cy + 4, cw - 8, art_h - 4, (radius - 3).max(4));
                 } else {
-                    with_alpha(pcol, 68)
-                };
-                canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, pal.surface);
-                canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, tint);
-                // Top accent stripe
-                canvas.fill_round_rect(art_x + 12, art_y + 12, (art_w - 24).max(16), 5, 2, pcol);
-                // Center platform media emblem
-                let badge_side = (art_w.min(art_inner_h) / 3).clamp(28, 64);
-                render_platform_media_badge(
-                    canvas,
-                    plat.media_type,
-                    art_x + (art_w - badge_side) / 2,
-                    art_y + (art_inner_h - badge_side) / 2 - 8,
-                    badge_side,
-                    pcol,
-                    pal.card_bg,
-                );
-                let tag_sz = theme.scaled_font(15);
-                let tag = plat.id.to_uppercase();
-                canvas.draw_text_centered(
-                    art_x + art_w / 2,
-                    art_y + art_inner_h - 26,
-                    tag_sz,
-                    with_alpha(pal.txt_main, 210),
-                    art_w - 16,
-                    &tag,
-                );
+                    // Sleek stylized cartridge/disc cover card placeholder when no cover PNG exists
+                    let art_x = cx + 4;
+                    let art_y = cy + 4;
+                    let art_w = (cw - 8).max(12);
+                    let art_inner_h = (art_h - 4).max(16);
+                    let art_r = (radius - 3).max(4);
+                    let tint = if is_light {
+                        with_alpha(pcol, 42)
+                    } else {
+                        with_alpha(pcol, 68)
+                    };
+                    canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, pal.surface);
+                    canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, tint);
+                    // Top accent stripe
+                    canvas.fill_round_rect(art_x + 12, art_y + 12, (art_w - 24).max(16), 5, 2, pcol);
+                    // Center platform media emblem
+                    let badge_side = (art_w.min(art_inner_h) / 3).clamp(28, 64);
+                    render_platform_media_badge(
+                        canvas,
+                        plat.media_type,
+                        art_x + (art_w - badge_side) / 2,
+                        art_y + (art_inner_h - badge_side) / 2 - 8,
+                        badge_side,
+                        pcol,
+                        pal.card_bg,
+                    );
+                    let tag_sz = theme.scaled_font(15);
+                    let tag = plat.id.to_uppercase();
+                    canvas.draw_text_centered(
+                        art_x + art_w / 2,
+                        art_y + art_inner_h - 26,
+                        tag_sz,
+                        with_alpha(pal.txt_main, 210),
+                        art_w - 16,
+                        &tag,
+                    );
+                }
             }
 
+            let effective_veil = if fused_opaque_dark { veil_alpha } else { 0 };
             if show_stars && state.play_stats.is_favorite(&game.rom_path.to_string_lossy()) {
                 let ssz = theme.scaled_font(18);
                 canvas.fill_round_rect(cx + 10, cy + 10, 28, 28, 14, 0xC80A_0D14);
-                canvas.draw_text_centered(cx + 24, cy + 14, ssz, gold_star, 24, "★");
+                canvas.draw_text_centered(
+                    cx + 24,
+                    cy + 14,
+                    ssz,
+                    dim_color_toward_black(gold_star, effective_veil),
+                    24,
+                    "★",
+                );
             }
             if show_badges && state.is_suspended_rom(&game.rom_path) {
                 let bsz = theme.scaled_font(14);
                 let bw = 54;
+                let badge_col = dim_color_toward_black(green_live, effective_veil);
                 canvas.fill_round_rect(cx + cw - bw - 10, cy + 10, bw, 24, 12, 0xDC0B_1018);
-                canvas.stroke_round_rect(cx + cw - bw - 10, cy + 10, bw, 24, 12, with_alpha(green_live, 220));
-                canvas.draw_text_centered(cx + cw - bw / 2 - 10, cy + 14, bsz, green_live, bw - 6, "挂起");
+                canvas.stroke_round_rect(cx + cw - bw - 10, cy + 10, bw, 24, 12, with_alpha(badge_col, 220));
+                canvas.draw_text_centered(cx + cw - bw / 2 - 10, cy + 14, bsz, badge_col, bw - 6, "挂起");
             }
 
             let ty = cy + art_h + (footer_h - title_sz as i32) / 2;
-            let tcol = if selected { pal.txt_main } else { pal.txt_subtle };
+            let base_tcol = if selected { pal.txt_main } else { pal.txt_subtle };
+            let tcol = dim_color_toward_black(base_tcol, effective_veil);
             if selected {
                 if canvas.draw_text_marquee(cx + 10, ty, title_sz, tcol, (cw - 20).max(24), &game.title, marquee_secs) {
                     state.marquee_active = true;
@@ -2743,6 +2771,7 @@ fn draw_cover_card_content(
             } else {
                 canvas.draw_text_centered(cx + cw / 2, ty, title_sz, tcol, (cw - 16).max(24), &game.title);
             }
+            fused_opaque_dark
         }
     }
 }
@@ -2815,6 +2844,7 @@ fn render_layout_game_list_grid(
             cell_h,
             radius,
             if selected { sel_sz } else { base_sz },
+            0,
         );
 
         if selected {
@@ -2920,7 +2950,13 @@ fn render_layout_game_list_carousel(
             canvas.draw_drop_shadow(cx, cy, cw, ch, radius, shadow);
         }
 
-        draw_cover_card_content(
+        let veil_alpha = if is_light {
+            (abs_d * 34.0).clamp(0.0, 95.0).round() as u8
+        } else {
+            (abs_d * 46.0).clamp(0.0, 125.0).round() as u8
+        };
+
+        let veil_fused = draw_cover_card_content(
             canvas,
             state,
             theme,
@@ -2937,14 +2973,10 @@ fn render_layout_game_list_carousel(
             ch,
             radius,
             if selected { sel_sz } else { unsel_sz },
+            veil_alpha,
         );
 
-        let veil_alpha = if is_light {
-            (abs_d * 34.0).clamp(0.0, 95.0).round() as u8
-        } else {
-            (abs_d * 46.0).clamp(0.0, 125.0).round() as u8
-        };
-        if veil_alpha > 0 {
+        if !veil_fused && veil_alpha > 0 {
             let veil_rgb = if is_light { 0x00F6_F4EE } else { 0x0006_080D };
             canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(veil_rgb, veil_alpha));
         }
@@ -5195,7 +5227,7 @@ mod tests {
             render_frame(&mut canvas, &mut state, &sys);
             assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
             // bg_cache must remain keyed on target_accent so it never rebuilds mid-animation
-            let cache = state.bg_cache.as_ref().expect("bg_cache populated");
+            let cache = state.bg_cache.last().expect("bg_cache populated");
             assert_eq!(cache.accent_argb, target_accent);
         }
 
@@ -5210,9 +5242,34 @@ mod tests {
             );
             render_frame(&mut canvas, &mut state, &sys);
             assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
-            let cache = state.bg_cache.as_ref().expect("declarative bg_cache populated");
+            let cache = state.bg_cache.last().expect("declarative bg_cache populated");
             assert_eq!(cache.theme_idx, 2);
             assert_eq!(cache.accent_argb, target_accent);
         }
+    }
+
+    #[test]
+    fn bg_cache_lru_caps_at_six_slots_and_promotes_hits() {
+        let catalog = PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
+            .expect("valid platforms.toml");
+        let mut state = AppState::new_for_snapshot(catalog);
+        let mut buf = vec![0u32; SCREEN_W * SCREEN_H];
+        let fill_frame = |v: u32| vec![v; SCREEN_W * SCREEN_H];
+
+        for i in 1..=6u32 {
+            state.bg_cache_put(0, i, 0, 0, &fill_frame(i));
+        }
+        assert_eq!(state.bg_cache.len(), 6);
+
+        // Hit slot 1 to promote it to MRU before inserting slot 7
+        assert!(state.bg_cache_get(0, 1, 0, 0, &mut buf));
+        assert_eq!(buf[0], 1);
+
+        state.bg_cache_put(0, 7, 0, 0, &fill_frame(7));
+        assert_eq!(state.bg_cache.len(), 6);
+        // Slot 2 (LRU) should be evicted; slot 1 and slot 7 should remain
+        assert!(!state.bg_cache_get(0, 2, 0, 0, &mut buf));
+        assert!(state.bg_cache_get(0, 1, 0, 0, &mut buf));
+        assert!(state.bg_cache_get(0, 7, 0, 0, &mut buf));
     }
 }

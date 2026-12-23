@@ -644,6 +644,7 @@ pub fn run_ui(
             AnimationSpeed::Full => 0.14,
         };
         let mut animating = false;
+        let mut interactive_animating = false;
         let mut cloud_sfx: Option<SfxKind> = None;
         let mut cloud_finished = false;
         if let Some(ov) = state.cloud_sync_overlay.as_mut() {
@@ -695,9 +696,11 @@ pub fn run_ui(
         if dy.abs() > linear_step {
             state.cursor_y_anim += dy.signum() * linear_step;
             animating = true;
+            interactive_animating = true;
         } else if dy.abs() > 0.001 {
             state.cursor_y_anim = target_row;
             animating = true;
+            interactive_animating = true;
         } else {
             state.cursor_y_anim = target_row;
         }
@@ -709,10 +712,12 @@ pub fn run_ui(
             };
             state.cover_fade = (state.cover_fade + fade_step).min(1.0);
             animating = true;
+            interactive_animating = true;
         }
         if state.carousel_offset != 0.0 {
             if state.tick_carousel_anim(dt_secs) {
                 animating = true;
+                interactive_animating = true;
             } else {
                 dirty_frames = dirty_frames.max(1);
             }
@@ -720,6 +725,7 @@ pub fn run_ui(
         if state.page_transition.is_some() {
             if state.tick_page_transition(Instant::now()) {
                 animating = true;
+                interactive_animating = true;
             } else {
                 dirty_frames = dirty_frames.max(1);
             }
@@ -740,7 +746,7 @@ pub fn run_ui(
         }
 
         let boost_now = Instant::now();
-        if animating {
+        if interactive_animating {
             if !menu_anim_boosted {
                 hwctrl::apply_perf_profile_for_context(
                     state.user_prefs.perf_profile,

@@ -477,7 +477,7 @@ pub struct AppState {
     pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
     pub theme_asset_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
-    pub bg_cache: Option<BgCache>,
+    pub bg_cache: Vec<BgCache>,
     pub fonts_dir: PathBuf,
     pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
@@ -704,7 +704,7 @@ impl AppState {
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
             bg_image: None,
-            bg_cache: None,
+            bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir,
             fonts,
             wallpapers_dir,
@@ -862,7 +862,7 @@ impl AppState {
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
             bg_image: None,
-            bg_cache: None,
+            bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
             fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
@@ -1338,7 +1338,7 @@ impl AppState {
 
     pub fn cycle_accent_mode(&mut self, dir: i8) {
         self.user_prefs.accent_mode = self.user_prefs.accent_mode.cycle(dir);
-        self.bg_cache = None;
+        self.bg_cache.clear();
         self.save_user_prefs();
     }
 
@@ -1370,7 +1370,7 @@ impl AppState {
         let cur = self.user_prefs.effective_wallpaper_dim();
         let next = ((cur + delta) * 100.0).round() / 100.0;
         self.user_prefs.wallpaper_dim = Some(next.clamp(0.0, 0.85));
-        self.bg_cache = None;
+        self.bg_cache.clear();
         self.save_user_prefs();
     }
 
@@ -1788,7 +1788,7 @@ impl AppState {
             .resolved_background_path()
             .and_then(|p| load_png(&p));
         self.theme_asset_cache.clear();
-        self.bg_cache = None;
+        self.bg_cache.clear();
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -2239,7 +2239,7 @@ impl AppState {
             self.wallpaper_led_color = None;
         }
         self.wallpaper_version = self.wallpaper_version.wrapping_add(1);
-        self.bg_cache = None;
+        self.bg_cache.clear();
     }
 
     pub fn refresh_wallpaper(&mut self) {
@@ -2401,12 +2401,78 @@ impl AppState {
             }
             self.sync_wallpaper_for_active_platform();
         }
-        self.bg_cache = None;
+        self.bg_cache.clear();
+    }
+
+    pub const BG_CACHE_MAX_SLOTS: usize = 6;
+
+    pub fn bg_cache_get(
+        &mut self,
+        theme_idx: usize,
+        accent_argb: u32,
+        wallpaper_version: u64,
+        wallpaper_dim_pct: u8,
+        dst: &mut [u32],
+    ) -> bool {
+        if let Some(pos) = self.bg_cache.iter().position(|c| {
+            c.theme_idx == theme_idx
+                && c.accent_argb == accent_argb
+                && c.wallpaper_version == wallpaper_version
+                && c.wallpaper_dim_pct == wallpaper_dim_pct
+        }) {
+            let entry = self.bg_cache.remove(pos);
+            dst.copy_from_slice(&entry.pixels);
+            self.bg_cache.push(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn bg_cache_put(
+        &mut self,
+        theme_idx: usize,
+        accent_argb: u32,
+        wallpaper_version: u64,
+        wallpaper_dim_pct: u8,
+        src: &[u32],
+    ) {
+        if let Some(pos) = self.bg_cache.iter().position(|c| {
+            c.theme_idx == theme_idx
+                && c.accent_argb == accent_argb
+                && c.wallpaper_version == wallpaper_version
+                && c.wallpaper_dim_pct == wallpaper_dim_pct
+        }) {
+            let mut entry = self.bg_cache.remove(pos);
+            entry.pixels.copy_from_slice(src);
+            self.bg_cache.push(entry);
+            return;
+        }
+        if self.bg_cache.len() >= Self::BG_CACHE_MAX_SLOTS {
+            let mut entry = self.bg_cache.remove(0);
+            entry.theme_idx = theme_idx;
+            entry.accent_argb = accent_argb;
+            entry.wallpaper_version = wallpaper_version;
+            entry.wallpaper_dim_pct = wallpaper_dim_pct;
+            entry.pixels.copy_from_slice(src);
+            self.bg_cache.push(entry);
+        } else {
+            self.bg_cache.push(BgCache {
+                theme_idx,
+                accent_argb,
+                wallpaper_version,
+                wallpaper_dim_pct,
+                pixels: src.to_vec(),
+            });
+        }
     }
 
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {
         if !self.cover_cache.contains_key(path) {
-            self.cover_cache.insert(path.to_path_buf(), load_image(path));
+            self.cover_cache.insert(
+                path.to_path_buf(),
+                load_image(path).map(|img| img.downscale_max_dim(400)),
+            );
         }
         self.cover_cache.get(path).and_then(|o| o.as_ref())
     }
