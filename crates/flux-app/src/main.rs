@@ -110,10 +110,30 @@ fn main() -> ExitCode {
                     core.fps(),
                     core.sample_rate()
                 );
+                let total_frames: usize = env::var("FLUXUI_SMOKE_FRAMES")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&n| n > 0 && n <= 3600)
+                    .unwrap_or(180);
+                let dump_dir = env::var_os("FLUXUI_SMOKE_DUMP_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                if let Some(ref d) = dump_dir {
+                    let _ = std::fs::create_dir_all(d);
+                }
                 let joy = flux_libretro::JoypadState::default();
-                for f in 0..180 {
+                let mut sample_frames = vec![0usize, 59, 179, total_frames.saturating_sub(1)];
+                if total_frames >= 360 {
+                    sample_frames.push(359);
+                }
+                if total_frames >= 600 {
+                    sample_frames.push(599);
+                }
+                sample_frames.sort_unstable();
+                sample_frames.dedup();
+                for f in 0..total_frames {
                     core.run_frame(&joy);
-                    if f == 0 || f == 59 || f == 179 {
+                    if sample_frames.contains(&f) {
                         let (w, h) = core.frame_size();
                         let pixels = core.frame_pixels();
                         let mut non_black = 0usize;
@@ -140,9 +160,35 @@ fn main() -> ExitCode {
                             "LOW_COLOR_SCREEN"
                         };
                         eprintln!(
-                            "smoke-core: frame {f} size={w}x{h} unique_colors={unique_colors} non_black={non_black} non_white={non_white} verdict={verdict} shutdown={}",
+                            "smoke-core: frame {f} size={w}x{h} ar={:.4} rot={} unique_colors={unique_colors} non_black={non_black} non_white={non_white} verdict={verdict} shutdown={}",
+                            core.aspect_ratio(),
+                            core.rotation(),
                             core.shutdown_requested()
                         );
+                        if let Some(ref d) = dump_dir {
+                            if w > 0 && h > 0 && pixels.len() >= w * h {
+                                let out_path = d.join(format!("frame_{f:04}.png"));
+                                if let Ok(file) = std::fs::File::create(&out_path) {
+                                    let mut enc = png::Encoder::new(
+                                        std::io::BufWriter::new(file),
+                                        w as u32,
+                                        h as u32,
+                                    );
+                                    enc.set_color(png::ColorType::Rgba);
+                                    enc.set_depth(png::BitDepth::Eight);
+                                    if let Ok(mut writer) = enc.write_header() {
+                                        let mut rgba = Vec::with_capacity(w * h * 4);
+                                        for &px in &pixels[..w * h] {
+                                            rgba.push(((px >> 16) & 0xFF) as u8);
+                                            rgba.push(((px >> 8) & 0xFF) as u8);
+                                            rgba.push((px & 0xFF) as u8);
+                                            rgba.push(255);
+                                        }
+                                        let _ = writer.write_image_data(&rgba);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 return ExitCode::SUCCESS;

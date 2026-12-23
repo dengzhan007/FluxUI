@@ -12,7 +12,7 @@ use crate::audio::{LinearResampler, TARGET_AUDIO_RATE};
 use crate::ffi::*;
 use crate::video::{AspectMode, VideoFilter};
 #[cfg(unix)]
-use crate::video::{PixelFormat, blit_to_canvas_filtered, convert_raw_frame_to_argb8888};
+use crate::video::{PixelFormat, blit_to_canvas_filtered, convert_raw_frame_to_argb8888, rotate_argb8888};
 use libc::c_uint;
 #[cfg(unix)]
 use libc::{c_char, c_void};
@@ -469,6 +469,11 @@ mod unix_core {
     frame_pixels: Vec<u32>,
     frame_width: usize,
     frame_height: usize,
+    rotation: u32,
+    rotate_scratch: Vec<u32>,
+    last_raw_w: usize,
+    last_raw_h: usize,
+    last_raw_pitch: usize,
     raw_audio_buf: Vec<i16>,
     resampled_audio_buf: Vec<i16>,
 }
@@ -496,6 +501,11 @@ impl CallbackContext {
             frame_pixels: Vec::new(),
             frame_width: 0,
             frame_height: 0,
+            rotation: 0,
+            rotate_scratch: Vec::new(),
+            last_raw_w: 0,
+            last_raw_h: 0,
+            last_raw_pitch: 0,
             raw_audio_buf: Vec::with_capacity(4096),
             resampled_audio_buf: Vec::with_capacity(4096),
         }
@@ -557,6 +567,9 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 let raw = *(data as *const u32);
                 if let Some(fmt) = PixelFormat::from_retro(raw) {
+                    if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                        eprintln!("FluxUI libretro: SET_PIXEL_FORMAT {fmt:?} (raw={raw})");
+                    }
                     ctx.pixel_format = fmt;
                     true
                 } else {
@@ -666,6 +679,14 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 ctx.av_info = *(data as *const RetroSystemAvInfo);
                 ctx.av_info_dirty = true;
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    let g = ctx.av_info.geometry;
+                    let t = ctx.av_info.timing;
+                    eprintln!(
+                        "FluxUI libretro: SET_SYSTEM_AV_INFO base={}x{} max={}x{} ar={:.4} fps={:.2} audio={:.1}",
+                        g.base_width, g.base_height, g.max_width, g.max_height, g.aspect_ratio, t.fps, t.sample_rate
+                    );
+                }
                 true
             }
             RETRO_ENVIRONMENT_SET_GEOMETRY => {
@@ -673,13 +694,33 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                     return false;
                 }
                 ctx.av_info.geometry = *(data as *const RetroGameGeometry);
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    let g = ctx.av_info.geometry;
+                    eprintln!(
+                        "FluxUI libretro: SET_GEOMETRY base={}x{} max={}x{} ar={:.4} rot={}",
+                        g.base_width, g.base_height, g.max_width, g.max_height, g.aspect_ratio, ctx.rotation
+                    );
+                }
                 true
             }
             RETRO_ENVIRONMENT_SET_ROTATION => {
                 if data.is_null() {
                     return false;
                 }
-                *(data as *const c_uint) == 0
+                let rot = *(data as *const c_uint);
+                if rot <= 3 {
+                    ctx.rotation = rot;
+                    if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                        let g = ctx.av_info.geometry;
+                        eprintln!(
+                            "FluxUI libretro: SET_ROTATION rot={rot} (geom={}x{} ar={:.4})",
+                            g.base_width, g.base_height, g.aspect_ratio
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             RETRO_ENVIRONMENT_SHUTDOWN => {
                 ctx.shutdown_requested = true;
@@ -793,20 +834,50 @@ unsafe extern "C" fn video_refresh_cb(
             let h = height as usize;
             if ctx.frame_width == 0 && ctx.frame_height == 0 {
                 eprintln!(
-                    "FluxUI libretro: first frame {w}x{h} pitch={pitch} fmt={:?}",
-                    ctx.pixel_format
+                    "FluxUI libretro: first frame {w}x{h} pitch={pitch} fmt={:?} rot={}",
+                    ctx.pixel_format, ctx.rotation
+                );
+            } else if (w != ctx.last_raw_w || h != ctx.last_raw_h || pitch != ctx.last_raw_pitch)
+                && std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1")
+            {
+                eprintln!(
+                    "FluxUI libretro: frame changed {w}x{h} pitch={pitch} fmt={:?} rot={}",
+                    ctx.pixel_format, ctx.rotation
                 );
             }
-            convert_raw_frame_to_argb8888(
-                data as *const u8,
-                w,
-                h,
-                pitch,
-                ctx.pixel_format,
-                &mut ctx.frame_pixels,
-            );
-            ctx.frame_width = w;
-            ctx.frame_height = h;
+            ctx.last_raw_w = w;
+            ctx.last_raw_h = h;
+            ctx.last_raw_pitch = pitch;
+            if ctx.rotation & 3 == 0 {
+                convert_raw_frame_to_argb8888(
+                    data as *const u8,
+                    w,
+                    h,
+                    pitch,
+                    ctx.pixel_format,
+                    &mut ctx.frame_pixels,
+                );
+                ctx.frame_width = w;
+                ctx.frame_height = h;
+            } else {
+                convert_raw_frame_to_argb8888(
+                    data as *const u8,
+                    w,
+                    h,
+                    pitch,
+                    ctx.pixel_format,
+                    &mut ctx.rotate_scratch,
+                );
+                let (rw, rh) = rotate_argb8888(
+                    &ctx.rotate_scratch,
+                    w,
+                    h,
+                    ctx.rotation,
+                    &mut ctx.frame_pixels,
+                );
+                ctx.frame_width = rw;
+                ctx.frame_height = rh;
+            }
         },
         (),
     );
@@ -1254,6 +1325,14 @@ impl LibretroCore {
 
             let mut av_info = RetroSystemAvInfo::default();
             fn_get_av_info(&mut av_info);
+            if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                let g = av_info.geometry;
+                let t = av_info.timing;
+                eprintln!(
+                    "FluxUI libretro: av_info base={}x{} max={}x{} ar={:.4} fps={:.2} audio={:.1} rot={}",
+                    g.base_width, g.base_height, g.max_width, g.max_height, g.aspect_ratio, t.fps, t.sample_rate, core.ctx.rotation
+                );
+            }
             core.ctx.av_info = av_info;
             core.ctx.av_info_dirty = false;
             core.resampler = LinearResampler::new(av_info.timing.sample_rate, TARGET_AUDIO_RATE);
@@ -1293,10 +1372,18 @@ impl LibretroCore {
         }
     }
 
+    pub fn rotation(&self) -> u32 {
+        self.ctx.rotation
+    }
+
     pub fn aspect_ratio(&self) -> f32 {
         let ar = self.ctx.av_info.geometry.aspect_ratio;
         if ar.is_finite() && ar > 0.05 {
-            ar
+            if self.ctx.rotation % 2 == 1 && ar > 1.0 {
+                1.0 / ar
+            } else {
+                ar
+            }
         } else if self.ctx.frame_width > 0 && self.ctx.frame_height > 0 {
             self.ctx.frame_width as f32 / self.ctx.frame_height as f32
         } else {
@@ -1664,6 +1751,10 @@ impl LibretroCore {
 
     pub fn sample_rate(&self) -> f64 {
         44_100.0
+    }
+
+    pub fn rotation(&self) -> u32 {
+        0
     }
 
     pub fn aspect_ratio(&self) -> f32 {
@@ -2052,6 +2143,16 @@ mod tests {
             assert!(unix_core::environment_cb(
                 RETRO_ENVIRONMENT_SET_MESSAGE,
                 ptr::null_mut()
+            ));
+            let mut rot: c_uint = 3;
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_ROTATION,
+                &mut rot as *mut c_uint as *mut c_void
+            ));
+            rot = 4;
+            assert!(!unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_ROTATION,
+                &mut rot as *mut c_uint as *mut c_void
             ));
         }
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
