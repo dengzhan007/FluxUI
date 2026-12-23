@@ -2680,6 +2680,9 @@ fn draw_cover_card_content(
                 let img = unsafe { &*ptr };
                 img.is_opaque && (!is_light || veil_alpha == 0)
             });
+            let fused_placeholder_dark = cover_ptr.is_none() && (!is_light || veil_alpha == 0);
+            let veil_fused = fused_opaque_dark || fused_placeholder_dark;
+            let effective_veil = if veil_fused { veil_alpha } else { 0 };
 
             if fused_opaque_dark {
                 let img = unsafe { &*cover_ptr.unwrap() };
@@ -2694,13 +2697,59 @@ fn draw_cover_card_content(
                     footer_bg,
                 );
                 canvas.draw_image_round_cover_dimmed(img, cx, cy, cw, art_h, radius, veil_alpha);
+            } else if fused_placeholder_dark {
+                // Single-pass opaque placeholder card: pre-blend tint & veil on CPU so
+                // zero full-card alpha read-modify-write passes happen during carousel glide.
+                let foot_overlap = radius.min(art_h);
+                let card_bg_d = dim_color_toward_black(with_alpha(pal.card_bg, 255), effective_veil);
+                let tint = if is_light {
+                    with_alpha(pcol, 42)
+                } else {
+                    with_alpha(pcol, 68)
+                };
+                let art_bg_d = dim_color_toward_black(blend_pixel(pal.surface, tint), effective_veil);
+                let pcol_d = dim_color_toward_black(pcol, effective_veil);
+                let tag_col_d = dim_color_toward_black(with_alpha(pal.txt_main, 210), effective_veil);
+
+                canvas.fill_round_rect(
+                    cx,
+                    cy + art_h - foot_overlap,
+                    cw,
+                    footer_h + foot_overlap,
+                    radius,
+                    card_bg_d,
+                );
+                canvas.fill_round_rect(cx, cy, cw, art_h, radius, art_bg_d);
+                // Top accent stripe
+                canvas.fill_round_rect(cx + 14, cy + 14, (cw - 28).max(16), 5, 2, pcol_d);
+                // Center platform media emblem
+                let badge_side = (cw.min(art_h) / 3).clamp(28, 64);
+                render_platform_media_badge(
+                    canvas,
+                    plat.media_type,
+                    cx + (cw - badge_side) / 2,
+                    cy + (art_h - badge_side) / 2 - 8,
+                    badge_side,
+                    pcol_d,
+                    card_bg_d,
+                );
+                let tag_sz = theme.scaled_font(15);
+                let tag = plat.id.to_uppercase();
+                canvas.draw_text_centered(
+                    cx + cw / 2,
+                    cy + art_h - 26,
+                    tag_sz,
+                    tag_col_d,
+                    (cw - 16).max(24),
+                    &tag,
+                );
             } else {
                 canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, 255));
                 if let Some(ptr) = cover_ptr {
                     let img = unsafe { &*ptr };
                     canvas.draw_image_round_cover(img, cx + 4, cy + 4, cw - 8, art_h - 4, (radius - 3).max(4));
                 } else {
-                    // Sleek stylized cartridge/disc cover card placeholder when no cover PNG exists
+                    // Light-theme translucent veil path keeps exact original tint + post-veil order
                     let art_x = cx + 4;
                     let art_y = cy + 4;
                     let art_w = (cw - 8).max(12);
@@ -2711,8 +2760,8 @@ fn draw_cover_card_content(
                     } else {
                         with_alpha(pcol, 68)
                     };
-                    canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, pal.surface);
-                    canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, tint);
+                    let art_bg = blend_pixel(pal.surface, tint);
+                    canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, art_bg);
                     // Top accent stripe
                     canvas.fill_round_rect(art_x + 12, art_y + 12, (art_w - 24).max(16), 5, 2, pcol);
                     // Center platform media emblem
@@ -2739,7 +2788,6 @@ fn draw_cover_card_content(
                 }
             }
 
-            let effective_veil = if fused_opaque_dark { veil_alpha } else { 0 };
             if show_stars && state.play_stats.is_favorite(&game.rom_path.to_string_lossy()) {
                 let ssz = theme.scaled_font(18);
                 canvas.fill_round_rect(cx + 10, cy + 10, 28, 28, 14, 0xC80A_0D14);
@@ -2771,7 +2819,7 @@ fn draw_cover_card_content(
             } else {
                 canvas.draw_text_centered(cx + cw / 2, ty, title_sz, tcol, (cw - 16).max(24), &game.title);
             }
-            fused_opaque_dark
+            veil_fused
         }
     }
 }
