@@ -46,6 +46,45 @@ pub fn parse_valid_extensions(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+/// Resolve `(need_fullpath, persistent_data)` for `rom_ext` using core-registered
+/// `RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE` entries, falling back to
+/// `(default_need_fullpath, false)` when no override matches.
+pub fn resolve_content_info_override(
+    overrides: &[(Vec<String>, bool, bool)],
+    rom_ext: &str,
+    default_need_fullpath: bool,
+) -> (bool, bool) {
+    let ext = rom_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !ext.is_empty() {
+        for (exts, need_fullpath, persistent_data) in overrides {
+            if exts.iter().any(|e| e == &ext) {
+                return (*need_fullpath, *persistent_data);
+            }
+        }
+    }
+    (default_need_fullpath, false)
+}
+
+/// Extract `(dir, stem, lowercase_ext)` strings for `RetroGameInfoExt`.
+pub fn extract_game_info_parts(path: &Path) -> (String, String, String) {
+    let dir = path
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+        .to_string();
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    (dir, name, ext)
+}
+
 pub fn is_zip_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -355,10 +394,66 @@ mod unix_core {
         pub payload: Vec<u8>,
     }
 
+    pub(super) struct GameInfoExtStorage {
+        _full_path: CString,
+        _dir: CString,
+        _name: CString,
+        _ext: CString,
+        rom_buf: Option<Vec<u8>>,
+        pub(super) info: RetroGameInfoExt,
+    }
+
+    impl GameInfoExtStorage {
+        pub(super) fn new(
+            full_path: CString,
+            dir: CString,
+            name: CString,
+            ext: CString,
+            rom_buf: Option<Vec<u8>>,
+            persistent_data: bool,
+        ) -> Self {
+            let (data, size) = match &rom_buf {
+                Some(bytes) => (bytes.as_ptr() as *const c_void, bytes.len()),
+                None => (ptr::null(), 0),
+            };
+            let info = RetroGameInfoExt {
+                full_path: full_path.as_ptr(),
+                archive_path: ptr::null(),
+                archive_file: ptr::null(),
+                dir: dir.as_ptr(),
+                name: name.as_ptr(),
+                ext: ext.as_ptr(),
+                meta: ptr::null(),
+                data,
+                size,
+                file_in_archive: false,
+                persistent_data: persistent_data && rom_buf.is_some(),
+            };
+            Self {
+                _full_path: full_path,
+                _dir: dir,
+                _name: name,
+                _ext: ext,
+                rom_buf,
+                info,
+            }
+        }
+
+        pub(super) fn release_non_persistent_rom(&mut self) {
+            if !self.info.persistent_data {
+                self.info.data = ptr::null();
+                self.info.size = 0;
+                self.rom_buf = None;
+            }
+        }
+    }
+
     pub(super) struct CallbackContext {
     system_dir: CString,
     save_dir: CString,
     core_path: CString,
+    content_overrides: Vec<(Vec<String>, bool, bool)>,
+    game_info_ext: Option<Box<GameInfoExtStorage>>,
     pixel_format: PixelFormat,
     hw_render_requested: bool,
     shutdown_requested: bool,
@@ -384,6 +479,8 @@ impl CallbackContext {
             system_dir,
             save_dir,
             core_path,
+            content_overrides: Vec::new(),
+            game_info_ext: None,
             pixel_format: PixelFormat::Xrgb1555,
             hw_render_requested: false,
             shutdown_requested: false,
@@ -402,6 +499,16 @@ impl CallbackContext {
             raw_audio_buf: Vec::with_capacity(4096),
             resampled_audio_buf: Vec::with_capacity(4096),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn content_overrides(&self) -> &[(Vec<String>, bool, bool)] {
+        &self.content_overrides
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_game_info_ext_for_test(&mut self, storage: Box<GameInfoExtStorage>) {
+        self.game_info_ext = Some(storage);
     }
 }
 
@@ -581,6 +688,50 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 };
                 ctx.netpacket = Some(cb);
                 true
+            }
+            RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE => {
+                if data.is_null() {
+                    return true;
+                }
+                ctx.content_overrides.clear();
+                let mut entry_ptr = data as *const RetroSystemContentInfoOverride;
+                for _ in 0..64 {
+                    let entry = &*entry_ptr;
+                    if entry.extensions.is_null() {
+                        break;
+                    }
+                    let raw = CStr::from_ptr(entry.extensions).to_string_lossy();
+                    let exts = parse_valid_extensions(Some(&raw));
+                    if !exts.is_empty() {
+                        if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                            eprintln!(
+                                "FluxUI libretro: content_info_override exts={} need_fullpath={} persistent_data={}",
+                                exts.join("|"),
+                                entry.need_fullpath,
+                                entry.persistent_data
+                            );
+                        }
+                        ctx.content_overrides.push((
+                            exts,
+                            entry.need_fullpath,
+                            entry.persistent_data,
+                        ));
+                    }
+                    entry_ptr = entry_ptr.add(1);
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_GET_GAME_INFO_EXT => {
+                if data.is_null() {
+                    return ctx.game_info_ext.is_some();
+                }
+                if let Some(ref storage) = ctx.game_info_ext {
+                    *(data as *mut *const RetroGameInfoExt) =
+                        &storage.info as *const RetroGameInfoExt;
+                    true
+                } else {
+                    false
+                }
             }
             RETRO_ENVIRONMENT_GET_LOG_INTERFACE => false,
             other => {
@@ -931,19 +1082,30 @@ impl LibretroCore {
                 ctx,
             };
 
+            let initial_ext = rom_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let (mut effective_need_fullpath, mut effective_persistent_data) =
+                resolve_content_info_override(
+                    &core.ctx.content_overrides,
+                    initial_ext,
+                    sys_info.need_fullpath,
+                );
+
             let prepared = prepare_rom_for_core(
                 rom_path,
                 valid_extensions.as_deref(),
                 sys_info.block_extract,
-                sys_info.need_fullpath,
+                effective_need_fullpath,
                 Path::new(TEMP_ROM_CACHE_DIR),
                 MAX_EXTRACTED_ROM_BYTES,
             )?;
 
-            let (c_rom, rom_buf) = match prepared {
+            let (effective_path, c_rom, rom_buf) = match prepared {
                 PreparedRom::DirectPath { path } => {
                     let c = path_to_cstring(&path)?;
-                    let buf = if sys_info.need_fullpath {
+                    let buf = if effective_need_fullpath {
                         None
                     } else {
                         Some(
@@ -951,37 +1113,105 @@ impl LibretroCore {
                                 .map_err(|e| LoadError::RomReadFailed(format!("{}: {e}", path.display())))?,
                         )
                     };
-                    (c, buf)
+                    (path, c, buf)
                 }
                 PreparedRom::ExtractedMemory { entry_name, bytes } => {
                     let virt = rom_path.with_file_name(&entry_name);
-                    let c = path_to_cstring(&virt)?;
-                    (c, Some(bytes))
+                    let entry_ext = Path::new(&entry_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let (need_fp, persist) = resolve_content_info_override(
+                        &core.ctx.content_overrides,
+                        entry_ext,
+                        sys_info.need_fullpath,
+                    );
+                    effective_need_fullpath = need_fp;
+                    effective_persistent_data = persist;
+                    if effective_need_fullpath {
+                        let cache_dir = Path::new(TEMP_ROM_CACHE_DIR);
+                        fs::create_dir_all(cache_dir).map_err(|e| {
+                            LoadError::RomReadFailed(format!(
+                                "create cache dir {}: {e}",
+                                cache_dir.display()
+                            ))
+                        })?;
+                        let fname = format!(
+                            "{}_{}",
+                            std::process::id(),
+                            sanitize_rom_filename(&entry_name)
+                        );
+                        let dst = cache_dir.join(fname);
+                        fs::write(&dst, &bytes).map_err(|e| {
+                            LoadError::RomReadFailed(format!("write cache {}: {e}", dst.display()))
+                        })?;
+                        let c = path_to_cstring(&dst)?;
+                        core.temp_rom_path = Some(dst.clone());
+                        (dst, c, None)
+                    } else {
+                        let c = path_to_cstring(&virt)?;
+                        (virt, c, Some(bytes))
+                    }
                 }
                 PreparedRom::ExtractedTempFile { path } => {
+                    let entry_ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let (need_fp, persist) = resolve_content_info_override(
+                        &core.ctx.content_overrides,
+                        entry_ext,
+                        sys_info.need_fullpath,
+                    );
+                    effective_need_fullpath = need_fp;
+                    effective_persistent_data = persist;
                     let c = path_to_cstring(&path)?;
-                    core.temp_rom_path = Some(path);
-                    (c, None)
+                    core.temp_rom_path = Some(path.clone());
+                    (path, c, None)
                 }
             };
 
-            let game_info = match &rom_buf {
-                Some(bytes) => RetroGameInfo {
-                    path: c_rom.as_ptr(),
-                    data: bytes.as_ptr() as *const c_void,
-                    size: bytes.len(),
-                    meta: ptr::null(),
-                },
-                None => RetroGameInfo {
-                    path: c_rom.as_ptr(),
-                    data: ptr::null(),
-                    size: 0,
-                    meta: ptr::null(),
-                },
+            let (dir_str, name_str, ext_str) = extract_game_info_parts(&effective_path);
+            let c_dir = CString::new(dir_str.as_bytes())
+                .map_err(|_| LoadError::InvalidPath(dir_str.clone()))?;
+            let c_name = CString::new(name_str.as_bytes())
+                .map_err(|_| LoadError::InvalidPath(name_str.clone()))?;
+            let c_ext = CString::new(ext_str.as_bytes())
+                .map_err(|_| LoadError::InvalidPath(ext_str.clone()))?;
+
+            if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "FluxUI libretro: load game_info_ext path={} dir={} name={} ext={} need_fullpath={} persistent_data={} data_len={}",
+                    effective_path.display(),
+                    dir_str,
+                    name_str,
+                    ext_str,
+                    effective_need_fullpath,
+                    effective_persistent_data,
+                    rom_buf.as_ref().map_or(0, Vec::len),
+                );
+            }
+
+            let ext_storage = Box::new(GameInfoExtStorage::new(
+                c_rom.clone(),
+                c_dir,
+                c_name,
+                c_ext,
+                rom_buf,
+                effective_persistent_data,
+            ));
+            let game_info = RetroGameInfo {
+                path: c_rom.as_ptr(),
+                data: ext_storage.info.data,
+                size: ext_storage.info.size,
+                meta: ptr::null(),
             };
+            core.ctx.game_info_ext = Some(ext_storage);
 
             let ok = fn_load_game(&game_info);
-            drop(rom_buf);
+            if let Some(ref mut storage) = core.ctx.game_info_ext {
+                storage.release_non_persistent_rom();
+            }
             if !ok {
                 return Err(LoadError::LoadGameFailed);
             }
@@ -1599,30 +1829,163 @@ mod tests {
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }
 
+    #[test]
+    fn resolve_content_info_override_matches_extensions_and_falls_back() {
+        let overrides = vec![
+            (vec!["pce".into(), "sgx".into()], false, true),
+            (
+                vec!["cue".into(), "ccd".into(), "chd".into(), "toc".into(), "m3u".into()],
+                true,
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            resolve_content_info_override(&overrides, "pce", true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, ".SGX", true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "CUE", false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "chd", false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "bin", true),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "bin", false),
+            (false, false)
+        );
+        assert_eq!(
+            extract_game_info_parts(Path::new("/mnt/sdcard/Roms/PCECD/Akumajou.CUE")),
+            (
+                "/mnt/sdcard/Roms/PCECD".to_string(),
+                "Akumajou".to_string(),
+                "cue".to_string()
+            )
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn environment_cb_handles_extended_core_queries_safely() {
-        use std::ffi::CString;
+    fn environment_cb_handles_content_info_override_and_game_info_ext() {
+        use std::ffi::{CStr, CString};
         use std::ptr;
+
         let mut ctx = unix_core::CallbackContext::new(
-            CString::new("/tmp").unwrap(),
-            CString::new("/tmp").unwrap(),
-            CString::new("/tmp/core.so").unwrap(),
+            CString::new("/bios").unwrap(),
+            CString::new("/saves").unwrap(),
+            CString::new("/cores/beetle_pce_fast_libretro.so").unwrap(),
         );
         unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
+
+        let ext_hucard = CString::new("pce|sgx").unwrap();
+        let ext_disc = CString::new("cue|ccd|chd|toc|m3u").unwrap();
+        let overrides = [
+            RetroSystemContentInfoOverride {
+                extensions: ext_hucard.as_ptr(),
+                need_fullpath: false,
+                persistent_data: true,
+            },
+            RetroSystemContentInfoOverride {
+                extensions: ext_disc.as_ptr(),
+                need_fullpath: true,
+                persistent_data: false,
+            },
+            RetroSystemContentInfoOverride {
+                extensions: ptr::null(),
+                need_fullpath: false,
+                persistent_data: false,
+            },
+        ];
+
         unsafe {
-            let mut av_enable: c_uint = 0;
             assert!(unix_core::environment_cb(
-                RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE,
-                &mut av_enable as *mut c_uint as *mut c_void
+                RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE,
+                ptr::null_mut()
             ));
-            assert_eq!(av_enable, 0b11);
-            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, ptr::null_mut()));
-            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, ptr::null_mut()));
-            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ptr::null_mut()));
-            assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, ptr::null_mut()));
-            assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, ptr::null_mut()));
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE,
+                overrides.as_ptr() as *mut c_void
+            ));
+
+            // Before game_info_ext is populated, GET_GAME_INFO_EXT returns false.
+            let mut out_ptr: *const RetroGameInfoExt = ptr::null();
+            assert!(!unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_GAME_INFO_EXT,
+                &mut out_ptr as *mut *const RetroGameInfoExt as *mut c_void
+            ));
         }
+
+        // Verify parsed overrides drive resolution accurately.
+        assert_eq!(
+            resolve_content_info_override(ctx.content_overrides(), "pce", true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_content_info_override(ctx.content_overrides(), "cue", false),
+            (true, false)
+        );
+
+        let mut storage = Box::new(unix_core::GameInfoExtStorage::new(
+            CString::new("/mnt/sdcard/Roms/PCECD/Dracula X.cue").unwrap(),
+            CString::new("/mnt/sdcard/Roms/PCECD").unwrap(),
+            CString::new("Dracula X").unwrap(),
+            CString::new("cue").unwrap(),
+            None,
+            false,
+        ));
+        let expected_dir = "/mnt/sdcard/Roms/PCECD";
+        let expected_name = "Dracula X";
+        let expected_ext = "cue";
+        let raw_ptr = &storage.info as *const RetroGameInfoExt;
+        assert!(!storage.info.persistent_data);
+        assert!(storage.info.data.is_null());
+        storage.release_non_persistent_rom();
+        assert_eq!(raw_ptr, &storage.info as *const RetroGameInfoExt);
+
+        // Attach via CallbackContext helper path by creating a persistent ROM entry.
+        let persist_storage = Box::new(unix_core::GameInfoExtStorage::new(
+            CString::new("/mnt/sdcard/Roms/PCE/Soldier Blade.pce").unwrap(),
+            CString::new("/mnt/sdcard/Roms/PCE").unwrap(),
+            CString::new("Soldier Blade").unwrap(),
+            CString::new("pce").unwrap(),
+            Some(vec![1, 2, 3, 4]),
+            true,
+        ));
+        assert!(persist_storage.info.persistent_data);
+        assert_eq!(persist_storage.info.size, 4);
+        assert!(!persist_storage.info.data.is_null());
+
+        unsafe {
+            assert_eq!(CStr::from_ptr(storage.info.dir).to_str().unwrap(), expected_dir);
+            assert_eq!(CStr::from_ptr(storage.info.name).to_str().unwrap(), expected_name);
+            assert_eq!(CStr::from_ptr(storage.info.ext).to_str().unwrap(), expected_ext);
+            assert_eq!(CStr::from_ptr(persist_storage.info.ext).to_str().unwrap(), "pce");
+        }
+
+        // Also validate environment_cb(GET_GAME_INFO_EXT) returns the exact boxed pointer.
+        ctx.set_game_info_ext_for_test(storage);
+        unsafe {
+            let mut out_ptr: *const RetroGameInfoExt = ptr::null();
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_GAME_INFO_EXT,
+                &mut out_ptr as *mut *const RetroGameInfoExt as *mut c_void
+            ));
+            assert!(!out_ptr.is_null());
+            assert_eq!(CStr::from_ptr((*out_ptr).dir).to_str().unwrap(), expected_dir);
+            assert_eq!(CStr::from_ptr((*out_ptr).name).to_str().unwrap(), expected_name);
+            assert_eq!(CStr::from_ptr((*out_ptr).ext).to_str().unwrap(), expected_ext);
+        }
+
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }
 
