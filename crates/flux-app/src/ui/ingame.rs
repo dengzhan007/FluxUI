@@ -550,13 +550,17 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
 }
 
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
-    "beetle_pce_fast_libretro.so",
-    "mame2003_plus_libretro.so",
+    // Host BaseOS libmvec.so.1 lacks GLIBC_2.40 required by eMMC fbneo_libretro.so.
     "fbneo_libretro.so",
+    // 3D HW_RENDER / GLIBC_2.40 cores defer to RetroArch or standalone emulators.
     "mupen64plus_next_libretro.so",
     "yabasanshiro_libretro.so",
     "flycast_libretro.so",
 ];
+
+pub(crate) fn should_skip_direct_core(_platform_id: &str, core_name: &str, _rom_path: &Path) -> bool {
+    DIRECT_LIBRETRO_DENYLIST.contains(&core_name)
+}
 
 pub fn try_load_direct_core(
     platform: &PlatformDef,
@@ -568,7 +572,7 @@ pub fn try_load_direct_core(
             "disabled via FLUXUI_DIRECT_LIBRETRO=0".into(),
         ));
     }
-    if core_mod.is_none() && DIRECT_LIBRETRO_DENYLIST.contains(&platform.core.as_str()) {
+    if core_mod.is_none() && should_skip_direct_core(&platform.id, &platform.core, &game.rom_path) {
         return Err(LoadError::CoreNotFound(format!(
             "{} routed to RetroArch (direct-libretro denylist)",
             platform.core
@@ -4083,5 +4087,63 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (240, 160));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_libretro_denylist_blocks_unstable_and_hw_render_cores() {
+        // PCE / PCECD (beetle_pce_fast) and MAME 2003-Plus now run cleanly in-process
+        // after implementing env 65/66 (content_info_override / game_info_ext) and env 27 (log_cb).
+        assert!(!should_skip_direct_core(
+            "pce",
+            "beetle_pce_fast_libretro.so",
+            Path::new("/mnt/sdcard/Roms/PCE/Soldier Blade (USA).pce"),
+        ));
+        assert!(!should_skip_direct_core(
+            "pcecd",
+            "beetle_pce_fast_libretro.so",
+            Path::new("/mnt/sdcard/Roms/PCECD/DraculaX.cue"),
+        ));
+        assert!(!should_skip_direct_core(
+            "mame",
+            "fbalpha2012_libretro.so",
+            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
+        ));
+        assert!(!should_skip_direct_core(
+            "mame",
+            "mame2003_plus_libretro.so",
+            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
+        ));
+        // Incompatible (GLIBC_2.40) / HW_RENDER cores stay on RetroArch or standalone emulators.
+        assert!(should_skip_direct_core(
+            "fbneo",
+            "fbneo_libretro.so",
+            Path::new("/mnt/sdcard/Roms/FBNEO/sfiii3.zip"),
+        ));
+        assert!(should_skip_direct_core(
+            "n64",
+            "mupen64plus_next_libretro.so",
+            Path::new("/mnt/sdcard/Roms/N64/sm64.z64"),
+        ));
+        assert!(should_skip_direct_core(
+            "ss",
+            "yabasanshiro_libretro.so",
+            Path::new("/mnt/sdcard/Roms/SATURN/panzer.chd"),
+        ));
+        assert!(should_skip_direct_core(
+            "dc",
+            "flycast_libretro.so",
+            Path::new("/mnt/sdcard/Roms/DC/sa2.chd"),
+        ));
+        // Known-good 2D software cores remain allowed for direct mode.
+        assert!(!should_skip_direct_core(
+            "gba",
+            "mgba_libretro.so",
+            Path::new("/mnt/sdcard/Roms/GBA/test.gba"),
+        ));
+        assert!(!should_skip_direct_core(
+            "sfc",
+            "snes9x2010_libretro.so",
+            Path::new("/mnt/sdcard/Roms/SFC/test.sfc"),
+        ));
     }
 }

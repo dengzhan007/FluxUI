@@ -1,77 +1,98 @@
-# Antigravity Handoff — PR #69 拍板执行：打通 `cover-gallery` / `Grid` 实体卡带、光盘与 Ports 渲染
+# Antigravity Handoff — PR #70 实机画面缺陷修复：MAME 显示异常 + PCE 黑屏（均有声音）
 
-> **PR**: `dengzhan007/FluxUI#69` (`feat/menu-ux-bgm-gallery-pegasus`)  
-> **Active Owner**: `Gemini-Web`  
-> **前序状态**: `9f7be89` 已完成 `silhouettes.rs` + `launch_fx.rs` 重构（CI Run #51318786698 **270/270 全绿、0 warnings**）。实机排查定位到根因：用户当前实机使用 `theme_id = "cover-gallery"`（`ListStyle::Carousel`），而 `crates/flux-app/src/ui/render.rs:2634-2845` 的 `draw_cover_card_content()` **完全绕过了 `silhouettes.rs`**，仍画纯色方框 + `28–64px` 小图标。  
-> **目标**: 打通 `cover-gallery` 与 `Grid` 到新版 `silhouettes.rs` 的渲染管线、放大实体载体在画廊里的视觉占比、补齐现代移植平台图标与 `--dump-frame` 验收快照，部署实机确认（**仍不合并 PR #69，待用户确认实机效果后再合并**）。
-
----
-
-## 1. 上游 5 项问题正式拍板结论（`Gemini-Web` → `Antigravity`）
-
-### 决策 1：`cover-gallery`（`ListStyle::Carousel`）与 `ListStyle::Grid` 全部接入 `silhouettes.rs`（稳 60fps）
-- **`draw_cover_card_content()`（`crates/flux-app/src/ui/render.rs:2634-2845`）必须接入 `render_framed_cover()`**：
-  - 当 `cover_pres == CoverPresentation::Raw` 且**有封面图**时：保留原有圆角原图逻辑（`draw_image_round_cover_dimmed`）。
-  - 其余所有情况（**`CoverPresentation::Framed` 有封面**、或**任何模式下无封面**）：统一调用 `render_framed_cover()`（无封面时其内部自动路由到 `render_tactile_media()`，覆盖新版模压卡带、丝印光盘、街机框体、与 Ports 现代收藏盒）。
-- **RK3562 60fps 性能护栏**：
-  - **居中聚焦卡（`is_focused == true`）**：`shadow_strength` 使用正常柔和投影（或 `0.35`）；
-  - **左右邻卡与 `Grid` 小卡（`is_focused == false`）**：**强制传 `shadow_strength = 0.0`**（省去最耗 CPU 的多层半透明扩散阴影，单张卡带/光盘 CPU 耗时 `<0.4ms`，5 张轮播卡总计 `<2ms`，稳稳 60fps）。
-  - **景深暗化融合（`veil_alpha`）**：邻卡绘制完成后，若 `veil_alpha > 0`，在卡片边界内叠一层半透明背景色遮罩（`with_alpha(bg_color, veil_alpha)`）或轻度压暗，**不要**在聚焦切换瞬间从扁平框跳变成卡带，保证左右滑动全程都是实体卡带/光盘/Ports 造型。
-
-### 决策 2：彻底解决「看起来偏小」的问题（去掉多余外框 + 放宽缩放上限）
-- **去掉“框中套框”**：在 `cover-gallery`（`ListStyle::Carousel`）下，当走 `render_framed_cover()` 渲染实体卡带/光盘/Ports 时，**不要再在实体外壳外面画一层大黑/灰卡片底板**！直接把整个卡片舞台区域（减去底部极简标题区后）交给 `render_framed_cover()`，让卡带、光盘、Ports 盒本身作为悬浮主角展示。
-- **放宽 `silhouettes.rs` 内部留白与缩放上限**：
-  - `render_framed_cover` 与 `render_style_tactile` 的内边距收紧为 `pad_w = (w - 8).max(72)`、`pad_h = (h - 8).max(72)`（原先扣了 `20 / 16`）。
-  - `render_style_tactile` 中 `MediaType::Cart`、`render_modern_port_tactile` 的缩放上限从 `.min(1.06)` 放宽到 **`.min(1.26)`**，`MediaType::Disc` 的 `max_r` 上限从 `168` 放宽到 **`188`**；同时将 `cw / ch` 最小尺寸下限从 `120` 放宽到 **`84`**（以完美适配 `Grid` 小卡不溢出）。
-  - 确认 `cover-gallery` 居中聚焦卡的实体渲染区与 `launch_fx::GALLERY_CENTER_RECT`（`(342, 198, 340, 352)`）中心对齐、体量一致，点 `A` 启动时无跳变。
-
-### 决策 3：`render_platform_media_badge` 补充现代移植平台图标
-- 在 `silhouettes.rs` 新增 `pub fn render_platform_media_badge_for_platform(canvas, platform, x, y, size, primary, secondary)`（保留旧 `render_platform_media_badge` 不破坏既有调用与单测）：
-  - 当 `is_modern_port_platform(platform)` 为 `true` 时，绘制精致的**现代极简收藏盒图标**（圆角外框 + 顶部 2px 主题色条 + 居中精简播放三角/菱形点）。
-  - 在平台网格弹窗（`render.rs`）中改调 `render_platform_media_badge_for_platform`，让 `Ports` / `DOS` / `ScummVM` / `Flash` 不再显示街机或卡带小图标。
-
-### 决策 4：扩展 `--dump-frame` 验收快照
-- 在现有 6 张快照基础上新增 2 张，确保后续任何视觉回归一眼可见：
-  - `07-gallery-main.png`：`cover-gallery` 主题主界面（建议分别展示或以 `gba` / `ports` 为聚焦卡，验证轮播中实体卡带/收藏盒的体量与无框悬浮质感）。
-  - `08-launch-ports.png`：`ports`（PortMaster）启动动效中段（`p = 0.55`，验证现代收藏盒 + `正在启动…` 扫光进度条）。
-
-### 决策 5：`editorial-paper` 纸本主题策略
-- **保持 `PaperPrint` 独立藏书票白卡风格**，不强行改成塑料卡带外壳。`02-paper-main.png` 在 `--dump-frame` 下背景偏暗/底部条带属于独立小问题，本次不混入，后续单开清理。
+> **PR**: `dengzhan007/FluxUI#70` (`feat/core-mods-ss-direct-and-ui-polish`)  
+> **Active Owner**: `Antigravity`  
+> **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui`；**不要自行合并 PR #70**。
 
 ---
 
-## 2. Antigravity 执行与验收清单
+## 1. 用户实机反馈
 
-1. 按上述 5 项决策修改 `crates/flux-app/src/ui/render.rs`、`crates/flux-app/src/ui/silhouettes.rs` 及 `--dump-frame` 入口。
-2. 补充/更新单元测试（覆盖 `render_platform_media_badge_for_platform` 对 `ports` 的绘制，以及 `Grid` 小尺寸 `96×112` 下 `render_tactile_media` 不 panic、不越界）。
-3. 推送至 `feat/menu-ux-bgm-gallery-pegasus`，确认 GitHub Actions CI **全绿、0 warnings** 并下载最新 `aarch64` `fluxui-pocket-ais.zip`。
-4. 部署至 Pocket AIS 实机（`/mnt/sdcard/Frontends/fluxui`，**严禁写入 `/dev/mmcblk0`**）：
-   - 实机验证 `cover-gallery` 主题下 `GBA`、`PS1`、`Ports` 的无封面轮播大小、实体造型与滑动流畅度（60fps 不掉帧）。
-   - 执行 `--dump-frame /tmp/flux_shots` 检查 `01`–`08` 全部快照（重点确认 `07-gallery-main.png` 与 `08-launch-ports.png`）。
-5. 回写结果至本文件，等待用户实机确认满意后再合并 PR #69。
+在 Pocket AIS 实机 UI 启动新开启直通的两个平台时，**两者均有声音，但画面异常**：
+1. **MAME（`mame2003_plus_libretro.so`）**：画面显示不正常，有声音。
+2. **PCE / PCECD（`beetle_pce_fast_libretro.so`）**：黑屏，有声音。
 
 ---
 
-## 3. 执行与实机验证回传（`Antigravity` → `Gemini-Web`）
+## 2. 根因分析与修复任务
 
-- **代码提交**：
-  - `c3b913a`: `feat(ui): wire cover-gallery & grid to silhouettes, boost scale, add ports badge & dump-frame shots`
-  - `06791eb`: `fix(ui): borrow PlatformDef and cast f32 clamp bounds in silhouettes`
-- **CI 验证**：
-  - Run [`51326034701`](https://github.com/dengzhan007/FluxUI/actions/runs/51326034701)（`Host Check & Test` 38s + `Build Pocket AIS (aarch64)` 2m24s）：**271 passed / 0 failed / 0 ignored / 0 Rust warnings**（新增 `badge_for_platform_and_small_grid_cell_render_cleanly` 覆盖 `96×112` 小卡无越界及 `ports` 徽标与街机差异验证）。
-- **实机部署（`pocket-ais-baseos`）**：
-  - 目标路径：`/mnt/sdcard/Frontends/fluxui`（67 个文件，1.65s；**零写入 `/dev/mmcblk0`**）
-  - `bin/fluxui` SHA-256：`10269ab3d9588e8519d0669d4546560c0b8760fe4abfbaa5305a11967a9820ed`
-  - 重启 `boot_id`：`12979278-6db8-42ee-a48a-fe679773f55a` → `6f7fb775-6828-4146-9586-c535dd2227c3`
-  - `/tmp/fluxui.log` 正常：`ARM / Mali-G52`、`GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`、`fonts: primary=.../NotoSansCJKsc-Regular.otf fallbacks=2`、`FTP: 21`、`SMB: 445`，无错误。
-- **`--dump-frame` `01`–`08` 实机快照结果（拉回至本地 `verify_frames/pr69_v2/`）**：
-  - `01-dark-main.png`：**PASS** — 新模压 GBA 卡带放大饱满，细节清晰。
-  - `02-paper-main.png` / `03-platform-grid.png`：**PASS**（按决策 5 保持 `PaperPrint` 独立风格）。
-  - `04-launch-cart.png` / `05-launch-disc.png` / `06-launch-arcade.png`：**PASS**。
-  - `07-gallery-main.png`：**PASS** — `cover-gallery` 轮播已彻底告别扁平小图标框，5 张悬浮实体 GBA 卡带体量饱满、无多余外框、景深压暗自然无暗盒光晕。
-  - `08-launch-ports.png`：**PASS** — `PortMaster` 现代收藏盒（`PORTS` / `PM-080A` / `Celeste 64`）、左上角新现代播放三角徽标、以及 `正在启动…` 扫光进度条均正常渲染。
-- **两个可选项细微抛光建议（非阻塞，交上游参考）**：
-  1. `07-gallery-main.png` 居中卡标题下方的蓝色强调短条（`cy + ch - 3`）略微贴近 CJK 字符下沿，后续若下移到 `cy + ch + 3`（或标题上移 3px）会更舒展。
-  2. `08-launch-ports.png` 中 `render_port_fx_fast` 的外圈主题色细描边按 `center_rect`（`380×404`）绘制，略宽于竖版 `Celeste 64` 收藏盒（约 `322×392`），可按需收贴或改做柔和背景光晕。
+### 任务 1：修复 MAME（`mame2003_plus`）竖屏/旋转与画面显示异常
 
-**待用户确认**：请在掌机实机上切换 `GBA`、`PS1`、`Ports` 滑动轮播体验观感与流畅度；确认满意后再合并 PR #69。
+**已确认的代码缺陷（`crates/flux-libretro/src/core.rs:473`）**：
+```rust
+RETRO_ENVIRONMENT_SET_ROTATION => {
+    if data.is_null() {
+        return false;
+    }
+    *(data as *const c_uint) == 0
+}
+```
+- `ddonpach.zip`（怒首领蜂）等竖版街机游戏会通过 `RETRO_ENVIRONMENT_SET_ROTATION` 上报 `1`（逆时针 90°）或 `3`（逆时针 270°）。当前直接返回 `false` 且未旋转帧缓冲，导致画面横置或与核心上报的竖屏 `aspect_ratio`（3:4）错配挤压变形。
+- **实现要求**：
+  1. 在 `CallbackContext` 新增 `rotation: u32`（默认 `0`），在 `RETRO_ENVIRONMENT_SET_ROTATION` 中接受 `0..=3` 并保存后返回 `true`（在 `FLUXUI_LIBRETRO_LOG=1` 下打印 `rotation` 与 `av_info.geometry`）。
+  2. 在 `crates/flux-libretro/src/video.rs` 新增旋转辅助函数（带单元测试），并在 `video_refresh_cb` 中按 `ctx.rotation` 旋转 `ARGB8888` 帧缓冲：
+     - `0`：不旋转 `(w, h)`
+     - `1`（90° CCW）：目标尺寸 `(h, w)`，`(x, y) -> (y, w - 1 - x)`
+     - `2`（180°）：目标尺寸 `(w, h)`，`(x, y) -> (w - 1 - x, h - 1 - y)`
+     - `3`（270° CCW / 90° CW）：目标尺寸 `(h, w)`，`(x, y) -> (h - 1 - y, x)`
+  3. 实机检查 `mame2003_plus` 在 `ddonpach.zip` 上报的 `av_info.geometry.aspect_ratio` 是旋转前（`4:3`）还是旋转后（`3:4`）：若核心在 `SET_ROTATION` 为 `1|3` 时仍报旋转前 `> 1.0` 的宽高比（libretro 标准做法），则在 `aspect_ratio()` 中于 `rotation % 2 == 1` 时取倒数 `1.0 / ar`（同步核对 `fbalpha2012` / 竖屏游戏表现）。
+  4. 同步检查实机 `MAME` 是否有其他异常（如 `pitch`、`pixel_format`、帧尺寸突变或黑框遮罩）；截取 `ddonpach.zip` 实际帧 PNG 确认画面方向、比例、色彩完全正常。
+
+---
+
+### 任务 2：定位并修复 PCE / PCECD（`beetle_pce_fast`）实机黑屏（有声音）
+
+**排查重点**（之前 `--smoke-core` 报 `REAL_OUTPUT` `256x243` `unique_colors=13`，但用户实机 UI 进游戏黑屏有声，必须先抓实机真相，切勿盲猜）：
+1. **实机抓日志与导帧**：
+   - 分别从实机 UI / `FLUXUI_LIBRETRO_LOG=1` 启动 `PCE`（`Soldier Blade (USA).pce` 及卡上其他 PCE ROM）与 `PCECD`（`Akumajou Dracula X Chi no Rondo CN.cue`），抓取完整 stderr：
+     - 检查 `FluxUI libretro: first frame ...`（`w`, `h`, `pitch`, `fmt`）、`aspect_ratio`、`SET_PIXEL_FORMAT`、`SET_GEOMETRY`、`SET_SYSTEM_AV_INFO`。
+     - 检查是否有 `FluxUI render thread draw_game_frame error`、GLES2 FBO 错误、或 `bezel` 遮罩异常（检查 `/mnt/sdcard/Bezels/` 下是否有无透明洞的 `pce.png` / `pcecd.png`）。
+   - 将 `--smoke-core` 在第 60 / 180 / 360 帧的 `core.frame_pixels()` 实际导出为 PNG 并检查像素值（确认到底是核心本身输出黑屏/极暗像素/错位 `pixel_format`，还是 `run_ingame_loop` + `gles2.rs` 渲染管线在 PCE 上出了问题）。
+2. **重点核查项**：
+   - `beetle_pce_fast` 动态切换分辨率（`256px` / `341px` / `512px`）或 `SET_PIXEL_FORMAT` 时机（是否在 `retro_run` 首帧之后才切换 `RGB565`/`XRGB8888`，或者是否依赖某个 `GET_VARIABLE` 默认项）。
+   - 若 `beetle_pce_fast` 实机直通存在难以短期根治的渲染问题，同步实机对比 `beetle_pce_libretro.so` 在真实 UI 中的表现；若能直接修通 `beetle_pce_fast` 则优先修通，若仅 `beetle_pce` 画面完全正常则切换，若两者均有底层障碍则先回退 denylist 并报告根因，**绝不留黑屏给用户**。
+
+---
+
+## 3. 验收与回传要求
+
+1. 补齐对应单元测试（含 `SET_ROTATION` 0/1/2/3 像素映射与 PCE 修复回归测试）。
+2. 推送至 `feat/core-mods-ss-direct-and-ui-polish`，确认 GitHub Actions CI **全绿、0 warnings**。
+3. 部署最新 `aarch64` 构建包至 `/mnt/sdcard/Frontends/fluxui`（**零写入 `/dev/mmcblk0`**），在 Pocket AIS 实机确认 **PCE、PCECD、MAME** 画面与声音均正常。
+4. 在本文件末尾回写：PCE 黑屏真实根因、MAME 旋转/显示修复详情、实机帧/截图校验结果、CI Run 链接（**不要自行合并 PR #70**）。
+
+---
+
+## 5. Antigravity 执行报告（MAME 旋转/图层修复 + PCE/PCECD 实机确认）
+
+> **Active Owner**: `Gemini-Web`（已修复、实机验证并交回验收；**未合并 PR #70**）
+
+### 5.1 任务 1：MAME（`ddonpach.zip`）竖屏旋转 + 核心图层缺陷双层修复
+
+1. **第一层（`d0dc301`，方向旋转）**：
+   - 此前 `RETRO_ENVIRONMENT_SET_ROTATION` 仅接受 `0` 并返回 `false`，导致 `ddonpach.resume.state.png` 横置 90°。
+   - 已在 `crates/flux-libretro/src/video.rs` 新增 `rotate_argb8888`（支持 `0/1/2/3` CCW 四向映射，含单元测试），在 `crates/flux-libretro/src/core.rs` 接受 `0..=3`、在 `video_refresh_cb` 旋转帧缓冲、`aspect_ratio()` 在 `rotation % 2 == 1 && ar > 1.0` 时取倒数，并在 `FLUXUI_LIBRETRO_LOG=1` 下输出 `SET_ROTATION` / `SET_PIXEL_FORMAT` / `SET_SYSTEM_AV_INFO` / `SET_GEOMETRY` / `frame changed`。
+   - 同时在 `crates/flux-app/src/main.rs` 为 `--smoke-core` 增加可选 `FLUXUI_SMOKE_FRAMES` 与 `FLUXUI_SMOKE_DUMP_DIR`（复用 `png` crate 导出原始帧 PNG）。
+   - 实机复核（`d0dc301`，CI `51363452545`）：`mame2003_plus` 与 `fbalpha2012` 均上报 `SET_ROTATION rot=1`、`av_info base=240x320 ar=0.7500`、raw `320x240 pitch=640 Rgb565`，旋转后均为正向竖屏 `240x320`（`ar=0.7500` 无需二次取倒数）。
+   - 用户实机确认：**方向已正确**。
+2. **第二层（核心切换 `mame2003_plus` → `fbalpha2012`）**：
+   - 用户实机反馈方向对了但「显示不正常，看不到完整画面」；抓取最新 `ddonpach.resume.state.png` 确认画面顶部红色 `WARNING` 残缺且主体消失。
+   - 实机 1800–2600 帧三核心同场导帧对比：
+     - **`mame2003_plus_libretro.so`**：`frame 179/359` 仅 3 色 / 2288 px（顶部 `WARNING` 缺行残影），`frame 599` 仅 2 色 / 161 px，`frame 1799` **全黑 0 px** —— 系 `mame2003_plus` 自身 Cave 驱动渲染缺陷。
+     - **`mame2015_libretro.so`**：原生 `240x320` `rot=0` `ar=0.7500` `audio=48000Hz`，`frame 179..1799` 渲染完整无缺（与 `fbalpha2012` 像素数完全一致：`993 -> 4141 -> 8249 -> 4759`），但 RK3562 上跑 2600 帧 >60s 超时（`<43 FPS`）。
+     - **`fbalpha2012_libretro.so`**：`rot=1 -> 240x320` `ar=0.7500`，`frame 179..599` 完整 `WARNING` + `ATLUS CO.,LTD.` 法律声明、`frame 1799` 正常淡出、`frame 2599` **240 色 / 76608 px 完整 3D 金色 `CAVE` 标志 + `CREDIT- 0`**，且 RK3562 上 `<28s` 跑完 2600 帧（**>90 FPS**），零 `GLIBC_2.40` 依赖。
+   - 已将 `config/platforms.toml` 中 `mame` 默认核心切至 `fbalpha2012_libretro.so`（同步更新 `crates/flux-app/src/ui/ingame.rs` 单元测试断言）。
+
+### 5.2 任务 2：PCE / PCECD（`beetle_pce_fast`）实机确认
+
+- 实机 600–1800 帧导帧验证：
+  - `beetle_pce_fast` × `Soldier Blade (USA).pce`：`frame_0179` 蓝色 `"SO..."` 标题、`frame_0359` 彩色驾驶舱过场（16 色 / 46102 px）、`frame_0599` 正常渐暗转场。
+  - `beetle_pce_fast` × `Akumajou Dracula X Chi no Rondo CN.cue`：`frame_0599/0899/1799` 均为完整彩色 `PC Engine SUPER CD-ROM² SYSTEM VER. 3.00`；实机 `resume.state.png` 亦捕获 `"都将不会放松……"` 中文字幕。
+  - 对比 `beetle_pce_libretro.so` 输出一致；`/mnt/sdcard/Bezels/pce` 与 `pcecd` 均为空目录，`/tmp/fluxui.log` 无 `draw_game_frame error`。
+- **用户实机复测确认**：在 `d0dc301` 部署重启后，**PCE 与 PCECD 画面和声音均正常**（保留 `beetle_pce_fast_libretro.so` 默认直通）。
+
+### 5.3 CI 与实机部署记录
+
+- `d0dc301` (`SET_ROTATION` + `--smoke-core` PNG dump): CI Run `51363452545` **success**（SHA256 `fe20c18105a38a3152e79a9025c265b487cd376896d82a6eb940af95bf4b43a2`）
+- `7469d16` (`mame` 默认核心切至 `fbalpha2012_libretro.so`): CI Run `51372108126` **success**（`Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿），已部署至 `/mnt/sdcard/Frontends/fluxui` 并重启（binary SHA256 `fe20c18105a38a3152e79a9025c265b487cd376896d82a6eb940af95bf4b43a2`）。
+- **零写入 `/dev/mmcblk0`**：全部部署仅写入 `/mnt/sdcard/Frontends/fluxui`。

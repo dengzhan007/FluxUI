@@ -1230,6 +1230,177 @@ pub fn default_mods_roots(pkg_dir: &Path) -> Vec<PathBuf> {
     }
 }
 
+pub const BUILTIN_ALT_CORE_MOD_ID: &str = "builtin-emmc-alt";
+
+struct BuiltinAltCoreSpec {
+    id: &'static str,
+    name: &'static str,
+    platforms: &'static [&'static str],
+    so_file: &'static str,
+    runner: CoreRunnerPreference,
+}
+
+/// Alternate cores verified present (and ELF64-compatible) on Pocket AIS eMMC `/usr/lib/libretro/`.
+/// Priority is `0` so they never override a platform's default core unless explicitly selected.
+const BUILTIN_ALT_CORES: &[BuiltinAltCoreSpec] = &[
+    // GBA (default: mgba). Note: gpsp_libretro.so is ELFCLASS32; vbam_libretro.so segfaults in direct mode.
+    BuiltinAltCoreSpec {
+        id: "builtin-gba-vba-next",
+        name: "VBA Next · 轻量高速",
+        platforms: &["gba"],
+        so_file: "vba_next_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    BuiltinAltCoreSpec {
+        id: "builtin-gba-beetle",
+        name: "Beetle GBA · 精准兼容",
+        platforms: &["gba"],
+        so_file: "beetle_gba_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    // SFC (default: snes9x2010). Note: bsnes_mercury_performance segfaults in direct mode.
+    BuiltinAltCoreSpec {
+        id: "builtin-sfc-snes9x2005-plus",
+        name: "Snes9x 2005+ · 高速省电",
+        platforms: &["sfc"],
+        so_file: "snes9x2005_plus_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    BuiltinAltCoreSpec {
+        id: "builtin-sfc-snes9x2002",
+        name: "Snes9x 2002 · 极速轻量",
+        platforms: &["sfc"],
+        so_file: "snes9x2002_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    BuiltinAltCoreSpec {
+        id: "builtin-sfc-supafaust",
+        name: "Supafaust · 低延迟",
+        platforms: &["sfc"],
+        so_file: "beetle_supafaust_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    // MD (default: genesis_plus_gx).
+    BuiltinAltCoreSpec {
+        id: "builtin-md-picodrive",
+        name: "PicoDrive · 轻量高速",
+        platforms: &["md"],
+        so_file: "picodrive_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    BuiltinAltCoreSpec {
+        id: "builtin-md-gpgx-wide",
+        name: "Genesis+ Wide · 宽屏增强",
+        platforms: &["md"],
+        so_file: "genesis_plus_gx_wide_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    // GB / GBC (default: gambatte).
+    BuiltinAltCoreSpec {
+        id: "builtin-gb-gearboy",
+        name: "Gearboy · 精准轻量",
+        platforms: &["gb", "gbc"],
+        so_file: "gearboy_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    BuiltinAltCoreSpec {
+        id: "builtin-gb-sameboy",
+        name: "SameBoy · 高精度",
+        platforms: &["gb", "gbc"],
+        so_file: "sameboy_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    BuiltinAltCoreSpec {
+        id: "builtin-gb-tgbdual",
+        name: "TGB Dual · 双机联机",
+        platforms: &["gb", "gbc"],
+        so_file: "tgbdual_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    // FC / NES (default: fceumm). Note: mesen_libretro.so segfaults in direct mode.
+    BuiltinAltCoreSpec {
+        id: "builtin-fc-nestopia",
+        name: "Nestopia · 高精度",
+        platforms: &["fc"],
+        so_file: "nestopia_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+    BuiltinAltCoreSpec {
+        id: "builtin-fc-quicknes",
+        name: "QuickNES · 极速省电",
+        platforms: &["fc"],
+        so_file: "quicknes_libretro.so",
+        runner: CoreRunnerPreference::Direct,
+    },
+];
+
+const BUILTIN_CORE_SEARCH_DIRS: &[&str] = &[
+    "/run/emmc-sys/usr/lib/libretro",
+    "/run/emmc-sys/usr/lib64/libretro",
+    "/usr/lib/libretro",
+    "/usr/lib/aarch64-linux-gnu/libretro",
+];
+
+pub fn discover_builtin_alt_cores_in(search_dirs: &[PathBuf]) -> Vec<DiscoveredCoreMod> {
+    let mut out = Vec::new();
+    for spec in BUILTIN_ALT_CORES {
+        let found = search_dirs
+            .iter()
+            .map(|d| d.join(spec.so_file))
+            .find(|p| p.is_file());
+        let Some(so_path) = found else {
+            continue;
+        };
+        let mod_root = so_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        out.push(DiscoveredCoreMod {
+            mod_id: BUILTIN_ALT_CORE_MOD_ID.to_string(),
+            mod_root,
+            entry: CoreModEntry {
+                id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                platforms: spec.platforms.iter().map(|s| (*s).to_string()).collect(),
+                core_so: spec.so_file.to_string(),
+                runner: spec.runner,
+                priority: 0,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                wayland: false,
+            },
+            so_path,
+        });
+    }
+    out
+}
+
+pub fn discover_builtin_alt_cores() -> Vec<DiscoveredCoreMod> {
+    let dirs: Vec<PathBuf> = BUILTIN_CORE_SEARCH_DIRS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    discover_builtin_alt_cores_in(&dirs)
+}
+
+/// Discover user core Mods plus verified built-in alternate eMMC cores (without overriding user IDs).
+pub fn discover_all_core_mods(mods_roots: &[PathBuf]) -> Vec<DiscoveredCoreMod> {
+    let mut out = discover_core_mods(mods_roots);
+    let mut seen_ids: HashSet<String> = out.iter().map(|m| m.entry.id.clone()).collect();
+    for builtin in discover_builtin_alt_cores() {
+        if seen_ids.insert(builtin.entry.id.clone()) {
+            out.push(builtin);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.entry
+            .priority
+            .cmp(&a.entry.priority)
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+    out
+}
+
 pub fn discover_core_mods(mods_roots: &[PathBuf]) -> Vec<DiscoveredCoreMod> {
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -3136,5 +3307,55 @@ priority = 200
             prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
             PerfProfile::PowerSave
         );
+    }
+
+    #[test]
+    fn discovers_builtin_alt_cores_from_existing_files_without_overriding_defaults() {
+        let dir = std::env::temp_dir().join(format!("fluxui_builtin_cores_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "vba_next_libretro.so",
+            "picodrive_libretro.so",
+            "quicknes_libretro.so",
+        ] {
+            fs::write(dir.join(f), b"stub").unwrap();
+        }
+        // gpsp is ELF32; yabasanshiro_libretro, swanstation, duckstation, mame2015,
+        // beetle_pce, and parallel_n64 are removed after real-device failures on Pocket AIS.
+        for f in [
+            "gpsp_libretro.so",
+            "yabasanshiro_libretro.so",
+            "swanstation_libretro.so",
+            "duckstation_libretro.so",
+            "mame2015_libretro.so",
+            "beetle_pce_libretro.so",
+            "parallel_n64_libretro.so",
+        ] {
+            fs::write(dir.join(f), b"stub_excluded").unwrap();
+        }
+
+        let found = discover_builtin_alt_cores_in(&[dir.clone()]);
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|m| m.mod_id == BUILTIN_ALT_CORE_MOD_ID));
+        assert!(found.iter().all(|m| m.entry.priority == 0));
+        for excluded in [
+            "gpsp_libretro.so",
+            "yabasanshiro_libretro.so",
+            "swanstation_libretro.so",
+            "duckstation_libretro.so",
+            "mame2015_libretro.so",
+            "beetle_pce_libretro.so",
+            "parallel_n64_libretro.so",
+        ] {
+            assert!(!found.iter().any(|m| m.entry.core_so == excluded));
+        }
+
+        let vba = found.iter().find(|m| m.entry.id == "builtin-gba-vba-next").unwrap();
+        assert_eq!(vba.entry.runner, CoreRunnerPreference::Direct);
+        let qnes = found.iter().find(|m| m.entry.id == "builtin-fc-quicknes").unwrap();
+        assert_eq!(qnes.entry.runner, CoreRunnerPreference::Direct);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

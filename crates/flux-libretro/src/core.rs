@@ -12,7 +12,7 @@ use crate::audio::{LinearResampler, TARGET_AUDIO_RATE};
 use crate::ffi::*;
 use crate::video::{AspectMode, VideoFilter};
 #[cfg(unix)]
-use crate::video::{PixelFormat, blit_to_canvas_filtered, convert_raw_frame_to_argb8888};
+use crate::video::{PixelFormat, blit_to_canvas_filtered, convert_raw_frame_to_argb8888, rotate_argb8888};
 use libc::c_uint;
 #[cfg(unix)]
 use libc::{c_char, c_void};
@@ -44,6 +44,45 @@ pub fn parse_valid_extensions(raw: Option<&str>) -> Vec<String> {
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Resolve `(need_fullpath, persistent_data)` for `rom_ext` using core-registered
+/// `RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE` entries, falling back to
+/// `(default_need_fullpath, false)` when no override matches.
+pub fn resolve_content_info_override(
+    overrides: &[(Vec<String>, bool, bool)],
+    rom_ext: &str,
+    default_need_fullpath: bool,
+) -> (bool, bool) {
+    let ext = rom_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !ext.is_empty() {
+        for (exts, need_fullpath, persistent_data) in overrides {
+            if exts.iter().any(|e| e == &ext) {
+                return (*need_fullpath, *persistent_data);
+            }
+        }
+    }
+    (default_need_fullpath, false)
+}
+
+/// Extract `(dir, stem, lowercase_ext)` strings for `RetroGameInfoExt`.
+pub fn extract_game_info_parts(path: &Path) -> (String, String, String) {
+    let dir = path
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+        .to_string();
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    (dir, name, ext)
 }
 
 pub fn is_zip_path(path: &Path) -> bool {
@@ -355,10 +394,66 @@ mod unix_core {
         pub payload: Vec<u8>,
     }
 
+    pub(super) struct GameInfoExtStorage {
+        _full_path: CString,
+        _dir: CString,
+        _name: CString,
+        _ext: CString,
+        rom_buf: Option<Vec<u8>>,
+        pub(super) info: RetroGameInfoExt,
+    }
+
+    impl GameInfoExtStorage {
+        pub(super) fn new(
+            full_path: CString,
+            dir: CString,
+            name: CString,
+            ext: CString,
+            rom_buf: Option<Vec<u8>>,
+            persistent_data: bool,
+        ) -> Self {
+            let (data, size) = match &rom_buf {
+                Some(bytes) => (bytes.as_ptr() as *const c_void, bytes.len()),
+                None => (ptr::null(), 0),
+            };
+            let info = RetroGameInfoExt {
+                full_path: full_path.as_ptr(),
+                archive_path: ptr::null(),
+                archive_file: ptr::null(),
+                dir: dir.as_ptr(),
+                name: name.as_ptr(),
+                ext: ext.as_ptr(),
+                meta: ptr::null(),
+                data,
+                size,
+                file_in_archive: false,
+                persistent_data: persistent_data && rom_buf.is_some(),
+            };
+            Self {
+                _full_path: full_path,
+                _dir: dir,
+                _name: name,
+                _ext: ext,
+                rom_buf,
+                info,
+            }
+        }
+
+        pub(super) fn release_non_persistent_rom(&mut self) {
+            if !self.info.persistent_data {
+                self.info.data = ptr::null();
+                self.info.size = 0;
+                self.rom_buf = None;
+            }
+        }
+    }
+
     pub(super) struct CallbackContext {
     system_dir: CString,
     save_dir: CString,
     core_path: CString,
+    content_overrides: Vec<(Vec<String>, bool, bool)>,
+    game_info_ext: Option<Box<GameInfoExtStorage>>,
     pixel_format: PixelFormat,
     hw_render_requested: bool,
     shutdown_requested: bool,
@@ -374,6 +469,11 @@ mod unix_core {
     frame_pixels: Vec<u32>,
     frame_width: usize,
     frame_height: usize,
+    rotation: u32,
+    rotate_scratch: Vec<u32>,
+    last_raw_w: usize,
+    last_raw_h: usize,
+    last_raw_pitch: usize,
     raw_audio_buf: Vec<i16>,
     resampled_audio_buf: Vec<i16>,
 }
@@ -384,6 +484,8 @@ impl CallbackContext {
             system_dir,
             save_dir,
             core_path,
+            content_overrides: Vec::new(),
+            game_info_ext: None,
             pixel_format: PixelFormat::Xrgb1555,
             hw_render_requested: false,
             shutdown_requested: false,
@@ -399,9 +501,24 @@ impl CallbackContext {
             frame_pixels: Vec::new(),
             frame_width: 0,
             frame_height: 0,
+            rotation: 0,
+            rotate_scratch: Vec::new(),
+            last_raw_w: 0,
+            last_raw_h: 0,
+            last_raw_pitch: 0,
             raw_audio_buf: Vec::with_capacity(4096),
             resampled_audio_buf: Vec::with_capacity(4096),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn content_overrides(&self) -> &[(Vec<String>, bool, bool)] {
+        &self.content_overrides
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_game_info_ext_for_test(&mut self, storage: Box<GameInfoExtStorage>) {
+        self.game_info_ext = Some(storage);
     }
 }
 
@@ -428,6 +545,19 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
     }
 }
 
+unsafe extern "C" fn retro_log_cb(level: c_uint, fmt: *const c_char) {
+    if fmt.is_null() {
+        return;
+    }
+    if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+        let text = CStr::from_ptr(fmt).to_string_lossy();
+        eprint!("FluxUI libretro [log:{level}]: {text}");
+        if !text.ends_with('\n') {
+            eprintln!();
+        }
+    }
+}
+
 pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
     with_active_ctx(
         |ctx| match cmd {
@@ -437,6 +567,9 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 let raw = *(data as *const u32);
                 if let Some(fmt) = PixelFormat::from_retro(raw) {
+                    if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                        eprintln!("FluxUI libretro: SET_PIXEL_FORMAT {fmt:?} (raw={raw})");
+                    }
                     ctx.pixel_format = fmt;
                     true
                 } else {
@@ -546,6 +679,14 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 ctx.av_info = *(data as *const RetroSystemAvInfo);
                 ctx.av_info_dirty = true;
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    let g = ctx.av_info.geometry;
+                    let t = ctx.av_info.timing;
+                    eprintln!(
+                        "FluxUI libretro: SET_SYSTEM_AV_INFO base={}x{} max={}x{} ar={:.4} fps={:.2} audio={:.1}",
+                        g.base_width, g.base_height, g.max_width, g.max_height, g.aspect_ratio, t.fps, t.sample_rate
+                    );
+                }
                 true
             }
             RETRO_ENVIRONMENT_SET_GEOMETRY => {
@@ -553,13 +694,33 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                     return false;
                 }
                 ctx.av_info.geometry = *(data as *const RetroGameGeometry);
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    let g = ctx.av_info.geometry;
+                    eprintln!(
+                        "FluxUI libretro: SET_GEOMETRY base={}x{} max={}x{} ar={:.4} rot={}",
+                        g.base_width, g.base_height, g.max_width, g.max_height, g.aspect_ratio, ctx.rotation
+                    );
+                }
                 true
             }
             RETRO_ENVIRONMENT_SET_ROTATION => {
                 if data.is_null() {
                     return false;
                 }
-                *(data as *const c_uint) == 0
+                let rot = *(data as *const c_uint);
+                if rot <= 3 {
+                    ctx.rotation = rot;
+                    if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                        let g = ctx.av_info.geometry;
+                        eprintln!(
+                            "FluxUI libretro: SET_ROTATION rot={rot} (geom={}x{} ar={:.4})",
+                            g.base_width, g.base_height, g.aspect_ratio
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             RETRO_ENVIRONMENT_SHUTDOWN => {
                 ctx.shutdown_requested = true;
@@ -582,7 +743,69 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 ctx.netpacket = Some(cb);
                 true
             }
-            RETRO_ENVIRONMENT_GET_LOG_INTERFACE => false,
+            RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE => {
+                if data.is_null() {
+                    return true;
+                }
+                ctx.content_overrides.clear();
+                let mut entry_ptr = data as *const RetroSystemContentInfoOverride;
+                for _ in 0..64 {
+                    let entry = &*entry_ptr;
+                    if entry.extensions.is_null() {
+                        break;
+                    }
+                    let raw = CStr::from_ptr(entry.extensions).to_string_lossy();
+                    let exts = parse_valid_extensions(Some(&raw));
+                    if !exts.is_empty() {
+                        if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                            eprintln!(
+                                "FluxUI libretro: content_info_override exts={} need_fullpath={} persistent_data={}",
+                                exts.join("|"),
+                                entry.need_fullpath,
+                                entry.persistent_data
+                            );
+                        }
+                        ctx.content_overrides.push((
+                            exts,
+                            entry.need_fullpath,
+                            entry.persistent_data,
+                        ));
+                    }
+                    entry_ptr = entry_ptr.add(1);
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_GET_GAME_INFO_EXT => {
+                if data.is_null() {
+                    return ctx.game_info_ext.is_some();
+                }
+                if let Some(ref storage) = ctx.game_info_ext {
+                    *(data as *mut *const RetroGameInfoExt) =
+                        &storage.info as *const RetroGameInfoExt;
+                    true
+                } else {
+                    false
+                }
+            }
+            RETRO_ENVIRONMENT_GET_LOG_INTERFACE => {
+                if data.is_null() {
+                    return false;
+                }
+                (*(data as *mut RetroLogCallback)).log = Some(retro_log_cb);
+                true
+            }
+            RETRO_ENVIRONMENT_SET_MESSAGE => {
+                if !data.is_null() && std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    let msg = &*(data as *const RetroMessage);
+                    if !msg.msg.is_null() {
+                        eprintln!(
+                            "FluxUI libretro [msg]: {}",
+                            CStr::from_ptr(msg.msg).to_string_lossy()
+                        );
+                    }
+                }
+                true
+            }
             other => {
                 if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
                     eprintln!("FluxUI libretro: unhandled env cmd={other} (0x{other:x})");
@@ -611,20 +834,50 @@ unsafe extern "C" fn video_refresh_cb(
             let h = height as usize;
             if ctx.frame_width == 0 && ctx.frame_height == 0 {
                 eprintln!(
-                    "FluxUI libretro: first frame {w}x{h} pitch={pitch} fmt={:?}",
-                    ctx.pixel_format
+                    "FluxUI libretro: first frame {w}x{h} pitch={pitch} fmt={:?} rot={}",
+                    ctx.pixel_format, ctx.rotation
+                );
+            } else if (w != ctx.last_raw_w || h != ctx.last_raw_h || pitch != ctx.last_raw_pitch)
+                && std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1")
+            {
+                eprintln!(
+                    "FluxUI libretro: frame changed {w}x{h} pitch={pitch} fmt={:?} rot={}",
+                    ctx.pixel_format, ctx.rotation
                 );
             }
-            convert_raw_frame_to_argb8888(
-                data as *const u8,
-                w,
-                h,
-                pitch,
-                ctx.pixel_format,
-                &mut ctx.frame_pixels,
-            );
-            ctx.frame_width = w;
-            ctx.frame_height = h;
+            ctx.last_raw_w = w;
+            ctx.last_raw_h = h;
+            ctx.last_raw_pitch = pitch;
+            if ctx.rotation & 3 == 0 {
+                convert_raw_frame_to_argb8888(
+                    data as *const u8,
+                    w,
+                    h,
+                    pitch,
+                    ctx.pixel_format,
+                    &mut ctx.frame_pixels,
+                );
+                ctx.frame_width = w;
+                ctx.frame_height = h;
+            } else {
+                convert_raw_frame_to_argb8888(
+                    data as *const u8,
+                    w,
+                    h,
+                    pitch,
+                    ctx.pixel_format,
+                    &mut ctx.rotate_scratch,
+                );
+                let (rw, rh) = rotate_argb8888(
+                    &ctx.rotate_scratch,
+                    w,
+                    h,
+                    ctx.rotation,
+                    &mut ctx.frame_pixels,
+                );
+                ctx.frame_width = rw;
+                ctx.frame_height = rh;
+            }
         },
         (),
     );
@@ -931,19 +1184,30 @@ impl LibretroCore {
                 ctx,
             };
 
+            let initial_ext = rom_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let (mut effective_need_fullpath, mut effective_persistent_data) =
+                resolve_content_info_override(
+                    &core.ctx.content_overrides,
+                    initial_ext,
+                    sys_info.need_fullpath,
+                );
+
             let prepared = prepare_rom_for_core(
                 rom_path,
                 valid_extensions.as_deref(),
                 sys_info.block_extract,
-                sys_info.need_fullpath,
+                effective_need_fullpath,
                 Path::new(TEMP_ROM_CACHE_DIR),
                 MAX_EXTRACTED_ROM_BYTES,
             )?;
 
-            let (c_rom, rom_buf) = match prepared {
+            let (effective_path, c_rom, rom_buf) = match prepared {
                 PreparedRom::DirectPath { path } => {
                     let c = path_to_cstring(&path)?;
-                    let buf = if sys_info.need_fullpath {
+                    let buf = if effective_need_fullpath {
                         None
                     } else {
                         Some(
@@ -951,37 +1215,105 @@ impl LibretroCore {
                                 .map_err(|e| LoadError::RomReadFailed(format!("{}: {e}", path.display())))?,
                         )
                     };
-                    (c, buf)
+                    (path, c, buf)
                 }
                 PreparedRom::ExtractedMemory { entry_name, bytes } => {
                     let virt = rom_path.with_file_name(&entry_name);
-                    let c = path_to_cstring(&virt)?;
-                    (c, Some(bytes))
+                    let entry_ext = Path::new(&entry_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let (need_fp, persist) = resolve_content_info_override(
+                        &core.ctx.content_overrides,
+                        entry_ext,
+                        sys_info.need_fullpath,
+                    );
+                    effective_need_fullpath = need_fp;
+                    effective_persistent_data = persist;
+                    if effective_need_fullpath {
+                        let cache_dir = Path::new(TEMP_ROM_CACHE_DIR);
+                        fs::create_dir_all(cache_dir).map_err(|e| {
+                            LoadError::RomReadFailed(format!(
+                                "create cache dir {}: {e}",
+                                cache_dir.display()
+                            ))
+                        })?;
+                        let fname = format!(
+                            "{}_{}",
+                            std::process::id(),
+                            sanitize_rom_filename(&entry_name)
+                        );
+                        let dst = cache_dir.join(fname);
+                        fs::write(&dst, &bytes).map_err(|e| {
+                            LoadError::RomReadFailed(format!("write cache {}: {e}", dst.display()))
+                        })?;
+                        let c = path_to_cstring(&dst)?;
+                        core.temp_rom_path = Some(dst.clone());
+                        (dst, c, None)
+                    } else {
+                        let c = path_to_cstring(&virt)?;
+                        (virt, c, Some(bytes))
+                    }
                 }
                 PreparedRom::ExtractedTempFile { path } => {
+                    let entry_ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
+                    let (need_fp, persist) = resolve_content_info_override(
+                        &core.ctx.content_overrides,
+                        entry_ext,
+                        sys_info.need_fullpath,
+                    );
+                    effective_need_fullpath = need_fp;
+                    effective_persistent_data = persist;
                     let c = path_to_cstring(&path)?;
-                    core.temp_rom_path = Some(path);
-                    (c, None)
+                    core.temp_rom_path = Some(path.clone());
+                    (path, c, None)
                 }
             };
 
-            let game_info = match &rom_buf {
-                Some(bytes) => RetroGameInfo {
-                    path: c_rom.as_ptr(),
-                    data: bytes.as_ptr() as *const c_void,
-                    size: bytes.len(),
-                    meta: ptr::null(),
-                },
-                None => RetroGameInfo {
-                    path: c_rom.as_ptr(),
-                    data: ptr::null(),
-                    size: 0,
-                    meta: ptr::null(),
-                },
+            let (dir_str, name_str, ext_str) = extract_game_info_parts(&effective_path);
+            let c_dir = CString::new(dir_str.as_bytes())
+                .map_err(|_| LoadError::InvalidPath(dir_str.clone()))?;
+            let c_name = CString::new(name_str.as_bytes())
+                .map_err(|_| LoadError::InvalidPath(name_str.clone()))?;
+            let c_ext = CString::new(ext_str.as_bytes())
+                .map_err(|_| LoadError::InvalidPath(ext_str.clone()))?;
+
+            if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "FluxUI libretro: load game_info_ext path={} dir={} name={} ext={} need_fullpath={} persistent_data={} data_len={}",
+                    effective_path.display(),
+                    dir_str,
+                    name_str,
+                    ext_str,
+                    effective_need_fullpath,
+                    effective_persistent_data,
+                    rom_buf.as_ref().map_or(0, Vec::len),
+                );
+            }
+
+            let ext_storage = Box::new(GameInfoExtStorage::new(
+                c_rom.clone(),
+                c_dir,
+                c_name,
+                c_ext,
+                rom_buf,
+                effective_persistent_data,
+            ));
+            let game_info = RetroGameInfo {
+                path: c_rom.as_ptr(),
+                data: ext_storage.info.data,
+                size: ext_storage.info.size,
+                meta: ptr::null(),
             };
+            core.ctx.game_info_ext = Some(ext_storage);
 
             let ok = fn_load_game(&game_info);
-            drop(rom_buf);
+            if let Some(ref mut storage) = core.ctx.game_info_ext {
+                storage.release_non_persistent_rom();
+            }
             if !ok {
                 return Err(LoadError::LoadGameFailed);
             }
@@ -993,6 +1325,14 @@ impl LibretroCore {
 
             let mut av_info = RetroSystemAvInfo::default();
             fn_get_av_info(&mut av_info);
+            if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                let g = av_info.geometry;
+                let t = av_info.timing;
+                eprintln!(
+                    "FluxUI libretro: av_info base={}x{} max={}x{} ar={:.4} fps={:.2} audio={:.1} rot={}",
+                    g.base_width, g.base_height, g.max_width, g.max_height, g.aspect_ratio, t.fps, t.sample_rate, core.ctx.rotation
+                );
+            }
             core.ctx.av_info = av_info;
             core.ctx.av_info_dirty = false;
             core.resampler = LinearResampler::new(av_info.timing.sample_rate, TARGET_AUDIO_RATE);
@@ -1032,10 +1372,18 @@ impl LibretroCore {
         }
     }
 
+    pub fn rotation(&self) -> u32 {
+        self.ctx.rotation
+    }
+
     pub fn aspect_ratio(&self) -> f32 {
         let ar = self.ctx.av_info.geometry.aspect_ratio;
         if ar.is_finite() && ar > 0.05 {
-            ar
+            if self.ctx.rotation % 2 == 1 && ar > 1.0 {
+                1.0 / ar
+            } else {
+                ar
+            }
         } else if self.ctx.frame_width > 0 && self.ctx.frame_height > 0 {
             self.ctx.frame_width as f32 / self.ctx.frame_height as f32
         } else {
@@ -1405,6 +1753,10 @@ impl LibretroCore {
         44_100.0
     }
 
+    pub fn rotation(&self) -> u32 {
+        0
+    }
+
     pub fn aspect_ratio(&self) -> f32 {
         4.0 / 3.0
     }
@@ -1599,6 +1951,166 @@ mod tests {
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }
 
+    #[test]
+    fn resolve_content_info_override_matches_extensions_and_falls_back() {
+        let overrides = vec![
+            (vec!["pce".into(), "sgx".into()], false, true),
+            (
+                vec!["cue".into(), "ccd".into(), "chd".into(), "toc".into(), "m3u".into()],
+                true,
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            resolve_content_info_override(&overrides, "pce", true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, ".SGX", true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "CUE", false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "chd", false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "bin", true),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_content_info_override(&overrides, "bin", false),
+            (false, false)
+        );
+        assert_eq!(
+            extract_game_info_parts(Path::new("/mnt/sdcard/Roms/PCECD/Akumajou.CUE")),
+            (
+                "/mnt/sdcard/Roms/PCECD".to_string(),
+                "Akumajou".to_string(),
+                "cue".to_string()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_cb_handles_content_info_override_and_game_info_ext() {
+        use std::ffi::{CStr, CString};
+        use std::ptr;
+
+        let mut ctx = unix_core::CallbackContext::new(
+            CString::new("/bios").unwrap(),
+            CString::new("/saves").unwrap(),
+            CString::new("/cores/beetle_pce_fast_libretro.so").unwrap(),
+        );
+        unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
+
+        let ext_hucard = CString::new("pce|sgx").unwrap();
+        let ext_disc = CString::new("cue|ccd|chd|toc|m3u").unwrap();
+        let overrides = [
+            RetroSystemContentInfoOverride {
+                extensions: ext_hucard.as_ptr(),
+                need_fullpath: false,
+                persistent_data: true,
+            },
+            RetroSystemContentInfoOverride {
+                extensions: ext_disc.as_ptr(),
+                need_fullpath: true,
+                persistent_data: false,
+            },
+            RetroSystemContentInfoOverride {
+                extensions: ptr::null(),
+                need_fullpath: false,
+                persistent_data: false,
+            },
+        ];
+
+        unsafe {
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE,
+                ptr::null_mut()
+            ));
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE,
+                overrides.as_ptr() as *mut c_void
+            ));
+
+            // Before game_info_ext is populated, GET_GAME_INFO_EXT returns false.
+            let mut out_ptr: *const RetroGameInfoExt = ptr::null();
+            assert!(!unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_GAME_INFO_EXT,
+                &mut out_ptr as *mut *const RetroGameInfoExt as *mut c_void
+            ));
+        }
+
+        // Verify parsed overrides drive resolution accurately.
+        assert_eq!(
+            resolve_content_info_override(ctx.content_overrides(), "pce", true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_content_info_override(ctx.content_overrides(), "cue", false),
+            (true, false)
+        );
+
+        let mut storage = Box::new(unix_core::GameInfoExtStorage::new(
+            CString::new("/mnt/sdcard/Roms/PCECD/Dracula X.cue").unwrap(),
+            CString::new("/mnt/sdcard/Roms/PCECD").unwrap(),
+            CString::new("Dracula X").unwrap(),
+            CString::new("cue").unwrap(),
+            None,
+            false,
+        ));
+        let expected_dir = "/mnt/sdcard/Roms/PCECD";
+        let expected_name = "Dracula X";
+        let expected_ext = "cue";
+        let raw_ptr = &storage.info as *const RetroGameInfoExt;
+        assert!(!storage.info.persistent_data);
+        assert!(storage.info.data.is_null());
+        storage.release_non_persistent_rom();
+        assert_eq!(raw_ptr, &storage.info as *const RetroGameInfoExt);
+
+        // Attach via CallbackContext helper path by creating a persistent ROM entry.
+        let persist_storage = Box::new(unix_core::GameInfoExtStorage::new(
+            CString::new("/mnt/sdcard/Roms/PCE/Soldier Blade.pce").unwrap(),
+            CString::new("/mnt/sdcard/Roms/PCE").unwrap(),
+            CString::new("Soldier Blade").unwrap(),
+            CString::new("pce").unwrap(),
+            Some(vec![1, 2, 3, 4]),
+            true,
+        ));
+        assert!(persist_storage.info.persistent_data);
+        assert_eq!(persist_storage.info.size, 4);
+        assert!(!persist_storage.info.data.is_null());
+
+        unsafe {
+            assert_eq!(CStr::from_ptr(storage.info.dir).to_str().unwrap(), expected_dir);
+            assert_eq!(CStr::from_ptr(storage.info.name).to_str().unwrap(), expected_name);
+            assert_eq!(CStr::from_ptr(storage.info.ext).to_str().unwrap(), expected_ext);
+            assert_eq!(CStr::from_ptr(persist_storage.info.ext).to_str().unwrap(), "pce");
+        }
+
+        // Also validate environment_cb(GET_GAME_INFO_EXT) returns the exact boxed pointer.
+        ctx.set_game_info_ext_for_test(storage);
+        unsafe {
+            let mut out_ptr: *const RetroGameInfoExt = ptr::null();
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_GAME_INFO_EXT,
+                &mut out_ptr as *mut *const RetroGameInfoExt as *mut c_void
+            ));
+            assert!(!out_ptr.is_null());
+            assert_eq!(CStr::from_ptr((*out_ptr).dir).to_str().unwrap(), expected_dir);
+            assert_eq!(CStr::from_ptr((*out_ptr).name).to_str().unwrap(), expected_name);
+            assert_eq!(CStr::from_ptr((*out_ptr).ext).to_str().unwrap(), expected_ext);
+        }
+
+        unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn environment_cb_handles_extended_core_queries_safely() {
@@ -1622,6 +2134,26 @@ mod tests {
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ptr::null_mut()));
             assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, ptr::null_mut()));
             assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, ptr::null_mut()));
+            let mut log_cb = RetroLogCallback { log: None };
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_LOG_INTERFACE,
+                &mut log_cb as *mut RetroLogCallback as *mut c_void
+            ));
+            assert!(log_cb.log.is_some());
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_MESSAGE,
+                ptr::null_mut()
+            ));
+            let mut rot: c_uint = 3;
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_ROTATION,
+                &mut rot as *mut c_uint as *mut c_void
+            ));
+            rot = 4;
+            assert!(!unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_ROTATION,
+                &mut rot as *mut c_uint as *mut c_void
+            ));
         }
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }

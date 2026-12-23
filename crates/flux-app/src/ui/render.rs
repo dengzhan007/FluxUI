@@ -3047,7 +3047,7 @@ fn render_layout_game_list_carousel(
                 let bar_w = ((cw as f32 * 0.38).round() as i32).clamp(48, 136);
                 canvas.fill_round_rect(
                     cx + (cw - bar_w) / 2,
-                    cy + ch - 3,
+                    cy + ch + 3,
                     bar_w,
                     3,
                     2,

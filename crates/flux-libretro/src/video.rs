@@ -454,6 +454,68 @@ pub unsafe fn convert_raw_frame_to_argb8888(
     }
 }
 
+/// Rotate a tightly-packed `ARGB8888` frame buffer counter-clockwise according to libretro
+/// `RETRO_ENVIRONMENT_SET_ROTATION` values:
+/// - `0`: 0° (identity) -> `(width, height)`
+/// - `1`: 90° CCW -> `(height, width)`, `(x, y) -> (y, width - 1 - x)`
+/// - `2`: 180° -> `(width, height)`, `(x, y) -> (width - 1 - x, height - 1 - y)`
+/// - `3`: 270° CCW (90° CW) -> `(height, width)`, `(x, y) -> (height - 1 - y, x)`
+pub fn rotate_argb8888(
+    src: &[u32],
+    width: usize,
+    height: usize,
+    rotation: u32,
+    out: &mut Vec<u32>,
+) -> (usize, usize) {
+    let total = width.saturating_mul(height);
+    if total == 0 || src.len() < total {
+        out.clear();
+        return (0, 0);
+    }
+    match rotation & 3 {
+        0 => {
+            out.clear();
+            out.extend_from_slice(&src[..total]);
+            (width, height)
+        }
+        1 => {
+            let dst_w = height;
+            let dst_h = width;
+            out.resize(total, 0xFF00_0000);
+            for y in 0..height {
+                let row = &src[y * width..(y + 1) * width];
+                for (x, &px) in row.iter().enumerate() {
+                    let dx = y;
+                    let dy = width - 1 - x;
+                    out[dy * dst_w + dx] = px;
+                }
+            }
+            (dst_w, dst_h)
+        }
+        2 => {
+            out.resize(total, 0xFF00_0000);
+            for i in 0..total {
+                out[total - 1 - i] = src[i];
+            }
+            (width, height)
+        }
+        _ => {
+            let dst_w = height;
+            let dst_h = width;
+            out.resize(total, 0xFF00_0000);
+            for y in 0..height {
+                let row = &src[y * width..(y + 1) * width];
+                let dx = height - 1 - y;
+                for (x, &px) in row.iter().enumerate() {
+                    let dy = x;
+                    out[dy * dst_w + dx] = px;
+                }
+            }
+            (dst_w, dst_h)
+        }
+    }
+}
+
 /// Safe slice wrapper around `convert_raw_frame_to_argb8888` for tests and host tooling.
 pub fn convert_slice_to_argb8888(
     data: &[u8],
@@ -967,5 +1029,41 @@ mod tests {
 
         let mut tiny = vec![0u32; 2];
         blit_to_canvas_filtered(&[], 0, 0, 1.0, &mut tiny, 2, 1, AspectMode::Full, VideoFilter::SharpBilinear);
+    }
+
+    #[test]
+    fn rotates_argb8888_for_all_four_orientations() {
+        // 3x2 source:
+        // A B C
+        // D E F
+        let src = vec![1, 2, 3, 4, 5, 6];
+        let mut out = Vec::new();
+
+        assert_eq!(rotate_argb8888(&src, 3, 2, 0, &mut out), (3, 2));
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6]);
+
+        // 90° CCW: (x, y) -> (y, w - 1 - x)
+        // C F
+        // B E
+        // A D
+        assert_eq!(rotate_argb8888(&src, 3, 2, 1, &mut out), (2, 3));
+        assert_eq!(out, vec![3, 6, 2, 5, 1, 4]);
+
+        // 180°: (x, y) -> (w - 1 - x, h - 1 - y)
+        // F E D
+        // C B A
+        assert_eq!(rotate_argb8888(&src, 3, 2, 2, &mut out), (3, 2));
+        assert_eq!(out, vec![6, 5, 4, 3, 2, 1]);
+
+        // 270° CCW (90° CW): (x, y) -> (h - 1 - y, x)
+        // D A
+        // E B
+        // F C
+        assert_eq!(rotate_argb8888(&src, 3, 2, 3, &mut out), (2, 3));
+        assert_eq!(out, vec![4, 1, 5, 2, 6, 3]);
+
+        // Empty / short buffer safety
+        assert_eq!(rotate_argb8888(&[1], 3, 2, 1, &mut out), (0, 0));
+        assert!(out.is_empty());
     }
 }

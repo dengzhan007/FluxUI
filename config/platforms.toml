@@ -180,8 +180,14 @@ theme_color = "#1E3799"
 led_color = "blue"
 rom_dir = "SATURN"
 extensions = ["chd", "m3u", "cue", "iso", "bin"]
-runner = "retroarch"
-core = "yabasanshiro_libretro.so"
+runner = "emmc_bridge"
+wayland = true
+# Stock eMMC ships standalone /usr/bin/yabasanshiro (Wayland Mali g24p0); yabasanshiro_libretro.so remains available as a RetroArch alt core
+core = "/usr/bin/yabasanshiro"
+args = ["-r", "2", "-i", "{chroot_rom}"]
+
+[platforms.env]
+SDL_AUDIODRIVER = "alsa"
 
 [[platforms]]
 id = "dc"
@@ -243,7 +249,9 @@ led_color = "red"
 rom_dir = "MAME"
 extensions = ["zip", "7z"]
 runner = "retroarch"
-core = "mame2003_plus_libretro.so"
+# fbalpha2012_libretro.so runs direct in-process with zero GLIBC_2.40 dep and renders Cave/ddonpach
+# cleanly at full speed (mame2003_plus drops video layers on ddonpach; mame2015 is >2x slower on RK3562).
+core = "fbalpha2012_libretro.so"
 
 [[platforms]]
 id = "neogeo"

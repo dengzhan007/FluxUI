@@ -550,8 +550,62 @@ fn render_arcade_fx_fast(
     }
 }
 
+/// 计算现代移植平台收藏盒在 `(sx, sy, sw, sh)` 内的真实绘制外框 `(ox, oy, cw, ch, rad)`，
+/// 确保启动动效的外圈柔光轮廓紧贴实体盒面（无封面 276:336 竖盒、自适应封面或原图模式均严丝合缝）。
+fn port_box_bounds(
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    cover: Option<&DecodedImage>,
+    cover_pres: CoverPresentation,
+) -> (i32, i32, i32, i32, i32) {
+    let cx = sx + sw / 2;
+    let cy = sy + sh / 2;
+    if cover_pres == CoverPresentation::Raw {
+        if let Some(img) = cover {
+            let max_w = (sw - 24).max(24);
+            let max_h = (sh - 24).max(24);
+            let iw = img.width.max(1) as f32;
+            let ih = img.height.max(1) as f32;
+            let scale = (max_w as f32 / iw).min(max_h as f32 / ih);
+            let cw = (iw * scale).round().clamp(24.0, max_w as f32) as i32;
+            let ch = (ih * scale).round().clamp(24.0, max_h as f32) as i32;
+            return (cx - cw / 2, cy - ch / 2, cw, ch, 10);
+        }
+    }
+    let pad_w = (sw - 8).max(72);
+    let pad_h = (sh - 8).max(72);
+    if let Some(img) = cover {
+        let img_ar = (img.width as f32 / img.height.max(1) as f32).clamp(0.65, 1.78);
+        let base_ih = if img_ar < 0.88 {
+            312.0f32
+        } else if img_ar > 1.25 {
+            228.0f32
+        } else {
+            286.0f32
+        };
+        let base_iw = (base_ih * img_ar).clamp(204.0, 366.0);
+        let base_w = (base_iw + 18.0).round() as i32;
+        let base_h = (base_ih + 18.0).round() as i32;
+        let sc = (pad_w as f32 / base_w as f32)
+            .min(pad_h as f32 / base_h as f32)
+            .min(1.26);
+        let cw = ((base_w as f32 * sc).round() as i32).clamp(84.min(pad_w), pad_w.max(84));
+        let ch = ((base_h as f32 * sc).round() as i32).clamp(84.min(pad_h), pad_h.max(84));
+        let rad = (14.0 * sc).round().clamp(8.0, 16.0) as i32;
+        (cx - cw / 2, cy - ch / 2, cw, ch, rad)
+    } else {
+        let sc = (pad_w as f32 / 276.0).min(pad_h as f32 / 336.0).min(1.26);
+        let cw = ((276.0 * sc).round() as i32).clamp(84.min(pad_w), pad_w.max(84));
+        let ch = ((336.0 * sc).round() as i32).clamp(84.min(pad_h), pad_h.max(84));
+        let rad = (16.0 * sc).round().clamp(10.0, 18.0) as i32;
+        (cx - cw / 2, cy - ch / 2, cw, ch, rad)
+    }
+}
+
 /// 现代移植平台（PortMaster / DOS / ScummVM / Flash）专属 60fps 载入动效：
-/// 0.0..0.38 居中放大 → 0.38..0.78 主题光晕 + 底部「正在启动…」扫光进度条 → 0.78..1.0 轻推放大渐黑进入游戏。
+/// 0.0..0.38 居中放大 → 0.38..0.78 贴合盒面双层主题光晕 + 底部「正在启动…」扫光进度条 → 0.78..1.0 轻推放大渐黑进入游戏。
 #[allow(clippy::too_many_arguments)]
 fn render_port_fx_fast(
     canvas: &mut Canvas,
@@ -595,11 +649,27 @@ fn render_port_fx_fast(
         sh += grow_h;
     }
 
-    // 柔光外轮廓（居中后平滑浮现）
+    // 贴合实体收藏盒真实比例的双层柔光外轮廓（居中后平滑浮现）
     if intro > 0.50 {
         let glow_t = ((intro - 0.50) / 0.50).clamp(0.0, 1.0);
-        let glow_a = (glow_t * 90.0) as u8;
-        canvas.stroke_round_rect(sx - 3, sy - 3, sw + 6, sh + 6, 18, with_alpha(accent, glow_a));
+        let glow_a = (glow_t * 105.0) as u8;
+        let (gx, gy, gw, gh, grad) = port_box_bounds(sx, sy, sw, sh, cover, cover_pres);
+        canvas.stroke_round_rect(
+            gx - 3,
+            gy - 3,
+            gw + 6,
+            gh + 6,
+            grad + 2,
+            with_alpha(accent, glow_a),
+        );
+        canvas.stroke_round_rect(
+            gx - 7,
+            gy - 7,
+            gw + 14,
+            gh + 14,
+            grad + 5,
+            with_alpha(accent, glow_a / 3),
+        );
     }
 
     if cover_pres == CoverPresentation::Raw {
@@ -720,6 +790,32 @@ mod tests {
                 0.15,
             );
         }
+    }
+
+    #[test]
+    fn port_box_bounds_fits_tactile_and_cover_aspects_tightly() {
+        let (sx, sy, sw, sh) = (322, 164, 380, 404);
+        let (ox, oy, cw, ch, _) =
+            port_box_bounds(sx, sy, sw, sh, None, CoverPresentation::Framed);
+        assert!(cw < sw - 40, "portrait tactile box ({cw}) should be narrower than stage ({sw})");
+        assert!(ch <= sh - 8 && ch >= sh - 20);
+        assert!((ox + cw / 2 - (sx + sw / 2)).abs() <= 1);
+        assert!((oy + ch / 2 - (sy + sh / 2)).abs() <= 1);
+
+        let wide_cover = DecodedImage {
+            width: 320,
+            height: 180,
+            pixels: vec![0xFF22_C55E; 320 * 180],
+            is_opaque: true,
+        };
+        let (_, _, wcw, wch, _) =
+            port_box_bounds(sx, sy, sw, sh, Some(&wide_cover), CoverPresentation::Framed);
+        assert!(wcw > wch, "landscape cover box ({wcw}x{wch}) should stay landscape");
+        assert!(wcw <= sw - 8);
+
+        let (_, _, rcw, rch, _) =
+            port_box_bounds(sx, sy, sw, sh, Some(&wide_cover), CoverPresentation::Raw);
+        assert!(rcw > rch && rcw <= sw - 24 && rch <= sh - 24);
     }
 
     #[test]

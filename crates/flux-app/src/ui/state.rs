@@ -19,7 +19,8 @@ use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
     AccentColorMode, AnimationSpeed, BrowseMode, DiscoveredCoreMod, LedColorSource, ListStyle,
     LoadedTheme, ThemeScheme, UserPrefs, default_fonts_dir, default_mods_roots,
-    default_wallpapers_dir, discover_core_mods, discover_fonts, discover_themes,
+    default_wallpapers_dir, discover_all_core_mods, discover_fonts, discover_themes,
+    BUILTIN_ALT_CORE_MOD_ID,
     discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -642,7 +643,7 @@ impl AppState {
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
         let themes = discover_themes(&pkg_dir.join("themes"), &mods_roots[0]);
-        let core_mods = discover_core_mods(&mods_roots);
+        let core_mods = discover_all_core_mods(&mods_roots);
         let user_prefs_path = std::env::var_os("FLUXUI_INSTANCE_DIR")
             .map(|d| PathBuf::from(d).join("user.toml"));
         let user_prefs = user_prefs_path
@@ -1515,9 +1516,17 @@ impl AppState {
         self.resolved_core_mod(platform_id)
     }
 
+    fn format_core_mod_label(m: &DiscoveredCoreMod) -> String {
+        if m.mod_id == BUILTIN_ALT_CORE_MOD_ID {
+            m.entry.name.clone()
+        } else {
+            format!("{} (Mod)", m.entry.name)
+        }
+    }
+
     pub fn active_core_label(&self, platform: &PlatformDef) -> String {
         if let Some(m) = self.resolved_core_mod(&platform.id) {
-            format!("{} (Mod)", m.entry.name)
+            Self::format_core_mod_label(m)
         } else {
             platform.core.trim_end_matches("_libretro.so").to_string()
         }
@@ -1525,7 +1534,7 @@ impl AppState {
 
     pub fn active_game_core_label(&self, platform: &PlatformDef, rom_path: &Path) -> String {
         if let Some(m) = self.resolved_game_core_mod(&platform.id, rom_path) {
-            format!("{} (Mod)", m.entry.name)
+            Self::format_core_mod_label(m)
         } else {
             platform.core.trim_end_matches("_libretro.so").to_string()
         }
@@ -1542,7 +1551,7 @@ impl AppState {
             Some("default") => format!("内置核心 ({builtin})"),
             Some(id) => {
                 if let Some(m) = mods.into_iter().find(|m| &m.entry.id == id) {
-                    format!("{} (Mod)", m.entry.name)
+                    Self::format_core_mod_label(m)
                 } else {
                     format!("跟随平台 ({})", self.active_core_label(platform))
                 }
@@ -1555,7 +1564,7 @@ impl AppState {
         let mod_ids: Vec<(String, String)> = self
             .platform_core_mods(platform_id)
             .into_iter()
-            .map(|m| (m.entry.id.clone(), format!("{} (Mod)", m.entry.name)))
+            .map(|m| (m.entry.id.clone(), Self::format_core_mod_label(m)))
             .collect();
         if mod_ids.is_empty() {
             return None;
@@ -1597,7 +1606,7 @@ impl AppState {
         let mod_ids: Vec<(String, String)> = self
             .platform_core_mods(platform_id)
             .into_iter()
-            .map(|m| (m.entry.id.clone(), format!("{} (Mod)", m.entry.name)))
+            .map(|m| (m.entry.id.clone(), Self::format_core_mod_label(m)))
             .collect();
         if mod_ids.is_empty() {
             return None;
@@ -2386,7 +2395,7 @@ impl AppState {
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
         self.themes = discover_themes(&pkg_dir.join("themes"), &mods_roots[0]);
-        self.core_mods = discover_core_mods(&mods_roots);
+        self.core_mods = discover_all_core_mods(&mods_roots);
 
         if let Some(tid) = self.user_prefs.theme_id.as_deref() {
             if let Some(pos) = self.themes.iter().position(|t| t.scheme.id == tid) {

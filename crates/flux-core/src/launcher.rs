@@ -110,6 +110,9 @@ pub fn ensure_bezel_overlay_cfg(png_path: &Path) -> Option<PathBuf> {
 }
 
 pub fn resolve_chroot_core_path(core: &str) -> String {
+    if let Some(rel) = core.strip_prefix("/run/emmc-sys/") {
+        return format!("/{rel}");
+    }
     if core.starts_with('/') {
         core.to_string()
     } else {
@@ -905,6 +908,94 @@ fn copy_file_if_changed(src: &Path, dst: &Path) {
     }
 }
 
+/// Default `keymapv2.json` for standalone `yabasanshiro` targeting Pocket AIS `rk3562-joystick`
+/// (verified button indices match `CHROOT_RETROARCH_CFG_CONTENT` and `HARDWARE_QUIRKS.md`).
+pub const YABASANSHIRO_RK3562_KEYMAP: &str = r#"{
+  "0_rk3562-joystick_1900a4dd726b333536322d6a6f797300": {
+    "a": { "id": 1, "type": "button", "value": 1 },
+    "analogleft": { "id": 4, "type": "axis", "value": 0 },
+    "analogright": { "id": 5, "type": "axis", "value": 0 },
+    "analogx": { "id": 0, "type": "axis", "value": 0 },
+    "analogy": { "id": 1, "type": "axis", "value": 0 },
+    "b": { "id": 0, "type": "button", "value": 1 },
+    "c": { "id": 5, "type": "button", "value": 1 },
+    "down": { "id": 14, "type": "button", "value": 1 },
+    "l": { "id": 6, "type": "button", "value": 1 },
+    "left": { "id": 15, "type": "button", "value": 1 },
+    "r": { "id": 7, "type": "button", "value": 1 },
+    "right": { "id": 16, "type": "button", "value": 1 },
+    "select": { "id": 10, "type": "button", "value": 1 },
+    "start": { "id": 9, "type": "button", "value": 1 },
+    "up": { "id": 13, "type": "button", "value": 1 },
+    "x": { "id": 2, "type": "button", "value": 1 },
+    "y": { "id": 3, "type": "button", "value": 1 },
+    "z": { "id": 4, "type": "button", "value": 1 }
+  },
+  "player1": {
+    "DeviceID": 0,
+    "deviceGUID": "1900a4dd726b333536322d6a6f797300",
+    "deviceName": "rk3562-joystick",
+    "padmode": 0
+  }
+}
+"#;
+
+/// Returns `true` when `yabasanshiro`'s `keymapv2.json` is missing or auto-generated empty
+/// (8+ unbound `"id": -1` entries), mirroring stock `start_yabasanshiro.sh` self-healing.
+pub fn yabasanshiro_keymap_needs_heal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.matches("\"id\": -1").count() >= 8 || trimmed.matches("\"id\":-1").count() >= 8
+}
+
+/// EmulationStation XML `input.cfg` for standalone `yabasanshiro` so `rk3562-joystick`
+/// binds `hotkeyenable` (menu toggle) to Pocket AIS `HOME` (`button id="10"`).
+pub const YABASANSHIRO_RK3562_INPUT_CFG: &str = r#"<?xml version="1.0"?>
+<inputList>
+	<inputConfig type="joystick" deviceName="rk3562-joystick" deviceGUID="1900a4dd726b333536322d6a6f797300">
+		<input name="a" type="button" id="1" value="1" />
+		<input name="b" type="button" id="0" value="1" />
+		<input name="down" type="button" id="14" value="1" />
+		<input name="hotkeyenable" type="button" id="10" value="1" />
+		<input name="left" type="button" id="15" value="1" />
+		<input name="leftanalogdown" type="axis" id="1" value="1" />
+		<input name="leftanalogleft" type="axis" id="0" value="-1" />
+		<input name="leftanalogright" type="axis" id="0" value="1" />
+		<input name="leftanalogup" type="axis" id="1" value="-1" />
+		<input name="leftshoulder" type="button" id="4" value="1" />
+		<input name="leftthumb" type="button" id="11" value="1" />
+		<input name="lefttrigger" type="button" id="6" value="1" />
+		<input name="right" type="button" id="16" value="1" />
+		<input name="rightanalogdown" type="axis" id="4" value="1" />
+		<input name="rightanalogleft" type="axis" id="3" value="-1" />
+		<input name="rightanalogright" type="axis" id="3" value="1" />
+		<input name="rightanalogup" type="axis" id="4" value="-1" />
+		<input name="rightshoulder" type="button" id="5" value="1" />
+		<input name="rightthumb" type="button" id="12" value="1" />
+		<input name="righttrigger" type="button" id="7" value="1" />
+		<input name="select" type="button" id="10" value="1" />
+		<input name="start" type="button" id="9" value="1" />
+		<input name="up" type="button" id="13" value="1" />
+		<input name="x" type="button" id="3" value="1" />
+		<input name="y" type="button" id="2" value="1" />
+	</inputConfig>
+</inputList>
+"#;
+
+/// Returns `true` when `yabasanshiro`'s `input.cfg` is missing, doesn't reference
+/// `rk3562-joystick`, or omits the `hotkeyenable` binding required for the `HOME` menu.
+pub fn yabasanshiro_input_cfg_needs_heal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !trimmed.contains("rk3562-joystick")
+        || !trimmed.contains("name=\"hotkeyenable\"")
+        || trimmed.contains("name=\"select\" type=\"button\" id=\"8\"")
+}
+
 pub fn execute_launch_plan_cancellable(
     plan: &LaunchPlan,
     hook: &dyn LaunchHook,
@@ -1076,11 +1167,19 @@ pub fn execute_launch_plan_cancellable_with_opts(
             if is_wayland_sandbox {
                 let dst = Path::new("/run/emmc-storage/.config/yabasanshiro");
                 let src = Path::new("/run/emmc-sys/usr/config/yabasanshiro");
-                if src.is_dir() {
-                    let _ = std::fs::create_dir_all(dst);
-                    if !dst.join(".config").exists() && src.join(".config").is_file() {
-                        let _ = std::fs::copy(src.join(".config"), dst.join(".config"));
-                    }
+                let _ = std::fs::create_dir_all(dst);
+                if src.is_dir() && !dst.join(".config").exists() && src.join(".config").is_file() {
+                    let _ = std::fs::copy(src.join(".config"), dst.join(".config"));
+                }
+                let keymap_path = dst.join("keymapv2.json");
+                let existing_km = std::fs::read_to_string(&keymap_path).unwrap_or_default();
+                if yabasanshiro_keymap_needs_heal(&existing_km) {
+                    let _ = std::fs::write(&keymap_path, YABASANSHIRO_RK3562_KEYMAP);
+                }
+                let input_cfg_path = dst.join("input.cfg");
+                let existing_ic = std::fs::read_to_string(&input_cfg_path).unwrap_or_default();
+                if yabasanshiro_input_cfg_needs_heal(&existing_ic) {
+                    let _ = std::fs::write(&input_cfg_path, YABASANSHIRO_RK3562_INPUT_CFG);
                 }
                 #[cfg(unix)]
                 {
@@ -1317,9 +1416,14 @@ pub fn execute_launch_plan_cancellable_with_opts(
         cmd.args(&plan.command.args);
     }
     if plan.platform_id == "ss" && is_wayland_sandbox {
-        if Path::new("/run/emmc-storage/roms/bios/saturn_bios.bin").exists()
-            && !plan.command.args.iter().any(|a| a == "-b")
-        {
+        let has_saturn_bios = [
+            "/mnt/sdcard/Bios/saturn_bios.bin",
+            "/mnt/sdcard/BIOS/saturn_bios.bin",
+            "/run/emmc-storage/roms/bios/saturn_bios.bin",
+        ]
+        .iter()
+        .any(|p| Path::new(p).is_file());
+        if has_saturn_bios && !plan.command.args.iter().any(|a| a == "-b") {
             cmd.args(["-b", "/storage/roms/bios/saturn_bios.bin"]);
         }
     }
@@ -1854,5 +1958,62 @@ mod tests {
         );
         assert!(off.contains("savestate_auto_save = \"false\""));
         assert!(off.contains("savestate_auto_load = \"false\""));
+    }
+
+    #[test]
+    fn builds_saturn_wayland_plan_and_heals_empty_yabasanshiro_keymap() {
+        let mut ss = sample_platform("ss", RunnerKind::EmmcBridge, "/usr/bin/yabasanshiro");
+        ss.wayland = true;
+        ss.args = vec!["-r".into(), "2".into(), "-i".into(), "{chroot_rom}".into()];
+        ss.env.insert("SDL_AUDIODRIVER".into(), "alsa".into());
+        let game = sample_game("/mnt/sdcard/Roms/SATURN/Panzer Dragoon II Zwei (USA).chd");
+        let plan = build_launch_plan_with_bridge(&ss, &game, true);
+        assert_eq!(plan.command.program, PathBuf::from(EMMC_BRIDGE_BIN));
+        assert_eq!(
+            plan.command.args,
+            vec![
+                "exec",
+                CHROOT_WAYLAND_RUN_SCRIPT,
+                "/usr/bin/env",
+                "SDL_AUDIODRIVER=alsa",
+                "/usr/bin/yabasanshiro",
+                "-r",
+                "2",
+                "-i",
+                "/storage/roms/SATURN/Panzer Dragoon II Zwei (USA).chd",
+            ]
+        );
+
+        assert!(yabasanshiro_keymap_needs_heal(""));
+        let broken = "\"id\": -1,".repeat(10);
+        assert!(yabasanshiro_keymap_needs_heal(&broken));
+        assert!(!yabasanshiro_keymap_needs_heal(YABASANSHIRO_RK3562_KEYMAP));
+        assert!(YABASANSHIRO_RK3562_KEYMAP.contains("0_rk3562-joystick_1900a4dd726b333536322d6a6f797300"));
+        assert!(YABASANSHIRO_RK3562_KEYMAP.contains("\"start\": { \"id\": 9"));
+
+        assert!(yabasanshiro_input_cfg_needs_heal(""));
+        assert!(yabasanshiro_input_cfg_needs_heal("<inputList></inputList>"));
+        assert!(yabasanshiro_input_cfg_needs_heal(
+            "<inputConfig deviceName=\"rk3562-joystick\"></inputConfig>"
+        ));
+        assert!(!yabasanshiro_input_cfg_needs_heal(YABASANSHIRO_RK3562_INPUT_CFG));
+        assert!(YABASANSHIRO_RK3562_INPUT_CFG.contains("name=\"hotkeyenable\" type=\"button\" id=\"10\""));
+        assert!(YABASANSHIRO_RK3562_INPUT_CFG.contains("name=\"select\" type=\"button\" id=\"10\""));
+        assert!(yabasanshiro_input_cfg_needs_heal(
+            "<inputConfig deviceName=\"rk3562-joystick\"><input name=\"hotkeyenable\" id=\"10\"/><input name=\"select\" type=\"button\" id=\"8\" value=\"1\"/></inputConfig>"
+        ));
+
+        assert_eq!(
+            resolve_chroot_core_path("/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so"),
+            "/usr/lib/libretro/yabasanshiro_libretro.so"
+        );
+        assert_eq!(
+            resolve_chroot_core_path("/usr/lib/libretro/pcsx_rearmed_libretro.so"),
+            "/usr/lib/libretro/pcsx_rearmed_libretro.so"
+        );
+        assert_eq!(
+            resolve_chroot_core_path("mgba_libretro.so"),
+            "/usr/lib/libretro/mgba_libretro.so"
+        );
     }
 }
