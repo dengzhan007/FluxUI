@@ -6,11 +6,12 @@
 
 use super::menu::{PowerAction, SysCategory, SysMenuItem};
 use super::network::NetworkSnapshot;
-use super::page_fx::{PageTransitionFrame, render_page_sweep_rail};
+use super::page_fx::{PageTransitionFrame, TransitionAxis, render_page_sweep_rail};
 use super::silhouettes::{render_framed_cover, render_platform_media_badge, render_tactile_media};
 use super::state::{
     AppState, BrowseItem, CategoryTab, CloudSyncOverlayState, CloudSyncStage, DiscSelectState,
-    NetworkPage, SearchFocus, SearchModalState, StartQuickModalState, visible_window,
+    EmmcHookModalState, EmmcHookStatus, NetworkPage, SearchFocus, SearchModalState,
+    StartQuickModalState, visible_window,
 };
 use super::sysinfo::SystemStatus;
 use crate::canvas::{
@@ -1088,6 +1089,23 @@ pub fn render_frame_with_net(
         );
     }
 
+    // 7.75. eMMC Stock ROMs Hook Confirmation Modal
+    if let Some(em) = state.emmc_hook_modal.as_ref() {
+        render_emmc_hook_modal(
+            canvas,
+            &theme,
+            em,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+            is_light,
+        );
+    }
+
     // 7.8. Long-Press Power Menu Modal (topmost interactive modal)
     if state.power_menu.open {
         render_power_menu_modal(
@@ -1534,10 +1552,10 @@ fn render_declarative_layout(
                 render_layout_image(canvas, state, theme, el, pal, &tpl_ctx, x, y, w, h);
             }
             ElementKind::Text => {
-                let (tx, alpha_mul) = if is_page_bound_text_template(el) {
-                    (x + page_fx.list_dx, page_fx.content_alpha)
+                let (tx, ty, alpha_mul) = if is_page_bound_text_template(el) {
+                    (x + page_fx.list_dx, y + page_fx.list_dy, page_fx.content_alpha)
                 } else {
-                    (x, 1.0)
+                    (x, y, 1.0)
                 };
                 render_layout_text(
                     canvas,
@@ -1549,14 +1567,14 @@ fn render_declarative_layout(
                     marquee_secs,
                     alpha_mul,
                     tx,
-                    y,
+                    ty,
                     w,
                     h,
                 );
             }
             ElementKind::CategoryBar => {
                 render_layout_category_bar(canvas, state, theme, el, pal, is_light, x, y, w, h);
-                if page_fx.active {
+                if page_fx.active && page_fx.axis == TransitionAxis::Horizontal {
                     render_page_sweep_rail(
                         canvas,
                         (y + h).min(SCREEN_H as i32 - 2),
@@ -1576,7 +1594,7 @@ fn render_declarative_layout(
                     el,
                     &content_pal,
                     x + page_fx.list_dx,
-                    y,
+                    y + page_fx.list_dy,
                     w,
                     h,
                 );
@@ -1597,7 +1615,7 @@ fn render_declarative_layout(
                     &content_pal,
                     is_light,
                     x + page_fx.stage_dx,
-                    y,
+                    y + page_fx.stage_dy,
                     w,
                     h,
                 );
@@ -1612,13 +1630,14 @@ fn render_declarative_layout(
                     &content_pal,
                     is_light,
                     x + page_fx.stage_dx,
-                    y,
+                    y + page_fx.stage_dy,
                     w,
                     h,
                 );
             }
             ElementKind::GameList => {
                 let gx = x + page_fx.list_dx;
+                let gy = y + page_fx.list_dy;
                 match el.list_style {
                     ListStyle::Vertical => render_layout_game_list_vertical(
                         canvas,
@@ -1631,7 +1650,7 @@ fn render_declarative_layout(
                         marquee_secs,
                         rapid_scrolling,
                         gx,
-                        y,
+                        gy,
                         w,
                         h,
                     ),
@@ -1645,7 +1664,7 @@ fn render_declarative_layout(
                         is_light,
                         marquee_secs,
                         gx,
-                        y,
+                        gy,
                         w,
                         h,
                     ),
@@ -1659,7 +1678,7 @@ fn render_declarative_layout(
                         is_light,
                         marquee_secs,
                         gx,
-                        y,
+                        gy,
                         w,
                         h,
                     ),
@@ -3648,7 +3667,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_circle(cx, cy, 3, color);
         }
-        SysMenuItem::ModsManager | SysMenuItem::RescanLibrary => {
+        SysMenuItem::ModsManager | SysMenuItem::RescanLibrary | SysMenuItem::EmmcRomsHook => {
             canvas.fill_round_rect(cx - 7, cy - 5, 6, 3, 1, color);
             canvas.stroke_round_rect(cx - 7, cy - 3, 14, 10, 2, color);
         }
@@ -4091,6 +4110,7 @@ fn sys_item_value_label(
         SysMenuItem::LedEffect => format!("◀  {}  ▶", state.user_prefs.led_effect.label()),
         SysMenuItem::ModsManager => format!("{} 个核心 Mod · A 查看 ›", state.core_mods.len()),
         SysMenuItem::RescanLibrary => "A 立即扫描 ›".into(),
+        SysMenuItem::EmmcRomsHook => format!("{} ›", state.emmc_hook_status.label()),
         SysMenuItem::DateTime => "A 查看系统时间 ›".into(),
         SysMenuItem::About => format!("v{} ›", env!("CARGO_PKG_VERSION")),
     }
@@ -4327,6 +4347,140 @@ fn render_info_modal(
         accent,
         mw - 56,
         "[A / B / BACK] 关闭",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_emmc_hook_modal(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    modal: &EmmcHookModalState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 740;
+    let mh = 430;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(28);
+    let body_sz = theme.scaled_font(20);
+    let btn_sz = theme.scaled_font(22);
+    let hint_sz = theme.scaled_font(18);
+
+    let title = if modal.first_boot {
+        "首次启动 · 原厂 eMMC 游戏库兼容"
+    } else {
+        "原厂 eMMC 游戏库兼容"
+    };
+    canvas.draw_text_ellipsis(mx + 30, my + 24, title_sz, txt_main, mw - 180, title);
+    let status_lbl = modal.status.label();
+    let sw = (canvas.measure_text(hint_sz, status_lbl) + 22).max(88);
+    let s_col = if modal.status == EmmcHookStatus::Installed {
+        0xFF22_C55E
+    } else {
+        accent
+    };
+    canvas.fill_round_rect(mx + mw - 30 - sw, my + 24, sw, 30, 8, with_alpha(s_col, 40));
+    canvas.stroke_round_rect(mx + mw - 30 - sw, my + 24, sw, 30, 8, with_alpha(s_col, 140));
+    canvas.draw_text_centered(
+        mx + mw - 30 - sw / 2,
+        my + 29,
+        hint_sz,
+        s_col,
+        sw - 8,
+        status_lbl,
+    );
+    canvas.fill_rect(mx + 28, my + 68, mw - 56, 1, with_alpha(divider, 160));
+
+    let notes = [
+        "• 仅在原厂 eMMC STORAGE 写入 .config/autostart 挂载脚本，",
+        "  使拔出 TF 卡切回原厂系统或双系统切换时可读取 BASEOS-AIS 游戏库。",
+        "• 绝不修改原厂系统分区，随时可在本菜单一键卸载。",
+    ];
+    let mut ny = my + 90;
+    for line in notes {
+        canvas.draw_text_ellipsis(mx + 34, ny, body_sz, txt_subtle, mw - 68, line);
+        ny += 32;
+    }
+
+    if let Some(msg) = modal.message.as_deref() {
+        canvas.fill_round_rect(mx + 32, my + 206, mw - 64, 42, 8, with_alpha(surface, 180));
+        canvas.draw_text_ellipsis(mx + 46, my + 216, body_sz, txt_main, mw - 92, msg);
+    }
+
+    let (primary_lbl, primary_enabled) = match modal.status {
+        EmmcHookStatus::NotInstalled => ("立即安装", true),
+        EmmcHookStatus::Installed => ("一键卸载", true),
+        _ => ("当前不可操作", false),
+    };
+    let secondary_lbl = if modal.first_boot { "暂不安装" } else { "关闭" };
+
+    let bw = 220;
+    let bh = 52;
+    let by = my + mh - 120;
+    let gap = 28;
+    let bx0 = mx + (mw - (bw * 2 + gap)) / 2;
+    let bx1 = bx0 + bw + gap;
+
+    for (idx, (bx, lbl, enabled)) in [
+        (bx0, primary_lbl, primary_enabled),
+        (bx1, secondary_lbl, true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let selected = modal.selected_idx == idx;
+        let bg = if selected {
+            if idx == 0 && modal.status == EmmcHookStatus::Installed {
+                0xFFEF_4444
+            } else if *enabled {
+                accent
+            } else {
+                with_alpha(surface, 180)
+            }
+        } else {
+            with_alpha(surface, 175)
+        };
+        let fg = if selected && *enabled {
+            0xFF0A_0D12
+        } else if *enabled {
+            txt_main
+        } else {
+            txt_subtle
+        };
+        canvas.fill_round_rect(*bx, by, bw, bh, 12, bg);
+        canvas.stroke_round_rect(
+            *bx,
+            by,
+            bw,
+            bh,
+            12,
+            if selected { accent } else { hairline },
+        );
+        canvas.draw_text_centered(*bx + bw / 2, by + 13, btn_sz, fg, bw - 16, lbl);
+    }
+
+    canvas.fill_rect(mx + 28, my + mh - 52, mw - 56, 1, with_alpha(divider, 150));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 36,
+        hint_sz,
+        accent,
+        mw - 56,
+        "[← / →] 切换选项   [A] 确认   [B / BACK] 关闭",
     );
 }
 

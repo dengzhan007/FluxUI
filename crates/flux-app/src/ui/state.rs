@@ -5,7 +5,7 @@
 use super::details::GameDetailState;
 use super::guide::GuideReaderState;
 use super::menu::{PowerMenuState, SysMenuState};
-use super::page_fx::{PageTransitionFrame, PageTransitionState};
+use super::page_fx::{PageTransitionFrame, PageTransitionState, TransitionAxis};
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
 use crate::canvas::{
     Canvas, DecodedImage, extract_dominant_color, load_image, load_png, parse_hex_color,
@@ -462,6 +462,8 @@ pub struct AppState {
     pub cloud_config: flux_cloud::CloudSyncConfig,
     pub y_hold_progress: f32,
     pub info_modal: Option<(String, Vec<String>)>,
+    pub emmc_hook_modal: Option<EmmcHookModalState>,
+    pub emmc_hook_status: EmmcHookStatus,
     pub system_volume: u8,
     pub volume_osd: Option<(u8, Instant)>,
     pub user_prefs: UserPrefs,
@@ -689,6 +691,8 @@ impl AppState {
             cloud_config,
             y_hold_progress: 0.0,
             info_modal: None,
+            emmc_hook_modal: None,
+            emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume,
             volume_osd: None,
             user_prefs,
@@ -847,6 +851,8 @@ impl AppState {
             cloud_config,
             y_hold_progress: 0.0,
             info_modal: None,
+            emmc_hook_modal: None,
+            emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
             volume_osd: None,
             user_prefs: UserPrefs::default(),
@@ -1165,7 +1171,18 @@ impl AppState {
 
     /// Start (or smoothly interrupt) a directional platform/category page-turn transition.
     pub fn start_page_transition(&mut self, dir: i8, from_accent: u32) {
-        self.page_transition = PageTransitionState::new(dir, from_accent, self.theme().anim_speed);
+        self.start_page_transition_with_axis(dir, TransitionAxis::Horizontal, from_accent);
+    }
+
+    /// Start (or smoothly interrupt) a directional page-turn transition along the given axis.
+    pub fn start_page_transition_with_axis(
+        &mut self,
+        dir: i8,
+        axis: TransitionAxis,
+        from_accent: u32,
+    ) {
+        self.page_transition =
+            PageTransitionState::new_with_axis(dir, axis, from_accent, self.theme().anim_speed);
     }
 
     /// Advance page transition state; returns `true` while still animating, `false` once finished.
@@ -2607,6 +2624,124 @@ pub fn visible_selected_row(state: &AppState) -> usize {
         state.game_idx.saturating_sub(start)
     } else {
         0
+    }
+}
+
+pub const EMMC_HOOK_BIN: &str = "/usr/sbin/baseos-emmc-roms-hook";
+pub const EMMC_HOOK_PROMPT_MARKER: &str = "/run/baseos-emmc-roms-prompt-pending";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmmcHookStatus {
+    Installed,
+    NotInstalled,
+    UnsupportedEmmc,
+    StorageUnavailable,
+    Unavailable,
+}
+
+impl EmmcHookStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Installed => "已安装",
+            Self::NotInstalled => "未安装",
+            Self::UnsupportedEmmc => "不支持的原厂系统",
+            Self::StorageUnavailable => "STORAGE 不可用",
+            Self::Unavailable => "不可用",
+        }
+    }
+
+    pub fn parse_output(text: &str) -> Self {
+        let lower = text.trim().to_ascii_lowercase();
+        if lower.contains("not_installed") || lower.contains("not-installed") || lower == "absent" {
+            Self::NotInstalled
+        } else if lower.contains("installed") {
+            Self::Installed
+        } else if lower.contains("unsupported") {
+            Self::UnsupportedEmmc
+        } else if lower.contains("storage") && lower.contains("unavail") {
+            Self::StorageUnavailable
+        } else if lower.is_empty() {
+            Self::Unavailable
+        } else {
+            Self::NotInstalled
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmmcHookModalState {
+    pub first_boot: bool,
+    pub status: EmmcHookStatus,
+    pub selected_idx: usize,
+    pub message: Option<String>,
+}
+
+impl EmmcHookModalState {
+    pub fn new(first_boot: bool, status: EmmcHookStatus) -> Self {
+        Self {
+            first_boot,
+            status,
+            selected_idx: 0,
+            message: None,
+        }
+    }
+
+    pub fn first_boot(status: EmmcHookStatus) -> Self {
+        Self::new(true, status)
+    }
+}
+
+pub fn emmc_hook_pending_first_boot() -> bool {
+    Path::new(EMMC_HOOK_PROMPT_MARKER).exists()
+}
+
+pub fn probe_emmc_hook_status() -> EmmcHookStatus {
+    if !Path::new(EMMC_HOOK_BIN).exists() {
+        return EmmcHookStatus::Unavailable;
+    }
+    match std::process::Command::new(EMMC_HOOK_BIN)
+        .arg("status")
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = if stdout.trim().is_empty() {
+                stderr.as_ref()
+            } else {
+                stdout.as_ref()
+            };
+            EmmcHookStatus::parse_output(combined)
+        }
+        Err(_) => EmmcHookStatus::Unavailable,
+    }
+}
+
+pub fn run_emmc_hook_action(action: &str) -> Result<String, String> {
+    if !Path::new(EMMC_HOOK_BIN).exists() {
+        return Err("未检测到 baseos-emmc-roms-hook 工具".into());
+    }
+    let mut cmd = std::process::Command::new(EMMC_HOOK_BIN);
+    for arg in action.split_whitespace() {
+        cmd.arg(arg);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("执行兼容脚本失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(if stdout.is_empty() {
+            "操作已完成".into()
+        } else {
+            stdout
+        })
+    } else {
+        Err(if stderr.is_empty() {
+            stdout
+        } else {
+            stderr
+        })
     }
 }
 

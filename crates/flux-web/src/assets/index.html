@@ -416,6 +416,12 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <button class="subtab" data-sub="sub-plat-pm" onclick="switchSubtab('platforms','sub-plat-pm')">PortMaster 适配</button>
 </div>
 <div class="subpane active" id="sub-plat-core">
+<div class="card"><h2>批量上传核心 (<code>*_libretro.so</code> / <code>.zip</code>)</h2>
+<div class="dropzone" id="core-batch-drop" onclick="document.getElementById('core-batch-file').click()"><div style="font-weight:600;margin-bottom:4px;color:var(--text)">拖拽一个或多个核心文件到此处，或点击选择</div><div style="font-size:12px">支持批量选择 <code>*_libretro.so</code>（自动校验 ELF / aarch64）或 <code>.zip</code> 核心包 · 逐个顺序上传并实时显示结果</div><input type="file" id="core-batch-file" multiple accept=".so,.zip" style="display:none" onchange="uploadCoresBatch(this.files)"></div>
+<div class="prog-wrap" id="core-batch-prog-wrap"><div class="prog-bar" id="core-batch-prog"></div></div>
+<div id="core-batch-summary" style="font-size:12px;color:var(--text-muted);margin-top:6px"></div>
+<div id="core-batch-queue" style="margin-top:10px;display:none;overflow-x:auto"><table><thead><tr><th>文件名</th><th>大小</th><th>状态</th><th>详情</th></tr></thead><tbody id="core-batch-tbody"></tbody></table></div>
+</div>
 <div class="card"><h2>平台 Core Mod 选择</h2><div id="core-mods-list" class="form-grid"></div></div>
 <div class="card"><h2>新增 / 覆盖平台（写入 custom.toml，免重启生效）</h2>
 <div class="form-grid">
@@ -738,6 +744,52 @@ async function loadInstalledMods(){try{const d=await api('/api/mods/installed'),
 async function deleteInstalledMod(kind,name){if(!confirm(`确认卸载 ${kind}: ${name}？`))return;try{await api('/api/mods/installed',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,name})});toast(`已卸载 ${name}`);loadInstalledMods();refreshAll();}catch(e){toast('卸载失败: '+e.message);}}
 function uploadModZip(file){const wrap=document.getElementById('modzip-prog-wrap'),bar=document.getElementById('modzip-prog'),st=document.getElementById('modzip-status');wrap.style.display='block';bar.style.width='0%';st.textContent=`正在上传 ${file.name}...`;const xhr=new XMLHttpRequest();xhr.open('POST','/api/mods/install');xhr.setRequestHeader('X-Filename',file.name);xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round((e.loaded/e.total)*100);bar.style.width=pct+'%';st.textContent=`上传中 ${pct}%...`;}};xhr.onload=()=>{try{const res=JSON.parse(xhr.responseText);if(xhr.status>=200&&xhr.status<300&&res.ok){bar.style.width='100%';st.textContent=`安装成功 [${res.kind}] ${res.name} (${res.files_installed} 个文件)`;toast(`已安装 ${res.kind}: ${res.name}`);loadInstalledMods();refreshAll();}else{st.textContent='安装失败: '+(res.error||xhr.statusText);toast('安装失败');}}catch(_){st.textContent='安装失败: '+xhr.responseText;}};xhr.onerror=()=>{st.textContent='网络错误';toast('上传网络错误');};xhr.send(file);}
 (function(){const dz=document.getElementById('modzip-drop');if(!dz)return;dz.ondragover=e=>{e.preventDefault();dz.classList.add('drag');};dz.ondragleave=()=>dz.classList.remove('drag');dz.ondrop=e=>{e.preventDefault();dz.classList.remove('drag');if(e.dataTransfer&&e.dataTransfer.files[0])uploadModZip(e.dataTransfer.files[0]);};})();
+async function uploadCoresBatch(fileList){
+  const files=Array.from(fileList||[]);
+  if(!files.length)return;
+  const wrap=document.getElementById('core-batch-prog-wrap'),bar=document.getElementById('core-batch-prog'),sum=document.getElementById('core-batch-summary'),qWrap=document.getElementById('core-batch-queue'),tb=document.getElementById('core-batch-tbody'),inp=document.getElementById('core-batch-file');
+  if(wrap)wrap.style.display='block';
+  if(bar)bar.style.width='0%';
+  if(qWrap)qWrap.style.display='block';
+  const rows=files.map(f=>({file:f,state:'wait',detail:'等待上传'}));
+  const badgeMap={wait:'<span class="badge">等待</span>',uploading:'<span class="badge overlay">上传中</span>',ok:'<span class="badge ok">成功</span>',fail:'<span class="badge danger">失败</span>'};
+  const render=()=>{if(!tb)return;tb.innerHTML=rows.map(r=>`<tr><td>${esc(r.file.name)}</td><td>${esc(fmtBytes(r.file.size))}</td><td>${badgeMap[r.state]||''}</td><td style="font-size:12px;color:${r.state==='fail'?'var(--danger)':'var(--text-muted)'}">${esc(r.detail)}</td></tr>`).join('');};
+  render();
+  let done=0,ok=0,fail=0;
+  for(const row of rows){
+    row.state='uploading';row.detail='正在上传...';render();
+    if(sum)sum.textContent=`完成 ${done} / ${rows.length} · 正在上传 ${row.file.name}...`;
+    try{
+      const res=await new Promise((resolve,reject)=>{
+        const xhr=new XMLHttpRequest();
+        xhr.open('POST','/api/cores/upload?name='+encodeURIComponent(row.file.name));
+        xhr.setRequestHeader('Content-Type','application/octet-stream');
+        xhr.upload.onprogress=e=>{if(e.lengthComputable){const fPct=e.loaded/e.total;if(bar)bar.style.width=Math.round(((done+fPct)/rows.length)*100)+'%';row.detail=`上传中 ${Math.round(fPct*100)}%`;render();}};
+        xhr.onload=()=>{let data=null;try{data=JSON.parse(xhr.responseText);}catch(_){}if(xhr.status>=200&&xhr.status<300&&data&&data.ok)resolve(data);else reject(new Error((data&&data.error)||xhr.responseText||xhr.statusText));};
+        xhr.onerror=()=>reject(new Error('网络错误'));
+        xhr.send(row.file);
+      });
+      ok++;row.state='ok';
+      row.detail=res.kind==='zip'?`已安装 zip (${res.summary?.files_installed||0} 个文件)`:`已保存 (${res.path||res.name}, arch=${res.arch})`;
+    }catch(e){
+      fail++;row.state='fail';row.detail=e.message||'上传失败';
+    }
+    done++;
+    if(bar)bar.style.width=Math.round((done/rows.length)*100)+'%';
+    render();
+  }
+  if(sum)sum.textContent=`完成 ${done} / ${rows.length} · 成功 ${ok}，失败 ${fail}`;
+  if(inp)inp.value='';
+  toast(`核心批量上传完成：成功 ${ok}，失败 ${fail}`);
+  try{
+    const [cores]=await Promise.all([api('/api/cores'),loadInstalledMods()]);
+    gCores=cores;
+    renderPlatforms(gPlatforms,cores.emmc_cores||[]);
+    const themes=await api('/api/themes').catch(()=>({themes:[]}));
+    renderThemesAndCores(themes.themes||[],cores);
+  }catch(_){}
+}
+(function(){const cd=document.getElementById('core-batch-drop');if(!cd)return;cd.ondragover=e=>{e.preventDefault();cd.classList.add('drag');};cd.ondragleave=()=>cd.classList.remove('drag');cd.ondrop=e=>{e.preventDefault();cd.classList.remove('drag');if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length)uploadCoresBatch(e.dataTransfer.files);};})();
 function exportCurrentCollection(){const pid=document.getElementById('lib-plat')?.value||'';if(!pid){toast('请先在「游戏列表与上传」选择平台');return;}window.location.href=`/api/collections/export?platform=${encodeURIComponent(pid)}&include_saves=${document.getElementById('col-inc-saves')?.checked?'1':'0'}`;}
 async function importCollectionChunked(file){const pid=document.getElementById('lib-plat')?.value||'',wrap=document.getElementById('col-prog-wrap'),bar=document.getElementById('col-prog-bar'),st=document.getElementById('col-status'),chunkSize=8*1024*1024;if(wrap)wrap.style.display='block';if(bar)bar.style.width='0%';if(st)st.textContent=`初始化分片上传: ${file.name}...`;let uploadId='';try{const initRes=await fetch('/api/collections/import/init',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:file.name,total_size:file.size,chunk_size:chunkSize})}),initData=await initRes.json();if(!initRes.ok||!initData.upload_id)throw new Error(initData.error||'init failed');uploadId=initData.upload_id;const step=initData.chunk_size||chunkSize,total=Math.max(1,Math.ceil(file.size/step));for(let i=0;i<total;i++){const cRes=await fetch(`/api/collections/import/chunk?upload_id=${encodeURIComponent(uploadId)}&index=${i}`,{method:'POST',body:file.slice(i*step,Math.min(file.size,(i+1)*step))});if(!cRes.ok){const ce=await cRes.json().catch(()=>({}));throw new Error(ce.error||`chunk ${i} failed`);}const pct=Math.round(((i+1)/total)*90);if(bar)bar.style.width=pct+'%';if(st)st.textContent=`上传分片 ${i+1}/${total} (${pct}%)...`;}if(st)st.textContent='正在校验 ZIP 与 SHA-256 去重导入...';const commitRes=await fetch('/api/collections/import/commit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({upload_id:uploadId,target_platform:pid||undefined})}),res=await commitRes.json();if(!commitRes.ok||!res.ok)throw new Error(res.error||'commit failed');if(bar)bar.style.width='100%';if(st)st.textContent=`导入完成：新增 ${res.imported}，跳过重复 ${res.skipped_duplicates}，补齐资源 ${res.assets_added}`;toast(`合集导入完成 (+${res.imported})`);loadLibrary();}catch(err){if(uploadId)fetch(`/api/collections/import/${encodeURIComponent(uploadId)}`,{method:'DELETE'}).catch(()=>{});if(st)st.textContent='导入失败: '+err.message;toast('合集导入失败: '+err.message);}}
 async function loadInstalledFxp(){const tb=document.getElementById('fxp-tbody');if(!tb)return;try{const data=await (await fetch('/api/fxp/installed')).json(),items=data.items||[];if(!items.length){tb.innerHTML='<tr><td colspan="5" style="color:var(--text-muted);text-align:center">暂无已安装的 .fxp 扩展包</td></tr>';return;}tb.innerHTML=items.map(p=>`<tr><td><strong>${esc(p.name)}</strong><div style="font-size:11px;color:var(--text-muted)">${esc(p.id)}</div></td><td><span class="badge">${esc(p.kind)}</span></td><td>${esc(p.version)}</td><td>${p.files_count||0}</td><td><button class="btn-sm btn-danger" onclick='uninstallFxp(${JSON.stringify(p.id)})'>卸载</button></td></tr>`).join('');}catch(e){tb.innerHTML=`<tr><td colspan="5" style="color:var(--danger)">${esc(e.message)}</td></tr>`;}}

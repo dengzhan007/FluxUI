@@ -51,6 +51,7 @@ const ACCENT_PANEL_HTML: &str = include_str!("assets/accent_panel.html");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROM_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB streaming limit
+const MAX_CORE_UPLOAD_BYTES: usize = 256 * 1024 * 1024; // 256 MiB per-core / zip upload limit
 
 fn serve_index_html() -> String {
     if let Some(pos) = INDEX_HTML.rfind("</body>") {
@@ -2109,7 +2110,12 @@ fn handle_request(
                     })
                 })
                 .collect();
-            let emmc_cores = discover_emmc_cores(&ctx.mods_roots);
+            let mut core_dirs = ctx.mods_roots.clone();
+            let user_cores_dir = modzip::default_user_cores_dir();
+            if !core_dirs.contains(&user_cores_dir) {
+                core_dirs.push(user_cores_dir);
+            }
+            let emmc_cores = discover_emmc_cores(&core_dirs);
             json_response(200, json!({ "core_mods": core_mods, "emmc_cores": emmc_cores }))
         }
         (Method::Get, "/api/platforms") => {
@@ -3056,6 +3062,165 @@ fn handle_request(
                     }
                 }
                 Err(e) => err_response(400, e),
+            }
+        }
+        (Method::Post, "/api/cores/upload") => {
+            let content_type = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Content-Type"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            let q_name = query_param(&raw_url, "name")
+                .or_else(|| query_param(&raw_url, "filename"))
+                .or_else(|| header_val(&req, "X-Filename"));
+            let strict_arch = cfg!(target_arch = "aarch64")
+                || query_param(&raw_url, "strict_arch")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let parsed = match read_body_limited(&mut req, MAX_CORE_UPLOAD_BYTES) {
+                Ok(body) => {
+                    if content_type.contains("multipart/form-data") {
+                        extract_multipart_file(&content_type, &body)
+                            .map(|(n, b)| (q_name.clone().unwrap_or(n), b))
+                            .ok_or_else(|| "invalid multipart payload".to_string())
+                    } else if let Some(n) = q_name {
+                        Ok((n, body))
+                    } else {
+                        Err("missing filename (?name= or X-Filename)".to_string())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let (raw_name, bytes) = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = req.respond(err_response(400, &e));
+                    return;
+                }
+            };
+            let Some(name) = sanitize_plain_filename(&raw_name) else {
+                let _ = req.respond(err_response(400, "非法文件名"));
+                return;
+            };
+            let lower = name.to_ascii_lowercase();
+            let user_cores_dir = modzip::default_user_cores_dir();
+            if lower.ends_with("_libretro.so") {
+                if bytes.len() < 20 || &bytes[0..4] != b"\x7FELF" {
+                    json_response(
+                        400,
+                        json!({ "ok": false, "error": "无效的 ELF 文件：仅支持合法的 *_libretro.so 核心" }),
+                    )
+                } else {
+                    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+                    if strict_arch && e_machine != 183 {
+                        json_response(
+                            400,
+                            json!({
+                                "ok": false,
+                                "error": format!("仅支持 aarch64 (ARM64) 核心，检测到架构码 {e_machine}")
+                            }),
+                        )
+                    } else if let Err(e) = fs::create_dir_all(&user_cores_dir) {
+                        err_response(500, &format!("create user cores dir failed: {e}"))
+                    } else {
+                        let dest = user_cores_dir.join(&name);
+                        let nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let tmp = user_cores_dir.join(format!(
+                            ".{name}.tmp.{}.{}",
+                            std::process::id(),
+                            nanos
+                        ));
+                        let write_res = fs::write(&tmp, &bytes).and_then(|_| {
+                            if let Err(e) = fs::rename(&tmp, &dest) {
+                                let _ = fs::remove_file(&tmp);
+                                Err(e)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        match write_res {
+                            Ok(()) => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "kind": "core",
+                                        "name": name,
+                                        "size": bytes.len(),
+                                        "arch": e_machine,
+                                        "path": dest.to_string_lossy(),
+                                    }),
+                                )
+                            }
+                            Err(e) => {
+                                let _ = fs::remove_file(&tmp);
+                                err_response(500, &format!("write core failed: {e}"))
+                            }
+                        }
+                    }
+                }
+            } else if lower.ends_with(".zip") {
+                let user_mods_dir = ctx
+                    .mods_roots
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Mods"));
+                if let Err(e) = fs::create_dir_all(&user_mods_dir) {
+                    let _ = req.respond(err_response(500, &format!("mkdir failed: {e}")));
+                    return;
+                }
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_zip = user_mods_dir.join(format!(
+                    ".core_upload_{}.{}.zip.tmp",
+                    std::process::id(),
+                    nanos
+                ));
+                let res = match fs::write(&tmp_zip, &bytes) {
+                    Ok(()) => {
+                        let installed = modzip::install_zip_package(
+                            &tmp_zip,
+                            &name,
+                            &user_mods_dir,
+                            &user_cores_dir,
+                            &ctx.bezels_dir,
+                        );
+                        let _ = fs::remove_file(&tmp_zip);
+                        installed
+                    }
+                    Err(e) => Err(format!("create temp zip failed: {e}")),
+                };
+                match res {
+                    Ok(info) => {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(
+                            200,
+                            json!({
+                                "ok": true,
+                                "kind": "zip",
+                                "name": name,
+                                "summary": {
+                                    "kind": info.kind.as_str(),
+                                    "name": info.name,
+                                    "files_installed": info.files_installed,
+                                    "path": info.target_path.to_string_lossy(),
+                                },
+                            }),
+                        )
+                    }
+                    Err(e) => json_response(400, json!({ "ok": false, "error": e })),
+                }
+            } else {
+                json_response(
+                    400,
+                    json!({ "ok": false, "error": "仅支持 *_libretro.so 或 .zip 核心包" }),
+                )
             }
         }
         (Method::Post, "/api/mods/install") => {
@@ -4401,6 +4566,116 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(v["mode"], "auto");
         assert_eq!(v["active"], "Alpha.otf");
 
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cores_batch_upload_validation_and_atomic_write() {
+        let root = std::env::temp_dir().join(format!("fluxui_web_cores_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cores_dir = root.join("Cores");
+        fs::create_dir_all(root.join("Mods")).unwrap();
+        fs::create_dir_all(&cores_dir).unwrap();
+        let prev_cores_env = std::env::var_os("FLUXUI_CORES_DIR");
+        std::env::set_var("FLUXUI_CORES_DIR", &cores_dir);
+
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(Some("gba".to_string()))),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+            netplay: NetplayManager::new(),
+        };
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // 1. Valid ELF64 + EM_AARCH64 (183)
+        let mut aarch64_elf = vec![0u8; 64];
+        aarch64_elf[0..4].copy_from_slice(b"\x7FELF");
+        aarch64_elf[4] = 2;
+        aarch64_elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cores/upload?name=test_libretro.so&strict_arch=1",
+            &[("Content-Type", "application/octet-stream")],
+            &aarch64_elf,
+        );
+        assert_eq!(code, 200, "valid aarch64 core failed: {body}");
+        assert!(body.contains("\"kind\":\"core\""));
+        assert!(body.contains("\"arch\":183"));
+        assert!(cores_dir.join("test_libretro.so").is_file());
+        assert_eq!(reload_seq.load(Ordering::Acquire), 1);
+
+        // 2. Wrong architecture rejected when strict_arch=1
+        let mut x86_elf = vec![0u8; 64];
+        x86_elf[0..4].copy_from_slice(b"\x7FELF");
+        x86_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cores/upload?name=x86_libretro.so&strict_arch=1",
+            &[],
+            &x86_elf,
+        );
+        assert_eq!(code, 400, "expected 400 for non-aarch64 core: {body}");
+        assert!(body.contains("62"));
+
+        // 3. Invalid non-ELF rejected
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cores/upload?name=bad_libretro.so",
+            &[],
+            b"not an elf binary",
+        );
+        assert_eq!(code, 400, "expected 400 for non-ELF: {body}");
+
+        // 4. Path traversal rejected
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cores/upload?name=../evil_libretro.so",
+            &[],
+            &aarch64_elf,
+        );
+        assert_eq!(code, 400, "expected 400 for traversal: {body}");
+
+        // 5. Unsupported extension rejected
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/cores/upload?name=foo.txt",
+            &[],
+            b"hello",
+        );
+        assert_eq!(code, 400, "expected 400 for bad ext: {body}");
+
+        // Restore env var
+        match prev_cores_env {
+            Some(v) => std::env::set_var("FLUXUI_CORES_DIR", v),
+            None => std::env::remove_var("FLUXUI_CORES_DIR"),
+        }
         drop(handle);
         let _ = fs::remove_dir_all(&root);
     }

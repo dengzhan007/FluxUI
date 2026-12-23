@@ -43,11 +43,14 @@ use launch_fx::{
 };
 use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
+use page_fx::TransitionAxis;
 use render::{render_frame, render_frame_with_net};
 use state::{
     ActiveGameRow, AppState, BrowseItem, CategoryTab, CloudSyncStage, DiscSelectState,
-    LedPulseState, NetworkPage, SearchFocus, SearchModalState, StartQuickModalState,
-    SuspendedGameBadge, WifiOskState, build_disc_options, visible_selected_row,
+    EmmcHookModalState, EmmcHookStatus, LedPulseState, NetworkPage, SearchFocus, SearchModalState,
+    StartQuickModalState, SuspendedGameBadge, WifiOskState, build_disc_options,
+    emmc_hook_pending_first_boot, probe_emmc_hook_status, run_emmc_hook_action,
+    visible_selected_row,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -440,12 +443,14 @@ pub fn run_ui(
 
     // Fast-Resume boot check (no prompt, no delay; automatic crash-loop fuse via fast_resume.attempting).
     let fr_dir = default_fast_resume_dir();
+    let mut did_fast_resume = false;
     match check_startup_fast_resume(&fr_dir, state.user_prefs.fast_resume) {
         FastResumeStartup::TrippedFuse => {
             eprintln!("FluxUI fast-resume: attempting marker detected; fuse tripped and cleared");
             state.set_toast("检测到上次恢复异常，已自动回到主界面".to_string());
         }
         FastResumeStartup::Resume(entry) => {
+            did_fast_resume = true;
             let found = state
                 .libraries
                 .iter()
@@ -490,6 +495,15 @@ pub fn run_ui(
             }
         }
         FastResumeStartup::Disabled | FastResumeStartup::None => {}
+    }
+
+    // First-boot prompt for optional eMMC stock ROMs hook (never writes silently).
+    if !did_fast_resume && emmc_hook_pending_first_boot() {
+        let status = probe_emmc_hook_status();
+        state.emmc_hook_status = status;
+        if status == EmmcHookStatus::NotInstalled {
+            state.emmc_hook_modal = Some(EmmcHookModalState::first_boot(status));
+        }
     }
 
     let mut last_tick = Instant::now();
@@ -675,6 +689,7 @@ pub fn run_ui(
         let y_prog = if !state.sys_menu.open
             && !state.power_menu.open
             && state.info_modal.is_none()
+            && state.emmc_hook_modal.is_none()
             && !state.show_grid
             && state.search_modal.is_none()
             && state.game_detail.is_none()
@@ -733,6 +748,7 @@ pub fn run_ui(
         if !state.sys_menu.open
             && !state.power_menu.open
             && state.info_modal.is_none()
+            && state.emmc_hook_modal.is_none()
             && !state.show_grid
             && state.search_modal.is_none()
             && state.game_detail.is_none()
@@ -973,6 +989,82 @@ pub fn run_ui(
                     if still_running {
                         state.set_toast("云同步已在后台继续运行");
                     }
+                }
+                continue;
+            }
+
+            if state.emmc_hook_modal.is_some() {
+                match action {
+                    InputAction::Up
+                    | InputAction::Down
+                    | InputAction::Left
+                    | InputAction::Right => {
+                        if let Some(m) = state.emmc_hook_modal.as_mut() {
+                            m.selected_idx = if m.selected_idx == 0 { 1 } else { 0 };
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                    }
+                    InputAction::Confirm => {
+                        let (first_boot, status, sel) = {
+                            let m = state.emmc_hook_modal.as_ref().unwrap();
+                            (m.first_boot, m.status, m.selected_idx)
+                        };
+                        if sel == 0 && matches!(status, EmmcHookStatus::NotInstalled | EmmcHookStatus::Installed) {
+                            let cmd = if status == EmmcHookStatus::NotInstalled {
+                                "install"
+                            } else {
+                                "uninstall"
+                            };
+                            match run_emmc_hook_action(cmd) {
+                                Ok(msg) => {
+                                    let new_status = probe_emmc_hook_status();
+                                    state.emmc_hook_status = new_status;
+                                    let toast_msg = if cmd == "install" {
+                                        "已安装原厂 eMMC 游戏库兼容脚本"
+                                    } else {
+                                        "已卸载原厂 eMMC 游戏库兼容脚本"
+                                    };
+                                    if let Some(m) = state.emmc_hook_modal.as_mut() {
+                                        m.status = new_status;
+                                        m.first_boot = false;
+                                        m.message = Some(if msg.is_empty() {
+                                            toast_msg.to_string()
+                                        } else {
+                                            msg
+                                        });
+                                        m.selected_idx = 1;
+                                    }
+                                    state.set_toast(toast_msg.to_string());
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                }
+                                Err(e) => {
+                                    if let Some(m) = state.emmc_hook_modal.as_mut() {
+                                        m.message = Some(format!("操作失败: {e}"));
+                                    }
+                                    state.set_toast(format!("操作失败: {e}"));
+                                    trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                }
+                            }
+                        } else {
+                            if first_boot {
+                                let _ = run_emmc_hook_action("prompt-first-boot --choice no");
+                            }
+                            state.emmc_hook_modal = None;
+                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        }
+                    }
+                    InputAction::Back | InputAction::Menu | InputAction::Exit => {
+                        let first_boot = state
+                            .emmc_hook_modal
+                            .as_ref()
+                            .is_some_and(|m| m.first_boot);
+                        if first_boot {
+                            let _ = run_emmc_hook_action("prompt-first-boot --choice no");
+                        }
+                        state.emmc_hook_modal = None;
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -2064,6 +2156,12 @@ pub fn run_ui(
                                         total_games
                                     ));
                                 }
+                                SysMenuItem::EmmcRomsHook if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    let status = probe_emmc_hook_status();
+                                    state.emmc_hook_status = status;
+                                    state.emmc_hook_modal = Some(EmmcHookModalState::new(false, status));
+                                }
                                 SysMenuItem::DateTime if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                     state.info_modal = Some((
@@ -2120,6 +2218,7 @@ pub fn run_ui(
                         state.show_grid = false;
                         state.reload_cloud_config();
                         state.sys_menu.open_menu();
+                    state.emmc_hook_status = probe_emmc_hook_status();
                     }
                     InputAction::ToggleTheme => {
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
@@ -2216,6 +2315,7 @@ pub fn run_ui(
                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                     state.reload_cloud_config();
                     state.sys_menu.open_menu();
+                    state.emmc_hook_status = probe_emmc_hook_status();
                 }
                 InputAction::ToggleTheme => {
                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
@@ -2408,7 +2508,12 @@ pub fn run_ui(
                             state.remember_nav_state();
                             state.sync_wallpaper_for_active_platform();
                             if count > 1 {
-                                state.start_page_transition(dir, from_accent);
+                                let axis = if is_carousel {
+                                    TransitionAxis::Vertical
+                                } else {
+                                    TransitionAxis::Horizontal
+                                };
+                                state.start_page_transition_with_axis(dir, axis, from_accent);
                             }
                             let lcol = state.active_led_color().to_string();
                             led_state.set_color(&led, &lcol);

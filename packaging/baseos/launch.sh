@@ -1,5 +1,7 @@
 #!/bin/sh
 # BaseOS frontend entry point for FluxUI on Pocket AIS (RK3562).
+# Supports both standalone TF card packages (/mnt/sdcard/Frontends/fluxui)
+# and unified single-system rootfs (/opt/fluxui) with /data/fluxui-override/fluxui hot-update.
 set -eu
 
 # Take over pwm-fan early to shrink the BaseOS smart=1 (45°C -> pwm1=100) boot window.
@@ -9,7 +11,16 @@ done
 
 PKG_DIR="${BASEOS_PACKAGE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 export BASEOS_PACKAGE_DIR="$PKG_DIR"
-BIN="$PKG_DIR/bin/fluxui"
+
+# Prefer explicit FLUXUI_BIN_OVERRIDE or persistent /data/fluxui-override/fluxui
+# so unified /opt/fluxui builds still support instant adb push & Web OTA updates.
+if [ -n "${FLUXUI_BIN_OVERRIDE:-}" ] && [ -x "$FLUXUI_BIN_OVERRIDE" ]; then
+  BIN="$FLUXUI_BIN_OVERRIDE"
+elif [ -x /data/fluxui-override/fluxui ]; then
+  BIN="/data/fluxui-override/fluxui"
+else
+  BIN="$PKG_DIR/bin/fluxui"
+fi
 PLATFORMS="$PKG_DIR/config/platforms.toml"
 
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-kmsdrm}"

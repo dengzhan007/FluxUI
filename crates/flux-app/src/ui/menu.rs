@@ -113,6 +113,7 @@ pub enum SysMenuItem {
     LedEffect,
     ModsManager,
     RescanLibrary,
+    EmmcRomsHook,
     DateTime,
     About,
 }
@@ -165,6 +166,7 @@ impl SysMenuItem {
             Self::LedEffect => "摇杆灯效模式",
             Self::ModsManager => "Mod 与扩展包",
             Self::RescanLibrary => "重新扫描游戏库",
+            Self::EmmcRomsHook => "原厂 eMMC 游戏库兼容",
             Self::DateTime => "日期与时间",
             Self::About => "关于 FluxUI",
         }
@@ -240,6 +242,7 @@ impl SysMenuItem {
                 Self::LedEffect,
                 Self::ModsManager,
                 Self::RescanLibrary,
+                Self::EmmcRomsHook,
                 Self::DateTime,
                 Self::About,
             ],
