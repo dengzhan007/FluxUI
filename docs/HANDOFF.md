@@ -143,4 +143,9 @@
 - 已在实机新二进制上执行 `./bin/fluxui --dump-frame /tmp/flux_shots_pr70`（`DUMP_RC=0`，`01`–`08` 全部生成并拉回至本地 `verify_frames/pr70/`；按 `AGENTS.md` 省 Token 规则未在本地 `read_file` 看图，待上游验收）。
   - `07-gallery-main.png`: `424.4K`
   - `08-launch-ports.png`: `170.7K`
-- **待用户实机试玩确认**：`SS`（`Panzer Dragoon II Zwei` 画面、按键与退出）、`PCE` 直启、以及 `GBA/SFC/MD/GB/FC/MAME` 备选核心切换；确认满意后再合并 PR #70。
+- **实机试玩反馈追加修复（`d4718d0`，CI Run [`51339554066`](https://github.com/dengzhan007/FluxUI/actions/runs/51339554066) 全绿、0 warnings）**：
+  1. **SS 独立版 `yabasanshiro` `HOME` 键无菜单**：实机 `strings` + 日志定位 `yabasanshiro` 读取 `/storage/.config/yabasanshiro/input.cfg`，且菜单键 `select_button_` 绑定自 XML 中 `name="select"`（而非仅 `hotkeyenable`）；已在 `crates/flux-core/src/launcher.rs` 新增 `YABASANSHIRO_RK3562_INPUT_CFG` 与 `yabasanshiro_input_cfg_needs_heal()`（`hotkeyenable` 与 `select` 均设 `id="10"`，同步更新 `YABASANSHIRO_RK3562_KEYMAP`），实机复测输出 `Added known joystick rk3562-joystick` 与 `select_device_ = 0, select_button_ = 10`。
+  2. **手动切换 `YabaSanshiro · RA 备选`（及内置备选核心走 RetroArch）闪退**：`/tmp/fluxui.log` 定位到传入 chroot RetroArch `-L` 的是宿主机路径 `/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so`（`code=1`）；已在 `resolve_chroot_core_path()` 自动剥离 `/run/emmc-sys/` 前缀（一并修复所有内置备选核心走 RetroArch 的路径），并补齐单测。
+  3. **已部署实机**：`bin/fluxui` SHA-256 `d9dcad92f401ae29f9395393199af0db674cf099499a0d3c2d4e2e9d1e300570`（67 个文件，2.202s，零写 `/dev/mmcblk0`）并重启。
+
+- **待用户实机试玩确认**：`SS`（《铁甲飞龙 2》画面、按键、`HOME` 菜单及手动切换 RA 备选）、`PCE` 直启、以及 `GBA/SFC/MD/GB/FC/MAME` 备选核心切换；确认满意后再合并 PR #70。
