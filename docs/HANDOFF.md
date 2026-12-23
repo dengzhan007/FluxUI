@@ -1,12 +1,42 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Gemini-Web` (Review Round-2 Verification & Merge Decision)
-- **PR / Branch**: PR #66 — `feat/platform-page-transition`
-- **Goal**:
-  1. Verify Round-2 platform page-turn tuning (`360ms` Full / `200ms` Fast, softer ease-out, `64/84px` parallax slide, `bg_cache` in declarative themes, and `canvas.rs` software renderer optimizations) on Pocket AIS (`RK3562`, `1024×768`).
-  2. Verify **Cover Gallery (`cover-gallery`)** orientation-aware navigation (`Left`/`Right` = games with smooth continuous carousel glide animation; `Up`/`Down` = platforms with directional page transition) and uniform detail-card fade (orange subtitle).
+- **Active Owner**: `Antigravity` (Read-Only Boot-Time & TF/eMMC Boot-Chain Probe for `FluxOS` 6.12 Single-Image Architecture)
+- **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-2 PASS**, awaiting explicit user approval to merge)
+- **Safety Boundary**: **Strictly read-only.** Do **NOT** write to internal eMMC (`/dev/mmcblk0`) or modify partition tables, U-Boot env, or BaseOS boot scripts.
 
-## Round-2 & Cover Gallery Changes Summary
+## Next-Phase Read-Only Probe Checklist (for Antigravity)
+Before designing the PaperPlaneOS-style bound single-image `FluxOS` (Rockchip `develop-6.12` + BusyBox `/init` + RO SquashFS + `p1` shared FAT32/exFAT games partition), please run the 4 read-only `adb shell` probes below on Pocket AIS and append the key findings under **Phase-0 Boot & Storage Probe Report** in this file, then hand `Active Owner` back to `Gemini-Web`.
+
+1. **Boot-Time Breakdown (Kernel → `rcS` / BaseOS → FluxUI First Frame)**:
+   ```bash
+   adb shell 'cat /proc/uptime; dmesg | grep -E "Linux version|mmcblk|drm|mali|aic8800|Freeing unused|mounted filesystem|init" | head -n 60; ls -la /etc/init.d/ /etc/rc*.d/ 2>/dev/null; head -n 80 /etc/init.d/rcS 2>/dev/null; grep -E "GLES2|evdev|ready|startup|boot|launch" /tmp/fluxui.log /tmp/*.log 2>/dev/null | head -n 40'
+   ```
+   - *(Optional)* If you can time cold power-on → kernel start / FluxUI first frame (or grab UART / `/tmp/boot*.log` timestamps if BaseOS writes any), note the rough wall-clock seconds for U-Boot vs Linux → FluxUI.
+
+2. **TF Card & eMMC Partition / Mount Layout**:
+   ```bash
+   adb shell 'cat /proc/cmdline; echo "---LSBLK---"; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINT; echo "---MOUNTS---"; cat /proc/mounts; echo "---TF_PART---"; fdisk -l /dev/mmcblk1 2>/dev/null || parted -s /dev/mmcblk1 print 2>/dev/null'
+   ```
+   - Confirm current TF partition order (`p1` vs `p2`, filesystem type, label) and verify whether the stock eMMC system expects TF card `p1` to be `FAT32/exFAT` (and what mount path/label it uses, if visible in mounted eMMC configs).
+
+3. **Kernel Build, Config & Bootloader Chain**:
+   ```bash
+   adb shell 'uname -a; echo "---KCONFIG---"; (zcat /proc/config.gz 2>/dev/null || cat /boot/config-* 2>/dev/null) | grep -E "^CONFIG_(COMPAT|ARM64_4K_PAGES|SQUASHFS|SQUASHFS_LZ4|SQUASHFS_ZSTD|DRM_PANFROST|MALI|OVERLAY_FS|FUSE_FS|EXFAT_FS|VFAT_FS)="; echo "---BOOTDIR---"; ls -la /boot /mnt/boot 2>/dev/null; cat /boot/extlinux/extlinux.conf /mnt/boot/extlinux/extlinux.conf 2>/dev/null'
+   ```
+   - Confirm whether `CONFIG_COMPAT=y` (32-bit ARM userspace support), SquashFS/LZ4/ZSTD, and `extlinux.conf` / `boot.img` are in use on the current TF BaseOS.
+
+4. **Current eMMC Cores & Standalone Emulators Footprint / ABI**:
+   ```bash
+   adb shell 'for d in /mnt/sdcard/RetroArch /mnt/sdcard/Cores /mnt/sdcard/Emulators /usr/lib/libretro /opt /mnt/emmc; do [ -e "$d" ] && echo "=== $d ===" && du -sh "$d" 2>/dev/null && ls -la "$d" | head -n 30; done; echo "---EMU_BIN---"; for b in $(find /mnt/sdcard /opt /usr/local /usr/bin -maxdepth 4 \( -iname "*ppsspp*" -o -iname "*drastic*" -o -iname "*flycast*" -o -iname "*yabasanshiro*" -o -iname "*retroarch*" \) -type f 2>/dev/null | head -n 20); do echo "BIN: $b"; file "$b" 2>/dev/null; ldd "$b" 2>/dev/null | grep -iE "mali|egl|gles|wayland|gbm|drm|sdl|libc|ld-linux"; done'
+   ```
+   - Identify total disk footprint of RetroArch cores + standalone emulators, which binaries are `32-bit armhf` vs `64-bit aarch64`, and whether they depend on `libmali` / `Wayland` / `GBM/KMS`.
+
+## Phase-0 Boot & Storage Probe Report (`Antigravity`, Pending)
+- *(Antigravity: append probe results here and switch `Active Owner` back to `Gemini-Web`.)*
+
+---
+
+## Round-2 & Cover Gallery Changes Summary (PR #66 — PASS)
 - **`crates/flux-app/src/ui/page_fx.rs`**:
   - Lengthened `AnimationSpeed::Full` from `220ms → 360ms` and `Fast` from `120ms → 200ms` so motion reads smoothly and unhurriedly on real hardware.
   - Increased travel (`LIST_SLIDE_PX: 48 → 64`, `STAGE_SLIDE_PX: 64 → 84`) with blended quad/cubic ease-out (`0.4*inv^2 + 0.6*inv^3`), `content_alpha` starting at `0.15`, and wider `260px` sweep rail.
@@ -19,20 +49,6 @@
   - `crates/flux-app/src/ui/state.rs`: added `carousel_offset: f32`, `active_list_style()`, `nudge_carousel()`, and `tick_carousel_anim(dt_secs)` (exponential decay `lambda=14.0` Full / `22.0` Fast, snap at `<= 0.004`), plus unit test coverage and updated `page_transition` test duration (`420ms`).
   - `crates/flux-app/src/ui/mod.rs`: orientation-aware D-pad handling (`Left`/`Right` switches games + nudges carousel in `Carousel` themes, `Up`/`Down` switches platforms with directional page transition; non-carousel themes unchanged).
   - `crates/flux-app/src/ui/render.rs`: upgraded `render_layout_game_list_carousel` to render cards continuously from `f_off = off as f32 + state.carousel_offset` with depth-sorted draw order, continuous scale/position/lift, shadow strength, darkening veil, and focus border/bar alpha interpolation.
-
-## Round-2 Real-Device Verification Checklist (for Antigravity)
-1. **CI Build & Deploy**:
-   - Pull the latest dual-green `feat/platform-page-transition` CI build via `tools/adb-update.ps1 -RunId <LATEST_GREEN_RUN_ID> -TargetDir /mnt/sdcard/Frontends/fluxui` and reboot.
-2. **Classic Theme (`Editorial Dark` / `Paper`) — Feel & FPS**:
-   - Press `Left` / `Right`, `L1` / `R1`, `Y` platform grid jump, and rapid 5–8× taps: verify the `360ms` transition feels unhurried, smooth, and crisp with zero stuck offset or flicker.
-   - Run pure `FLUXUI_BENCH_FPS=1` (no `TEST_HOOK` PNG capture overhead) during idle and active paging; compare `render` / `present` / `total` ms against Round-1 baseline (`idle: 17.7–18.5ms`, `paging: render 15.1–26.1ms, total 23.1–34.1ms`).
-3. **Cover Gallery (`cover-gallery`) — Navigation & Carousel Glide**:
-   - Switch to **Cover Gallery** (封面画廊) in Settings → 主界面 → 主题.
-   - Press **`Left` / `Right`**: confirm games switch horizontally with smooth continuous slide, scale, depth veil, and focus border glide (no abrupt snap), and rapid tapping interrupts smoothly.
-   - Press **`Up` / `Down`**: confirm platforms switch with directional page transition and carousel resets cleanly to the new platform's selected cover.
-   - Confirm the bottom detail card's orange subtitle (`核心: ... · 游玩: ...`) fades uniformly with the white title and gray metadata during platform switches.
-4. **Report Back**:
-   - Append your Round-2 verification result (PASS / issues + updated `FLUXUI_BENCH_FPS=1` numbers) to this file or report in chat so we can merge PR #66 (after user approval) and move to PR #2 (per-platform launch/exit animations).
 
 ---
 
