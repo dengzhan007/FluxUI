@@ -83,6 +83,10 @@ pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL: c_uint = 54;
 pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY: c_uint = 55;
 pub const RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: c_uint = 56;
 pub const RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: c_uint = 58;
+pub const RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK: c_uint = 62;
+pub const RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY: c_uint = 63;
+pub const RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE: c_uint = 65;
+pub const RETRO_ENVIRONMENT_GET_GAME_INFO_EXT: c_uint = 66;
 pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2: c_uint = 67;
 pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL: c_uint = 68;
 pub const RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE: c_uint = 78;
@@ -119,6 +123,48 @@ impl Default for RetroSystemInfo {
             valid_extensions: std::ptr::null(),
             need_fullpath: false,
             block_extract: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroSystemContentInfoOverride {
+    pub extensions: *const c_char,
+    pub need_fullpath: bool,
+    pub persistent_data: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroGameInfoExt {
+    pub full_path: *const c_char,
+    pub archive_path: *const c_char,
+    pub archive_file: *const c_char,
+    pub dir: *const c_char,
+    pub name: *const c_char,
+    pub ext: *const c_char,
+    pub meta: *const c_char,
+    pub data: *const c_void,
+    pub size: usize,
+    pub file_in_archive: bool,
+    pub persistent_data: bool,
+}
+
+impl Default for RetroGameInfoExt {
+    fn default() -> Self {
+        Self {
+            full_path: std::ptr::null(),
+            archive_path: std::ptr::null(),
+            archive_file: std::ptr::null(),
+            dir: std::ptr::null(),
+            name: std::ptr::null(),
+            ext: std::ptr::null(),
+            meta: std::ptr::null(),
+            data: std::ptr::null(),
+            size: 0,
+            file_in_archive: false,
+            persistent_data: false,
         }
     }
 }
