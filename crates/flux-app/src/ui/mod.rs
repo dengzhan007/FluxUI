@@ -2568,13 +2568,14 @@ pub fn run_ui(
                             &state,
                         );
                         let play_start = Instant::now();
-                        play_launch_transition(
+                        play_launch_transition_with_style(
                             sdl_slot.as_mut().unwrap(),
                             &mut canvas,
-                            sess.platform.category,
+                            LaunchTransitionStyle::HandheldLcd,
                             state.effective_anim_speed(),
                             LaunchTransitionDir::EnterGame,
                             state.current_display_accent(Instant::now()),
+                            false,
                         );
                         let run_res = run_ingame_loop(
                             sdl_slot.as_mut().unwrap(),
@@ -2719,13 +2720,14 @@ fn launch_or_resume_row(
                 state,
             );
             let play_start = Instant::now();
-            play_launch_transition(
+            play_launch_transition_with_style(
                 sdl_slot.as_mut().unwrap(),
                 canvas,
-                sess.platform.category,
+                LaunchTransitionStyle::HandheldLcd,
                 state.effective_anim_speed(),
                 LaunchTransitionDir::EnterGame,
                 state.current_display_accent(Instant::now()),
+                false,
             );
             let run_res = run_ingame_loop(
                 sdl_slot.as_mut().unwrap(),
@@ -3134,13 +3136,17 @@ fn launch_game_now_opts(
                     &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, "direct"),
                 );
                 if !fast_resume_mode {
-                    play_launch_transition(
+                    // Always dim out UI / launch card smoothly to pure black first;
+                    // `run_ingame_loop` then plays LCD fade-in (handhelds) or CRT power-ON (consoles/arcade)
+                    // directly on the live first game frame.
+                    play_launch_transition_with_style(
                         sdl_slot.as_mut().unwrap(),
                         canvas,
-                        platform.category,
+                        LaunchTransitionStyle::HandheldLcd,
                         anim_speed,
                         LaunchTransitionDir::EnterGame,
                         state.current_display_accent(Instant::now()),
+                        false,
                     );
                 }
                 let run_res = run_ingame_loop(
@@ -3186,13 +3192,14 @@ fn launch_game_now_opts(
     }
 
     if !fast_resume_mode {
-        play_launch_transition(
+        play_launch_transition_with_style(
             sdl_slot.as_mut().unwrap(),
             canvas,
-            platform.category,
+            LaunchTransitionStyle::HandheldLcd,
             anim_speed,
             LaunchTransitionDir::EnterGame,
             state.current_display_accent(Instant::now()),
+            false,
         );
     }
     audio.pause_and_release();
@@ -3319,38 +3326,37 @@ fn launch_game_now_opts(
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
         render_frame(canvas, state, sys);
-        play_launch_transition(
+        play_launch_transition_with_style(
             sdl_slot.as_mut().unwrap(),
             canvas,
-            platform.category,
+            LaunchTransitionStyle::HandheldLcd,
             exit_anim_speed,
             LaunchTransitionDir::ExitGame,
             state.current_display_accent(Instant::now()),
+            true,
         );
     }
     Ok(())
 }
 
-/// Play a per-platform CRT (`CartConsole`/`DiscConsole`/`Arcade`/`Ports`) or handheld LCD
-/// (`Handheld`) launch/exit transition using the current `canvas.pixels` as the snapshot.
-fn play_launch_transition(
+/// Play a CRT or Handheld LCD transition using the current `canvas.pixels` as the snapshot.
+/// When `warmup_black` is `true`, flushes one pure-black frame before starting the animation
+/// timer so KMSDRM mode-set latency never consumes the fade-in / power-ON window.
+pub(super) fn play_launch_transition_with_style(
     sdl: &mut SdlVideo,
     canvas: &mut Canvas,
-    platform_category: flux_core::PlatformCategory,
+    style: LaunchTransitionStyle,
     anim_speed: AnimationSpeed,
     dir: LaunchTransitionDir,
     accent: u32,
+    warmup_black: bool,
 ) {
     let duration_ms = launch_transition_duration_ms(anim_speed);
     if duration_ms == 0 {
         return;
     }
-    let style = LaunchTransitionStyle::for_platform_category(platform_category);
     let snapshot = canvas.pixels.clone();
-    // On ExitGame right after reopening KMSDRM (e.g. returning from PSP/NDS/DC), flush one
-    // pure-black warm-up frame before starting the animation timer so mode-set latency never
-    // consumes the fade-in window.
-    if dir == LaunchTransitionDir::ExitGame {
+    if warmup_black {
         canvas.pixels.fill(0xFF00_0000);
         let _ = sdl.present(&canvas.pixels);
     }
@@ -3431,15 +3437,17 @@ fn finish_ingame_return(
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
         render_frame(canvas, state, sys);
-        play_launch_transition(
+        play_launch_transition_with_style(
             sdl,
             canvas,
-            platform_category,
+            LaunchTransitionStyle::HandheldLcd,
             exit_anim_speed,
             LaunchTransitionDir::ExitGame,
             state.current_display_accent(Instant::now()),
+            true,
         );
     }
+    let _ = platform_category;
 }
 
 /// Headless 1024×768 PNG snapshot exporter (`--dump-frame <dir>`).

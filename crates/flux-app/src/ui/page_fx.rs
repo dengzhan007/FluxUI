@@ -278,9 +278,13 @@ impl LaunchTransitionStyle {
 /// Direction of a game launch / exit transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchTransitionDir {
-    /// UI -> game (`progress 0.0` = full UI snapshot, `1.0` = pure black).
+    /// UI -> game:
+    /// - `Crt`: powers ON (`progress 0.0` = pure black, `1.0` = full frame — 开屏展开).
+    /// - `HandheldLcd`: dims OUT (`progress 0.0` = full frame, `1.0` = pure black — 渐暗).
     EnterGame,
-    /// Game -> UI (`progress 0.0` = pure black, `1.0` = full UI snapshot).
+    /// Game -> UI:
+    /// - `Crt`: powers OFF (`progress 0.0` = full frame, `1.0` = pure black — 息屏收束).
+    /// - `HandheldLcd`: warms UP (`progress 0.0` = pure black, `1.0` = full frame — 渐亮).
     ExitGame,
 }
 
@@ -307,10 +311,14 @@ pub fn render_launch_transition_frame(
     accent: u32,
 ) {
     let p = progress.clamp(0.0, 1.0);
-    // `collapse` is 0.0 at full UI, 1.0 at pure black.
-    let collapse = match dir {
-        LaunchTransitionDir::EnterGame => p,
-        LaunchTransitionDir::ExitGame => 1.0 - p,
+    // `collapse` is 0.0 at full frame, 1.0 at pure black.
+    // - Crt: EnterGame powers ON (1.0 -> 0.0 开屏展开); ExitGame powers OFF (0.0 -> 1.0 息屏收束).
+    // - HandheldLcd: EnterGame dims OUT (0.0 -> 1.0 渐暗); ExitGame warms UP (1.0 -> 0.0 渐亮).
+    let collapse = match (style, dir) {
+        (LaunchTransitionStyle::Crt, LaunchTransitionDir::EnterGame) => 1.0 - p,
+        (LaunchTransitionStyle::Crt, LaunchTransitionDir::ExitGame) => p,
+        (LaunchTransitionStyle::HandheldLcd, LaunchTransitionDir::EnterGame) => p,
+        (LaunchTransitionStyle::HandheldLcd, LaunchTransitionDir::ExitGame) => 1.0 - p,
     };
 
     if snapshot.len() != canvas.pixels.len() {
@@ -662,8 +670,9 @@ mod tests {
     fn crt_launch_transition_collapses_and_expands_cleanly() {
         let snapshot = vec![0xFF40_80C0; SCREEN_W * SCREEN_H];
         let mut canvas = Canvas::new();
+        let center_idx = (SCREEN_H / 2) * SCREEN_W + (SCREEN_W / 2);
 
-        // EnterGame start = full snapshot, end = pure black
+        // EnterGame = CRT power-ON (开屏展开): pure black -> phosphor line/dot -> expanding band -> full frame
         render_launch_transition_frame(
             &mut canvas,
             &snapshot,
@@ -672,34 +681,30 @@ mod tests {
             0.0,
             0xFF38_BDF8,
         );
-        assert_eq!(canvas.pixels[0], 0xFF40_80C0);
+        assert!(canvas.pixels.iter().all(|&p| p == 0xFF00_0000));
 
-        // Phase 1 midpoint: top/bottom letterboxed black, center band lit
         render_launch_transition_frame(
             &mut canvas,
             &snapshot,
             LaunchTransitionStyle::Crt,
             LaunchTransitionDir::EnterGame,
-            0.4,
+            0.22,
             0xFF38_BDF8,
         );
         assert_eq!(canvas.pixels[0], 0xFF00_0000);
-        let center_idx = (SCREEN_H / 2) * SCREEN_W + (SCREEN_W / 2);
         assert_ne!(canvas.pixels[center_idx], 0xFF00_0000);
 
-        // Phase 2 phosphor line & center dot
         render_launch_transition_frame(
             &mut canvas,
             &snapshot,
             LaunchTransitionStyle::Crt,
             LaunchTransitionDir::EnterGame,
-            0.78,
+            0.6,
             0xFF38_BDF8,
         );
         assert_eq!(canvas.pixels[0], 0xFF00_0000);
         assert_ne!(canvas.pixels[center_idx], 0xFF00_0000);
 
-        // EnterGame end = pure black
         render_launch_transition_frame(
             &mut canvas,
             &snapshot,
@@ -708,9 +713,41 @@ mod tests {
             1.0,
             0xFF38_BDF8,
         );
-        assert!(canvas.pixels.iter().all(|&p| p == 0xFF00_0000));
+        assert_eq!(canvas.pixels[0], 0xFF40_80C0);
 
-        // ExitGame end = full snapshot restored
+        // ExitGame = CRT power-OFF (息屏收束): full frame -> collapsing band -> phosphor line/dot -> pure black
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::ExitGame,
+            0.0,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF40_80C0);
+
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::ExitGame,
+            0.4,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF00_0000);
+        assert_ne!(canvas.pixels[center_idx], 0xFF00_0000);
+
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::ExitGame,
+            0.78,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF00_0000);
+        assert_ne!(canvas.pixels[center_idx], 0xFF00_0000);
+
         render_launch_transition_frame(
             &mut canvas,
             &snapshot,
@@ -719,7 +756,7 @@ mod tests {
             1.0,
             0xFF38_BDF8,
         );
-        assert_eq!(canvas.pixels[0], 0xFF40_80C0);
+        assert!(canvas.pixels.iter().all(|&p| p == 0xFF00_0000));
     }
 
     #[test]

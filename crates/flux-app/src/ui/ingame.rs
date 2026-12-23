@@ -906,6 +906,46 @@ pub fn run_ingame_loop(
         init_perf_ctx,
     );
 
+    let anim_speed = state.effective_anim_speed();
+    let fx_style = super::page_fx::LaunchTransitionStyle::for_platform_category(platform.category);
+    let accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
+    if !session.fast_resume_active
+        && super::page_fx::launch_transition_duration_ms(anim_speed) > 0
+    {
+        if core.frame_size() == (0, 0) {
+            core.run_frame(&flux_libretro::JoypadState::default());
+        }
+        let (src_w, src_h) = core.frame_size();
+        if src_w > 0 && src_h > 0 {
+            blit_game_frame_to_canvas(
+                canvas,
+                core.frame_pixels(),
+                src_w,
+                src_h,
+                core.aspect_ratio(),
+                session.aspect_mode,
+            );
+            // CRT: 开屏展开 (EnterGame). HandheldLcd: 渐亮 (ExitGame = 1 -> 0).
+            let enter_dir = match fx_style {
+                super::page_fx::LaunchTransitionStyle::Crt => {
+                    super::page_fx::LaunchTransitionDir::EnterGame
+                }
+                super::page_fx::LaunchTransitionStyle::HandheldLcd => {
+                    super::page_fx::LaunchTransitionDir::ExitGame
+                }
+            };
+            super::play_launch_transition_with_style(
+                sdl,
+                canvas,
+                fx_style,
+                anim_speed,
+                enter_dir,
+                accent,
+                true,
+            );
+        }
+    }
+
     let mut presenter = AsyncGamePresenter::start(sdl)?;
     let res = (|| -> Result<InGameExit, String> {
         loop {
@@ -2605,7 +2645,75 @@ pub fn run_ingame_loop(
     })();
 
     presenter.finish(sdl);
+    if res.is_ok() {
+        let exit_speed = state.effective_anim_speed();
+        if super::page_fx::launch_transition_duration_ms(exit_speed) > 0 {
+            let (src_w, src_h) = core.frame_size();
+            if src_w > 0 && src_h > 0 {
+                blit_game_frame_to_canvas(
+                    canvas,
+                    core.frame_pixels(),
+                    src_w,
+                    src_h,
+                    core.aspect_ratio(),
+                    session.aspect_mode,
+                );
+                // CRT: 息屏收束 (ExitGame). HandheldLcd: 渐暗 (EnterGame = 0 -> 1).
+                let exit_dir = match fx_style {
+                    super::page_fx::LaunchTransitionStyle::Crt => {
+                        super::page_fx::LaunchTransitionDir::ExitGame
+                    }
+                    super::page_fx::LaunchTransitionStyle::HandheldLcd => {
+                        super::page_fx::LaunchTransitionDir::EnterGame
+                    }
+                };
+                super::play_launch_transition_with_style(
+                    sdl,
+                    canvas,
+                    fx_style,
+                    exit_speed,
+                    exit_dir,
+                    accent,
+                    false,
+                );
+            }
+        }
+    }
     res
+}
+
+/// Nearest-neighbor blit of a live libretro ARGB8888 frame into `canvas.pixels`, honoring
+/// the active aspect ratio / bezel hole rectangle over opaque black.
+fn blit_game_frame_to_canvas(
+    canvas: &mut Canvas,
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    aspect_ratio: f32,
+    aspect_mode: AspectMode,
+) {
+    canvas.pixels.fill(0xFF00_0000);
+    if src_w == 0 || src_h == 0 || src.len() < src_w * src_h {
+        return;
+    }
+    let (dx0, dy0, dw, dh) =
+        flux_libretro::compute_dest_rect(src_w, src_h, aspect_ratio, SCREEN_W, SCREEN_H, aspect_mode);
+    if dw == 0 || dh == 0 {
+        return;
+    }
+    let x_end = (dx0 + dw).min(SCREEN_W);
+    let y_end = (dy0 + dh).min(SCREEN_H);
+    let dst_w = x_end - dx0;
+    let dst_h = y_end - dy0;
+    for ry in 0..dst_h {
+        let sy = ((ry * src_h) / dh).min(src_h - 1);
+        let src_row = sy * src_w;
+        let dst_row = (dy0 + ry) * SCREEN_W + dx0;
+        for rx in 0..dst_w {
+            let sx = ((rx * src_w) / dw).min(src_w - 1);
+            canvas.pixels[dst_row + rx] = 0xFF00_0000 | (src[src_row + sx] & 0x00FF_FFFF);
+        }
+    }
 }
 
 fn suspend_session(core: &LibretroCore, audio: &mut AudioEngine, sram_path: &Path) {
