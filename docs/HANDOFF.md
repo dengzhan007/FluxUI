@@ -1,6 +1,6 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity` (Complete large-file hooks for Step 2 features on `feat/batch-cores-vertical-gallery-emmc-hook`, run CI & real-device verification, then hand back to `Gemini-Web`)
+- **Active Owner**: `Gemini-Web` (Review Step 2 Verification Report & Approve PR #67 Merge w/ User)
 - **Branch**: `feat/batch-cores-vertical-gallery-emmc-hook` (based on `v1.0-multifrontend-baseline` / `43830570`)
 - **Safety Boundary**: **Strictly no silent writes to internal eMMC (`/dev/mmcblk0`). `baseos-emmc-roms-hook install` may ONLY run upon explicit user confirmation (`A` button in modal or explicit click in Web UI). Never push directly to `main`; never merge PR without explicit user approval.**
 
@@ -95,3 +95,35 @@
 3. **Web Batch Core Upload**: Upload 2+ `aarch64` `*_libretro.so` files (plus 1 bad non-ELF file to verify rejection) in one batch from Web UI `平台与核心`, confirm queue statuses, atomic placement in user cores dir, and immediate visibility in core list.
 4. **eMMC Hook UI (Safe Dry-Run / Status Check)**: Verify `SysMenuItem::EmmcRomsHook` and `GET /api/ops/emmc-hook` accurately report `status` without writing to `/dev/mmcblk0` unless explicitly confirmed by user.
 5. Append your verification report below and hand `Active Owner` back to `Gemini-Web`.
+
+---
+
+## Step 2 Implementation & Real-Device Verification Report (`Antigravity`, **PASS**)
+
+- **Commit / CI / Deploy**:
+  - Commit `76d0e9c` on `feat/batch-cores-vertical-gallery-emmc-hook` (PR #67):
+    - **Feature 2a**: `crates/flux-web/src/lib.rs` (`POST /api/cores/upload`, 256 MiB limit, raw/multipart, `sanitize_plain_filename`, `*_libretro.so` ELF + `EM_AARCH64` check, atomic `.tmp.<pid>.<nanos>` → `rename` into `modzip::default_user_cores_dir()`, `.zip` delegation to `modzip::install_zip_package`, `/api/cores` discovers `default_user_cores_dir()`, unit test `cores_batch_upload_validation_and_atomic_write`) + `crates/flux-web/src/assets/index.html` (`core-batch-drop` / `uploadCoresBatch` sequential queue with progress bar, per-file status badges, and auto-refresh of `/api/cores` & `/api/mods/installed`).
+    - **Feature 2b**: `crates/flux-app/src/ui/state.rs` (`start_page_transition_with_axis`), `crates/flux-app/src/ui/mod.rs` (passes `TransitionAxis::Vertical` on `cover-gallery` `Up`/`Down` platform switches, keeps `L1`/`R1` horizontal), `crates/flux-app/src/ui/render.rs` (applies `list_dy` to page-bound `Text`/`PlatformIcon`/`GameList`, `stage_dy` to `SpecPlate`/`MediaStage`, suppresses horizontal `render_page_sweep_rail` when `axis != Horizontal`).
+    - **Feature 2c**: `crates/flux-app/src/ui/state.rs` (`EmmcHookStatus`, `EmmcHookModalState`, cached `emmc_hook_status`, `probe_emmc_hook_status`, `emmc_hook_pending_first_boot`, `run_emmc_hook_action`), `crates/flux-app/src/ui/menu.rs` (`SysMenuItem::EmmcRomsHook` under `SysCategory::System`), `crates/flux-app/src/ui/mod.rs` (first-boot prompt guarded by `!did_fast_resume`, modal handlers, `SysMenuItem::EmmcRomsHook` open, probes on `sys_menu.open_menu()`), `crates/flux-app/src/ui/render.rs` (icon, cached value label, `render_emmc_hook_modal` above `sys_menu`/`info_modal` and below `power_menu`), `crates/flux-web/src/ops.rs` (`GET`/`POST /api/ops/emmc-hook` + test).
+  - **CI Run `51268244793`**: **双绿**（`Host Check & Test`: 1m5s, **256 passed / 0 failed / 零 Rust 警告**；`Build Pocket AIS (aarch64)`: 2m9s）。
+  - *注：本机 Windows `x86_64-pc-windows-gnu` 无 `gcc.exe`（`ring`/`luajit-src` 需 `cc`），单测与交叉编译均由 GitHub Actions 双绿兜底验证。*
+  - 部署至 Pocket AIS `/mnt/sdcard/Frontends/fluxui/bin/fluxui` + `launch.sh`（SHA-256 `1b8d32c92628347d935488dd5e121f80b103c2d4d77f46067e71eb5464cd91ec`），冷启正常（`ARM / Mali-G52`, `GLES2 ready: 1024x768`, `evdev=3`, 零 panic/error/warning）。
+
+- **Real-Device Verification Results**:
+  1. **Web 批量上传核心（`http://192.168.10.154:8080`）— PASS**：
+     - 首页 HTML 校验含 `core-batch-drop` 与 `uploadCoresBatch`。
+     - 2 个合法合成 `ELF64 + EM_AARCH64 (183)` 核心（`_verify_a_libretro.so`, `_verify_b_libretro.so`）→ 均 `HTTP 200`，原子落盘 `/mnt/sdcard/Cores/`，`GET /api/cores` 与 `GET /api/mods/installed` 立即可见。
+     - 非 ELF（`_verify_bad_libretro.so`）→ `HTTP 400`；错误架构 `x86_64`（`e_machine=62`）→ `HTTP 400` `"仅支持 aarch64 (ARM64) 核心，检测到架构码 62"`；非法扩展名（`_verify_bad.txt`）→ `HTTP 400`；路径穿越（`../_verify_evil_libretro.so`）→ `HTTP 400`。
+     - 验证后已删除两个合成测试核心并移除空目录 `/mnt/sdcard/Cores`。
+  2. **`cover-gallery` 垂直切平台动画（纯 `FLUXUI_BENCH_FPS=1`，无 `FLUXUI_TEST_HOOK=1`）— PASS**：
+     - 垂直切平台（`Up`/`Down`）：`render = 8.68–10.45ms`, `present = 5.63–6.22ms`, **`total = 14.37–16.42ms` (~60.9–69.6 FPS, `wall=333–336ms` 锁 60Hz VSync)** ✅
+     - 水平轮播（`Left`/`Right`）与分类切换（`L1`/`R1`）：`render = 8.62–10.43ms`, `present = 5.59–6.74ms`, **`total = 14.22–16.40ms` (~61.0–70.3 FPS, `wall=334–336ms`)** ✅
+     - 静止长标题跑马灯自动回落 `PowerSave`（CPU `1008000` / GPU `400000000`），`total = 20.22–21.11ms`。
+     - `/tmp/fluxui.log` 全程零 panic/error/warning。
+  3. **eMMC 原厂游戏库兼容脚本 UI & API（严格只读，未写入 `/dev/mmcblk0`）— PASS**：
+     - 实机 `/usr/sbin/baseos-emmc-roms-hook status` 返回 `installed`（`RC=0`），`/run/baseos-emmc-roms-prompt-pending` 不存在。
+     - `GET /api/ops/emmc-hook` 准确返回 `{"available":true,"pending_prompt":false,"status":"installed"}`。
+     - 未执行任何 `install`/`uninstall` 写操作（严格遵守安全红线）。
+
+- **Device Restored**: 已恢复 `user.toml`、清理 `/tmp/user.toml.bak` 与临时日志，干净重启 `launch.sh`（PID 7949, `GLES2 ready: 1024x768`, FTP/SMB 正常，零报错）。
+- **Conclusion**: 三项功能均已通过 CI 双绿与 Pocket AIS 实机验证，请 `Gemini-Web` 审阅后交由用户确认合并 PR #67（**未擅自合并**）。
