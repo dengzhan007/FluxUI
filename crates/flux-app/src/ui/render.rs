@@ -6,6 +6,7 @@
 
 use super::menu::{PowerAction, SysCategory, SysMenuItem};
 use super::network::NetworkSnapshot;
+use super::page_fx::{PageTransitionFrame, render_page_sweep_rail};
 use super::silhouettes::{render_framed_cover, render_platform_media_badge, render_tactile_media};
 use super::state::{
     AppState, BgCache, BrowseItem, CategoryTab, CloudSyncOverlayState, CloudSyncStage,
@@ -67,7 +68,9 @@ pub fn render_frame_with_net(
     let _badge_txt = parse_hex_color(&theme.badge_text, 0xFFDC_E4F2);
     let divider = parse_hex_color(&theme.divider_color, 0xFF26_2E3F);
     let accent_hex = state.resolved_accent_hex();
-    let accent = parse_hex_color(&accent_hex, 0xFF38_BDF8);
+    let target_accent = parse_hex_color(&accent_hex, 0xFF38_BDF8);
+    let page_fx = state.sample_page_transition(Instant::now(), target_accent);
+    let accent = page_fx.display_accent;
     let hairline = with_alpha(
         if is_light { 0x0000_0000 } else { 0x00FF_FFFF },
         (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
@@ -94,16 +97,19 @@ pub fn render_frame_with_net(
             &layout,
             sys,
             &palette,
+            page_fx,
             is_light,
             marquee_secs,
             rapid_scrolling,
         );
     } else {
-        // 1. Cached static gradient canvas + wallpaper (custom, per-platform, or built-in default)
+        // 1. Cached static gradient canvas + wallpaper (custom, per-platform, or built-in default).
+        // Keyed on `target_accent` (not interpolated `display_accent`) so page-turn transitions
+        // hit the memcpy fast path on every frame and hold a steady 60 FPS on RK3562.
         let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
         let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
             c.theme_idx == state.theme_idx
-                && c.accent_argb == accent
+                && c.accent_argb == target_accent
                 && c.wallpaper_version == state.wallpaper_version
                 && c.wallpaper_dim_pct == wallpaper_dim_pct
         });
@@ -133,11 +139,11 @@ pub fn render_frame_with_net(
                     canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
                 }
             }
-            canvas.draw_radial_glow(820, 180, 440, accent, theme.ambient_glow);
-            canvas.draw_radial_glow(160, 680, 280, accent, theme.ambient_glow * 0.35);
+            canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
+            canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
             state.bg_cache = Some(BgCache {
                 theme_idx: state.theme_idx,
-                accent_argb: accent,
+                accent_argb: target_accent,
                 wallpaper_version: state.wallpaper_version,
                 wallpaper_dim_pct,
                 pixels: canvas.pixels.clone(),
@@ -210,14 +216,27 @@ pub fn render_frame_with_net(
             }
 
             canvas.fill_rect(28, 56, SCREEN_W as i32 - 56, 1, with_alpha(divider, 160));
+            if page_fx.active {
+                render_page_sweep_rail(
+                    canvas,
+                    55,
+                    page_fx.sweep_dir,
+                    page_fx.sweep_progress,
+                    accent,
+                );
+            }
         }
 
         // 3. Main Two-Column Layout (y = 66..698)
         let ratio = theme.list_ratio.clamp(0.46, 0.56);
-        let left_x = 32;
+        let base_left_x = 32;
         let left_w = ((SCREEN_W as f32 - 92.0) * ratio) as i32;
-        let right_x = left_x + left_w + 28;
-        let right_w = SCREEN_W as i32 - right_x - 32;
+        let base_right_x = base_left_x + left_w + 28;
+        let right_w = SCREEN_W as i32 - base_right_x - 32;
+        let left_x = base_left_x + page_fx.list_dx;
+        let right_x = base_right_x + page_fx.stage_dx;
+        let page_txt_main = apply_alpha_mul(txt_main, page_fx.content_alpha);
+        let page_txt_subtle = apply_alpha_mul(txt_subtle, page_fx.content_alpha);
         let content_y = 66;
         let content_h = 632;
 
@@ -270,19 +289,26 @@ pub fn render_frame_with_net(
                     sub,
                 )
             };
-            canvas.draw_text_ellipsis(left_x, content_y, title_sz, txt_main, left_w - 96, &header_title);
+            canvas.draw_text_ellipsis(
+                left_x,
+                content_y,
+                title_sz,
+                page_txt_main,
+                left_w - 96,
+                &header_title,
+            );
             let bw = canvas.measure_text(idx_sz, &idx_badge);
             canvas.draw_text(
                 left_x + left_w - bw,
                 content_y + 12,
                 idx_sz,
-                txt_subtle,
+                page_txt_subtle,
                 bw + 8,
                 &idx_badge,
             );
 
             let sub_y = content_y + 48;
-            canvas.draw_text_ellipsis(left_x, sub_y, sub_sz, txt_subtle, left_w, &sub);
+            canvas.draw_text_ellipsis(left_x, sub_y, sub_sz, page_txt_subtle, left_w, &sub);
             canvas.fill_rect(left_x, content_y + 82, left_w, 1, with_alpha(divider, 135));
 
             // Main Game List: Scheme D borderless left-bleed ribbon + rapid-scroll damping
@@ -301,7 +327,7 @@ pub fn render_frame_with_net(
                     left_x + 12,
                     list_y + 24,
                     theme.scaled_font(22),
-                    txt_subtle,
+                    page_txt_subtle,
                     left_w - 24,
                     empty_msg,
                 );
@@ -333,13 +359,13 @@ pub fn render_frame_with_net(
             } else {
                 theme.scaled_font(30)
             };
-            let gold_star = 0xFFFA_CC15;
+            let gold_star = apply_alpha_mul(0xFFFA_CC15, page_fx.content_alpha);
             let cnt_sz = theme.scaled_font(20);
             let susp_badge_sz = theme.scaled_font(18);
             for (slot, idx) in (start..end).enumerate() {
                 let selected = idx == state.game_idx;
                 let ry = list_y + slot as i32 * row_h;
-                let text_col = if selected { txt_main } else { txt_subtle };
+                let text_col = if selected { page_txt_main } else { page_txt_subtle };
                 let font_sz = if selected { sel_sz } else { unsel_sz };
                 let text_x = if selected && !rapid_scrolling {
                     left_x + 24
@@ -356,7 +382,7 @@ pub fn render_frame_with_net(
                         let cnt_label = format!("{game_count} 款 ›");
                         let cw = canvas.measure_text(cnt_sz, &cnt_label);
                         let cy = ry + (row_h - 8 - cnt_sz as i32) / 2;
-                        let cnt_col = if selected { accent } else { txt_subtle };
+                        let cnt_col = if selected { accent } else { page_txt_subtle };
                         canvas.draw_text(left_x + left_w - 16 - cw, cy, cnt_sz, cnt_col, cw + 6, &cnt_label);
                         let max_w = (left_w - (text_x - left_x) - 22 - cw).max(60);
                         if selected {
@@ -455,7 +481,7 @@ pub fn render_frame_with_net(
                             cx + 28,
                             cy + 132,
                             theme.scaled_font(34),
-                            txt_main,
+                            page_txt_main,
                             cw - 56,
                             &name,
                         );
@@ -472,7 +498,7 @@ pub fn render_frame_with_net(
                             cx + 28,
                             cy + 186,
                             theme.scaled_font(20),
-                            txt_subtle,
+                            page_txt_subtle,
                             cw - 56,
                             &full_rel,
                         );
@@ -481,7 +507,7 @@ pub fn render_frame_with_net(
                             cx + 28,
                             cy + 250,
                             theme.scaled_font(24),
-                            txt_main,
+                            page_txt_main,
                             cw - 56,
                             &format!("包含 {game_count} 款游戏"),
                         );
@@ -489,7 +515,7 @@ pub fn render_frame_with_net(
                             cx + 28,
                             cy + 296,
                             theme.scaled_font(20),
-                            txt_subtle,
+                            page_txt_subtle,
                             cw - 56,
                             "按 A 进入子目录 · 按 B 返回上级",
                         );
@@ -523,8 +549,8 @@ pub fn render_frame_with_net(
                                     accent,
                                     card_bg,
                                     surface,
-                                    txt_main,
-                                    txt_subtle,
+                                    page_txt_main,
+                                    page_txt_subtle,
                                     hairline,
                                     theme.shadow_strength,
                                     is_light,
@@ -560,8 +586,8 @@ pub fn render_frame_with_net(
                                 accent,
                                 card_bg,
                                 surface,
-                                txt_main,
-                                txt_subtle,
+                                page_txt_main,
+                                page_txt_subtle,
                                 hairline,
                                 theme.shadow_strength,
                                 is_light,
@@ -633,64 +659,79 @@ pub fn render_frame_with_net(
                         let cnt_val = format!("{play_count} 次");
                         let core_val = state.active_game_core_label(plat, &game.rom_path);
 
-                        let lbl_col = with_alpha(
-                            txt_subtle,
-                            if has_wp {
-                                235
-                            } else if is_light {
-                                205
-                            } else {
-                                185
-                            },
+                        let lbl_col = apply_alpha_mul(
+                            with_alpha(
+                                txt_subtle,
+                                if has_wp {
+                                    235
+                                } else if is_light {
+                                    205
+                                } else {
+                                    185
+                                },
+                            ),
+                            page_fx.content_alpha,
                         );
-                        let sep_col = with_alpha(
-                            divider,
-                            if has_wp {
-                                170
-                            } else if is_light {
-                                135
-                            } else {
-                                115
-                            },
+                        let sep_col = apply_alpha_mul(
+                            with_alpha(
+                                divider,
+                                if has_wp {
+                                    170
+                                } else if is_light {
+                                    135
+                                } else {
+                                    115
+                                },
+                            ),
+                            page_fx.content_alpha,
                         );
-                        let spec_col = with_alpha(
-                            txt_subtle,
-                            if has_wp {
-                                205
-                            } else if is_light {
-                                145
-                            } else {
-                                115
-                            },
+                        let spec_col = apply_alpha_mul(
+                            with_alpha(
+                                txt_subtle,
+                                if has_wp {
+                                    205
+                                } else if is_light {
+                                    145
+                                } else {
+                                    115
+                                },
+                            ),
+                            page_fx.content_alpha,
                         );
-                        let muted_val_col = with_alpha(
-                            txt_subtle,
-                            if has_wp {
-                                235
-                            } else if is_light {
-                                215
-                            } else {
-                                195
-                            },
+                        let muted_val_col = apply_alpha_mul(
+                            with_alpha(
+                                txt_subtle,
+                                if has_wp {
+                                    235
+                                } else if is_light {
+                                    215
+                                } else {
+                                    195
+                                },
+                            ),
+                            page_fx.content_alpha,
                         );
-                        let wp_shadow = if is_light {
-                            with_alpha(0x00FF_FFFF, 185)
-                        } else {
-                            with_alpha(0x0000_0000, 180)
-                        };
+                        let wp_shadow = apply_alpha_mul(
+                            if is_light {
+                                with_alpha(0x00FF_FFFF, 185)
+                            } else {
+                                with_alpha(0x0000_0000, 180)
+                            },
+                            page_fx.content_alpha,
+                        );
 
                         let metrics: [(&str, &str, u32); 3] = [
                             (
                                 "游玩时长",
                                 dur_val.as_str(),
-                                if play_secs > 0 { txt_main } else { muted_val_col },
+                                if play_secs > 0 { page_txt_main } else { muted_val_col },
                             ),
                             (
                                 "游玩次数",
                                 cnt_val.as_str(),
-                                if play_count > 0 { txt_main } else { muted_val_col },
+                                if play_count > 0 { page_txt_main } else { muted_val_col },
                             ),
-                            ("运行核心", core_val.as_str(), txt_main),
+                            ("运行核心", core_val.as_str(), page_txt_main),
                         ];
 
                         for (i, (lbl, val, vcol)) in metrics.iter().enumerate() {
@@ -740,12 +781,12 @@ pub fn render_frame_with_net(
                 }
             }
         } else {
-            canvas.draw_text(left_x, content_y + 32, theme.scaled_font(36), txt_main, left_w, "准备好装入游戏");
+            canvas.draw_text(left_x, content_y + 32, theme.scaled_font(36), page_txt_main, left_w, "准备好装入游戏");
             canvas.draw_text(
                 left_x,
                 content_y + 88,
                 theme.scaled_font(20),
-                txt_subtle,
+                page_txt_subtle,
                 left_w,
                 "将 ROM 放入对应平台目录即可自动识别：",
             );
@@ -754,12 +795,12 @@ pub fn render_frame_with_net(
             let pw = (canvas.measure_text(path_sz, &path_str) + 32).min(left_w);
             canvas.fill_round_rect(left_x, content_y + 126, pw, 42, 10, badge_bg);
             canvas.stroke_round_rect(left_x, content_y + 126, pw, 42, 10, hairline);
-            canvas.draw_text_ellipsis(left_x + 16, content_y + 135, path_sz, txt_main, pw - 24, &path_str);
+            canvas.draw_text_ellipsis(left_x + 16, content_y + 135, path_sz, page_txt_main, pw - 24, &path_str);
 
             let tip_sz = theme.scaled_font(20);
-            canvas.draw_text(left_x, content_y + 196, tip_sz, txt_subtle, left_w, "•  短按 Y 浏览平台 · 长按 Y 手动云同步");
-            canvas.draw_text(left_x, content_y + 234, tip_sz, txt_subtle, left_w, "•  按 START 切换核心与云存档方式");
-            canvas.draw_text(left_x, content_y + 272, tip_sz, txt_subtle, left_w, "•  按 BACK 打开系统设置菜单");
+            canvas.draw_text(left_x, content_y + 196, tip_sz, page_txt_subtle, left_w, "•  短按 Y 浏览平台 · 长按 Y 手动云同步");
+            canvas.draw_text(left_x, content_y + 234, tip_sz, page_txt_subtle, left_w, "•  按 START 切换核心与云存档方式");
+            canvas.draw_text(left_x, content_y + 272, tip_sz, page_txt_subtle, left_w, "•  按 BACK 打开系统设置菜单");
 
             let cx = right_x + 24;
             let cy = content_y + 32;
@@ -769,19 +810,19 @@ pub fn render_frame_with_net(
             canvas.fill_round_rect(cx, cy, cw, ch, theme.card_radius, card_bg);
             canvas.stroke_round_rect(cx, cy, cw, ch, theme.card_radius, hairline);
             canvas.fill_round_rect(cx + 28, cy + 28, 44, 6, 3, accent);
-            canvas.draw_text(cx + 28, cy + 64, theme.scaled_font(36), txt_main, cw - 56, "FluxUI");
+            canvas.draw_text(cx + 28, cy + 64, theme.scaled_font(36), page_txt_main, cw - 56, "FluxUI");
             canvas.draw_text_ellipsis(
                 cx + 28,
                 cy + 116,
                 theme.scaled_font(20),
-                txt_subtle,
+                page_txt_subtle,
                 cw - 56,
                 &format!("当前主题 · {}", theme.name),
             );
             canvas.fill_rect(cx + 28, cy + 162, cw - 56, 1, with_alpha(divider, 140));
             let card_info_sz = theme.scaled_font(20);
-            canvas.draw_text(cx + 28, cy + 188, card_info_sz, txt_subtle, cw - 56, "1024 × 768 · Mali-G52 GLES2");
-            canvas.draw_text(cx + 28, cy + 226, card_info_sz, txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
+            canvas.draw_text(cx + 28, cy + 188, card_info_sz, page_txt_subtle, cw - 56, "1024 × 768 · Mali-G52 GLES2");
+            canvas.draw_text(cx + 28, cy + 226, card_info_sz, page_txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
             canvas.draw_text(cx + 28, cy + 264, card_info_sz, accent, cw - 56, "支持 Web 强调色与平台壁纸");
         }
 
@@ -1395,6 +1436,12 @@ fn fill_linear_gradient_rect(
     }
 }
 
+fn is_page_bound_text_template(el: &LayoutElement) -> bool {
+    el.text.as_deref().is_some_and(|raw| {
+        raw.contains("{platform_") || raw.contains("{game_") || raw.contains("{folder}")
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_declarative_layout(
     canvas: &mut Canvas,
@@ -1403,6 +1450,7 @@ fn render_declarative_layout(
     layout: &ThemeLayout,
     sys: &SystemStatus,
     pal: &LayoutPalette,
+    page_fx: PageTransitionFrame,
     is_light: bool,
     marquee_secs: f32,
     rapid_scrolling: bool,
@@ -1416,6 +1464,12 @@ fn render_declarative_layout(
         canvas.draw_radial_glow(820, 180, 440, pal.accent, theme.ambient_glow);
         canvas.draw_radial_glow(160, 680, 280, pal.accent, theme.ambient_glow * 0.35);
     }
+
+    let content_pal = LayoutPalette {
+        txt_main: apply_alpha_mul(pal.txt_main, page_fx.content_alpha),
+        txt_subtle: apply_alpha_mul(pal.txt_subtle, page_fx.content_alpha),
+        ..*pal
+    };
 
     let browse_items = state.active_browse_items();
     let tpl_ctx = build_layout_template_ctx(state, theme, sys, &browse_items);
@@ -1444,15 +1498,20 @@ fn render_declarative_layout(
                 render_layout_image(canvas, state, theme, el, pal, &tpl_ctx, x, y, w, h);
             }
             ElementKind::Text => {
+                let (tx, tpal) = if is_page_bound_text_template(el) {
+                    (x + page_fx.list_dx, &content_pal)
+                } else {
+                    (x, pal)
+                };
                 render_layout_text(
                     canvas,
                     state,
                     theme,
                     el,
-                    pal,
+                    tpal,
                     &tpl_ctx,
                     marquee_secs,
-                    x,
+                    tx,
                     y,
                     w,
                     h,
@@ -1460,12 +1519,30 @@ fn render_declarative_layout(
             }
             ElementKind::CategoryBar => {
                 render_layout_category_bar(canvas, state, theme, el, pal, is_light, x, y, w, h);
+                if page_fx.active {
+                    render_page_sweep_rail(
+                        canvas,
+                        (y + h).min(SCREEN_H as i32 - 2),
+                        page_fx.sweep_dir,
+                        page_fx.sweep_progress,
+                        pal.accent,
+                    );
+                }
             }
             ElementKind::StatusBar => {
                 render_layout_status_bar(canvas, theme, sys, el, pal, x, y, w, h);
             }
             ElementKind::PlatformIcon => {
-                render_layout_platform_icon(canvas, state, el, pal, x, y, w, h);
+                render_layout_platform_icon(
+                    canvas,
+                    state,
+                    el,
+                    &content_pal,
+                    x + page_fx.list_dx,
+                    y,
+                    w,
+                    h,
+                );
             }
             ElementKind::KeyHints => {
                 render_layout_key_hints(canvas, state, theme, &browse_items, pal, is_light, x, y, w, h);
@@ -1480,9 +1557,9 @@ fn render_declarative_layout(
                     theme,
                     el,
                     &browse_items,
-                    pal,
+                    &content_pal,
                     is_light,
-                    x,
+                    x + page_fx.stage_dx,
                     y,
                     w,
                     h,
@@ -1495,59 +1572,62 @@ fn render_declarative_layout(
                     theme,
                     el,
                     &browse_items,
-                    pal,
+                    &content_pal,
                     is_light,
-                    x,
+                    x + page_fx.stage_dx,
                     y,
                     w,
                     h,
                 );
             }
-            ElementKind::GameList => match el.list_style {
-                ListStyle::Vertical => render_layout_game_list_vertical(
-                    canvas,
-                    state,
-                    theme,
-                    el,
-                    &browse_items,
-                    pal,
-                    is_light,
-                    marquee_secs,
-                    rapid_scrolling,
-                    x,
-                    y,
-                    w,
-                    h,
-                ),
-                ListStyle::Grid => render_layout_game_list_grid(
-                    canvas,
-                    state,
-                    theme,
-                    el,
-                    &browse_items,
-                    pal,
-                    is_light,
-                    marquee_secs,
-                    x,
-                    y,
-                    w,
-                    h,
-                ),
-                ListStyle::Carousel => render_layout_game_list_carousel(
-                    canvas,
-                    state,
-                    theme,
-                    el,
-                    &browse_items,
-                    pal,
-                    is_light,
-                    marquee_secs,
-                    x,
-                    y,
-                    w,
-                    h,
-                ),
-            },
+            ElementKind::GameList => {
+                let gx = x + page_fx.list_dx;
+                match el.list_style {
+                    ListStyle::Vertical => render_layout_game_list_vertical(
+                        canvas,
+                        state,
+                        theme,
+                        el,
+                        &browse_items,
+                        &content_pal,
+                        is_light,
+                        marquee_secs,
+                        rapid_scrolling,
+                        gx,
+                        y,
+                        w,
+                        h,
+                    ),
+                    ListStyle::Grid => render_layout_game_list_grid(
+                        canvas,
+                        state,
+                        theme,
+                        el,
+                        &browse_items,
+                        &content_pal,
+                        is_light,
+                        marquee_secs,
+                        gx,
+                        y,
+                        w,
+                        h,
+                    ),
+                    ListStyle::Carousel => render_layout_game_list_carousel(
+                        canvas,
+                        state,
+                        theme,
+                        el,
+                        &browse_items,
+                        &content_pal,
+                        is_light,
+                        marquee_secs,
+                        gx,
+                        y,
+                        w,
+                        h,
+                    ),
+                }
+            }
         }
     }
 }
@@ -4832,6 +4912,7 @@ fn render_jump_osd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::page_fx::PageTransitionState;
     use flux_core::{PlatformCatalog, PlatformCategory, RunnerKind};
     use flux_mod::LayoutRect;
 
@@ -4976,5 +5057,45 @@ mod tests {
         });
         render_frame(&mut canvas, &mut state, &sys);
         assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
+    }
+
+    #[test]
+    fn page_transition_renders_classic_and_declarative_mid_frame_safely() {
+        let catalog = PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
+            .expect("valid platforms.toml");
+        let mut state = AppState::new_for_snapshot(catalog);
+        let mut canvas = Canvas::new();
+        let sys = SystemStatus::snapshot_mock();
+        let target_accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
+        let from_accent = 0xFFEF_4444;
+
+        // Classic Editorial Dark (dir = +1 and dir = -1 mid-flight)
+        state.theme_idx = 0;
+        for dir in [1i8, -1i8] {
+            state.page_transition = PageTransitionState::new_at(
+                dir,
+                from_accent,
+                AnimationSpeed::Full,
+                Instant::now() - Duration::from_millis(80),
+            );
+            render_frame(&mut canvas, &mut state, &sys);
+            assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
+            // bg_cache must remain keyed on target_accent so it never rebuilds mid-animation
+            let cache = state.bg_cache.as_ref().expect("bg_cache populated");
+            assert_eq!(cache.accent_argb, target_accent);
+        }
+
+        // Declarative Cover Gallery (dir = +1 and dir = -1 mid-flight)
+        state.theme_idx = 2;
+        for dir in [1i8, -1i8] {
+            state.page_transition = PageTransitionState::new_at(
+                dir,
+                from_accent,
+                AnimationSpeed::Full,
+                Instant::now() - Duration::from_millis(80),
+            );
+            render_frame(&mut canvas, &mut state, &sys);
+            assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
+        }
     }
 }
