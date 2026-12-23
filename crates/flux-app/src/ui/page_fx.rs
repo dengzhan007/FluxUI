@@ -1,7 +1,7 @@
 //! Directional platform / category page-turn transition animation.
 //!
 //! Designed for solid 60 FPS on RK3562 (`1024×768` software `Canvas`):
-//! - Time-based cubic ease-out horizontal slide with subtle left/right parallax.
+//! - Time-based blended quad/cubic ease-out horizontal slide with subtle left/right parallax.
 //! - Smooth quadratic ease-out content opacity ramp and ARGB accent-color interpolation
 //!   (leaving `bg_cache` keyed on the target accent to avoid per-frame radial-glow rebuilds).
 //! - Interruptible on rapid `Left`/`Right`/`L1`/`R1` presses with continuous accent hue handoff.
@@ -67,13 +67,15 @@ pub fn lerp_argb(from: u32, to: u32, t: f32) -> u32 {
 }
 
 impl PageTransitionState {
-    pub const LIST_SLIDE_PX: f32 = 48.0;
-    pub const STAGE_SLIDE_PX: f32 = 64.0;
+    /// Horizontal slide distances (tuned so `STAGE_SLIDE_PX - LIST_SLIDE_PX = 20px < 28px` column
+    /// gutter, guaranteeing zero left/right column overlap even at `t = 0`).
+    pub const LIST_SLIDE_PX: f32 = 64.0;
+    pub const STAGE_SLIDE_PX: f32 = 84.0;
 
     pub fn duration_for(speed: AnimationSpeed) -> u32 {
         match speed {
-            AnimationSpeed::Full => 220,
-            AnimationSpeed::Fast => 120,
+            AnimationSpeed::Full => 360,
+            AnimationSpeed::Fast => 200,
             AnimationSpeed::Off => 0,
         }
     }
@@ -107,18 +109,20 @@ impl PageTransitionState {
         self.progress_at(now) >= 1.0
     }
 
-    /// Cubic ease-out remaining offset (`dir * max_px` at `t=0` -> `0` at `t=1`).
+    /// Smooth blended quad/cubic ease-out remaining offset (`dir * max_px` at `t=0` -> `0` at `t=1`).
+    /// Keeps mid-flight motion visibly legible across the full 360 ms window with a gentle zero-velocity landing.
     pub fn slide_offset_px(&self, progress: f32, max_px: f32) -> i32 {
         let inv = 1.0 - progress.clamp(0.0, 1.0);
-        let rem = inv * inv * inv;
+        let inv2 = inv * inv;
+        let rem = 0.4 * inv2 + 0.6 * inv2 * inv;
         (self.dir as f32 * max_px * rem).round() as i32
     }
 
-    /// Smooth quadratic ease-out content opacity (`0.18` at `t=0` -> `1.0` at `t=1`).
+    /// Smooth quadratic ease-out content opacity (`0.15` at `t=0` -> `1.0` at `t=1`).
     pub fn content_alpha(progress: f32) -> f32 {
         let p = progress.clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - p) * (1.0 - p);
-        0.18 + 0.82 * ease
+        0.15 + 0.85 * ease
     }
 
     /// Quadratic ease-out factor (`0.0` -> `1.0`) for smooth accent color transition.
@@ -150,9 +154,10 @@ pub fn render_page_sweep_rail(canvas: &mut Canvas, y: i32, dir: i8, progress: f3
     if dir == 0 || p >= 1.0 || y < 0 || y + 1 >= SCREEN_H as i32 {
         return;
     }
-    let ease = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);
+    let inv = 1.0 - p;
+    let ease = 1.0 - (0.4 * inv * inv + 0.6 * inv * inv * inv);
     // Fade in fast and dissolve smoothly as the page settles.
-    let env = ((p / 0.15).min(1.0) * (1.0 - p)).clamp(0.0, 1.0);
+    let env = ((p / 0.14).min(1.0) * (1.0 - p)).clamp(0.0, 1.0);
     let peak_alpha = (env * 235.0).round() as u32;
     if peak_alpha == 0 {
         return;
@@ -160,7 +165,7 @@ pub fn render_page_sweep_rail(canvas: &mut Canvas, y: i32, dir: i8, progress: f3
 
     let track_x0 = 28i32;
     let track_w = (SCREEN_W as i32) - 56;
-    let seg_w = 240i32;
+    let seg_w = 260i32;
     let head_t = if dir > 0 { 1.0 - ease } else { ease };
     let center_x = track_x0 + (head_t * track_w as f32).round() as i32;
     let x0 = (center_x - seg_w / 2).max(track_x0);
@@ -210,27 +215,27 @@ mod tests {
         assert!(PageTransitionState::new_at(1, 0xFF38_BDF8, AnimationSpeed::Off, t0).is_none());
 
         let fast = PageTransitionState::new_at(-1, 0xFF38_BDF8, AnimationSpeed::Fast, t0).unwrap();
-        assert_eq!(fast.duration_ms, 120);
+        assert_eq!(fast.duration_ms, 200);
         assert_eq!(fast.dir, -1);
 
         let full = PageTransitionState::new_at(1, 0xFFFF_0000, AnimationSpeed::Full, t0).unwrap();
-        assert_eq!(full.duration_ms, 220);
+        assert_eq!(full.duration_ms, 360);
 
         let f0 = full.sample_at(t0, 0xFF00_00FF);
         assert!(f0.active);
-        assert_eq!(f0.list_dx, 48);
-        assert_eq!(f0.stage_dx, 64);
+        assert_eq!(f0.list_dx, 64);
+        assert_eq!(f0.stage_dx, 84);
         assert!(f0.stage_dx > f0.list_dx);
-        assert!((f0.content_alpha - 0.18).abs() < 0.01);
+        assert!((f0.content_alpha - 0.15).abs() < 0.01);
         assert_eq!(f0.display_accent, 0xFFFF_0000);
 
-        let f_mid = full.sample_at(t0 + Duration::from_millis(110), 0xFF00_00FF);
+        let f_mid = full.sample_at(t0 + Duration::from_millis(180), 0xFF00_00FF);
         assert!(f_mid.active);
-        assert!(f_mid.list_dx > 0 && f_mid.list_dx < 48);
+        assert!(f_mid.list_dx > 0 && f_mid.list_dx < 64);
         assert!(f_mid.stage_dx > f_mid.list_dx);
         assert!(f_mid.content_alpha > 0.7 && f_mid.content_alpha < 1.0);
 
-        let f_end = full.sample_at(t0 + Duration::from_millis(240), 0xFF00_00FF);
+        let f_end = full.sample_at(t0 + Duration::from_millis(380), 0xFF00_00FF);
         assert!(!f_end.active);
         assert_eq!(f_end.list_dx, 0);
         assert_eq!(f_end.stage_dx, 0);
@@ -246,7 +251,7 @@ mod tests {
         let green = 0xFF00_FF00;
 
         let first = PageTransitionState::new_at(1, red, AnimationSpeed::Full, t0).unwrap();
-        let mid_time = t0 + Duration::from_millis(110);
+        let mid_time = t0 + Duration::from_millis(180);
         let mid_accent = first.sample_at(mid_time, blue).display_accent;
         assert_ne!(mid_accent, red);
         assert_ne!(mid_accent, blue);
@@ -255,7 +260,7 @@ mod tests {
         let second = PageTransitionState::new_at(1, mid_accent, AnimationSpeed::Full, mid_time).unwrap();
         let s0 = second.sample_at(mid_time, green);
         assert_eq!(s0.display_accent, mid_accent);
-        let s_end = second.sample_at(mid_time + Duration::from_millis(250), green);
+        let s_end = second.sample_at(mid_time + Duration::from_millis(380), green);
         assert_eq!(s_end.display_accent, green);
     }
 
