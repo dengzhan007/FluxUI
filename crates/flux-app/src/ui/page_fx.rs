@@ -1,14 +1,17 @@
-//! Directional platform / category page-turn transition animation.
+//! Directional platform / category page-turn & per-platform game launch transition animations.
 //!
 //! Designed for solid 60 FPS on RK3562 (`1024×768` software `Canvas`):
 //! - Time-based blended quad/cubic ease-out slide along either horizontal (`Left`/`Right`/`L1`/`R1`)
 //!   or vertical (`Up`/`Down` in `ListStyle::Carousel` cover-gallery themes) axis with subtle parallax.
 //! - Smooth quadratic ease-out content opacity ramp and ARGB accent-color interpolation
 //!   (leaving `bg_cache` keyed on the target accent to avoid per-frame radial-glow rebuilds).
+//! - Per-platform game launch/exit transitions: CRT power-off/on beam collapse for home consoles,
+//!   arcade, and ports; LCD backlight fade with edge vignette for handheld platforms.
 //! - Interruptible on rapid directional presses with continuous accent hue handoff.
 //! - Honors `AnimationSpeed::{Full, Fast, Off}`.
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W, blend_pixel};
+use flux_core::PlatformCategory;
 use flux_mod::AnimationSpeed;
 use std::time::Instant;
 
@@ -251,6 +254,248 @@ pub fn render_page_sweep_rail(canvas: &mut Canvas, y: i32, dir: i8, progress: f3
     }
 }
 
+/// Visual style of the per-platform game launch / exit transition.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchTransitionStyle {
+    /// Classic CRT TV power-off / power-on deflection collapse & phosphor dot (home consoles, arcade, ports).
+    Crt,
+    /// Smooth handheld LCD backlight dim-off / warm-up fade with subtle edge vignette (handhelds).
+    HandheldLcd,
+}
+
+impl LaunchTransitionStyle {
+    #[allow(dead_code)]
+    pub fn for_platform_category(category: PlatformCategory) -> Self {
+        match category {
+            PlatformCategory::Handheld => Self::HandheldLcd,
+            PlatformCategory::CartConsole
+            | PlatformCategory::DiscConsole
+            | PlatformCategory::Arcade
+            | PlatformCategory::Ports => Self::Crt,
+        }
+    }
+}
+
+/// Direction of a game launch / exit transition.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchTransitionDir {
+    /// UI -> game (`progress 0.0` = full UI snapshot, `1.0` = pure black).
+    EnterGame,
+    /// Game -> UI (`progress 0.0` = pure black, `1.0` = full UI snapshot).
+    ExitGame,
+}
+
+/// Total duration in milliseconds for a game launch / exit transition.
+#[allow(dead_code)]
+pub fn launch_transition_duration_ms(speed: AnimationSpeed) -> u32 {
+    match speed {
+        AnimationSpeed::Full => 300,
+        AnimationSpeed::Fast => 170,
+        AnimationSpeed::Off => 0,
+    }
+}
+
+/// Render a single frame of a per-platform game launch / exit transition onto `canvas`.
+///
+/// `snapshot` must contain the full `SCREEN_W * SCREEN_H` ARGB8888 UI frame captured before
+/// launching (for `EnterGame`) or freshly rendered upon returning (for `ExitGame`).
+/// Zero heap allocations per frame; designed to stay well under 2 ms/frame on RK3562.
+#[allow(dead_code)]
+pub fn render_launch_transition_frame(
+    canvas: &mut Canvas,
+    snapshot: &[u32],
+    style: LaunchTransitionStyle,
+    dir: LaunchTransitionDir,
+    progress: f32,
+    accent: u32,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    // `collapse` is 0.0 at full UI, 1.0 at pure black.
+    let collapse = match dir {
+        LaunchTransitionDir::EnterGame => p,
+        LaunchTransitionDir::ExitGame => 1.0 - p,
+    };
+
+    if snapshot.len() != canvas.pixels.len() {
+        canvas.pixels.fill(0xFF00_0000);
+        return;
+    }
+    if collapse <= 0.001 {
+        canvas.pixels.copy_from_slice(snapshot);
+        return;
+    }
+    if collapse >= 0.999 {
+        canvas.pixels.fill(0xFF00_0000);
+        return;
+    }
+
+    match style {
+        LaunchTransitionStyle::Crt => render_crt_transition_frame(canvas, snapshot, collapse, accent),
+        LaunchTransitionStyle::HandheldLcd => {
+            render_handheld_lcd_transition_frame(canvas, snapshot, collapse)
+        }
+    }
+}
+
+fn render_crt_transition_frame(canvas: &mut Canvas, snapshot: &[u32], collapse: f32, accent: u32) {
+    const BLACK: u32 = 0xFF00_0000;
+    canvas.pixels.fill(BLACK);
+
+    let cy = (SCREEN_H / 2) as i32;
+    let cx = (SCREEN_W / 2) as i32;
+    let phosphor_tint = lerp_argb(0xFFFF_FFFF, accent | 0xFF00_0000, 0.28);
+
+    if collapse < 0.65 {
+        // Phase 1: Vertical deflection collapse toward center scanline with slight horizontal pinch
+        // and intensifying phosphor bloom as beam energy concentrates into fewer lines.
+        let t1 = (collapse / 0.65).clamp(0.0, 1.0);
+        let smooth = t1 * t1 * (3.0 - 2.0 * t1);
+        let scale_y = (1.0 - smooth).max(0.006);
+        let scale_x = 1.0 - 0.08 * t1 * t1;
+
+        let half_h = ((SCREEN_H as f32 * 0.5) * scale_y).round().max(1.0) as i32;
+        let half_w = ((SCREEN_W as f32 * 0.5) * scale_x).round().max(2.0) as i32;
+        let y0 = (cy - half_h).max(0);
+        let y1 = (cy + half_h).min(SCREEN_H as i32 - 1);
+        let x0 = (cx - half_w).max(0);
+        let x1 = (cx + half_w).min(SCREEN_W as i32 - 1);
+        let dst_h = (y1 - y0 + 1).max(1) as usize;
+        let dst_w = (x1 - x0 + 1).max(1) as usize;
+
+        // Additive brightness boost concentrates near the end of vertical collapse.
+        let boost = (t1 * t1 * 150.0).round() as u32;
+
+        for dy in 0..dst_h {
+            let py = (y0 as usize) + dy;
+            let sy = ((dy * SCREEN_H) / dst_h).min(SCREEN_H - 1);
+            let src_row = sy * SCREEN_W;
+            let dst_row = py * SCREEN_W;
+            for dx in 0..dst_w {
+                let px = (x0 as usize) + dx;
+                let sx = ((dx * SCREEN_W) / dst_w).min(SCREEN_W - 1);
+                let c = snapshot[src_row + sx];
+                let r = (((c >> 16) & 0xFF) + boost).min(255);
+                let g = (((c >> 8) & 0xFF) + boost).min(255);
+                let b = ((c & 0xFF) + boost).min(255);
+                canvas.pixels[dst_row + px] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+
+        // Subtle 1px phosphor edge highlight on top and bottom edges of the collapsing raster.
+        let edge_a = ((t1 * 190.0).round() as u32).clamp(0, 220);
+        if edge_a > 0 {
+            let edge_col = (edge_a << 24) | (phosphor_tint & 0x00FF_FFFF);
+            for &ey in &[y0, y1] {
+                let row = ey as usize * SCREEN_W;
+                for px in (x0 as usize)..=(x1 as usize) {
+                    canvas.pixels[row + px] = blend_pixel(canvas.pixels[row + px], edge_col);
+                }
+            }
+        }
+    } else {
+        // Phase 2: Bright horizontal scanline collapses into a glowing center phosphor dot & fades out.
+        let t2 = ((collapse - 0.65) / 0.35).clamp(0.0, 1.0);
+        let env = (1.0 - t2 * t2).clamp(0.0, 1.0);
+        if env <= 0.01 {
+            return;
+        }
+
+        let inv = 1.0 - t2;
+        let half_w = ((SCREEN_W as f32 * 0.46) * inv * inv).round() as i32;
+        let rgb = phosphor_tint & 0x00FF_FFFF;
+
+        // Horizontal glowing line (2px core + soft 2px vertical halo)
+        if half_w > 0 {
+            let lx0 = (cx - half_w).max(0);
+            let lx1 = (cx + half_w).min(SCREEN_W as i32 - 1);
+            let half_f = (half_w as f32).max(1.0);
+            for oy in -2i32..=2 {
+                let py = cy + oy;
+                if py < 0 || py >= SCREEN_H as i32 {
+                    continue;
+                }
+                let v_falloff = match oy.abs() {
+                    0 => 1.0f32,
+                    1 => 0.65,
+                    _ => 0.25,
+                };
+                let row = py as usize * SCREEN_W;
+                for px in lx0..=lx1 {
+                    let h_dist = ((px - cx).abs() as f32 / half_f).clamp(0.0, 1.0);
+                    let h_falloff = 1.0 - 0.65 * h_dist * h_dist;
+                    let a = (255.0 * env * v_falloff * h_falloff)
+                        .round()
+                        .clamp(0.0, 255.0) as u32;
+                    if a > 0 {
+                        let src = (a << 24) | rgb;
+                        canvas.pixels[row + px as usize] =
+                            blend_pixel(canvas.pixels[row + px as usize], src);
+                    }
+                }
+            }
+        }
+
+        // Center phosphor bloom dot
+        let dot_r = (3.5 + 8.5 * env).ceil() as i32;
+        let dot_rf = dot_r as f32;
+        for oy in -dot_r..=dot_r {
+            let py = cy + oy;
+            if py < 0 || py >= SCREEN_H as i32 {
+                continue;
+            }
+            let row = py as usize * SCREEN_W;
+            for ox in -dot_r..=dot_r {
+                let px = cx + ox;
+                if px < 0 || px >= SCREEN_W as i32 {
+                    continue;
+                }
+                let d = (((ox * ox + oy * oy) as f32).sqrt() / dot_rf).clamp(0.0, 1.0);
+                let falloff = (1.0 - d) * (1.0 - d);
+                let a = (255.0 * env * falloff).round().clamp(0.0, 255.0) as u32;
+                if a > 0 {
+                    // Pure white hot core fading to accent-tinted outer halo
+                    let col = if d < 0.35 {
+                        (a << 24) | 0x00FF_FFFF
+                    } else {
+                        (a << 24) | rgb
+                    };
+                    canvas.pixels[row + px as usize] =
+                        blend_pixel(canvas.pixels[row + px as usize], col);
+                }
+            }
+        }
+    }
+}
+
+fn render_handheld_lcd_transition_frame(canvas: &mut Canvas, snapshot: &[u32], collapse: f32) {
+    // Smooth cubic ease-in-out backlight dimming (`1.0` -> `0.0`), with subtle top/bottom edge
+    // vignette simulating handheld LCD backlight ramp-down / warm-up using integer math.
+    let smooth = collapse * collapse * (3.0 - 2.0 * collapse);
+    let base_keep = (1.0 - smooth).clamp(0.0, 1.0);
+    let half_h = (SCREEN_H as f32) * 0.5;
+    let vignette_strength = 0.28 * collapse;
+
+    for y in 0..SCREEN_H {
+        let ny = ((y as f32 - half_h).abs() / half_h).clamp(0.0, 1.0);
+        let row_keep = (base_keep * (1.0 - vignette_strength * ny * ny)).clamp(0.0, 1.0);
+        let mul = (row_keep * 256.0).round() as u32;
+        let row = y * SCREEN_W;
+        if mul == 0 {
+            canvas.pixels[row..row + SCREEN_W].fill(0xFF00_0000);
+            continue;
+        }
+        for x in 0..SCREEN_W {
+            let c = snapshot[row + x];
+            let r = (((c >> 16) & 0xFF) * mul) >> 8;
+            let g = (((c >> 8) & 0xFF) * mul) >> 8;
+            let b = ((c & 0xFF) * mul) >> 8;
+            canvas.pixels[row + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +639,130 @@ mod tests {
         assert!(canvas.pixels[55 * SCREEN_W..57 * SCREEN_W]
             .iter()
             .all(|&p| p == 0xFF00_0000));
+    }
+
+    #[test]
+    fn launch_transition_style_maps_handheld_vs_crt() {
+        assert_eq!(
+            LaunchTransitionStyle::for_platform_category(PlatformCategory::Handheld),
+            LaunchTransitionStyle::HandheldLcd
+        );
+        for cat in [
+            PlatformCategory::CartConsole,
+            PlatformCategory::DiscConsole,
+            PlatformCategory::Arcade,
+            PlatformCategory::Ports,
+        ] {
+            assert_eq!(
+                LaunchTransitionStyle::for_platform_category(cat),
+                LaunchTransitionStyle::Crt
+            );
+        }
+        assert_eq!(launch_transition_duration_ms(AnimationSpeed::Full), 300);
+        assert_eq!(launch_transition_duration_ms(AnimationSpeed::Fast), 170);
+        assert_eq!(launch_transition_duration_ms(AnimationSpeed::Off), 0);
+    }
+
+    #[test]
+    fn crt_launch_transition_collapses_and_expands_cleanly() {
+        let snapshot = vec![0xFF40_80C0; SCREEN_W * SCREEN_H];
+        let mut canvas = Canvas::new();
+
+        // EnterGame start = full snapshot, end = pure black
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::EnterGame,
+            0.0,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF40_80C0);
+
+        // Phase 1 midpoint: top/bottom letterboxed black, center band lit
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::EnterGame,
+            0.4,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF00_0000);
+        let center_idx = (SCREEN_H / 2) * SCREEN_W + (SCREEN_W / 2);
+        assert_ne!(canvas.pixels[center_idx], 0xFF00_0000);
+
+        // Phase 2 phosphor line & center dot
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::EnterGame,
+            0.78,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF00_0000);
+        assert_ne!(canvas.pixels[center_idx], 0xFF00_0000);
+
+        // EnterGame end = pure black
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::EnterGame,
+            1.0,
+            0xFF38_BDF8,
+        );
+        assert!(canvas.pixels.iter().all(|&p| p == 0xFF00_0000));
+
+        // ExitGame end = full snapshot restored
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::ExitGame,
+            1.0,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF40_80C0);
+    }
+
+    #[test]
+    fn handheld_lcd_transition_dims_smoothly_with_vignette() {
+        let snapshot = vec![0xFF80_8080; SCREEN_W * SCREEN_H];
+        let mut canvas = Canvas::new();
+
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::HandheldLcd,
+            LaunchTransitionDir::EnterGame,
+            0.5,
+            0xFF38_BDF8,
+        );
+        let top_r = (canvas.pixels[SCREEN_W / 2] >> 16) & 0xFF;
+        let mid_r = (canvas.pixels[(SCREEN_H / 2) * SCREEN_W + SCREEN_W / 2] >> 16) & 0xFF;
+        assert!(mid_r > 0 && mid_r < 0x80);
+        assert!(top_r < mid_r, "edge should dim slightly faster than center");
+
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::HandheldLcd,
+            LaunchTransitionDir::EnterGame,
+            1.0,
+            0xFF38_BDF8,
+        );
+        assert!(canvas.pixels.iter().all(|&p| p == 0xFF00_0000));
+
+        render_launch_transition_frame(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::HandheldLcd,
+            LaunchTransitionDir::ExitGame,
+            1.0,
+            0xFF38_BDF8,
+        );
+        assert_eq!(canvas.pixels[0], 0xFF80_8080);
     }
 }
