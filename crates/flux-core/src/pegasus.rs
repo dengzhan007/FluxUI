@@ -5,8 +5,8 @@
 //! - Per-game blocks (`game`, `file`, `files`, `sort-by`, `developer`, `publisher`, `genre`,
 //!   `release`, `players`, multi-line `description` with `.` paragraph breaks, and `assets.*`)
 //! - Auto-discovery of `media/<rom_stem>/boxFront.{png,jpg,jpeg,webp}` (and screenshot/logo fallback)
-//! - Dry-run import planning + safe copy into FluxUI's `Roms/<PLAT>/`, `Imgs/<PLAT>/`,
-//!   and `meta.json` sidecar (display title + description).
+//! - Dry-run import planning + safe copy into FluxUI's `Roms/<PLAT>/`, `Roms/<PLAT>/Imgs/`,
+//!   and `Roms/<PLAT>/pegasus_meta.json` sidecar (display title + description).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -303,14 +303,14 @@ fn resolve_cover_candidate(source_dir: &Path, game: &PegasusGame, rom_stem: &str
     None
 }
 
-/// Build a dry-run import plan from a Pegasus-G platform directory into FluxUI's `Roms/<rom_dir_name>`
-/// and `Imgs/<rom_dir_name>` folders.
+/// Build a dry-run import plan from a Pegasus-G platform directory into FluxUI's
+/// `<roms_root>/<rom_dir_name>` and `<roms_root>/<rom_dir_name>/Imgs/` folders
+/// (matching `scanner::find_imgs_cover`).
 pub fn plan_pegasus_import(
     source_dir: &Path,
     platform_id: &str,
     rom_dir_name: &str,
     roms_root: &Path,
-    imgs_root: &Path,
 ) -> Result<PegasusImportPlan, String> {
     let meta_path = find_pegasus_metadata_file(source_dir)
         .ok_or_else(|| format!("未在 {} 找到 metadata.pegasus.txt", source_dir.display()))?;
@@ -319,7 +319,7 @@ pub fn plan_pegasus_import(
     let col = parse_pegasus_metadata(&raw);
 
     let dst_rom_dir = roms_root.join(rom_dir_name);
-    let dst_img_dir = imgs_root.join(rom_dir_name);
+    let dst_img_dir = dst_rom_dir.join("Imgs");
     let mut plan = PegasusImportPlan {
         platform_id: platform_id.to_string(),
         rom_dir_name: rom_dir_name.to_string(),
@@ -339,7 +339,7 @@ pub fn plan_pegasus_import(
             plan.missing_roms.push(norm_rel);
             continue;
         }
-        let Some(file_name) = src_rom.file_name() else {
+        let Some(file_name) = src_rom.file_name().map(|n| n.to_os_string()) else {
             continue;
         };
         let rom_stem = src_rom
@@ -353,6 +353,7 @@ pub fn plan_pegasus_import(
             let ext = c.extension().and_then(|e| e.to_str()).unwrap_or("png");
             dst_img_dir.join(format!("{rom_stem}.{ext}"))
         });
+        let dst_rom = dst_rom_dir.join(&file_name);
 
         plan.items.push(PegasusImportItem {
             title: if game.title.is_empty() {
@@ -362,7 +363,7 @@ pub fn plan_pegasus_import(
             },
             rom_stem,
             src_rom,
-            dst_rom: dst_rom_dir.join(file_name),
+            dst_rom,
             src_cover,
             dst_cover,
             description: game.description.clone(),
@@ -493,7 +494,6 @@ mod tests {
         let root = std::env::temp_dir().join(format!("fluxui_pegasus_test_{nanos}"));
         let src = root.join("pack_gba");
         let roms = root.join("Roms");
-        let imgs = root.join("Imgs");
 
         fs::create_dir_all(src.join("media/zelda_minish")).unwrap();
         fs::write(src.join("zelda_minish.gba"), b"ROMDATA").unwrap();
@@ -504,7 +504,7 @@ mod tests {
         )
         .unwrap();
 
-        let plan = plan_pegasus_import(&src, "gba", "GBA", &roms, &imgs).unwrap();
+        let plan = plan_pegasus_import(&src, "gba", "GBA", &roms).unwrap();
         assert_eq!(plan.items.len(), 1);
         assert_eq!(plan.missing_roms, vec!["missing.gba"]);
         assert!(plan.items[0].src_cover.is_some());
@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(rep.covers_copied, 1);
         assert_eq!(rep.metadata_entries_written, 1);
         assert!(roms.join("GBA/zelda_minish.gba").is_file());
-        assert!(imgs.join("GBA/zelda_minish.png").is_file());
+        assert!(roms.join("GBA/Imgs/zelda_minish.png").is_file());
         let sidecar = fs::read_to_string(&rep.metadata_sidecar_path).unwrap();
         assert!(sidecar.contains("塞尔达传说 缩小帽"));
 
