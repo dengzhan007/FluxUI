@@ -94,5 +94,5 @@ RETRO_ENVIRONMENT_SET_ROTATION => {
 ### 5.3 CI 与实机部署记录
 
 - `d0dc301` (`SET_ROTATION` + `--smoke-core` PNG dump): CI Run `51363452545` **success**（SHA256 `fe20c18105a38a3152e79a9025c265b487cd376896d82a6eb940af95bf4b43a2`）
-- `mame` 默认核心切换 `fbalpha2012_libretro.so` 提交与最终 CI/部署 SHA256 将在推送部署后补记。
+- `7469d16` (`mame` 默认核心切至 `fbalpha2012_libretro.so`): CI Run `51372108126` **success**（`Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿），已部署至 `/mnt/sdcard/Frontends/fluxui` 并重启（binary SHA256 `fe20c18105a38a3152e79a9025c265b487cd376896d82a6eb940af95bf4b43a2`）。
 - **零写入 `/dev/mmcblk0`**：全部部署仅写入 `/mnt/sdcard/Frontends/fluxui`。
