@@ -1,23 +1,23 @@
-# FluxUI 媒体资源规范（Pocket AIS 1024×768）
+# FluxUI 媒体资源规范（主动兼容天马 G 整合包素材）
 
-本文档明确 FluxUI 在 TF 卡 `/mnt/sdcard` 上的游戏封面（卡带贴纸 / 光盘盘面 / 街机屏幕）、中文标题与简介、背景音乐（BGM）、界面音效（SFX）与天马 G（Pegasus-G）整合包的目录与格式规范。
+本文档明确 FluxUI 在 TF 卡 `/mnt/sdcard` 上的游戏封面（实体卡带 / 光盘 / 街机框体）、中文标题与简介、背景音乐（BGM）、界面音效（SFX）与天马 G（Pegasus-G）整合包的兼容规范。
 
-## 1. 游戏封面（实体卡带 / 光盘 / 街机框体适配规范）
+## 1. 游戏封面（直接复用天马 G `boxFront` 素材，实体外壳自适应比例）
 
-FluxUI 的默认封面展示为**实体化媒体渲染**（`silhouettes.rs`），封面并非全屏铺满，而是直接印制在**卡带凹槽贴纸**、**旋转光盘盘面**或**街机框体 CRT 屏幕**中，让每个游戏呈现真实卡带/光盘质感（仅在切换为「纯封面」样式时才按原图居中适应显示）。
+FluxUI 默认将游戏封面渲染为**实体卡带贴纸**、**旋转光盘盘面**或**街机框体 CRT 屏幕**（非全屏壁纸）。为了直接复用现成的**天马 G（Pegasus-G）整合包**素材而无需人工二次裁切，FluxUI 主动适配天马 G 的自然盒装比例：
 
 - **标准目录**：`/mnt/sdcard/Roms/<平台ROM目录名>/Imgs/<ROM文件名不含后缀>.<后缀>`
-  - 示例：ROM 为 `/mnt/sdcard/Roms/GBA/zelda_minish.gba`，封面为 `/mnt/sdcard/Roms/GBA/Imgs/zelda_minish.png`（同时兼容 `gamelist.xml` 指定的相对路径）。
-- **支持格式**：`png`、`jpg`、`jpeg`（单张建议 `< 300 KB`，保证 60 FPS 翻页零卡顿）。
-- **按实体载体分类的精确比例与构图建议**（均按居中裁剪铺满 `cover` 方式映射）：
+  - 示例：ROM 为 `/mnt/sdcard/Roms/GBA/zelda_minish.gba`，封面为 `/mnt/sdcard/Roms/GBA/Imgs/zelda_minish.png`（也兼容 `gamelist.xml` 相对路径）。
+- **支持格式**：`png`、`jpg`、`jpeg`、`webp`（天马 G 常见 `boxFront.jpg` / `boxFront.png` 宽度 `400–800 px`，单张建议 `< 350 KB` 以保证 60 FPS 翻页零卡顿）。
+- **实体外壳按原图比例自适应规则（`silhouettes.rs`）**：
 
-| 实体载体 | 适用平台 | 渲染贴图区比例 | 推荐像素尺寸 | 真实质感构图要点 |
-| :--- | :--- | :--- | :--- | :--- |
-| **宽扁掌机卡带** (`WideHandheld`) | GBA / WS / WSC / NGP / NGPC / GG / Lynx / PokéMini | **`1.44 : 1`**（约 `3:2` 横版） | `600×420` | 左上角有紧凑平台徽标胶囊（如 `GBA`），Logo/人物重心宜放中偏下 |
-| **经典竖版掌机卡带** (`ClassicHandheld`) | GB / GBC / VB / PICO-8 / NDS / 3DS | **`0.92 : 1`**（近方微竖） | `488×528` 或 `500×540` | 贴近真实 GB/GBC 卡带正面贴纸，四边留 `~8%` 出血防止圆角裁切标题 |
-| **家用机卡带** (`ConsoleCart`) | FC / SFC / MD / N64 / PCE / Atari 等 | **`0.98 : 1`**（近 `1:1` 方版） | `512×512` | 优先使用卡带贴纸或近正方形盒封，避免过长竖图导致上下裁切过多 |
-| **光盘盘面** (`Disc`) | PS1 / PSP / SS / DC / PCECD / SegaCD / 3DO / NeoGeoCD / PC-FX | **`1 : 1`**（圆形旋转裁剪） | `512×512` 或 `600×600` | **四角裁为圆形，正中央 `~30%` 直径为中心轴环与圆孔**；使用真实光盘盘面图（Disc Art）或主体避开正中圆孔的封面效果最逼真 |
-| **街机框体屏幕** (`Arcade`) | FBNeo / MAME / NeoGeo / CPS1-3 / NAOMI | **`1.63 : 1`**（约 `16:10` 横版） | `640×400` 或 `640×480` | 内嵌带微扫描线的街机 CRT 屏幕，推荐使用游戏标题画面（Title Screen）或横版实机截图 |
+| 天马 G 常见 `boxFront` 原图比例 | 典型平台素材 | FluxUI 实体外壳自适应渲染 | 复用效果 |
+| :--- | :--- | :--- | :--- |
+| **竖版盒封 / 海报**（约 `0.65:1` – `0.85:1`，如 `2:3` / `3:4`） | FC 美版、MD、SFC 日版竖盒、PSP 盒封、街机传单（Flyer） | 卡带外壳自动拉高为**经典竖版卡带**；街机自动切换为**纵版 TATE 街机框体** | 标题与主体人物完整显示，零上下大面积裁切 |
+| **正方盒封**（约 `0.90:1` – `1.12:1`，如 `1:1`） | PS1 / DC / SS CD 盒、GB / GBC、GBA 美版方盒、PCE、NDS | 卡带呈**标准方正卡带**；光盘平台直接贴合 **`1:1` 圆形旋转光盘盘面**（注意正中 `~30%` 直径为轴环与圆孔） | 完美贴合，还原实体卡带与 CD 盘面 |
+| **横版盒封 / 截图**（约 `1.25:1` – `1.65:1`，如 `4:3` / `3:2`） | GBA 日版横盒、N64、SFC 美版横盒、FC 日版横盒、街机标题截图 | 卡带外壳自动展宽为**宽扁横版卡带**；街机保持**经典横屏 CRT 框体** | 横版构图完整铺满贴纸槽 / 街机屏幕 |
+
+> 注：若同一平台混有竖盒、方盒、横盒（例如 GBA 同时有日版横盒与美版方盒），FluxUI 会按**每张封面自身的宽高比**逐游戏动态调整卡带贴纸槽与外壳比例，无需用户统一尺寸。
 
 ## 2. 中文标题与游戏简介（Metadata）
 
@@ -61,8 +61,9 @@ FluxUI 的默认封面展示为**实体化媒体渲染**（`silhouettes.rs`）�
 ├── <游戏ROM文件>            # 支持 file: 与 files: 字段
 └── media/
     └── <ROM文件名不含后缀>/
-        ├── boxFront.png     # 优先取 boxFront，其次 screenshot / titlescreen / logo
+        ├── boxFront.jpg     # 支持 boxFront / boxfront / screenshot / titlescreen / logo
+        ├── logo.png         # （可选）
         └── ...
 ```
 
-导入时自动复制 ROM 到 `/mnt/sdcard/Roms/<PLAT>/`、提取封面到 `/mnt/sdcard/Roms/<PLAT>/Imgs/`，并将中文标题与简介合并写入 `pegasus_meta.json`（默认不覆盖已存在文件，可选强制覆盖）。
+导入时自动复制 ROM 到 `/mnt/sdcard/Roms/<PLAT>/`、直接提取原图封面到 `/mnt/sdcard/Roms/<PLAT>/Imgs/`（零缩放损画质），并将中文标题与简介合并写入 `pegasus_meta.json`（默认不覆盖已存在文件，可选强制覆盖）。
