@@ -64,4 +64,12 @@
   - `ParaLLEl N64` 日志仅输出 `ReadSpecialSettings: GOLDENEYE` 后即返回 `code=-1`，确认与用户反馈一致，已从菜单移除。
 - **注**：用户 `user.toml` 中残留的旧 `game_cores` ID（`builtin-pce-beetle`、`builtin-ss-yaba-ra`）会被 `resolved_game_core_mod()` 自动忽略并回退到各平台默认核心（PCE→RetroArch `beetle_pce_fast`，SS→Wayland 独立版 `yabasanshiro`）。
 
-**待用户确认**：请在掌机确认菜单内 6 项已剔除核心均已消失且 PCE/N64/SS 均可正常启动，满意后即可由上游合并 PR #70。
+- **补充实测记录（供下一轮 PR 参考，不影响 PR #70 合并）**：
+  - 用户已实机确认当前 PR #70 部署版（`cd0727f` / `1e6894dd...`）**全部正常**（6 项已剔除核心消失、PCE/N64/SS 均可正常启动）。
+  - 应用户要求追加实测 `beetle_pce_libretro.so` / `beetle_supergrafx_libretro.so`（`FLUXUI_LIBRETRO_LOG=1`）：
+    - `beetle_pce_libretro.so` + `PCE/Soldier Blade (USA).pce`：`REAL_OUTPUT`, `shutdown=false`, `RC=0`（180 帧含初始化约 5s；此前实机直通也正常读写 `resume.state`）。
+    - `beetle_supergrafx_libretro.so` + `PCE/Soldier Blade (USA).pce`：`REAL_OUTPUT`, `shutdown=false`, `RC=0`（`pitch=1024`）。
+    - `beetle_pce_libretro.so` + `PCECD/Akumajou Dracula X Chi no Rondo CN.cue`：`Segmentation fault (RC=139)`，紧跟在未处理的 `env cmd=66 (0x42)` 之后（与 `beetle_pce_fast` 现象一致）。
+  - **下一轮可选优化**：PR #70 可直接合并；若希望 `pce`（仅 HuCard 卡带）享受 FluxUI 原生直通体验（暂停菜单/存档相册/回溯/HOME 瞬切），可在下一轮单开小 PR 评估将 `pce` 默认切为 `beetle_pce_libretro.so`（直通，不与 `fast` 共存），或先排查 `flux-libretro` 中 `env cmd=66` / `.cue` 加载段错误，同时保持 `pcecd` 走 RetroArch `beetle_pce_fast_libretro.so`。
+
+**交接状态**：`Active Owner = Gemini-Web`，PR #70 已全部实机确认正常，可交由上游/用户合并。
