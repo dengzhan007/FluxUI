@@ -4105,6 +4105,11 @@ mod tests {
         ));
         assert!(!should_skip_direct_core(
             "mame",
+            "fbalpha2012_libretro.so",
+            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
+        ));
+        assert!(!should_skip_direct_core(
+            "mame",
             "mame2003_plus_libretro.so",
             Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
         ));

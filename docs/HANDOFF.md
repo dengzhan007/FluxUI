@@ -60,3 +60,39 @@ RETRO_ENVIRONMENT_SET_ROTATION => {
 2. 推送至 `feat/core-mods-ss-direct-and-ui-polish`，确认 GitHub Actions CI **全绿、0 warnings**。
 3. 部署最新 `aarch64` 构建包至 `/mnt/sdcard/Frontends/fluxui`（**零写入 `/dev/mmcblk0`**），在 Pocket AIS 实机确认 **PCE、PCECD、MAME** 画面与声音均正常。
 4. 在本文件末尾回写：PCE 黑屏真实根因、MAME 旋转/显示修复详情、实机帧/截图校验结果、CI Run 链接（**不要自行合并 PR #70**）。
+
+---
+
+## 5. Antigravity 执行报告（MAME 旋转/图层修复 + PCE/PCECD 实机确认）
+
+> **Active Owner**: `Gemini-Web`（已修复、实机验证并交回验收；**未合并 PR #70**）
+
+### 5.1 任务 1：MAME（`ddonpach.zip`）竖屏旋转 + 核心图层缺陷双层修复
+
+1. **第一层（`d0dc301`，方向旋转）**：
+   - 此前 `RETRO_ENVIRONMENT_SET_ROTATION` 仅接受 `0` 并返回 `false`，导致 `ddonpach.resume.state.png` 横置 90°。
+   - 已在 `crates/flux-libretro/src/video.rs` 新增 `rotate_argb8888`（支持 `0/1/2/3` CCW 四向映射，含单元测试），在 `crates/flux-libretro/src/core.rs` 接受 `0..=3`、在 `video_refresh_cb` 旋转帧缓冲、`aspect_ratio()` 在 `rotation % 2 == 1 && ar > 1.0` 时取倒数，并在 `FLUXUI_LIBRETRO_LOG=1` 下输出 `SET_ROTATION` / `SET_PIXEL_FORMAT` / `SET_SYSTEM_AV_INFO` / `SET_GEOMETRY` / `frame changed`。
+   - 同时在 `crates/flux-app/src/main.rs` 为 `--smoke-core` 增加可选 `FLUXUI_SMOKE_FRAMES` 与 `FLUXUI_SMOKE_DUMP_DIR`（复用 `png` crate 导出原始帧 PNG）。
+   - 实机复核（`d0dc301`，CI `51363452545`）：`mame2003_plus` 与 `fbalpha2012` 均上报 `SET_ROTATION rot=1`、`av_info base=240x320 ar=0.7500`、raw `320x240 pitch=640 Rgb565`，旋转后均为正向竖屏 `240x320`（`ar=0.7500` 无需二次取倒数）。
+   - 用户实机确认：**方向已正确**。
+2. **第二层（核心切换 `mame2003_plus` → `fbalpha2012`）**：
+   - 用户实机反馈方向对了但「显示不正常，看不到完整画面」；抓取最新 `ddonpach.resume.state.png` 确认画面顶部红色 `WARNING` 残缺且主体消失。
+   - 实机 1800–2600 帧三核心同场导帧对比：
+     - **`mame2003_plus_libretro.so`**：`frame 179/359` 仅 3 色 / 2288 px（顶部 `WARNING` 缺行残影），`frame 599` 仅 2 色 / 161 px，`frame 1799` **全黑 0 px** —— 系 `mame2003_plus` 自身 Cave 驱动渲染缺陷。
+     - **`mame2015_libretro.so`**：原生 `240x320` `rot=0` `ar=0.7500` `audio=48000Hz`，`frame 179..1799` 渲染完整无缺（与 `fbalpha2012` 像素数完全一致：`993 -> 4141 -> 8249 -> 4759`），但 RK3562 上跑 2600 帧 >60s 超时（`<43 FPS`）。
+     - **`fbalpha2012_libretro.so`**：`rot=1 -> 240x320` `ar=0.7500`，`frame 179..599` 完整 `WARNING` + `ATLUS CO.,LTD.` 法律声明、`frame 1799` 正常淡出、`frame 2599` **240 色 / 76608 px 完整 3D 金色 `CAVE` 标志 + `CREDIT- 0`**，且 RK3562 上 `<28s` 跑完 2600 帧（**>90 FPS**），零 `GLIBC_2.40` 依赖。
+   - 已将 `config/platforms.toml` 中 `mame` 默认核心切至 `fbalpha2012_libretro.so`（同步更新 `crates/flux-app/src/ui/ingame.rs` 单元测试断言）。
+
+### 5.2 任务 2：PCE / PCECD（`beetle_pce_fast`）实机确认
+
+- 实机 600–1800 帧导帧验证：
+  - `beetle_pce_fast` × `Soldier Blade (USA).pce`：`frame_0179` 蓝色 `"SO..."` 标题、`frame_0359` 彩色驾驶舱过场（16 色 / 46102 px）、`frame_0599` 正常渐暗转场。
+  - `beetle_pce_fast` × `Akumajou Dracula X Chi no Rondo CN.cue`：`frame_0599/0899/1799` 均为完整彩色 `PC Engine SUPER CD-ROM² SYSTEM VER. 3.00`；实机 `resume.state.png` 亦捕获 `"都将不会放松……"` 中文字幕。
+  - 对比 `beetle_pce_libretro.so` 输出一致；`/mnt/sdcard/Bezels/pce` 与 `pcecd` 均为空目录，`/tmp/fluxui.log` 无 `draw_game_frame error`。
+- **用户实机复测确认**：在 `d0dc301` 部署重启后，**PCE 与 PCECD 画面和声音均正常**（保留 `beetle_pce_fast_libretro.so` 默认直通）。
+
+### 5.3 CI 与实机部署记录
+
+- `d0dc301` (`SET_ROTATION` + `--smoke-core` PNG dump): CI Run `51363452545` **success**（SHA256 `fe20c18105a38a3152e79a9025c265b487cd376896d82a6eb940af95bf4b43a2`）
+- `mame` 默认核心切换 `fbalpha2012_libretro.so` 提交与最终 CI/部署 SHA256 将在推送部署后补记。
+- **零写入 `/dev/mmcblk0`**：全部部署仅写入 `/mnt/sdcard/Frontends/fluxui`。
