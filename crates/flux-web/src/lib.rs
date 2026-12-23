@@ -4850,7 +4850,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         let base_plat = cfg.join("platforms.toml");
         fs::write(
             &base_plat,
-            r#"
+            r##"
 [[platforms]]
 id = "gba"
 name = "Game Boy Advance"
@@ -4862,7 +4862,7 @@ rom_dir = "GBA"
 extensions = ["gba", "zip"]
 runner = "retroarch"
 core = "mgba_libretro.so"
-"#,
+"##,
         )
         .unwrap();
 

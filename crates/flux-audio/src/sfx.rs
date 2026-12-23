@@ -475,7 +475,7 @@ fn synth_soft_confirm() -> Vec<f32> {
         } else {
             0.0
         };
-        out.push(soft_loud((s1 * 0.55 + s2 * 0.65), 1.15, 0.72));
+        out.push(soft_loud(s1 * 0.55 + s2 * 0.65, 1.15, 0.72));
     }
     out
 }
@@ -495,7 +495,7 @@ fn synth_soft_back() -> Vec<f32> {
         } else {
             0.0
         };
-        out.push(soft_loud((s1 * 0.52 + s2 * 0.60), 1.15, 0.68));
+        out.push(soft_loud(s1 * 0.52 + s2 * 0.60, 1.15, 0.68));
     }
     out
 }
