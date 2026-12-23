@@ -29,7 +29,7 @@ use flux_core::{
 use flux_led::LedClient;
 use flux_libretro::AspectMode;
 use flux_mod::{
-    AnimationSpeed, CoreRunnerPreference, default_fonts_dir, default_mods_roots,
+    AnimationSpeed, CoreRunnerPreference, ListStyle, default_fonts_dir, default_mods_roots,
     default_wallpapers_dir,
 };
 use flux_web::{NetServicesManager, WebConfig, WebServerContext, spawn_server};
@@ -492,6 +492,7 @@ pub fn run_ui(
         FastResumeStartup::Disabled | FastResumeStartup::None => {}
     }
 
+    let mut last_tick = Instant::now();
     loop {
         if state.sleeping {
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
@@ -535,6 +536,7 @@ pub fn run_ui(
             } else {
                 sdl_slot.as_ref().unwrap().delay(50);
             }
+            last_tick = Instant::now();
             continue;
         }
 
@@ -625,6 +627,10 @@ pub fn run_ui(
             dirty_frames = dirty_frames.max(1);
         }
 
+        let now_tick = Instant::now();
+        let dt_secs = now_tick.duration_since(last_tick).as_secs_f32();
+        last_tick = now_tick;
+
         let target_row = visible_selected_row(&state) as f32;
         let linear_step = match state.theme().anim_speed {
             AnimationSpeed::Off => 100.0,
@@ -697,6 +703,13 @@ pub fn run_ui(
             };
             state.cover_fade = (state.cover_fade + fade_step).min(1.0);
             animating = true;
+        }
+        if state.carousel_offset != 0.0 {
+            if state.tick_carousel_anim(dt_secs) {
+                animating = true;
+            } else {
+                dirty_frames = dirty_frames.max(1);
+            }
         }
         if state.page_transition.is_some() {
             if state.tick_page_transition(Instant::now()) {
@@ -2108,6 +2121,7 @@ pub fn run_ui(
                             state.virtual_platform_filter = Some(chosen_id);
                             state.game_idx = 0;
                             state.cursor_y_anim = 0.0;
+                            state.carousel_offset = 0.0;
                             state.cover_fade = 0.2;
                             state.reset_marquee();
                             state.set_toast(format!("已筛选平台: {chosen_name}（按 B 显示全部）"));
@@ -2122,6 +2136,7 @@ pub fn run_ui(
                                 state.platform_idx = pos;
                                 state.game_idx = 0;
                                 state.cursor_y_anim = 0.0;
+                                state.carousel_offset = 0.0;
                                 state.cover_fade = 0.2;
                                 state.reset_marquee();
                                 if pos != old_pos {
@@ -2273,6 +2288,7 @@ pub fn run_ui(
                     state.virtual_platform_filter = None;
                     state.game_idx = 0;
                     state.cursor_y_anim = 0.0;
+                    state.carousel_offset = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
                     state.remember_nav_state();
@@ -2294,6 +2310,7 @@ pub fn run_ui(
                     state.virtual_platform_filter = None;
                     state.game_idx = 0;
                     state.cursor_y_anim = 0.0;
+                    state.carousel_offset = 0.0;
                     state.cover_fade = 0.25;
                     state.reset_marquee();
                     state.remember_nav_state();
@@ -2305,79 +2322,73 @@ pub fn run_ui(
                     led_state.set_color(&led, &lcol);
                     sync_theme_bgm(&state, &mut audio);
                 }
-                InputAction::Left => {
-                    let count = state.filtered_libraries().len();
-                    if count > 0 {
-                        let from_accent = state.current_display_accent(Instant::now());
-                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.platform_idx = if state.platform_idx == 0 {
-                            count - 1
-                        } else {
-                            state.platform_idx - 1
-                        };
-                        state.current_folder = None;
-                        state.game_idx = 0;
-                        state.cursor_y_anim = 0.0;
-                        state.cover_fade = 0.25;
-                        state.reset_marquee();
-                        state.remember_nav_state();
-                        state.sync_wallpaper_for_active_platform();
-                        if count > 1 {
-                            state.start_page_transition(-1, from_accent);
-                        }
-                        let lcol = state.active_led_color().to_string();
-                        led_state.set_color(&led, &lcol);
-                        sync_theme_bgm(&state, &mut audio);
-                    }
-                }
-                InputAction::Right => {
-                    let count = state.filtered_libraries().len();
-                    if count > 0 {
-                        let from_accent = state.current_display_accent(Instant::now());
-                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.platform_idx = (state.platform_idx + 1) % count;
-                        state.current_folder = None;
-                        state.game_idx = 0;
-                        state.cursor_y_anim = 0.0;
-                        state.cover_fade = 0.25;
-                        state.reset_marquee();
-                        state.remember_nav_state();
-                        state.sync_wallpaper_for_active_platform();
-                        if count > 1 {
-                            state.start_page_transition(1, from_accent);
-                        }
-                        let lcol = state.active_led_color().to_string();
-                        led_state.set_color(&led, &lcol);
-                        sync_theme_bgm(&state, &mut audio);
-                    }
-                }
-                InputAction::Up => {
-                    let count = state.active_browse_items().len();
-                    if count > 0 {
-                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.game_idx = if state.game_idx == 0 {
-                            count - 1
-                        } else {
-                            state.game_idx - 1
-                        };
-                        state.cover_fade = 0.35;
-                        state.reset_marquee();
-                        if state.is_virtual_tab() {
+                InputAction::Left | InputAction::Right | InputAction::Up | InputAction::Down => {
+                    let is_carousel = state.active_list_style() == ListStyle::Carousel;
+                    // In horizontal Cover Gallery (Carousel), Left/Right glide across games
+                    // while Up/Down switch platforms; in Vertical/Grid layouts, Up/Down move
+                    // across games and Left/Right switch platforms.
+                    let (switch_platform, dir): (bool, i8) = match (is_carousel, action) {
+                        (true, InputAction::Left) => (false, -1),
+                        (true, InputAction::Right) => (false, 1),
+                        (true, InputAction::Up) => (true, -1),
+                        (true, InputAction::Down) => (true, 1),
+                        (false, InputAction::Left) => (true, -1),
+                        (false, InputAction::Right) => (true, 1),
+                        (false, InputAction::Up) => (false, -1),
+                        (false, InputAction::Down) => (false, 1),
+                        _ => unreachable!(),
+                    };
+                    if switch_platform {
+                        let count = state.filtered_libraries().len();
+                        if count > 0 {
+                            let from_accent = state.current_display_accent(Instant::now());
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            state.platform_idx = if dir < 0 {
+                                if state.platform_idx == 0 {
+                                    count - 1
+                                } else {
+                                    state.platform_idx - 1
+                                }
+                            } else {
+                                (state.platform_idx + 1) % count
+                            };
+                            state.current_folder = None;
+                            state.game_idx = 0;
+                            state.cursor_y_anim = 0.0;
+                            state.carousel_offset = 0.0;
+                            state.cover_fade = 0.25;
+                            state.reset_marquee();
+                            state.remember_nav_state();
+                            state.sync_wallpaper_for_active_platform();
+                            if count > 1 {
+                                state.start_page_transition(dir, from_accent);
+                            }
                             let lcol = state.active_led_color().to_string();
                             led_state.set_color(&led, &lcol);
+                            sync_theme_bgm(&state, &mut audio);
                         }
-                    }
-                }
-                InputAction::Down => {
-                    let count = state.active_browse_items().len();
-                    if count > 0 {
-                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        state.game_idx = (state.game_idx + 1) % count;
-                        state.cover_fade = 0.35;
-                        state.reset_marquee();
-                        if state.is_virtual_tab() {
-                            let lcol = state.active_led_color().to_string();
-                            led_state.set_color(&led, &lcol);
+                    } else {
+                        let count = state.active_browse_items().len();
+                        if count > 0 {
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            state.game_idx = if dir < 0 {
+                                if state.game_idx == 0 {
+                                    count - 1
+                                } else {
+                                    state.game_idx - 1
+                                }
+                            } else {
+                                (state.game_idx + 1) % count
+                            };
+                            if is_carousel && count > 1 {
+                                state.nudge_carousel(dir as f32);
+                            }
+                            state.cover_fade = 0.35;
+                            state.reset_marquee();
+                            if state.is_virtual_tab() {
+                                let lcol = state.active_led_color().to_string();
+                                led_state.set_color(&led, &lcol);
+                            }
                         }
                     }
                 }
@@ -2468,6 +2479,7 @@ pub fn run_ui(
                         state.virtual_platform_filter = None;
                         state.game_idx = 0;
                         state.cursor_y_anim = 0.0;
+                        state.carousel_offset = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
                         state.remember_nav_state();
