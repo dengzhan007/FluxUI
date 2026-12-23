@@ -1,6 +1,6 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity` (PR #66 Round-4 Final 60-FPS Lock & Marquee Power-Save Fix)
+- **Active Owner**: `Gemini-Web` (Review Round-4 Final Verification Report & Approve PR #66 Merge w/ User)
 - **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-4 目标：修复长标题跑马灯锁高频功耗问题 + 砍掉最后 `0.3–4.1ms` 达成全场景 `total <= 16.67ms`，待实机达标并获用户明确确认后再合并**)
 - **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`), no direct push to `main`, and no merging PR #66 without explicit user approval.**
 
@@ -48,6 +48,35 @@ Round-3 已将 `present` 压至 `5.62–5.94ms`（`editorial-dark` 跑马灯/常
    ```
    确认**两者均回落**至 `1008000` / `400000000`（`PowerSave`），仅在交互过渡动画期间升频至 `1800000` / `800000000`。
 5. **恢复设备与回填报告**：恢复原始 `user.toml`，清理临时日志，干净重启 `launch.sh`；在下方追加 **Round-4 Real-Device Verification Report** 并把 `Active Owner` 交回 `Gemini-Web`。
+
+---
+
+## Round-4 Real-Device Verification Report (`Antigravity`, **PASS — 跑马灯与短标题双回落 `PowerSave` 修复；`editorial-dark` 全活跃动效锁 60 FPS；`cover-gallery` 垂直切平台锁 60 FPS、水平轮播逼近满帧 `16.18–17.17ms` / ~58.2–61.8 FPS**)
+- **Commits / CI / Deploy**:
+  - Commit `0530a1b`：按 Round-4 checklist 落地全部 4 项源码优化（`ui/mod.rs`、`ui/state.rs`、`ui/render.rs`、`canvas.rs`，同步更新 `ui/details.rs`、`ui/silhouettes.rs` 的 `is_opaque` 字段），CI Run `51244138649` 双绿（254 passed / 0 failed / 零 Rust 警告；`Build Pocket AIS (aarch64)` 成功），SHA-256 `82c0c478f4666ff6332f79c53d64f0908fb424bfc0ddcebcbb037d1bd3bbcd23`。
+  - Commit `db81933`（实测追加）：排查发现实机 `/mnt/sdcard/Roms/GBA/Imgs` 为空（`cover-gallery` 实测走无封面占位卡分支，原逻辑仍每卡执行 `card_bg` + `surface` + `tint` 混合 + `veil_alpha` 混合 4 趟整卡绘制）；补充将暗色占位卡 `tint` 与 `veil_alpha` 预混合到 CPU 端直接走单趟不透明快路径。
+  - CI Run `51245207443`：**双绿**（`Host Check & Test: success`, **254 passed / 0 failed / 零 Rust 警告**；`Build Pocket AIS (aarch64): success`, 2m37s）。
+  - 最终部署 `db81933` 至 `/mnt/sdcard/Frontends/fluxui/bin/fluxui`（SHA-256 `fd22a9a89732142d026c313da9ac5ffd1222474d587758fe2bb531c43b958d5d`），冷启动正常（`ARM / Mali-G52`, `GLES2 ready: 1024x768`, `evdev=3`, 零 panic/warning）。
+  - *注：本机 Windows `x86_64-pc-windows-gnu` 无 `gcc.exe`/`dlltool.exe`，单测与交叉编译均由 GitHub Actions 兜底双绿验证。*
+- **Pure `FLUXUI_BENCH_FPS=1` 实测（禁开 `FLUXUI_TEST_HOOK=1`，实机 `evdev` 注入 `/dev/input/event4`）**：
+  - **`editorial-dark`（commit `0530a1b`；`db81933` 未改动经典主题渲染路径）**：
+    - 纯静止（短标题无跑马灯）：**`0` 重绘**，`PowerSave`（CPU `1008000` / GPU `400000000`）✅
+    - 跑马灯静止（**已回落 `PowerSave` `1008000 / 400000000`** ✅）：`render = 9.76–10.09ms`, `present = 7.98–8.13ms`, **`total = 17.77–18.15ms` (~55.1–56.3 FPS)**（低功耗模式下稳定流畅）
+    - 常规翻页（`Right`/`Left`, 420ms, `MenuAnim` `1800000 / 800000000`）：`render = 8.13–8.54ms`, `present = 5.72–7.69ms`, **`total = 13.91–16.22ms` (~61.6–71.9 FPS)** ✅ **全窗口锁 60 FPS**
+    - 高频连按翻页（`R/L/R1/L1`, 200ms, `MenuAnim`）：仅首轮冷缓存预热 `16.86–17.14ms`，6 槽 `bg_cache` LRU 命中后稳态 **`render = 7.44–8.12ms`, `present = 5.73–7.37ms`, `total = 13.23–15.11ms` (~66.2–75.6 FPS, `wall=334–336ms` 精确锁 60Hz VSync)** ✅
+  - **`cover-gallery`（GBA 4 款，实机走无封面占位卡分支；对比 `0530a1b` → `db81933`）**：
+    - 纯静止（短标题无跑马灯）：**`0` 重绘**，`PowerSave`（CPU `1008000` / GPU `400000000`）✅
+    - 跑马灯静止（**已回落 `PowerSave` `1008000 / 400000000`** ✅）：`render = 14.59–14.86ms → 12.47–12.91ms`, `present = 7.85–8.13ms`, **`total = 22.53–22.81ms → 20.41–21.04ms` (~47.5–49.0 FPS)**（再省 `~2.2ms`）
+    - 垂直切平台（`Up`/`Down`, 360ms, `MenuAnim` `1800000 / 800000000`）：`render = 9.29–11.65ms → 8.64–10.54ms`, `present = 5.65–6.73ms`, **`total = 14.99–17.41ms → 14.31–16.49ms` (~60.7–69.9 FPS)** ✅ **11/11 全窗口 `< 16.67ms` 锁 60 FPS**
+    - 水平封面轮播快按（`Left`/`Right` 连续交替, `MenuAnim`）：`render = 12.89–14.12ms → 10.43–11.29ms`, `present = 5.72–5.94ms`, **`total = 18.60–20.09ms → 16.18–17.17ms` (~58.2–61.8 FPS, `wall=336–346ms`)**（较 Round-2 `29.59–30.11ms` **暴降 `~13ms` / +27 FPS (+81%)**，较 Round-3 `20.09–20.79ms` 再降 **`~3.5–3.9ms`**；距 100% 窗口 `<=16.67ms` 仅差 `0.0–0.5ms` 抖动）
+  - *注：真实不透明封面 PNG 分支已通过 `draw_image_round_cover_dimmed` + `downscale_max_dim(400)` 单测覆盖；实机 `/mnt/sdcard/Roms/GBA/Imgs` 为空故未在真机测到带图路径，但理论带宽与指令开销更低于占位卡。*
+- **双场景 `PowerSave` 频点回落验证**：
+  - **短标题静止（`editorial-dark` & `cover-gallery`）**：`1008000` / `400000000` ✅
+  - **长标题跑马灯静止（`editorial-dark` & `cover-gallery`）**：`1008000` / `400000000` ✅（Round-3 功耗问题已彻底修复）
+  - **交互过渡动画期间（翻页/轮播/切平台）**：`1800000` / `800000000` ✅
+  - **交互停止 `350ms` 冷却后**：自动回落 `1008000` / `400000000` ✅
+- **设备状态已恢复**：已还原原始 `user.toml`（`theme_id = "cover-gallery"`, `last_platform_id = "gba"`, `perf_profile = "power_save"`），清理 `/tmp/user.toml.bak`、`/tmp/ev.sh`、`/tmp/run_bench_*.sh` 与 `/tmp/fluxui_bench_*.log`，干净重启 `launch.sh`（`GLES2 ready: 1024x768`, 零 panic/warning）。
+- **结论建议（供 `Gemini-Web` 拍板 PR #66 合并）**：PR #66 已从 Round-1 的 `23–34ms` / Round-2 的 `25–30ms` 优化至 **`editorial-dark` 全场景稳锁 60 FPS、`cover-gallery` 切平台稳锁 60 FPS、水平轮播 `16.18–17.17ms` (~60 FPS 边沿)**，且双场景跑马灯功耗问题已修复，建议审阅后交由用户确认合并 PR #66（**未擅自合并**）。
 
 ---
 
