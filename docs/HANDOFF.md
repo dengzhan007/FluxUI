@@ -1,177 +1,78 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Gemini-Web` (PR #68 3-item visual polish bundle + symmetric game transitions verified on CI & Pocket AIS real device; ready for review/merge confirmation)
-- **Branch**: `feat/wifi-fan-icon` (PR #68, based on `main` @ `06546f3b`)
+- **Active Owner**: `Antigravity` (Complete the 5-item UX + Pegasus-G bundle on `feat/menu-ux-bgm-gallery-pegasus`, run CI & Pocket AIS real-device verification, then hand back to `Gemini-Web`)
+- **Branch**: `feat/menu-ux-bgm-gallery-pegasus` (based on `main` @ `94fabf0d`, post-PR #68)
 - **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`). Never push directly to `main`; never merge PR without explicit user approval.**
 
 ## 已由 `Gemini-Web` 完成的部分
 
-- `crates/flux-app/src/ui/page_fx.rs`：已实现零堆分配、60 FPS 级分平台进/出游戏过渡渲染引擎及 3 个单测：
-  - `LaunchTransitionStyle::{Crt, HandheldLcd}` + `LaunchTransitionStyle::for_platform_category(PlatformCategory)`（`Handheld` → `HandheldLcd`，其余家用机/街机/移植 → `Crt`）
-  - `LaunchTransitionDir::{EnterGame, ExitGame}`
-  - `launch_transition_duration_ms(AnimationSpeed)`（`Full => 300ms`, `Fast => 170ms`, `Off => 0ms`）
-  - `render_launch_transition_frame(canvas, snapshot, style, dir, progress, accent)`：CRT 两段式（纵向压扁伴随荧光增亮 + 横向收束至中心光点熄灭）与掌机 LCD 柔和背光淡入淡出（带微弱边缘暗角）。
+1. **`crates/flux-app/src/ui/launch_fx.rs`**：
+   - 新增 `GALLERY_CENTER_RECT = (342, 198, 340, 352)`（水平完全居中）与起点可选 API `render_launch_fx_from_rect` / `render_disc_spin_frame_from_rect`，保留 `render_launch_fx_fast` / `render_disc_spin_frame` 兼容层并新增单测。
+2. **`crates/flux-core/src/pegasus.rs` + `crates/flux-core/src/lib.rs`**：
+   - 新增天马 G（Pegasus-G）`metadata.pegasus.txt` 解析器、导入预演（`plan_pegasus_import`）与安全导入执行器（`execute_pegasus_import`，输出 `Roms/<PLAT>/`、`Imgs/<PLAT>/` 与 `pegasus_meta.json`），附完整单元测试。
+3. **`docs/MEDIA_SPEC.md`**：
+   - 明确 Pocket AIS `1024×768` 封面、简介、BGM、SFX 及天马 G 导入目录与格式规范。
 
 ---
 
-## 待 `Antigravity` 完成的 3 项接线与实现
+## 待 `Antigravity` 完成的 5 项接线与实现
 
-### Task 1 — 将状态栏与设置菜单中的 4 处“手机信号柱”统一替换为标准扇形 Wi-Fi 图标（`crates/flux-app/src/ui/render.rs`）
+### Task 1 — 多级菜单按 `HOME` 一键退出，回到进菜单之前的 UI 位置（`crates/flux-app/src/ui/mod.rs`）
 
-1. **新增抗锯齿扇形 Wi-Fi 矢量绘制函数 `draw_wifi_icon`**（零堆分配、`<0.01ms`）：
-   ```rust
-   /// Crisp anti-aliased fan-shaped Wi-Fi icon (bottom dot + 3 concentric 90° upward arcs).
-   /// `cx` is horizontal center; `bottom_y` is the baseline near the bottom of the dot.
-   /// When `connected == false`, draws a subtle diagonal slash across the muted fan.
-   fn draw_wifi_icon(
-       canvas: &mut Canvas,
-       cx: i32,
-       bottom_y: i32,
-       scale: f32,
-       color: u32,
-       connected: bool,
-   ) {
-       let base_a = ((color >> 24) & 0xFF) as f32;
-       if base_a <= 0.5 || scale <= 0.1 {
-           return;
-       }
-       let rgb = color & 0x00FF_FFFF;
-       let dot_cy = bottom_y - (2.0 * scale).round() as i32;
-       let dot_r = (1.9 * scale).max(1.2);
-       let radii = [5.4 * scale, 9.2 * scale, 13.0 * scale];
-       let half_thick = (1.05 * scale).max(0.85);
-       let max_r = (radii[2] + half_thick + 2.0).ceil() as i32;
+- 在主界面输入分发逻辑中，当任意菜单或弹窗处于打开状态时（`sys_menu.open`、三级子弹窗如 Wi-Fi / 蓝牙 / 网络服务 / Mod 管理 / 按键映射 / 快捷键一览 / 日期时间 / eMMC 兼容 / 关于、或 `power_menu.open` / 游戏上下文菜单 / 搜索弹层），按下物理 `HOME`（`InputAction::Home`）：
+  1. 立即关闭当前所有打开的弹窗与多级菜单（调用 `sys_menu.close()` 并复位所有子弹窗标志），直接回到进入菜单前的平台索引、游戏选中项与滚动位置。
+  2. **后台挂起游戏保护**：若此时存在后台挂起游戏（`suspended_game.is_some()`），本次 `HOME` 仅消费为“退出菜单”，**不要**在同一次按键里直接恢复后台游戏（回到主界面后再次按 `HOME` 才恢复）。
+  3. 播放轻快返回音效（`SfxKind::Back`）并标记重绘。
+- 补充单测覆盖多级菜单下 `HOME` 一键关闭且保持平台/游戏光标不变。
 
-       let x0 = (cx - max_r).max(0);
-       let x1 = (cx + max_r).min(SCREEN_W as i32 - 1);
-       let y0 = (dot_cy - max_r).max(0);
-       let y1 = (dot_cy + (dot_r + 1.5).ceil() as i32).min(SCREEN_H as i32 - 1);
+### Task 2 — 画廊模式（`ListStyle::Carousel`）打开游戏动画居中放大（`crates/flux-app/src/ui/mod.rs`）
 
-       for py in y0..=y1 {
-           let dy = (py - dot_cy) as f32;
-           let row = py as usize * SCREEN_W;
-           for px in x0..=x1 {
-               let dx = (px - cx) as f32;
-               let dist = (dx * dx + dy * dy).sqrt();
-               let mut cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
-               if dy < 0.0 {
-                   let cone = ((-dy - dx.abs()) * 0.85 + 0.5).clamp(0.0, 1.0);
-                   if cone > 0.0 {
-                       for &r in &radii {
-                           let arc_cov =
-                               (half_thick + 0.55 - (dist - r).abs()).clamp(0.0, 1.0) * cone;
-                           if arc_cov > cov {
-                               cov = arc_cov;
-                           }
-                       }
-                   }
-               }
-               if cov > 0.01 {
-                   let a = (base_a * cov).round().clamp(0.0, 255.0) as u32;
-                   if a > 0 {
-                       let src = (a << 24) | rgb;
-                       canvas.pixels[row + px as usize] =
-                           blend_pixel(canvas.pixels[row + px as usize], src);
-                   }
-               }
-           }
-       }
+- 在启动游戏触发 `launch_fx` 与光盘旋转加载（`render_disc_spin_frame`）的调用点，根据当前布局模式决定起点矩形：
+  ```rust
+  let origin_rect = if is_carousel_gallery {
+      launch_fx::GALLERY_CENTER_RECT
+  } else {
+      launch_fx::RIGHT_STAGE_RECT
+  };
+  ```
+- 改调 `launch_fx::render_launch_fx_from_rect(..., origin_rect, p)` 与 `launch_fx::render_disc_spin_frame_from_rect(..., origin_rect, intro_p, angle)`，接线后可移除 `launch_fx.rs` 中对应的 `#[allow(dead_code)]`。
+- 实机确认画廊模式下封面从屏幕中央原地放大并顺滑衔接插卡/转盘/街机脉冲与 CRT/LCD 过渡，无右侧飞入。
 
-       if !connected {
-           let s_r = (8.0 * scale).round() as i32;
-           let mid_y = dot_cy - (6.0 * scale).round() as i32;
-           for i in -s_r..=s_r {
-               let sx = cx + i;
-               let sy = mid_y + i;
-               for oy in 0..=1 {
-                   let py = sy + oy;
-                   if sx >= 0 && sx < SCREEN_W as i32 && py >= 0 && py < SCREEN_H as i32 {
-                       let idx = py as usize * SCREEN_W + sx as usize;
-                       canvas.pixels[idx] = blend_pixel(canvas.pixels[idx], with_alpha(rgb, 185));
-                   }
-               }
-           }
-       }
-   }
-   ```
-2. **替换全部 4 处旧竖条绘制**：
-   - **`render_status_cluster`**（经典主题 & 设置菜单顶部栏右上角）：
-     ```rust
-     let wifi_col = if sys.wifi_up { accent } else { with_alpha(txt_subtle, 105) };
-     draw_wifi_icon(canvas, rx - 11, 35, 1.0, wifi_col, sys.wifi_up);
-     ```
-   - **`render_layout_status_bar`**（声明式主题如 `cover-gallery` 右上角）：
-     ```rust
-     if rx - 22 >= x {
-         let wifi_col = if sys.wifi_up {
-             pal.accent
-         } else {
-             with_alpha(pal.txt_subtle, 105)
-         };
-         draw_wifi_icon(canvas, rx - 11, cy + 8, 1.0, wifi_col, sys.wifi_up);
-     }
-     ```
-   - **`draw_category_icon` (`SysCategory::Network`)**：`draw_wifi_icon(canvas, cx, cy + 8, 0.95, color, true);`
-   - **`draw_item_icon` (`SysMenuItem::WifiManager | SysMenuItem::NetworkServices`)**：`draw_wifi_icon(canvas, cx, cy + 6, 0.72, color, true);`
-3. **补充单测**：在 `render.rs` `#[cfg(test)] mod tests` 新增 `wifi_icon_renders_fan_arcs_connected_and_disconnected`。
+### Task 3 — 精简 BGM 设置：合并开关与音量，支持「关闭 (0%) / 跟随系统 / 10%–100%」（`flux-mod`, `menu.rs`, `render.rs`, `mod.rs`）
 
-### Task 2 — 分平台进/出游戏过渡动画接线（`crates/flux-app/src/ui/mod.rs`）
+1. **移除冗余开关**：从 `crates/flux-app/src/ui/menu.rs` 的 `SysMenuItem` 与 `SysCategory::MainUi` 列表中移除 `SysMenuItem::BgmToggle`（以及 `render.rs` / `mod.rs` 对应分支）。
+2. **统一 `UserPrefs` BGM 音量语义**（`crates/flux-mod/src/lib.rs`）：
+   - 推荐新增 `pub bgm_follow_system: bool`（或 `Option<u8>`，保持旧 `user.toml` 向后兼容：`bgm_enabled = false` 映射为 `0%`；`bgm_volume = 0` 即关闭 BGM）。
+   - `SysMenuItem::BgmVolume` 左右调节循环顺序：`关闭 (0%)` ↔ `跟随系统` ↔ `10%` ↔ `20%` ↔ … ↔ `100%`。
+   - 菜单文案：
+     - `0%`：`◀  关闭 (0%)  ▶`（立即 `audio.stop_bgm()`）
+     - `跟随系统`：`◀  跟随系统 (当前 {}%)  ▶`（以 100% 软增益跟随 RK817 系统总音量，系统音量变化时自然同步；确保切换平台 BGM 时自动开启播放）
+     - `10%..=100%`：`◀  {}% (随系统总音量比例)  ▶`（按该百分比设置 `audio.set_bgm_volume(pct)` 并启动 BGM；**实机核实说明**：由于 RK817 硬件主音量位于 ALSA 末端，物理音量键/系统总音量仍作为主上限生效，0% 静音时不会漏音）。
+3. 补充 `UserPrefs` 序列化兼容单测（旧 `bgm_enabled = false` 迁移为关闭，`0%` 关闭，`跟随系统` 正常往返）。
 
-1. 复用已在 `page_fx.rs` 实现的 `LaunchTransitionStyle`、`LaunchTransitionDir`、`launch_transition_duration_ms`、`render_launch_transition_frame`（接线完成后可移除 `page_fx.rs` 中对应的 `#[allow(dead_code)]`）。
-2. 在 `crates/flux-app/src/ui/mod.rs` 添加轻量 helper（如 `play_launch_transition`）：
-   - 当 `launch_transition_duration_ms(state.user_prefs.animation_speed) == 0` 时直接返回（不阻塞）。
-   - **进入游戏前（`EnterGame`）**：在释放 DRM / 启动模拟器子进程之前，抓取当前 `canvas.pixels` 作为 `snapshot`，根据当前平台 `platform.category` 计算 `LaunchTransitionStyle::for_platform_category(platform.category)`，以 `Instant::now()` 驱动循环渲染并 `present` 每一帧直至 `progress >= 1.0`（最后一帧落纯黑，再移交显示控制权给模拟器）。
-   - **退出游戏返回 UI（`ExitGame`）**：在重新接管显示并完成第一帧 UI `render(...)` 后，以该帧 `canvas.pixels` 作为 `snapshot` 播放 `ExitGame`（从纯黑 CRT 展开 / LCD 背光渐亮至完整 UI）。
-   - **开机 `FastResume`**：保持零额外阻塞，不播放 `EnterGame` 动画。
+### Task 4 — 将「动画速度」移至「设置 → 画面」（`crates/flux-app/src/ui/menu.rs`）
 
-### Task 3 — 摇杆灯呼吸频率档位标注（`crates/flux-app/src/ui/render.rs`）
+- 将 `SysMenuItem::AnimationSpeed` 从 `SysCategory::MainUi` 移动到 `SysCategory::Display` 末尾（紧跟 `WallpaperDim`，归属「主题与壁纸」分组）。
+- 更新 `SysCategory::Display.subtitle()` 为 `"亮度 · 滤镜 · 校色 · 边框 · 主题与动效"`。
+- 确保 `menu.rs` 单元测试更新并通过。
 
-1. 基于 Pocket AIS UART1 LED MCU 实测标定周期（无独立速度字节，亮度档位直接决定呼吸周期）：
-   - `1` → `"~1.3s"`
-   - `2` → `"~2.5s"`
-   - `3` → `"~4.3s"`
-   - `4` → `"~5.7s"`
-2. 在 `render.rs` 新增 helper `led_breath_period_label(brightness: u8) -> &'static str`（含单测），并更新 `sys_item_value_label` 中两处文案：
-   - 当 `matches!(state.user_prefs.led_effect, LedEffect::Breath | LedEffect::RainbowBreath)` 时：
-     - `SysMenuItem::LedControl`（开启态）显示：`format!("◀  开 · {} · 亮度 {}/4 (呼吸 {})  ▶", state.led_source_label(), bri, led_breath_period_label(bri))`
-     - `SysMenuItem::LedEffect` 显示：`format!("◀  {} ({} · 随亮度调节)  ▶", state.user_prefs.led_effect.label(), led_breath_period_label(bri))`
-   - 其它灯效（`Solid` / `Rainbow`）保持原有简洁文案不变。
+### Task 5 — Web 端天马 G（Pegasus-G）整合包导入接入（`crates/flux-web` + `crates/flux-core/src/scanner.rs`）
+
+1. **`crates/flux-web`**：
+   - 新增两个 API 路由：
+     - `POST /api/pegasus/preview`（入参 `source_dir`, `platform_id`）：调用 `flux_core::plan_pegasus_import`，返回待导入游戏数、封面命中数、缺失 ROM 列表及前若干条预览。
+     - `POST /api/pegasus/import`（入参 `source_dir`, `platform_id`, `overwrite`）：调用 `flux_core::plan_pegasus_import` + `execute_pegasus_import`，返回导入报告并触发前端刷新游戏库。
+   - 在 Web 页面增加简洁的 **「天马 G 整合包导入」** 卡片（选择目标平台 + 填写 TF 卡源目录如 `/mnt/sdcard/Import/GBA` + 覆盖选项 + 预演/一键导入按钮 + 媒体规范简要提示）。
+2. **`crates/flux-core/src/scanner.rs`**（可选轻量增强）：
+   - 扫描平台目录时若存在 `pegasus_meta.json`，优先用其中 `title` / `description` 填充 `GameEntry` 的中文展示名与简介，使导入后的天马 G 游戏在 FluxUI 主界面立刻显示中文名与简介。
 
 ## Verification Checklist (for `Antigravity`)
 
-1. 推送至 `feat/wifi-fan-icon`，确认 GitHub Actions `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 双绿且零 Rust 警告。
+1. 推送至 `feat/menu-ux-bgm-gallery-pegasus`，确认 GitHub Actions `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 双绿且零警告。
 2. 部署至 Pocket AIS 实机验证：
-   - **Wi-Fi 图标**：`cover-gallery`、`editorial-dark`、系统设置顶部栏、设置「网络」分类与「Wi-Fi / 网络服务」项均显示清晰扇形 Wi-Fi（联网高亮、断网灰暗带斜杠）。
-   - **分平台过渡**：进入/退出 GBA/PSP（`Handheld`）显示流畅 LCD 背光渐暗/渐亮；进入/退出 FC/SFC/PS1/街机显示 CRT 纵向收束 + 中心光点熄灭/展开；切换 `AnimationSpeed::Off` 后零延迟跳过。
-   - **摇杆灯呼吸周期**：设置中切到「硬件呼吸」或「彩虹呼吸」时，`LedControl` 与 `LedEffect` 随亮度 `1..4` 实时显示 `~1.3s / ~2.5s / ~4.3s / ~5.7s`。
+   - 多级菜单/三级弹窗下按 `HOME` 一键回到进菜单前的 UI 位置（后台有游戏时仅退菜单不误跳游戏）。
+   - 画廊模式（`cover-gallery`）启动卡带/光盘/街机游戏，封面居中原地放大无右侧飞入。
+   - 「主界面」不再有单独的「背景音乐」开关，`BGM 音量` 调到 `0%` 自动关闭 BGM、切到 `跟随系统` 正常播歌且随系统音量联动。
+   - 「动画速度」位于「设置 → 画面」底部并正常工作。
+   - Web 页面「天马 G 整合包导入」预演 + 导入正常，ROM/封面/`pegasus_meta.json` 落盘 `/mnt/sdcard` 且不碰 `/dev/mmcblk0`。
 3. 在下方追加验证报告并将 `Active Owner` 交回 `Gemini-Web`。
-
----
-
-## Execution & Real-Device Verification Report (`Antigravity`)
-
-- **Branch / PR**: `feat/wifi-fan-icon` (PR #68)
-- **Commits**:
-  - `6853fc5` — `feat(ui): wire fan Wi-Fi icons, CRT/LCD launch transitions & LED breath periods`
-  - `9c0a01a` — `fix(ui): hand off launch_fx cleanly to CRT/LCD transition, warm up ExitGame & add AnimationSpeed setting`
-  - `9ca8833` — `feat(ui): symmetric dim->CRT-on/LCD-in enter & CRT-off/LCD-out->brighten exit transitions`
-- **CI Verification** (Run `51279902100`):
-  - `Host Check & Test`: **PASS** (54s) — **261 passed; 0 failed; 0 warnings** (`113 + 15 + 7 + 34 + 4 + 28 + 26 + 34`)
-  - `Build Pocket AIS (aarch64)`: **PASS** (2m06s) — **0 warnings**, `fluxui-pocket-ais.zip` staged cleanly
-  - *(注：本地 Windows `x86_64-pc-windows-gnu` 环境缺少 `gcc.exe` / `dlltool.exe`，全量测试与 `aarch64` 打包均由 GitHub Actions CI 完成并验证。)*
-- **改动摘要与实机迭代精修**：
-  1. **Task 1 — 扇形 Wi-Fi 图标** (`crates/flux-app/src/ui/render.rs`)：新增抗锯齿 `draw_wifi_icon`，替换 `render_status_cluster`、`render_layout_status_bar`、`draw_category_icon` (`SysCategory::Network`) 及 `draw_item_icon` (`WifiManager | NetworkServices`) 全部 4 处竖条信号柱，新增单测 `wifi_icon_renders_fan_arcs_connected_and_disconnected`。
-  2. **Task 2 — 分平台进/出游戏过渡动画** (`crates/flux-app/src/ui/page_fx.rs`, `crates/flux-app/src/ui/mod.rs`, `crates/flux-app/src/ui/ingame.rs`)：
-     - 接线并移除 `page_fx.rs` 的 `#[allow(dead_code)]`；`FastResume` 开机直启继续跳过 `EnterGame`。
-     - **实机精修 1**：`launch_fx` 原先在结尾淡至纯黑导致后续 `EnterGame` 抓取黑帧，改为按 `handoff_cap`（街机 `0.76` / 卡带与光盘 `0.82`）在最清晰画面处无缝交接。
-     - **实机精修 2**：外部模拟器（如 `PSP`）退出重开 KMSDRM 时首帧模式切换吃掉计时窗口，新增纯黑暖机帧（`warmup_black = true`）与每帧钳位 `dt <= 33.4ms` 推进进度。
-     - **实机精修 3**：按真机体感完成对称过渡（基于 `blit_game_frame_to_canvas` 截取真实首/末游戏帧）：
-       - **掌机 LCD**（`GBA`/`GB`/`GBC`/`GG`/`NGP`）：进游戏（含后台 `HOME` 恢复）为 UI/卡带 **LCD 渐暗** → 纯黑 → 首帧真实游戏画面 **LCD 渐亮**；退出/挂起为末帧游戏画面 **LCD 渐暗** → UI **LCD 渐亮**。
-       - **CRT**（`FC`/`SFC`/`MD`/`N64`/`PS1`/`SS`/街机等）：反转 `Crt` 方向使进游戏（含后台 `HOME` 恢复）为 **先渐暗** → 纯黑 → 首帧真实游戏画面 **CRT 开屏展开**（中心光点 → 横线 → 全屏）；退出/挂起为末帧游戏画面 **CRT 息屏收束**（全屏 → 横线 → 中心光点 → 纯黑）→ UI **渐亮**。
-       - **外部模拟器**（`PSP`/`NDS`/`DC`/`Ports`）：进游戏前平滑渐暗至纯黑，退出后黑屏暖机 + 渐亮回 UI。
-     - **实机精修 4**：原 `anim_speed` 仅存在于主题配置，新增 `UserPrefs.animation_speed: Option<AnimationSpeed>` 与 **系统设置 → 主界面 → 动画速度**（`流畅 / 快速 / 关闭`）选项并全局生效（`crates/flux-mod/src/lib.rs`、`menu.rs`、`state.rs`、`render.rs`、`mod.rs`）。
-  3. **Task 3 — 摇杆灯呼吸频率标注** (`crates/flux-app/src/ui/render.rs`)：新增 `led_breath_period_label`（`1..4` → `~1.3s / ~2.5s / ~4.3s / ~5.7s`）及单测，在 `Breath` / `RainbowBreath` 下更新 `LedControl` 与 `LedEffect` 文案。
-- **Pocket AIS 实机验收（`pocket-ais-baseos`）**：
-  - 部署路径：`/mnt/sdcard/Frontends/fluxui/bin/fluxui`（`mmcblk1p4`），**全程未向内部 eMMC `/dev/mmcblk0` 写入任何数据**；旧版备份于 `/tmp/fluxui.bak`。
-  - Headless `--dump-frame /tmp/fluxui-snap` 6 张快照全部正常生成。
-  - **全部验收项 PASS**（用户实机确认「完美」）：扇形 Wi-Fi 图标（联网高亮 / 断网灰暗带斜杠）、摇杆灯呼吸周期标注、掌机 LCD 渐暗→渐亮进/出、CRT 先渐暗→开屏展开进 / 息屏收束→渐亮退、外部模拟器（`PSP`）进出过渡、系统设置「动画速度」开关。
