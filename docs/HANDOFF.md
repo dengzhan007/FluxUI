@@ -1,35 +1,65 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Gemini-Web` (Review Phase-0 Boot & Storage Probe Report for `FluxOS` 6.12 Design)
-- **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-2 PASS**, awaiting explicit user approval to merge)
-- **Safety Boundary**: **Strictly read-only.** Do **NOT** write to internal eMMC (`/dev/mmcblk0`) or modify partition tables, U-Boot env, or BaseOS boot scripts.
+- **Active Owner**: `Antigravity` (PR #66 Round-3 Locked-60-FPS Implementation & Real-Device Verification)
+- **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-3 目标：全场景锁 60 FPS / `total <= 16.67ms`，待实机达标并获用户明确确认后再合并**)
+- **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`), no direct push to `main`, and no merging PR #66 without explicit user approval.**
 
-## Next-Phase Read-Only Probe Checklist (for Antigravity)
-Before designing the PaperPlaneOS-style bound single-image `FluxOS` (Rockchip `develop-6.12` + BusyBox `/init` + RO SquashFS + `p1` shared FAT32/exFAT games partition), please run the 4 read-only `adb shell` probes below on Pocket AIS and append the key findings under **Phase-0 Boot & Storage Probe Report** in this file, then hand `Active Owner` back to `Gemini-Web`.
+## PR #66 Round-3 Implementation & Real-Device Verification Checklist (for Antigravity)
 
-1. **Boot-Time Breakdown (Kernel → `rcS` / BaseOS → FluxUI First Frame)**:
+Round-2 功能与视觉已通过，但 `FLUXUI_BENCH_FPS=1` 实测仍未达到全场景满帧（`editorial-dark` 翻页 `17.19–22.75ms`，`cover-gallery` 轮播 `29.59–30.11ms`）。代码排查已定位 3 处直接瓶颈，请在 `feat/platform-page-transition` 上依次落地以下 3 项改动并完成纯帧率实机验证：
+
+### Part A — 3 项源码精准优化
+
+1. **`crates/flux-app/src/ui/render.rs` — 消除每帧全图 `Vec<u32>` 深拷贝与热路径开销**
+   - **零拷贝封面/图标引用**：`draw_cover_card_content`、`render_layout_media_stage`、`render_layout_platform_icon` 当前对 `state.get_cover(p)` / 平台图标调用了 `.cloned()`，导致轮播每帧深拷贝 4–7 张完整 `DecodedImage`（`Vec<u32>`）。改为与 `editorial-dark` 相同的零拷贝裸指针模式（绘制期间 `state` 不发生变更，安全）：
+     ```rust
+     let cover_ptr = game
+         .cover_path
+         .as_ref()
+         .and_then(|p| state.get_cover(p))
+         .map(|img| img as *const DecodedImage);
+     if let Some(ptr) = cover_ptr {
+         let img = unsafe { &*ptr };
+         // 直接绘制，避免每帧 Vec<u32> clone
+     }
+     ```
+     （`render_layout_media_stage` 与 `render_layout_platform_icon` 同步去除 `.cloned()`。）
+   - **卡片底色走不透明快路径**：在 `draw_cover_card_content` 中，将卡片背景填充从半透明 `with_alpha(pal.card_bg, if selected { 246 } else { 220 })` 改为完全不透明 `with_alpha(pal.card_bg, 255)`，命中 `canvas.rs` 零混合快路径（未选中卡片随后已由 `veil_alpha` 压暗）。
+   - **限制远端卡片多环阴影**：在 `render_layout_game_list_carousel` 中，将高开销的多环 `canvas.draw_drop_shadow(...)` 限制为仅在 `abs_d < 1.5`（当前焦点卡 + 左右紧邻卡）时绘制，远端卡片跳过。
+   - *（可选顺手打磨）*：在 `cover-gallery` `page_transition` `dir = -1` 滑入期间，将底部详情卡文字裁剪到详情卡内矩形区域，避免左边缘短暂溢出。
+
+2. **`crates/flux-app/src/sdl2/gles2.rs` — UI 纹理双缓冲（Ping-Pong）消除 Mali-G52 上传停顿**
+   - 当前 `Gles2Pipeline` 每帧通过 `glTexSubImage2D` 向**单个** `self.tex_id: c_uint` 上传 `1024×768` RGBA（3 MB），在上一帧 GPU 仍在采样该纹理时触发驱动管线停顿/隐式拷贝（实测菜单 `present ≈ 8ms`）。
+   - 将 `tex_id: c_uint` 替换为 `tex_ids: [c_uint; 2]` + `tex_idx: std::cell::Cell<usize>`：
+     - `Gles2Pipeline::new` 分配 6 个纹理（原 5 个 + 1 个），对 `tex_ids[0]` 与 `tex_ids[1]` 均完成 `GL_LINEAR` / `GL_CLAMP_TO_EDGE` 与 `glTexImage2D(..., width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)` 初始化。
+     - `draw_argb` 每次交替选用 `tex_ids[idx]` 并翻转 `tex_idx`（`idx ^ 1`）执行 `glTexSubImage2D` 与绘制。
+     - `Drop` 中一并释放两个 UI 纹理及其他 4 个纹理。
+   - **注意**：**务必保留 `glClear(GL_COLOR_BUFFER_BIT)`**（Mali TBDR 架构必需的 tile 丢弃提示，移除会导致回读 RAM 反向变慢）。
+
+3. **`crates/flux-app/src/ui/hwctrl.rs` + `crates/flux-app/src/ui/mod.rs` — 仅动画期间短时升频 `PerfContext::MenuAnim`**
+   - 当前 `PerfContext::Menu` 会将 `Balanced` 降为 `PowerSave`（CPU `408–1008 MHz` / GPU `300–400 MHz`），导致菜单动效算力受限。
+   - 在 `hwctrl.rs` 新增 `PerfContext::MenuAnim`：将 `Balanced` / `PowerSave` / `Performance` 映射为 `PerfProfile::Performance`（CPU `1008–1800 MHz` / GPU `500–800 MHz`），`Max` 保持 `PerfProfile::Max`；补充对应单元测试。
+   - 在 `ui/mod.rs` 菜单主循环中维护 `menu_anim_boosted: bool` 与 `menu_anim_hold_until: Option<Instant>`：
+     - 当 `animating` 为 `true` 时，应用 `PerfContext::MenuAnim`（`LAST_APPLIED_STATE` 自动去重，无冗余 sysfs 写入），并将 `menu_anim_hold_until` 刷新为 `Some(now + Duration::from_millis(350))`。
+     - 当 `!animating` 且超过 350ms 冷却时间后，立即切回 `PerfContext::Menu`（`PowerSave`）并清空状态。
+     - 在休眠/唤醒、启动/退出游戏、热重载路径中重置 `menu_anim_boosted = false; menu_anim_hold_until = None`。
+
+### Part B — 编译、测试、部署与实机验收清单
+
+1. **本地单测与 CI 双绿**：运行 `cargo test`（确保原有测试 + 新增 `PerfContext::MenuAnim` 单测全绿），推送至 `feat/platform-page-transition`，确认 GitHub Actions `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 双绿。
+2. **部署实机**：将 CI 产出的 `aarch64` 构建部署到 Pocket AIS `/mnt/sdcard/Frontends/fluxui`，确认冷启正常（`GLES2 ready: 1024x768`，零 panic/warning）。
+3. **纯 `FLUXUI_BENCH_FPS=1` 全场景压测（禁开 `FLUXUI_TEST_HOOK=1`）**：
+   - **`editorial-dark`**：纯静止（`0` 重绘）、跑马灯静止、平台/分类翻页（`Right` / 连续快按 / `R1`）。
+   - **`cover-gallery`**：纯静止（`0` 重绘）、跑马灯静止、水平封面轮播滑动（`Left`/`Right` + 连续交替快按）、垂直切平台（`Up`/`Down`）。
+   - **验收门槛**：上述全部活跃动效场景达到锁 60 FPS（**`total <= 16.67ms`**），纯静止保持 **`0` 重绘**。
+4. **空闲回落 `PowerSave` 验证**：动效停止约 `0.5–1.0s` 后执行单行命令确认频点已自动回落：
    ```bash
-   adb shell 'cat /proc/uptime; dmesg | grep -E "Linux version|mmcblk|drm|mali|aic8800|Freeing unused|mounted filesystem|init" | head -n 60; ls -la /etc/init.d/ /etc/rc*.d/ 2>/dev/null; head -n 80 /etc/init.d/rcS 2>/dev/null; grep -E "GLES2|evdev|ready|startup|boot|launch" /tmp/fluxui.log /tmp/*.log 2>/dev/null | head -n 40'
+   adb shell 'cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq; cat /sys/class/devfreq/*/max_freq 2>/dev/null'
    ```
-   - *(Optional)* If you can time cold power-on → kernel start / FluxUI first frame (or grab UART / `/tmp/boot*.log` timestamps if BaseOS writes any), note the rough wall-clock seconds for U-Boot vs Linux → FluxUI.
+   确认 CPU `scaling_max_freq` 回到 `1008000`、GPU `max_freq` 回到 `400000000`。
+5. **恢复设备与回填报告**：恢复原始 `user.toml`，清理 `/tmp/fluxui_bench_*.log`，干净重启 `launch.sh`；在下方追加 **Round-3 Real-Device Verification Report**（含各场景 `render` / `present` / `total` ms 区间、FPS 与空闲频点回落实测），然后将 `Active Owner` 交回 `Gemini-Web`。
 
-2. **TF Card & eMMC Partition / Mount Layout**:
-   ```bash
-   adb shell 'cat /proc/cmdline; echo "---LSBLK---"; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINT; echo "---MOUNTS---"; cat /proc/mounts; echo "---TF_PART---"; fdisk -l /dev/mmcblk1 2>/dev/null || parted -s /dev/mmcblk1 print 2>/dev/null'
-   ```
-   - Confirm current TF partition order (`p1` vs `p2`, filesystem type, label) and verify whether the stock eMMC system expects TF card `p1` to be `FAT32/exFAT` (and what mount path/label it uses, if visible in mounted eMMC configs).
-
-3. **Kernel Build, Config & Bootloader Chain**:
-   ```bash
-   adb shell 'uname -a; echo "---KCONFIG---"; (zcat /proc/config.gz 2>/dev/null || cat /boot/config-* 2>/dev/null) | grep -E "^CONFIG_(COMPAT|ARM64_4K_PAGES|SQUASHFS|SQUASHFS_LZ4|SQUASHFS_ZSTD|DRM_PANFROST|MALI|OVERLAY_FS|FUSE_FS|EXFAT_FS|VFAT_FS)="; echo "---BOOTDIR---"; ls -la /boot /mnt/boot 2>/dev/null; cat /boot/extlinux/extlinux.conf /mnt/boot/extlinux/extlinux.conf 2>/dev/null'
-   ```
-   - Confirm whether `CONFIG_COMPAT=y` (32-bit ARM userspace support), SquashFS/LZ4/ZSTD, and `extlinux.conf` / `boot.img` are in use on the current TF BaseOS.
-
-4. **Current eMMC Cores & Standalone Emulators Footprint / ABI**:
-   ```bash
-   adb shell 'for d in /mnt/sdcard/RetroArch /mnt/sdcard/Cores /mnt/sdcard/Emulators /usr/lib/libretro /opt /mnt/emmc; do [ -e "$d" ] && echo "=== $d ===" && du -sh "$d" 2>/dev/null && ls -la "$d" | head -n 30; done; echo "---EMU_BIN---"; for b in $(find /mnt/sdcard /opt /usr/local /usr/bin -maxdepth 4 \( -iname "*ppsspp*" -o -iname "*drastic*" -o -iname "*flycast*" -o -iname "*yabasanshiro*" -o -iname "*retroarch*" \) -type f 2>/dev/null | head -n 20); do echo "BIN: $b"; file "$b" 2>/dev/null; ldd "$b" 2>/dev/null | grep -iE "mali|egl|gles|wayland|gbm|drm|sdl|libc|ld-linux"; done'
-   ```
-   - Identify total disk footprint of RetroArch cores + standalone emulators, which binaries are `32-bit armhf` vs `64-bit aarch64`, and whether they depend on `libmali` / `Wayland` / `GBM/KMS`.
+---
 
 ## Phase-0 Boot & Storage Probe Report (`Antigravity`, **DONE — 全程严格只读，未写入 `/dev/mmcblk0` 或修改任何分区/引导**)
 
