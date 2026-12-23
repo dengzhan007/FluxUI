@@ -550,14 +550,9 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
 }
 
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
-    // Real-device report: crashed frontend to diagnostic page during gameplay/fast-resume;
-    // keep on RetroArch for safety (even though headless 180-frame smoke-core passed on HuCard).
-    "beetle_pce_fast_libretro.so",
     // Host BaseOS libmvec.so.1 lacks GLIBC_2.40 required by eMMC fbneo_libretro.so.
     "fbneo_libretro.so",
-    // Segfaults inside retro_load_game / init prior to env callbacks on Pocket AIS.
-    "mame2003_plus_libretro.so",
-    // 3D HW_RENDER cores defer to RetroArch KMS/GLES3.
+    // 3D HW_RENDER / GLIBC_2.40 cores defer to RetroArch or standalone emulators.
     "mupen64plus_next_libretro.so",
     "yabasanshiro_libretro.so",
     "flycast_libretro.so",
@@ -4096,27 +4091,28 @@ mod tests {
 
     #[test]
     fn direct_libretro_denylist_blocks_unstable_and_hw_render_cores() {
-        // PCE (fast) returned to denylist after real-device fast-resume crash to diagnostic page.
-        assert!(should_skip_direct_core(
+        // PCE / PCECD (beetle_pce_fast) and MAME 2003-Plus now run cleanly in-process
+        // after implementing env 65/66 (content_info_override / game_info_ext) and env 27 (log_cb).
+        assert!(!should_skip_direct_core(
             "pce",
             "beetle_pce_fast_libretro.so",
             Path::new("/mnt/sdcard/Roms/PCE/Soldier Blade (USA).pce"),
         ));
-        assert!(should_skip_direct_core(
+        assert!(!should_skip_direct_core(
             "pcecd",
             "beetle_pce_fast_libretro.so",
             Path::new("/mnt/sdcard/Roms/PCECD/DraculaX.cue"),
         ));
-        // Incompatible / HW_RENDER cores stay on RetroArch.
+        assert!(!should_skip_direct_core(
+            "mame",
+            "mame2003_plus_libretro.so",
+            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
+        ));
+        // Incompatible (GLIBC_2.40) / HW_RENDER cores stay on RetroArch or standalone emulators.
         assert!(should_skip_direct_core(
             "fbneo",
             "fbneo_libretro.so",
             Path::new("/mnt/sdcard/Roms/FBNEO/sfiii3.zip"),
-        ));
-        assert!(should_skip_direct_core(
-            "mame",
-            "mame2003_plus_libretro.so",
-            Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
         ));
         assert!(should_skip_direct_core(
             "n64",
