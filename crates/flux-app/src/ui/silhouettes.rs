@@ -64,6 +64,583 @@ fn media_type_label(mt: MediaType) -> &'static str {
     }
 }
 
+/// 判定是否为现代/PC 移植类平台（走现代收藏盒外观与现代启动动效，不套卡带或街机摇杆）。
+/// 注：PICO-8 与 MSX 原生属于卡带介质，仍保留 `MediaType::Cart`。
+pub(crate) fn is_modern_port_platform(platform: &PlatformDef) -> bool {
+    matches!(
+        platform.id.trim().to_ascii_lowercase().as_str(),
+        "ports" | "portmaster" | "flash" | "dos" | "scummvm"
+    )
+}
+
+/// 轻量确定性哈希（FNV-1a），用于生成专属原厂货号与几何印刷底纹变体。
+fn fnv1a_hash(s: &str) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// 平台对应的经典原厂货号前缀（如 GBA -> AGB、PS1 -> SLPS、PortMaster -> PM）。
+fn media_serial_prefix(platform_id: &str) -> &'static str {
+    match platform_id.trim().to_ascii_lowercase().as_str() {
+        "gba" => "AGB",
+        "gb" => "DMG",
+        "gbc" => "CGB",
+        "nds" => "NTR",
+        "3ds" => "CTR",
+        "fc" | "nes" => "HVC",
+        "sfc" | "snes" => "SHVC",
+        "n64" => "NUS",
+        "md" | "genesis" => "MK",
+        "pce" => "HE",
+        "ws" | "wsc" => "SWJ",
+        "ngp" | "ngpc" => "NEOP",
+        "gg" => "GG",
+        "pico8" => "P8",
+        "tic80" => "T80",
+        "ps1" | "psx" => "SLPS",
+        "ps2" => "SLPM",
+        "psp" => "ULJS",
+        "dc" | "dreamcast" => "HDR",
+        "ss" | "saturn" => "GS",
+        "gc" | "ngc" => "DOL",
+        "segacd" | "mcd" => "T",
+        "pcecd" => "HCD",
+        "neogeocd" | "ngcd" => "NGCD",
+        "ports" | "portmaster" => "PM",
+        "flash" => "SWF",
+        "dos" => "DOS",
+        "scummvm" => "SVM",
+        _ => "FLUX",
+    }
+}
+
+/// 绘制 2-tone 立体模压凹槽（上暗下亮，模拟注塑阴刻）。
+fn draw_molded_groove(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    shadow_col: u32,
+    highlight_col: u32,
+) {
+    if w <= 2 || h <= 0 {
+        return;
+    }
+    canvas.fill_round_rect(x, y, w, h, r, shadow_col);
+    canvas.fill_rect(x + 1, y + h, (w - 2).max(1), 1, highlight_col);
+}
+
+/// 绘制卡带正面底部居中阴刻的向下插入指示箭头 `▼`（带斜边反光）。
+fn draw_embossed_down_arrow(
+    canvas: &mut Canvas,
+    cx: i32,
+    top_y: i32,
+    half_w: i32,
+    height: i32,
+    recess_col: u32,
+    rim_hi_col: u32,
+) {
+    let hw = half_w.max(4);
+    let h = height.max(4);
+    for row in 0..h {
+        let span = ((hw * (h - row)) / h).max(1);
+        canvas.fill_rect(cx - span, top_y + row, span * 2, 1, recess_col);
+        if row + 1 < h {
+            canvas.fill_rect(cx - span, top_y + row + 1, 1, 1, rim_hi_col);
+            canvas.fill_rect(cx + span - 1, top_y + row + 1, 1, 1, rim_hi_col);
+        }
+    }
+}
+
+/// 统一绘制高质感模压卡带外壳（供有封面与无封面卡带共用），返回内陷贴纸槽矩形 `(lx, ly, lw, lh, lrad)`。
+#[allow(clippy::too_many_arguments)]
+fn draw_cartridge_shell(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    profile: CartProfile,
+    accent: u32,
+    eff_shell: u32,
+    hairline: u32,
+    shadow_strength: f32,
+    is_light: bool,
+    ox: i32,
+    oy: i32,
+    cw: i32,
+    ch: i32,
+    sc: f32,
+) -> (i32, i32, i32, i32, i32) {
+    let cx = ox + cw / 2;
+    let rad = (16.0 * sc).round().clamp(10.0, 20.0) as i32;
+
+    let shell_base = if is_light {
+        lerp_color(eff_shell, accent, 10)
+    } else {
+        lerp_color(eff_shell, accent, 16)
+    };
+    let shell_top = lerp_color(shell_base, 0xFFFF_FFFF, if is_light { 34 } else { 18 });
+    let shell_bot = lerp_color(shell_base, 0xFF00_0000, if is_light { 16 } else { 30 });
+    let shell_hi = lerp_color(shell_base, 0xFFFF_FFFF, if is_light { 70 } else { 42 });
+    let shell_lo = lerp_color(shell_base, 0xFF00_0000, if is_light { 38 } else { 58 });
+    let groove_dark = with_alpha(shell_lo, if is_light { 175 } else { 215 });
+    let groove_hi = with_alpha(shell_hi, if is_light { 125 } else { 62 });
+
+    if shadow_strength > 0.01 {
+        canvas.draw_drop_shadow(ox, oy, cw, ch, rad, shadow_strength);
+    }
+
+    canvas.fill_round_rect(ox, oy, cw, ch, rad, shell_base);
+    let top_band_h = ((ch as f32 * 0.24) as i32).max(20);
+    canvas.fill_round_rect(ox + 1, oy + 1, cw - 2, top_band_h, (rad - 1).max(6), with_alpha(shell_top, 110));
+    let bot_band_h = ((ch as f32 * 0.14) as i32).max(14);
+    canvas.fill_round_rect(
+        ox + 1,
+        oy + ch - bot_band_h - 1,
+        cw - 2,
+        bot_band_h,
+        (rad - 1).max(6),
+        with_alpha(shell_bot, 125),
+    );
+
+    canvas.fill_round_rect(ox + rad / 2, oy + 2, (cw - rad).max(8), 2, 1, with_alpha(shell_hi, 165));
+    canvas.fill_round_rect(ox + 6, oy + ch - 6, cw - 12, 4, 2, with_alpha(shell_lo, 175));
+    canvas.stroke_round_rect(ox, oy, cw, ch, rad, hairline);
+    canvas.stroke_round_rect(
+        ox + 1,
+        oy + 1,
+        cw - 2,
+        ch - 2,
+        (rad - 1).max(6),
+        with_alpha(shell_hi, if is_light { 85 } else { 32 }),
+    );
+
+    let plat_code = platform.id.to_uppercase();
+    let header_h = match profile {
+        CartProfile::WideHandheld => {
+            let lip_w = (cw as f32 * 0.50) as i32;
+            let lip_h = (10.0 * sc).round().max(6.0) as i32;
+            canvas.fill_round_rect(cx - lip_w / 2, oy + 4, lip_w, lip_h, lip_h / 2, with_alpha(shell_hi, 95));
+            draw_molded_groove(
+                canvas,
+                cx - lip_w / 2 + 4,
+                oy + 4 + lip_h,
+                (lip_w - 8).max(16),
+                2,
+                1,
+                groove_dark,
+                groove_hi,
+            );
+
+            let pill_w = (cw as f32 * 0.42).round().max(76.0) as i32;
+            let pill_h = (18.0 * sc).round().max(13.0) as i32;
+            let pill_y = oy + (20.0 * sc).round().max(14.0) as i32;
+            canvas.fill_round_rect(cx - pill_w / 2, pill_y, pill_w, pill_h, pill_h / 2, with_alpha(shell_lo, 145));
+            canvas.stroke_round_rect(
+                cx - pill_w / 2,
+                pill_y,
+                pill_w,
+                pill_h,
+                pill_h / 2,
+                with_alpha(shell_hi, if is_light { 115 } else { 48 }),
+            );
+            let emb_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+            canvas.draw_text_centered(
+                cx,
+                pill_y + (pill_h - emb_sz as i32) / 2,
+                emb_sz,
+                with_alpha(shell_hi, if is_light { 185 } else { 110 }),
+                pill_w - 14,
+                &plat_code,
+            );
+
+            let rail_w = (10.0 * sc).round().max(5.0) as i32;
+            for i in 0..2 {
+                let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(10.0) as i32;
+                draw_molded_groove(canvas, ox + 5, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                draw_molded_groove(canvas, ox + cw - 5 - rail_w, ry, rail_w, 3, 1, groove_dark, groove_hi);
+            }
+            (46.0 * sc).round().max(34.0) as i32
+        }
+        CartProfile::ClassicHandheld => {
+            let nw = (30.0 * sc).round().max(16.0) as i32;
+            let nh = (22.0 * sc).round().max(12.0) as i32;
+            canvas.fill_round_rect(ox + cw - nw - 6, oy + 6, nw, nh, 4, with_alpha(shell_lo, 165));
+            canvas.stroke_round_rect(
+                ox + cw - nw - 6,
+                oy + 6,
+                nw,
+                nh,
+                4,
+                with_alpha(shell_hi, if is_light { 95 } else { 40 }),
+            );
+
+            let gx = ox + (18.0 * sc) as i32;
+            let gw = (cw - (36.0 * sc) as i32 - nw - 4).max(32);
+            for i in 0..2 {
+                let gy = oy + (11.0 * sc) as i32 + i * (7.0 * sc).max(5.0) as i32;
+                draw_molded_groove(canvas, gx, gy, gw, 2, 1, groove_dark, groove_hi);
+            }
+
+            let pill_w = (cw as f32 * 0.56).round().max(84.0) as i32;
+            let pill_h = (19.0 * sc).round().max(13.0) as i32;
+            let pill_y = oy + (27.0 * sc).round().max(18.0) as i32;
+            canvas.fill_round_rect(cx - pill_w / 2, pill_y, pill_w, pill_h, pill_h / 2, with_alpha(shell_lo, 145));
+            canvas.stroke_round_rect(
+                cx - pill_w / 2,
+                pill_y,
+                pill_w,
+                pill_h,
+                pill_h / 2,
+                with_alpha(shell_hi, if is_light { 115 } else { 48 }),
+            );
+            let emb_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+            canvas.draw_text_centered(
+                cx,
+                pill_y + (pill_h - emb_sz as i32) / 2,
+                emb_sz,
+                with_alpha(shell_hi, if is_light { 185 } else { 110 }),
+                pill_w - 14,
+                &plat_code,
+            );
+            (54.0 * sc).round().max(38.0) as i32
+        }
+        CartProfile::ConsoleCart => {
+            let gx = ox + (24.0 * sc) as i32;
+            let gw = (cw - (48.0 * sc) as i32).max(40);
+            for i in 0..2 {
+                let gy = oy + (12.0 * sc) as i32 + i * (8.0 * sc).max(5.0) as i32;
+                draw_molded_groove(canvas, gx, gy, gw, 3, 1, groove_dark, groove_hi);
+            }
+
+            let rail_w = (12.0 * sc).round().max(6.0) as i32;
+            for i in 0..4 {
+                let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(9.0) as i32;
+                draw_molded_groove(canvas, ox + 5, ry, rail_w, 3, 1, groove_dark, groove_hi);
+                draw_molded_groove(canvas, ox + cw - 5 - rail_w, ry, rail_w, 3, 1, groove_dark, groove_hi);
+            }
+            (38.0 * sc).round().max(28.0) as i32
+        }
+    };
+
+    let footer_h = (32.0 * sc).round().max(22.0) as i32;
+    let arrow_h = (10.0 * sc).round().clamp(6.0, 11.0) as i32;
+    let arrow_hw = (10.0 * sc).round().clamp(6.0, 12.0) as i32;
+    let arrow_y = oy + ch - footer_h + (footer_h - arrow_h) / 2 - 2;
+    draw_embossed_down_arrow(
+        canvas,
+        cx,
+        arrow_y,
+        arrow_hw,
+        arrow_h,
+        with_alpha(shell_lo, if is_light { 165 } else { 210 }),
+        with_alpha(shell_hi, if is_light { 110 } else { 52 }),
+    );
+    let guide_y = arrow_y + arrow_h / 2;
+    let guide_w = ((cw as f32 * 0.16) as i32).max(14);
+    let guide_gap = arrow_hw + (14.0 * sc).max(8.0) as i32;
+    draw_molded_groove(canvas, cx - guide_gap - guide_w, guide_y, guide_w, 2, 1, groove_dark, groove_hi);
+    draw_molded_groove(canvas, cx + guide_gap, guide_y, guide_w, 2, 1, groove_dark, groove_hi);
+
+    let side_pad = match profile {
+        CartProfile::ConsoleCart => (22.0 * sc).round().max(14.0) as i32,
+        _ => (18.0 * sc).round().max(12.0) as i32,
+    };
+    let lx = ox + side_pad;
+    let ly = oy + header_h;
+    let lw = (cw - side_pad * 2).max(60);
+    let lh = (ch - header_h - footer_h).max(56);
+    let lrad = (10.0 * sc).round().clamp(6.0, 12.0) as i32;
+
+    canvas.fill_round_rect(
+        lx - 2,
+        ly - 2,
+        lw + 4,
+        lh + 4,
+        lrad + 2,
+        with_alpha(shell_lo, if is_light { 185 } else { 225 }),
+    );
+    canvas.fill_rect(
+        lx + lrad,
+        ly + lh + 2,
+        (lw - lrad * 2).max(1),
+        1,
+        with_alpha(shell_hi, if is_light { 135 } else { 58 }),
+    );
+
+    (lx, ly, lw, lh, lrad)
+}
+
+/// 统一绘制真实光盘的三层中心盘毂（金属夹紧环 + 透明聚碳酸酯内圈 + 立体轴孔）。
+#[allow(clippy::too_many_arguments)]
+fn draw_disc_center_hub(
+    canvas: &mut Canvas,
+    cx: i32,
+    cy: i32,
+    inner_ring_r: i32,
+    hole_r: i32,
+    accent: u32,
+    hub_bg: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let clamp_r = inner_ring_r + 6;
+    canvas.fill_circle(cx, cy, clamp_r, with_alpha(0x0000_0000, if is_light { 52 } else { 110 }));
+    canvas.stroke_circle(
+        cx,
+        cy,
+        clamp_r,
+        with_alpha(0x00FF_FFFF, if is_light { 145 } else { 78 }),
+    );
+    canvas.stroke_circle(cx, cy, inner_ring_r + 3, with_alpha(accent, 145));
+
+    let poly_bg = if is_light {
+        lerp_color(hub_bg, 0xFFE8_ECEF, 72)
+    } else {
+        lerp_color(hub_bg, 0xFF1A_202C, 65)
+    };
+    canvas.fill_circle(cx, cy, inner_ring_r, poly_bg);
+    canvas.stroke_circle(
+        cx,
+        cy,
+        inner_ring_r,
+        with_alpha(0x00FF_FFFF, if is_light { 120 } else { 58 }),
+    );
+    let stacking_r = (inner_ring_r - 7).max(hole_r + 3);
+    canvas.stroke_circle(cx, cy, stacking_r, hairline);
+    canvas.stroke_circle(
+        cx,
+        cy,
+        (stacking_r - 2).max(hole_r + 2),
+        with_alpha(0x0000_0000, if is_light { 42 } else { 95 }),
+    );
+
+    canvas.fill_circle(
+        cx,
+        cy,
+        hole_r,
+        if is_light { 0xFFE6_E1D6 } else { 0xFF0A_0C11 },
+    );
+    canvas.stroke_circle(cx, cy, hole_r, with_alpha(0x00FF_FFFF, if is_light { 130 } else { 76 }));
+    canvas.stroke_circle(cx, cy, (hole_r + 1).min(stacking_r), with_alpha(0x0000_0000, 95));
+}
+
+/// 现代移植平台（PortMaster / DOS / ScummVM / Flash）有封面时的极简亚克力收藏盒渲染。
+#[allow(clippy::too_many_arguments)]
+fn render_modern_port_cover(
+    canvas: &mut Canvas,
+    img: &DecodedImage,
+    accent: u32,
+    eff_shell: u32,
+    hairline: u32,
+    shadow_strength: f32,
+    is_light: bool,
+    cx: i32,
+    cy: i32,
+    pad_w: i32,
+    pad_h: i32,
+) {
+    // 支持 2:3 竖版 Steam 封面、1:1 方图与 16:9 横幅自适应铺满
+    let img_ar = (img.width as f32 / img.height.max(1) as f32).clamp(0.65, 1.78);
+    let base_ih = if img_ar < 0.88 {
+        312.0f32
+    } else if img_ar > 1.25 {
+        228.0f32
+    } else {
+        286.0f32
+    };
+    let base_iw = (base_ih * img_ar).clamp(204.0, 366.0);
+    let base_w = (base_iw + 18.0).round() as i32;
+    let base_h = (base_ih + 18.0).round() as i32;
+    let sc = (pad_w as f32 / base_w as f32)
+        .min(pad_h as f32 / base_h as f32)
+        .min(1.16);
+    let cw = ((base_w as f32 * sc).round() as i32).max(120);
+    let ch = ((base_h as f32 * sc).round() as i32).max(120);
+    let ox = cx - cw / 2;
+    let oy = cy - ch / 2;
+    let rad = (14.0 * sc).round().clamp(8.0, 16.0) as i32;
+    let bezel = (7.0 * sc).round().clamp(5.0, 9.0) as i32;
+
+    let frame_bg = lerp_color(eff_shell, accent, if is_light { 12 } else { 18 });
+    let frame_hi = lerp_color(frame_bg, 0xFFFF_FFFF, if is_light { 60 } else { 42 });
+
+    if shadow_strength > 0.01 {
+        canvas.draw_drop_shadow(ox, oy, cw, ch, rad, shadow_strength);
+    }
+    // 亚克力薄边框外壳
+    canvas.fill_round_rect(ox, oy, cw, ch, rad, frame_bg);
+    canvas.stroke_round_rect(ox, oy, cw, ch, rad, hairline);
+    canvas.stroke_round_rect(
+        ox + 1,
+        oy + 1,
+        cw - 2,
+        ch - 2,
+        (rad - 1).max(6),
+        with_alpha(frame_hi, if is_light { 110 } else { 44 }),
+    );
+
+    // 完整无遮挡的圆角封面画布 + 顶部微弱玻璃反光条
+    let ix = ox + bezel;
+    let iy = oy + bezel;
+    let iw = (cw - bezel * 2).max(40);
+    let ih = (ch - bezel * 2).max(40);
+    let irad = (rad - 4).max(5);
+    canvas.draw_image_round_cover(img, ix, iy, iw, ih, irad);
+    canvas.fill_round_rect(
+        ix + 10,
+        iy + 3,
+        (iw - 20).max(8),
+        3,
+        1,
+        with_alpha(0x00FF_FFFF, if is_light { 70 } else { 42 }),
+    );
+    canvas.stroke_round_rect(ix, iy, iw, ih, irad, with_alpha(accent, 115));
+}
+
+/// 现代移植平台（PortMaster / DOS / ScummVM / Flash）无封面时的极简现代典藏盒渲染。
+#[allow(clippy::too_many_arguments)]
+fn render_modern_port_tactile(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    title: &str,
+    accent: u32,
+    shell_bg: u32,
+    label_bg: u32,
+    hairline: u32,
+    shadow_strength: f32,
+    is_light: bool,
+    cx: i32,
+    cy: i32,
+    pad_w: i32,
+    pad_h: i32,
+) {
+    let sc = (pad_w as f32 / 276.0).min(pad_h as f32 / 336.0).min(1.06);
+    let cw = ((276.0 * sc).round() as i32).max(120);
+    let ch = ((336.0 * sc).round() as i32).max(140);
+    let ox = cx - cw / 2;
+    let oy = cy - ch / 2;
+    let rad = (16.0 * sc).round().clamp(10.0, 18.0) as i32;
+
+    let card_bg = if is_light {
+        lerp_color(0xFFF6_F3EC, accent, 8)
+    } else {
+        lerp_color(lerp_color(label_bg, 0xFF0C_101A, 54), accent, 14)
+    };
+    let card_deep = if is_light {
+        lerp_color(card_bg, accent, 14)
+    } else {
+        lerp_color(card_bg, 0xFF05_070C, 44)
+    };
+    let outer_rim = lerp_color(shell_bg, accent, if is_light { 16 } else { 22 });
+    let txt_col = contrast_text(card_bg);
+    let muted_col = lerp_color(txt_col, card_bg, if is_light { 112 } else { 104 });
+    let badge_fg = contrast_text(accent);
+
+    if shadow_strength > 0.01 {
+        canvas.draw_drop_shadow(ox, oy, cw, ch, rad, shadow_strength);
+    }
+
+    // 薄亚克力外框 + 内层磨砂收藏卡面
+    canvas.fill_round_rect(ox, oy, cw, ch, rad, outer_rim);
+    let inset = (6.0 * sc).round().clamp(4.0, 8.0) as i32;
+    let ix = ox + inset;
+    let iy = oy + inset;
+    let iw = (cw - inset * 2).max(60);
+    let ih = (ch - inset * 2).max(80);
+    let irad = (rad - 4).max(6);
+    canvas.fill_round_rect(ix, iy, iw, ih, irad, card_bg);
+    let bot_h = (ih as f32 * 0.34) as i32;
+    canvas.fill_round_rect(ix, iy + ih - bot_h, iw, bot_h, irad, with_alpha(card_deep, 130));
+    canvas.fill_rect(ix, iy + ih - bot_h, iw, irad.min(bot_h), with_alpha(card_deep, 130));
+
+    // 顶部精致主题色细条（取代旧版厚横幅与街机灯箱）
+    let bar_h = (5.0 * sc).round().max(3.0) as i32;
+    canvas.fill_round_rect(ix + 14, iy + 10, iw - 28, bar_h, bar_h / 2, accent);
+
+    // 确定性点阵/圆弧微底纹
+    let h_val = fnv1a_hash(title);
+    let motif = with_alpha(accent, if is_light { 24 } else { 22 });
+    let step = (10.0 * sc).round().max(6.0) as i32;
+    let gx0 = ix + iw - (56.0 * sc) as i32;
+    let gy0 = iy + (48.0 * sc) as i32;
+    for r in 0..3 {
+        for c in 0..4 {
+            if ((r + c + (h_val as i32)) & 1) == 0 {
+                canvas.fill_circle(gx0 + c * step, gy0 + r * step, 1, motif);
+            }
+        }
+    }
+
+    // 顶部信息栏：平台胶囊 + 专属编号（如 PM-7F2A）
+    let top_y = iy + 10 + bar_h + (12.0 * sc).max(8.0) as i32;
+    let plat_code = platform.id.to_uppercase();
+    let code_sz = theme.scaled_font(((12.0 * sc).round() as u16).max(10));
+    let pill_h = (21.0 * sc).round().max(16.0) as i32;
+    let pill_w = (canvas.measure_text(code_sz, &plat_code) + 18).min(iw / 2);
+    canvas.fill_round_rect(ix + 14, top_y, pill_w, pill_h, 6, with_alpha(accent, 232));
+    canvas.draw_text_centered(
+        ix + 14 + pill_w / 2,
+        top_y + (pill_h - code_sz as i32) / 2,
+        code_sz,
+        badge_fg,
+        pill_w - 6,
+        &plat_code,
+    );
+
+    let serial = format!("{}-{:04X}", media_serial_prefix(&platform.id), h_val & 0xFFFF);
+    let ser_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+    let ser_w = canvas.measure_text(ser_sz, &serial);
+    if iw - 28 > pill_w + ser_w + 10 {
+        canvas.draw_text(
+            ix + iw - 14 - ser_w,
+            top_y + (pill_h - ser_sz as i32) / 2,
+            ser_sz,
+            muted_col,
+            ser_w + 4,
+            &serial,
+        );
+    }
+
+    // 中部大留白主标题（最多 3 行）
+    let footer_h = (36.0 * sc).round().max(24.0) as i32;
+    let title_top = top_y + pill_h + (14.0 * sc).max(8.0) as i32;
+    let title_h = (iy + ih - footer_h - title_top).max(32);
+    let title_sz = theme.scaled_font(((22.0 * sc).round() as u16).max(14));
+    canvas.draw_text_centered_wrapped(
+        cx,
+        title_top + (title_h as f32 * 0.22) as i32,
+        title_sz,
+        (7.0 * sc).max(3.0) as i32,
+        txt_col,
+        iw - 28,
+        3,
+        title,
+    );
+
+    // 底部极简尾栏
+    let rule_y = iy + ih - footer_h;
+    canvas.fill_rect(ix + 14, rule_y, iw - 28, 1, with_alpha(accent, 72));
+    let sub_sz = theme.scaled_font(((13.0 * sc).round() as u16).max(10));
+    canvas.draw_text_centered(
+        cx,
+        rule_y + (footer_h - sub_sz as i32) / 2,
+        sub_sz,
+        muted_col,
+        iw - 28,
+        &platform.name,
+    );
+
+    canvas.stroke_round_rect(ox, oy, cw, ch, rad, hairline);
+    canvas.stroke_round_rect(ix, iy, iw, ih, irad, with_alpha(0x00FF_FFFF, if is_light { 95 } else { 36 }));
+}
+
 /// Render a game cover mapped directly onto a cartridge label, rotating optical disc,
 /// or arcade cabinet CRT screen. Falls back to the themed procedural silhouette when
 /// `cover` is `None`.
@@ -135,6 +712,23 @@ pub fn render_framed_cover(
     let plat_code = platform.id.to_uppercase();
     let badge_fg = contrast_text(eff_accent);
 
+    if is_modern_port_platform(platform) {
+        render_modern_port_cover(
+            canvas,
+            img,
+            eff_accent,
+            eff_shell,
+            hairline,
+            shadow_strength,
+            is_light,
+            cx,
+            cy,
+            pad_w,
+            pad_h,
+        );
+        return;
+    }
+
     match platform.media_type {
         MediaType::Cart => {
             let img_ar = (img.width as f32 / img.height.max(1) as f32).clamp(0.65, 1.60);
@@ -157,138 +751,26 @@ pub fn render_framed_cover(
             let ch = ((base_h as f32 * sc).round() as i32).max(120);
             let ox = cx - cw / 2;
             let oy = cy - ch / 2;
-            let rad = (18.0 * sc).round().clamp(10.0, 22.0) as i32;
 
-            let shell = lerp_color(eff_shell, eff_accent, if is_light { 16 } else { 22 });
-            let shell_hi = lerp_color(shell, 0xFFFF_FFFF, if is_light { 55 } else { 30 });
-            let shell_lo = lerp_color(shell, 0xFF00_0000, if is_light { 24 } else { 44 });
-
-            if shadow_strength > 0.01 {
-                canvas.draw_drop_shadow(ox, oy, cw, ch, rad, shadow_strength);
-            }
-            canvas.fill_round_rect(ox, oy, cw, ch, rad, shell);
-            canvas.fill_round_rect(ox + 3, oy + 2, cw - 6, 4, 2, with_alpha(shell_hi, 155));
-            canvas.fill_round_rect(ox + 4, oy + ch - 8, cw - 8, 6, 3, with_alpha(shell_lo, 175));
-            canvas.stroke_round_rect(ox, oy, cw, ch, rad, hairline);
-
-            // Molded profile hardware cues (grip rails / GB corner notch / GBA finger lip)
-            match profile {
-                CartProfile::ConsoleCart => {
-                    let rail_w = (12.0 * sc).round().max(6.0) as i32;
-                    let rail_col = with_alpha(shell_lo, 150);
-                    for i in 0..4 {
-                        let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(8.0) as i32;
-                        canvas.fill_round_rect(ox + 5, ry, rail_w, 4, 2, rail_col);
-                        canvas.fill_round_rect(ox + cw - 5 - rail_w, ry, rail_w, 4, 2, rail_col);
-                    }
-                }
-                CartProfile::ClassicHandheld => {
-                    let nw = (32.0 * sc).round().max(18.0) as i32;
-                    let nh = (24.0 * sc).round().max(14.0) as i32;
-                    canvas.fill_round_rect(
-                        ox + cw - nw - 6,
-                        oy + 6,
-                        nw,
-                        nh,
-                        4,
-                        with_alpha(shell_lo, 165),
-                    );
-                }
-                CartProfile::WideHandheld => {
-                    let lip_w = (cw as f32 * 0.42) as i32;
-                    canvas.fill_round_rect(
-                        cx - lip_w / 2,
-                        oy + 7,
-                        lip_w,
-                        (10.0 * sc).round().max(5.0) as i32,
-                        5,
-                        with_alpha(shell_hi, 125),
-                    );
-                }
-            }
-
-            // Molded top grip ridges
-            let ridge_x = ox + (28.0 * sc) as i32;
-            let ridge_w = cw - (56.0 * sc) as i32
-                - if profile == CartProfile::ClassicHandheld {
-                    (34.0 * sc) as i32
-                } else {
-                    0
-                };
-            let ridge_top = oy
-                + if profile == CartProfile::WideHandheld {
-                    (22.0 * sc) as i32
-                } else {
-                    (14.0 * sc) as i32
-                };
-            for i in 0..3 {
-                canvas.fill_round_rect(
-                    ridge_x,
-                    ridge_top + i * (8.0 * sc).max(5.0) as i32,
-                    ridge_w.max(30),
-                    3,
-                    1,
-                    with_alpha(txt_muted, 65),
-                );
-            }
-
-            // Recessed artwork label pocket (linkslot-inspired inner shadow lip + cover art)
-            let lx = ox + (20.0 * sc) as i32;
-            let ly = oy + (44.0 * sc) as i32;
-            let lw = cw - (40.0 * sc) as i32;
-            let lh = ch - (80.0 * sc) as i32;
-            let lrad = (11.0 * sc).round().clamp(7.0, 14.0) as i32;
-
-            // Outer recessed pocket bevel
-            canvas.fill_round_rect(
-                lx - 2,
-                ly - 2,
-                lw + 4,
-                lh + 4,
-                lrad + 2,
-                with_alpha(shell_lo, 210),
+            let (lx, ly, lw, lh, lrad) = draw_cartridge_shell(
+                canvas,
+                theme,
+                platform,
+                profile,
+                eff_accent,
+                eff_shell,
+                hairline,
+                shadow_strength,
+                is_light,
+                ox,
+                oy,
+                cw,
+                ch,
+                sc,
             );
             canvas.draw_image_round_cover(img, lx, ly, lw, lh, lrad);
-            // Subtle top inner shadow + hairline rim so cover looks physically inset
             canvas.fill_rect(lx + lrad, ly, (lw - lrad * 2).max(1), 2, with_alpha(0x0000_0000, 95));
             canvas.stroke_round_rect(lx, ly, lw, lh, lrad, with_alpha(0x00FF_FFFF, 46));
-
-            // Compact top-left platform code tag pill on label
-            let code_sz = theme.scaled_font(((14.0 * sc).round() as u16).max(11));
-            let pill_w = (canvas.measure_text(code_sz, &plat_code) + 20).min(lw - 16);
-            let pill_h = (22.0 * sc).round().max(18.0) as i32;
-            canvas.fill_round_rect(lx + 8, ly + 8, pill_w, pill_h, pill_h / 2, with_alpha(0x0009_0C14, 195));
-            canvas.stroke_round_rect(lx + 8, ly + 8, pill_w, pill_h, pill_h / 2, with_alpha(eff_accent, 180));
-            canvas.draw_text_centered(
-                lx + 8 + pill_w / 2,
-                ly + 8 + (pill_h - code_sz as i32) / 2,
-                code_sz,
-                0xFFF8_FAFC,
-                pill_w - 8,
-                &plat_code,
-            );
-
-            // Bottom gold/brass edge-connector pins
-            let pin_y = oy + ch - (25.0 * sc).max(17.0) as i32;
-            let pin_h = (11.0 * sc).round().max(7.0) as i32;
-            let pin_area_w = (cw as f32 * 0.54) as i32;
-            let pin_x0 = cx - pin_area_w / 2;
-            canvas.fill_round_rect(
-                pin_x0 - 6,
-                pin_y - 2,
-                pin_area_w + 12,
-                pin_h + 4,
-                4,
-                with_alpha(shell_lo, 205),
-            );
-            let pin_count = 9;
-            let pin_step = (pin_area_w / pin_count).max(6);
-            let pin_w = (pin_step - 4).max(3);
-            let brass = if is_light { 0xFFB8_860B } else { 0xFFEAB308 };
-            for i in 0..pin_count {
-                let px = pin_x0 + i * pin_step + 2;
-                canvas.fill_round_rect(px, pin_y, pin_w, pin_h, 1, with_alpha(brass, 180));
-            }
         }
         MediaType::Disc => {
             let max_r = (pad_w.min(pad_h) / 2).clamp(64, 190);
@@ -328,19 +810,17 @@ pub fn render_framed_cover(
                 with_alpha(0x00FF_FFFF, if is_light { 110 } else { 64 }),
             );
 
-            // Metallic clamping ring + transparent polycarbonate inner hub + spindle hole
-            canvas.fill_circle(cx, cy, inner_ring_r + 4, with_alpha(0x0000_0000, 95));
-            canvas.fill_circle(cx, cy, inner_ring_r, eff_label);
-            canvas.stroke_circle(cx, cy, inner_ring_r + 4, with_alpha(0x00FF_FFFF, 72));
-            canvas.stroke_circle(cx, cy, inner_ring_r, with_alpha(eff_accent, 160));
-            canvas.stroke_circle(cx, cy, (inner_ring_r - 7).max(hole_r + 2), hairline);
-            canvas.fill_circle(
+            draw_disc_center_hub(
+                canvas,
                 cx,
                 cy,
+                inner_ring_r,
                 hole_r,
-                if is_light { 0xFFE6_E1D6 } else { 0xFF0A_0C11 },
+                eff_accent,
+                eff_label,
+                hairline,
+                is_light,
             );
-            canvas.stroke_circle(cx, cy, hole_r, with_alpha(0x00FF_FFFF, 68));
         }
         MediaType::Arcade => {
             let img_ar = (img.width as f32 / img.height.max(1) as f32).clamp(0.68, 1.65);
@@ -562,216 +1042,303 @@ fn render_style_tactile(
     let plat_code = platform.id.to_uppercase();
     let badge_fg = contrast_text(accent);
 
+    if is_modern_port_platform(platform) {
+        render_modern_port_tactile(
+            canvas,
+            theme,
+            platform,
+            title,
+            accent,
+            shell_bg,
+            label_bg,
+            hairline,
+            shadow_strength,
+            is_light,
+            cx,
+            cy,
+            pad_w,
+            pad_h,
+        );
+        return;
+    }
+
     match platform.media_type {
         MediaType::Cart => {
             let profile = cart_profile(&platform.id);
             let (base_w, base_h) = match profile {
-                CartProfile::WideHandheld => (316, 268),
-                CartProfile::ClassicHandheld => (264, 326),
-                CartProfile::ConsoleCart => (280, 328),
+                CartProfile::WideHandheld => (328, 260),
+                CartProfile::ClassicHandheld => (264, 324),
+                CartProfile::ConsoleCart => (284, 326),
             };
             let sc = (pad_w as f32 / base_w as f32)
                 .min(pad_h as f32 / base_h as f32)
-                .min(1.0);
+                .min(1.06);
             let cw = ((base_w as f32 * sc).round() as i32).max(120);
             let ch = ((base_h as f32 * sc).round() as i32).max(120);
             let ox = cx - cw / 2;
             let oy = cy - ch / 2;
-            let rad = (18.0 * sc).round().clamp(10.0, 20.0) as i32;
 
-            // Shell body with subtle accent tint & tactile top bevel
-            let shell = lerp_color(shell_bg, accent, if is_light { 16 } else { 22 });
-            let shell_hi = lerp_color(shell, 0xFFFF_FFFF, if is_light { 55 } else { 28 });
-            let shell_lo = lerp_color(shell, 0xFF00_0000, if is_light { 24 } else { 42 });
+            let (lx, ly, lw, lh, lrad) = draw_cartridge_shell(
+                canvas,
+                theme,
+                platform,
+                profile,
+                accent,
+                shell_bg,
+                hairline,
+                shadow_strength,
+                is_light,
+                ox,
+                oy,
+                cw,
+                ch,
+                sc,
+            );
 
-            if shadow_strength > 0.01 {
-                canvas.draw_drop_shadow(ox, oy, cw, ch, rad, shadow_strength);
-            }
-            canvas.fill_round_rect(ox, oy, cw, ch, rad, shell);
-            // Top bevel sheen + bottom recessed shadow band
-            canvas.fill_round_rect(ox + 3, oy + 2, cw - 6, 4, 2, with_alpha(shell_hi, 150));
-            canvas.fill_round_rect(ox + 4, oy + ch - 8, cw - 8, 6, 3, with_alpha(shell_lo, 170));
-            canvas.stroke_round_rect(ox, oy, cw, ch, rad, hairline);
+            let sticker_bg = if is_light {
+                lerp_color(0xFFF6_F3EC, accent, 8)
+            } else {
+                lerp_color(lerp_color(label_bg, 0xFF0C_101A, 56), accent, 14)
+            };
+            let sticker_bg_deep = if is_light {
+                lerp_color(sticker_bg, accent, 14)
+            } else {
+                lerp_color(sticker_bg, 0xFF05_070C, 42)
+            };
+            let sticker_txt = contrast_text(sticker_bg);
+            let sticker_muted = lerp_color(sticker_txt, sticker_bg, if is_light { 115 } else { 105 });
 
-            // Molded side grip rails for console cartridges or top-right notch for classic GB
-            match profile {
-                CartProfile::ConsoleCart => {
-                    let rail_w = (12.0 * sc).round().max(6.0) as i32;
-                    let rail_col = with_alpha(shell_lo, 145);
-                    for i in 0..4 {
-                        let ry = oy + (56.0 * sc) as i32 + i * (16.0 * sc).max(8.0) as i32;
-                        canvas.fill_round_rect(ox + 5, ry, rail_w, 4, 2, rail_col);
-                        canvas.fill_round_rect(ox + cw - 5 - rail_w, ry, rail_w, 4, 2, rail_col);
+            canvas.fill_round_rect(lx, ly, lw, lh, lrad, sticker_bg);
+            let lower_h = (lh as f32 * 0.36) as i32;
+            canvas.fill_round_rect(
+                lx,
+                ly + lh - lower_h,
+                lw,
+                lower_h,
+                lrad,
+                with_alpha(sticker_bg_deep, 130),
+            );
+            canvas.fill_rect(lx, ly + lh - lower_h, lw, lrad.min(lower_h), with_alpha(sticker_bg_deep, 130));
+
+            // 经典左侧垂直主色装帧脊带
+            let spine_w = (16.0 * sc).round().clamp(10.0, 20.0) as i32;
+            canvas.fill_round_rect(lx, ly, spine_w + lrad, lh, lrad, accent);
+            canvas.fill_rect(lx + spine_w, ly, lrad + 2, lh, sticker_bg);
+            let trim_col = with_alpha(accent, if is_light { 115 } else { 150 });
+            canvas.fill_rect(lx + spine_w + 3, ly + 8, 2, (lh - 16).max(8), trim_col);
+            let dot_r = (3.0 * sc).round().max(2.0) as i32;
+            canvas.fill_circle(lx + spine_w / 2, ly + (18.0 * sc).max(12.0) as i32, dot_r, with_alpha(badge_fg, 200));
+
+            // 确定性复古印刷几何底纹（3 种克制变体）
+            let h_val = fnv1a_hash(title);
+            let content_x = lx + spine_w + (10.0 * sc).round().max(6.0) as i32;
+            let content_w = (lx + lw - content_x - (10.0 * sc).round().max(6.0) as i32).max(40);
+            let content_cx = content_x + content_w / 2;
+            let motif_col = with_alpha(accent, if is_light { 26 } else { 22 });
+            let motif_col_soft = with_alpha(sticker_txt, if is_light { 16 } else { 14 });
+            match h_val % 3 {
+                0 => {
+                    let mcx = lx + lw - (22.0 * sc) as i32;
+                    let mcy = ly + (36.0 * sc) as i32;
+                    for k in 0..3 {
+                        let rr = ((18 + k * 14) as f32 * sc).round().max(10.0) as i32;
+                        if mcx - rr > content_x && mcy + rr < ly + lh - 16 {
+                            canvas.stroke_circle(mcx, mcy, rr, if k == 0 { motif_col } else { motif_col_soft });
+                        }
                     }
                 }
-                CartProfile::ClassicHandheld => {
-                    // Iconic top-right molded corner notch
-                    let nw = (32.0 * sc).round().max(18.0) as i32;
-                    let nh = (24.0 * sc).round().max(14.0) as i32;
-                    canvas.fill_round_rect(
-                        ox + cw - nw - 6,
-                        oy + 6,
-                        nw,
-                        nh,
-                        4,
-                        with_alpha(shell_lo, 160),
-                    );
+                1 => {
+                    let bar_y0 = ly + (36.0 * sc) as i32;
+                    for k in 0..3 {
+                        let bw = ((54 - k * 12) as f32 * sc).round().max(16.0) as i32;
+                        let by = bar_y0 + k * (6.0 * sc).max(4.0) as i32;
+                        canvas.fill_round_rect(
+                            lx + lw - 12 - bw,
+                            by,
+                            bw,
+                            2,
+                            1,
+                            if k == 0 { motif_col } else { motif_col_soft },
+                        );
+                    }
                 }
-                CartProfile::WideHandheld => {
-                    // Wide curved top finger-lip
-                    let lip_w = (cw as f32 * 0.42) as i32;
-                    canvas.fill_round_rect(
-                        cx - lip_w / 2,
-                        oy + 7,
-                        lip_w,
-                        (10.0 * sc).round().max(5.0) as i32,
-                        5,
-                        with_alpha(shell_hi, 120),
-                    );
+                _ => {
+                    let gx0 = lx + lw - (46.0 * sc) as i32;
+                    let gy0 = ly + lh - (46.0 * sc) as i32;
+                    let step = (8.0 * sc).round().max(5.0) as i32;
+                    for r in 0..2 {
+                        for c in 0..4 {
+                            canvas.fill_circle(gx0 + c * step, gy0 + r * step, 1, motif_col);
+                        }
+                    }
                 }
             }
 
-            // Molded top grip ridges
-            let ridge_x = ox + (28.0 * sc) as i32;
-            let ridge_w = cw - (56.0 * sc) as i32
-                - if profile == CartProfile::ClassicHandheld {
-                    (34.0 * sc) as i32
-                } else {
-                    0
-                };
-            let ridge_top = oy
-                + if profile == CartProfile::WideHandheld {
-                    (22.0 * sc) as i32
-                } else {
-                    (14.0 * sc) as i32
-                };
-            for i in 0..3 {
-                canvas.fill_round_rect(
-                    ridge_x,
-                    ridge_top + i * (8.0 * sc).max(5.0) as i32,
-                    ridge_w.max(30),
-                    3,
-                    1,
-                    with_alpha(txt_muted, 65),
-                );
-            }
-
-            // Recessed artwork label
-            let lx = ox + (22.0 * sc) as i32;
-            let ly = oy + (48.0 * sc) as i32;
-            let lw = cw - (44.0 * sc) as i32;
-            let lh = ch - (90.0 * sc) as i32;
-            let lrad = (12.0 * sc).round().clamp(8.0, 14.0) as i32;
-            let label_tint = lerp_color(label_bg, accent, if is_light { 12 } else { 18 });
-            canvas.fill_round_rect(lx, ly, lw, lh, lrad, label_tint);
-
-            // Label accent header banner with subtle geometric stripe
-            let banner_h = (36.0 * sc).round().clamp(24.0, 38.0) as i32;
-            canvas.fill_round_rect(lx, ly, lw, banner_h, lrad, with_alpha(accent, 228));
-            canvas.fill_rect(lx, ly + banner_h / 2, lw, banner_h - banner_h / 2, with_alpha(accent, 228));
-            // Subtle decorative micro-bars on right of banner
-            for k in 0..3 {
-                canvas.fill_round_rect(
-                    lx + lw - 14 - k * 9,
-                    ly + banner_h / 2 - 4,
-                    4,
-                    8,
-                    2,
-                    with_alpha(badge_fg, 120),
-                );
-            }
-            let code_sz = theme.scaled_font(((16.0 * sc).round() as u16).max(12));
-            canvas.draw_text(
-                lx + 12,
-                ly + (banner_h - code_sz as i32) / 2,
+            // 顶部信息栏：紧凑平台徽标胶囊 + 右侧原厂货号
+            let top_y = ly + (11.0 * sc).round().max(8.0) as i32;
+            let code_sz = theme.scaled_font(((12.0 * sc).round() as u16).max(10));
+            let pill_h = (20.0 * sc).round().max(16.0) as i32;
+            let pill_w = (canvas.measure_text(code_sz, &plat_code) + 16).min(content_w / 2);
+            canvas.fill_round_rect(content_x, top_y, pill_w, pill_h, 5, with_alpha(accent, 232));
+            canvas.draw_text_centered(
+                content_x + pill_w / 2,
+                top_y + (pill_h - code_sz as i32) / 2,
                 code_sz,
                 badge_fg,
-                lw - 48,
+                pill_w - 6,
                 &plat_code,
             );
-            canvas.stroke_round_rect(lx, ly, lw, lh, lrad, hairline);
 
-            // Game title & platform subtitle inside recessed label
-            let title_sz = theme.scaled_font(((22.0 * sc).round() as u16).max(14));
-            let sub_sz = theme.scaled_font(((15.0 * sc).round() as u16).max(11));
-            let title_y = ly + banner_h + ((lh - banner_h) as f32 * 0.22) as i32;
+            let serial = format!("{}-{:04X}", media_serial_prefix(&platform.id), h_val & 0xFFFF);
+            let ser_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+            let ser_w = canvas.measure_text(ser_sz, &serial);
+            if content_w > pill_w + ser_w + 10 {
+                canvas.draw_text(
+                    content_x + content_w - ser_w,
+                    top_y + (pill_h - ser_sz as i32) / 2,
+                    ser_sz,
+                    sticker_muted,
+                    ser_w + 4,
+                    &serial,
+                );
+            }
+
+            // 中部主标题
+            let footer_band_h = (32.0 * sc).round().max(22.0) as i32;
+            let title_area_top = top_y + pill_h + (8.0 * sc).max(5.0) as i32;
+            let title_area_bot = ly + lh - footer_band_h;
+            let title_area_h = (title_area_bot - title_area_top).max(28);
+            let title_sz = theme.scaled_font(((21.0 * sc).round() as u16).max(13));
+            let line_gap = (6.0 * sc).max(3.0) as i32;
+            let max_lines = if title_area_h >= (title_sz as i32 + line_gap) * 3 { 3 } else { 2 };
+            let title_y = title_area_top + (title_area_h as f32 * 0.22) as i32;
             canvas.draw_text_centered_wrapped(
-                cx,
+                content_cx,
                 title_y,
                 title_sz,
-                (6.0 * sc).max(3.0) as i32,
-                txt_main,
-                lw - 24,
-                2,
+                line_gap,
+                sticker_txt,
+                content_w - 6,
+                max_lines,
                 title,
             );
+
+            // 底部装帧尾栏
+            let rule_y = ly + lh - footer_band_h;
+            canvas.fill_rect(
+                content_x,
+                rule_y,
+                content_w,
+                1,
+                with_alpha(accent, if is_light { 75 } else { 65 }),
+            );
+            let sub_sz = theme.scaled_font(((13.0 * sc).round() as u16).max(10));
             canvas.draw_text_centered(
-                cx,
-                ly + lh - (28.0 * sc).max(20.0) as i32,
+                content_cx,
+                rule_y + (footer_band_h - sub_sz as i32) / 2,
                 sub_sz,
-                txt_muted,
-                lw - 24,
+                sticker_muted,
+                content_w - 4,
                 &platform.name,
             );
 
-            // Bottom gold/brass edge-connector pins + alignment notch
-            let pin_y = oy + ch - (26.0 * sc).max(18.0) as i32;
-            let pin_h = (12.0 * sc).round().max(7.0) as i32;
-            let pin_area_w = (cw as f32 * 0.54) as i32;
-            let pin_x0 = cx - pin_area_w / 2;
-            canvas.fill_round_rect(
-                pin_x0 - 6,
-                pin_y - 2,
-                pin_area_w + 12,
-                pin_h + 4,
-                4,
-                with_alpha(shell_lo, 200),
+            canvas.fill_rect(lx + lrad, ly, (lw - lrad * 2).max(1), 2, with_alpha(0x0000_0000, if is_light { 38 } else { 95 }));
+            canvas.stroke_round_rect(
+                lx,
+                ly,
+                lw,
+                lh,
+                lrad,
+                with_alpha(0x00FF_FFFF, if is_light { 90 } else { 36 }),
             );
-            let pin_count = 9;
-            let pin_step = (pin_area_w / pin_count).max(6);
-            let pin_w = (pin_step - 4).max(3);
-            let brass = if is_light { 0xFFB8_860B } else { 0xFFEAB308 };
-            for i in 0..pin_count {
-                let px = pin_x0 + i * pin_step + 2;
-                canvas.fill_round_rect(px, pin_y, pin_w, pin_h, 1, with_alpha(brass, 175));
-            }
         }
         MediaType::Disc => {
-            let max_r = (pad_w.min(pad_h) / 2).clamp(64, 164);
-            let sc = max_r as f32 / 164.0;
-            let shell = lerp_color(shell_bg, accent, if is_light { 14 } else { 20 });
-            let inner_ring_r = (50.0 * sc).round().max(26.0) as i32;
-            let hole_r = (20.0 * sc).round().max(11.0) as i32;
+            let max_r = (pad_w.min(pad_h) / 2).clamp(64, 168);
+            let sc = max_r as f32 / 168.0;
+            let inner_ring_r = (46.0 * sc).round().max(24.0) as i32;
+            let hole_r = (18.0 * sc).round().max(10.0) as i32;
+
+            let rim_col = if is_light {
+                lerp_color(shell_bg, 0xFFD6_DCE4, 65)
+            } else {
+                lerp_color(shell_bg, 0xFF28_3040, 48)
+            };
+            let print_bg = if is_light {
+                lerp_color(0xFFF3_F1EB, accent, 10)
+            } else {
+                lerp_color(lerp_color(label_bg, 0xFF0D_111B, 52), accent, 16)
+            };
+            let print_txt = contrast_text(print_bg);
+            let print_muted = lerp_color(print_txt, print_bg, if is_light { 112 } else { 102 });
 
             if shadow_strength > 0.01 {
-                canvas.draw_drop_shadow(cx - max_r, cy - max_r, max_r * 2, max_r * 2, max_r, shadow_strength);
+                canvas.draw_drop_shadow(
+                    cx - max_r,
+                    cy - max_r,
+                    max_r * 2,
+                    max_r * 2,
+                    max_r,
+                    shadow_strength,
+                );
             }
-            canvas.fill_circle(cx, cy, max_r, shell);
-            // Iridescent outer optical track rings
-            canvas.stroke_circle(cx, cy, max_r, hairline);
-            canvas.stroke_circle(cx, cy, max_r - 5, with_alpha(accent, 175));
-            canvas.stroke_circle(cx, cy, max_r - 12, with_alpha(0x00FF_FFFF, if is_light { 80 } else { 42 }));
-            canvas.stroke_circle(cx, cy, max_r - 20, with_alpha(accent, 75));
 
-            // Metallic clamping ring + polycarbonate inner hub + center spindle hole
-            canvas.fill_circle(cx, cy, inner_ring_r + 6, with_alpha(accent, 48));
-            canvas.fill_circle(cx, cy, inner_ring_r, label_bg);
-            canvas.stroke_circle(cx, cy, inner_ring_r, with_alpha(accent, 130));
-            canvas.stroke_circle(cx, cy, inner_ring_r - 8, hairline);
-            canvas.fill_circle(
+            canvas.fill_circle(cx, cy, max_r, rim_col);
+            let print_r = (max_r - 6).max(inner_ring_r + 12);
+            canvas.fill_circle(cx, cy, print_r, print_bg);
+
+            // 双层主题色丝印环 + 精密轨道环
+            canvas.stroke_circle(cx, cy, max_r, hairline);
+            canvas.stroke_circle(
                 cx,
                 cy,
-                hole_r,
-                if is_light { 0xFFE6_E1D6 } else { 0xFF0A_0C11 },
+                max_r - 2,
+                with_alpha(0x00FF_FFFF, if is_light { 130 } else { 52 }),
             );
-            canvas.stroke_circle(cx, cy, hole_r, hairline);
+            canvas.stroke_circle(cx, cy, print_r, with_alpha(accent, 215));
+            canvas.stroke_circle(cx, cy, (print_r - 2).max(inner_ring_r + 8), with_alpha(accent, 110));
+            canvas.stroke_circle(
+                cx,
+                cy,
+                (print_r - 9).max(inner_ring_r + 6),
+                with_alpha(print_txt, if is_light { 24 } else { 22 }),
+            );
+            let mid_r = (print_r + inner_ring_r) / 2;
+            canvas.stroke_circle(cx, cy, mid_r, with_alpha(accent, if is_light { 34 } else { 30 }));
 
-            // Top platform pill
-            let code_sz = theme.scaled_font(((15.0 * sc).round() as u16).max(11));
-            let pill_w = (canvas.measure_text(code_sz, &plat_code) + 22).min(max_r);
-            let pill_h = (26.0 * sc).round().max(20.0) as i32;
-            let pill_y = cy - (max_r as f32 * 0.68) as i32;
-            canvas.fill_round_rect(cx - pill_w / 2, pill_y, pill_w, pill_h, pill_h / 2, with_alpha(accent, 225));
+            // 9 点 / 3 点钟方向中轴丝印细线
+            let axis_x_left = cx - print_r + (14.0 * sc) as i32;
+            let axis_w = (print_r - inner_ring_r - (24.0 * sc) as i32).max(12);
+            let axis_col = with_alpha(accent, if is_light { 95 } else { 110 });
+            canvas.fill_rect(axis_x_left, cy, axis_w, 2, axis_col);
+            canvas.fill_rect(cx + inner_ring_r + (10.0 * sc) as i32, cy, axis_w, 2, axis_col);
+
+            draw_disc_center_hub(
+                canvas,
+                cx,
+                cy,
+                inner_ring_r,
+                hole_r,
+                accent,
+                label_bg,
+                hairline,
+                is_light,
+            );
+
+            // 顶部平台徽标胶囊 + 原厂光盘货号
+            let h_val = fnv1a_hash(title);
+            let serial = format!("{}-{:04X}", media_serial_prefix(&platform.id), h_val & 0xFFFF);
+            let code_sz = theme.scaled_font(((14.0 * sc).round() as u16).max(10));
+            let pill_w = (canvas.measure_text(code_sz, &plat_code) + 22).min(print_r);
+            let pill_h = (23.0 * sc).round().max(18.0) as i32;
+            let pill_y = cy - (print_r as f32 * 0.72) as i32;
+            canvas.fill_round_rect(
+                cx - pill_w / 2,
+                pill_y,
+                pill_w,
+                pill_h,
+                pill_h / 2,
+                with_alpha(accent, 232),
+            );
             canvas.draw_text_centered(
                 cx,
                 pill_y + (pill_h - code_sz as i32) / 2,
@@ -781,18 +1348,38 @@ fn render_style_tactile(
                 &plat_code,
             );
 
-            // Lower wrapped title
-            let title_sz = theme.scaled_font(((21.0 * sc).round() as u16).max(13));
+            let ser_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+            let ser_y = pill_y + pill_h + (6.0 * sc).max(3.0) as i32;
+            if ser_y + ser_sz as i32 <= cy - inner_ring_r - 8 {
+                canvas.draw_text_centered(cx, ser_y, ser_sz, print_muted, print_r, &serial);
+            }
+
+            // 下半盘面：2 行主标题 + 平台全称
+            let title_sz = theme.scaled_font(((19.0 * sc).round() as u16).max(12));
+            let title_y = cy + inner_ring_r + (12.0 * sc).max(7.0) as i32;
             canvas.draw_text_centered_wrapped(
                 cx,
-                cy + inner_ring_r + (14.0 * sc).max(8.0) as i32,
+                title_y,
                 title_sz,
                 (5.0 * sc).max(2.0) as i32,
-                txt_main,
-                (max_r as f32 * 1.48) as i32,
+                print_txt,
+                (print_r as f32 * 1.38) as i32,
                 2,
                 title,
             );
+
+            let sub_sz = theme.scaled_font(((11.0 * sc).round() as u16).max(9));
+            let sub_y = cy + print_r - (26.0 * sc).max(18.0) as i32;
+            if sub_y > title_y + title_sz as i32 + 4 {
+                canvas.draw_text_centered(
+                    cx,
+                    sub_y,
+                    sub_sz,
+                    print_muted,
+                    (print_r as f32 * 1.05) as i32,
+                    &platform.name,
+                );
+            }
         }
         MediaType::Arcade => {
             let sc = (pad_w as f32 / 364.0).min(pad_h as f32 / 292.0).min(1.0);
@@ -1444,6 +2031,134 @@ mod tests {
                 spans
             );
         }
+    }
+
+    #[test]
+    fn tactile_no_cover_cart_disc_and_ports_render_distinct_labels() {
+        let mut canvas = Canvas::new();
+        let theme = ThemeScheme::editorial_dark();
+        let stage = (566, 74, 426, 376);
+        let bg = 0xFF0D_1016u32;
+
+        // Different titles produce distinct artwork / serial rendering for gba, ps1, ports
+        for plat in [
+            mock_platform("gba", "Game Boy Advance", MediaType::Cart, "#6366F1"),
+            mock_platform("ps1", "PlayStation", MediaType::Disc, "#38BDF8"),
+            mock_platform("ports", "PortMaster", MediaType::Arcade, "#22C55E"),
+        ] {
+            canvas.pixels.fill(bg);
+            render_tactile_media(
+                &mut canvas,
+                &theme,
+                &plat,
+                "星露谷物语",
+                0xFF38_BDF8,
+                0xFF13_1720,
+                0xFF1B_212E,
+                0xFFF4_F6FA,
+                0xFF8B_96AC,
+                0x24FF_FFFF,
+                0.35,
+                false,
+                stage.0,
+                stage.1,
+                stage.2,
+                stage.3,
+            );
+            let first = canvas.pixels.clone();
+
+            canvas.pixels.fill(bg);
+            render_tactile_media(
+                &mut canvas,
+                &theme,
+                &plat,
+                "小丑牌 Balatro",
+                0xFF38_BDF8,
+                0xFF13_1720,
+                0xFF1B_212E,
+                0xFFF4_F6FA,
+                0xFF8B_96AC,
+                0x24FF_FFFF,
+                0.35,
+                false,
+                stage.0,
+                stage.1,
+                stage.2,
+                stage.3,
+            );
+            let diff = first
+                .iter()
+                .zip(canvas.pixels.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(
+                diff > 100,
+                "expected distinct rendered pixels for different titles on {} (diff={diff})",
+                plat.id
+            );
+        }
+
+        // Modern ports cover adapts to portrait / square / landscape within stage bounds
+        let ports = mock_platform("ports", "PortMaster", MediaType::Arcade, "#22C55E");
+        let marker = 0xFF10_B981u32;
+        let mut spans = Vec::new();
+        for &(cw, ch) in &[(200usize, 300usize), (256, 256), (320, 180)] {
+            let cover = DecodedImage {
+                width: cw,
+                height: ch,
+                pixels: vec![marker; cw * ch],
+                is_opaque: true,
+            };
+            canvas.pixels.fill(bg);
+            render_framed_cover(
+                &mut canvas,
+                &theme,
+                &ports,
+                "Port Test",
+                Some(&cover),
+                0.0,
+                0xFF22_C55E,
+                0xFF13_1720,
+                0xFF1B_212E,
+                0xFFF4_F6FA,
+                0xFF8B_96AC,
+                0x24FF_FFFF,
+                0.0,
+                false,
+                stage.0,
+                stage.1,
+                stage.2,
+                stage.3,
+            );
+            let (mut min_x, mut max_x, mut min_y, mut max_y) =
+                (usize::MAX, 0usize, usize::MAX, 0usize);
+            let mut count = 0usize;
+            for y in 0..crate::canvas::SCREEN_H {
+                for x in 0..crate::canvas::SCREEN_W {
+                    if canvas.pixels[y * crate::canvas::SCREEN_W + x] == marker {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 4000, "ports cover pixels missing for {cw}x{ch}");
+            assert!(
+                min_x >= stage.0 as usize
+                    && max_x < (stage.0 + stage.2) as usize
+                    && min_y >= stage.1 as usize
+                    && max_y < (stage.1 + stage.3) as usize,
+                "ports cover out of bounds for {cw}x{ch}: ({min_x}..={max_x}, {min_y}..={max_y})"
+            );
+            spans.push((max_x - min_x + 1) as f32 / (max_y - min_y + 1) as f32);
+        }
+        assert!(
+            spans[0] < spans[1] && spans[1] < spans[2],
+            "expected adaptive aspect ratio portrait < square < landscape for ports, got {:?}",
+            spans
+        );
     }
 
     #[test]
