@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Host Check & Test
@@ -111,3 +115,4 @@ jobs:
         with:
           name: fluxui-pocket-ais
           path: dist/fluxui-pocket-ais.zip
+          retention-days: 3
