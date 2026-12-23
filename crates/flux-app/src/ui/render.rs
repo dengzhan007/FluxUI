@@ -2859,105 +2859,117 @@ fn render_layout_game_list_carousel(
     let center_idx = state.game_idx.min(count - 1);
     let visible = el.visible_rows.clamp(3, 7);
     let half = (visible / 2) as i32;
-    let gap = el.gap.clamp(8, 40);
+    let gap = el.gap.clamp(8, 40) as f32;
     let radius = el.radius.max(12);
 
-    let center_h = ((h as f32) * 0.90).round() as i32;
-    let center_w = ((center_h as f32) * 0.78).round().min((w as f32) * 0.36) as i32;
-    let center_x = x + (w - center_w) / 2;
+    let center_h = (h as f32) * 0.90;
+    let center_w = (center_h * 0.78).min((w as f32) * 0.36);
+    let step1 = center_w * 0.5 + gap + center_w * 0.78 * 0.5;
+    let step2 = center_w * 0.64 + gap;
+    let carousel_off = state.carousel_offset;
 
     let unsel_sz = theme.scaled_font(el.effective_font_size(18));
     let sel_sz = theme.scaled_font(el.selected_font_size.unwrap_or_else(|| el.effective_font_size(18) + 4));
 
-    // Draw outer cards first, center card last so it sits cleanly on top
-    for dist in (0..=half).rev() {
-        let offsets: &[i32] = if dist == 0 { &[0] } else { &[-dist, dist] };
-        for &off in offsets {
-            let target_i = center_idx as i32 + off;
-            if target_i < 0 || target_i >= count as i32 {
-                continue;
-            }
-            let item = &browse_items[target_i as usize];
-            let selected = off == 0;
-            let scale = match dist {
-                0 => 1.0,
-                1 => 0.78,
-                2 => 0.62,
-                _ => 0.50,
-            };
-            let cw = ((center_w as f32) * scale).round() as i32;
-            let ch = ((center_h as f32) * scale).round() as i32;
-            let cy = y + (h - ch) / 2 + if selected { 0 } else { 8 };
+    // Collect candidate slots including one extra ring on each side for smooth slide-in/out,
+    // then sort by distance from center descending so the focused card sits cleanly on top.
+    let mut slots: Vec<(usize, f32, f32)> = Vec::with_capacity((half as usize * 2) + 5);
+    for off in -(half + 2)..=(half + 2) {
+        let target_i = center_idx as i32 + off;
+        if target_i < 0 || target_i >= count as i32 {
+            continue;
+        }
+        let f_off = off as f32 + carousel_off;
+        slots.push((target_i as usize, f_off, f_off.abs()));
+    }
+    slots.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-            let cx = if off == 0 {
-                center_x
-            } else {
-                let sign = off.signum();
-                let step1 = (center_w / 2) + gap + (((center_w as f32) * 0.78) as i32) / 2;
-                let extra = if dist > 1 {
-                    (dist - 1) * ((((center_w as f32) * 0.64) as i32) + gap)
-                } else {
-                    0
-                };
-                (x + w / 2) + sign * (step1 + extra) - cw / 2
-            };
-            if cx + cw < x || cx > x + w {
-                continue;
-            }
+    let mid_x = x as f32 + w as f32 * 0.5;
+    for (target_i, f_off, abs_d) in slots {
+        let item = &browse_items[target_i];
+        let scale = if abs_d <= 1.0 {
+            1.0 - 0.22 * abs_d
+        } else if abs_d <= 2.0 {
+            0.78 - 0.16 * (abs_d - 1.0)
+        } else {
+            (0.62 - 0.12 * (abs_d - 2.0)).max(0.46)
+        };
+        let cw = (center_w * scale).round() as i32;
+        let ch = (center_h * scale).round() as i32;
+        let horiz = if abs_d <= 1.0 {
+            abs_d * step1
+        } else {
+            step1 + (abs_d - 1.0) * step2
+        };
+        let cx = (mid_x + f_off.signum() * horiz - cw as f32 * 0.5).round() as i32;
+        let cy = y + (h - ch) / 2 + (abs_d.min(1.0) * 10.0).round() as i32;
+        if cx + cw < x || cx > x + w {
+            continue;
+        }
 
-            if selected {
-                canvas.draw_drop_shadow(cx, cy, cw, ch, radius, theme.shadow_strength);
-            } else {
-                canvas.draw_drop_shadow(cx, cy, cw, ch, radius, theme.shadow_strength * 0.45);
-            }
+        let focus_weight = (1.0 - abs_d).clamp(0.0, 1.0);
+        let selected = abs_d < 0.5;
+        let shadow = theme.shadow_strength * (0.45 + 0.55 * focus_weight);
+        canvas.draw_drop_shadow(cx, cy, cw, ch, radius, shadow);
 
-            draw_cover_card_content(
-                canvas,
-                state,
-                theme,
-                item,
-                pal,
-                is_light,
-                selected,
-                el.show_stars,
-                el.show_badges,
-                marquee_secs,
-                cx,
-                cy,
-                cw,
-                ch,
-                radius,
-                if selected { sel_sz } else { unsel_sz },
-            );
+        draw_cover_card_content(
+            canvas,
+            state,
+            theme,
+            item,
+            pal,
+            is_light,
+            selected,
+            el.show_stars,
+            el.show_badges,
+            marquee_secs,
+            cx,
+            cy,
+            cw,
+            ch,
+            radius,
+            if selected { sel_sz } else { unsel_sz },
+        );
 
-            if selected {
-                match el.selection_style {
-                    SelectionStyle::Outline | SelectionStyle::Ribbon | SelectionStyle::Pill => {
-                        canvas.stroke_round_rect(cx, cy, cw, ch, radius, pal.accent);
-                        canvas.stroke_round_rect(
-                            cx + 1,
-                            cy + 1,
-                            cw - 2,
-                            ch - 2,
-                            (radius - 1).max(0),
-                            with_alpha(pal.accent, 210),
-                        );
-                    }
-                    SelectionStyle::Bar => {
-                        canvas.fill_round_rect(cx + 18, cy + ch - 5, (cw - 36).max(20), 4, 2, pal.accent);
-                    }
-                    SelectionStyle::None => {}
+        let veil_alpha = if is_light {
+            (abs_d * 34.0).clamp(0.0, 95.0).round() as u8
+        } else {
+            (abs_d * 46.0).clamp(0.0, 125.0).round() as u8
+        };
+        if veil_alpha > 0 {
+            let veil_rgb = if is_light { 0x00F6_F4EE } else { 0x0006_080D };
+            canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(veil_rgb, veil_alpha));
+        }
+
+        if focus_weight > 0.02 {
+            let accent_a = (255.0 * focus_weight).round().clamp(0.0, 255.0) as u8;
+            let inner_a = (210.0 * focus_weight).round().clamp(0.0, 255.0) as u8;
+            match el.selection_style {
+                SelectionStyle::Outline | SelectionStyle::Ribbon | SelectionStyle::Pill => {
+                    canvas.stroke_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.accent, accent_a));
+                    canvas.stroke_round_rect(
+                        cx + 1,
+                        cy + 1,
+                        cw - 2,
+                        ch - 2,
+                        (radius - 1).max(0),
+                        with_alpha(pal.accent, inner_a),
+                    );
                 }
-            } else {
-                // Subtle darkening veil on non-focused carousel cards for depth
-                let veil = if is_light {
-                    with_alpha(0x00F6_F4EE, (dist * 34).min(95) as u8)
-                } else {
-                    with_alpha(0x0006_080D, (dist * 46).min(125) as u8)
-                };
-                canvas.fill_round_rect(cx, cy, cw, ch, radius, veil);
-                canvas.stroke_round_rect(cx, cy, cw, ch, radius, pal.hairline);
+                SelectionStyle::Bar => {
+                    canvas.fill_round_rect(
+                        cx + 18,
+                        cy + ch - 5,
+                        (cw - 36).max(20),
+                        4,
+                        2,
+                        with_alpha(pal.accent, accent_a),
+                    );
+                }
+                SelectionStyle::None => {}
             }
+        } else {
+            canvas.stroke_round_rect(cx, cy, cw, ch, radius, pal.hairline);
         }
     }
 }
@@ -5117,6 +5129,14 @@ mod tests {
         render_frame(&mut canvas, &mut state, &sys);
         // Frame buffer should have non-uniform pixels rendered
         assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
+
+        // Verify mid-flight continuous carousel glide renders cleanly in both directions
+        for offset in [0.45f32, -0.6f32] {
+            state.carousel_offset = offset;
+            render_frame(&mut canvas, &mut state, &sys);
+            assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
+        }
+        state.carousel_offset = 0.0;
 
         // Also test a custom Grid cover-wall layout
         state.themes[2].scheme.layout = Some(ThemeLayout {
