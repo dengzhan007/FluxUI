@@ -2,6 +2,11 @@
 # BaseOS frontend entry point for FluxUI on Pocket AIS (RK3562).
 set -eu
 
+# Take over pwm-fan early to shrink the BaseOS smart=1 (45°C -> pwm1=100) boot window.
+for _fan_smart in /sys/devices/platform/pwm-fan/hwmon/hwmon*/smart; do
+  [ -w "$_fan_smart" ] && echo 0 >"$_fan_smart" 2>/dev/null || true
+done
+
 PKG_DIR="${BASEOS_PACKAGE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 export BASEOS_PACKAGE_DIR="$PKG_DIR"
 BIN="$PKG_DIR/bin/fluxui"
