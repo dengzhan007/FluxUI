@@ -11,6 +11,7 @@ pub mod ingame;
 pub mod launch_fx;
 pub mod menu;
 pub mod network;
+pub mod page_fx;
 pub mod render;
 pub mod silhouettes;
 pub mod state;
@@ -696,6 +697,13 @@ pub fn run_ui(
             };
             state.cover_fade = (state.cover_fade + fade_step).min(1.0);
             animating = true;
+        }
+        if state.page_transition.is_some() {
+            if state.tick_page_transition(Instant::now()) {
+                animating = true;
+            } else {
+                dirty_frames = dirty_frames.max(1);
+            }
         }
         if !state.sys_menu.open
             && !state.power_menu.open
@@ -2088,6 +2096,9 @@ pub fn run_ui(
                     }
                     InputAction::Confirm if count > 0 => {
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                        let from_accent = state.current_display_accent(Instant::now());
+                        let old_pos = state.platform_idx;
+                        let mut transition_dir: Option<i8> = None;
                         let (chosen_id, chosen_name) = {
                             let gp = state.grid_platforms();
                             let chosen = gp[state.grid_idx];
@@ -2100,6 +2111,7 @@ pub fn run_ui(
                             state.cover_fade = 0.2;
                             state.reset_marquee();
                             state.set_toast(format!("已筛选平台: {chosen_name}（按 B 显示全部）"));
+                            transition_dir = Some(1);
                         } else {
                             state.current_folder = None;
                             if let Some(pos) = state
@@ -2112,6 +2124,9 @@ pub fn run_ui(
                                 state.cursor_y_anim = 0.0;
                                 state.cover_fade = 0.2;
                                 state.reset_marquee();
+                                if pos != old_pos {
+                                    transition_dir = Some(if pos < old_pos { -1 } else { 1 });
+                                }
                             } else {
                                 state.set_toast(format!("{} 目录暂无 ROM", chosen_id.to_uppercase()));
                             }
@@ -2119,6 +2134,9 @@ pub fn run_ui(
                         state.show_grid = false;
                         state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
+                        if let Some(dir) = transition_dir {
+                            state.start_page_transition(dir, from_accent);
+                        }
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         sync_theme_bgm(&state, &mut audio);
@@ -2243,6 +2261,7 @@ pub fn run_ui(
                 }
                 InputAction::PrevCat => {
                     let tab_count = state.visible_tabs().len().max(1);
+                    let from_accent = state.current_display_accent(Instant::now());
                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
                     state.cat_idx = if state.cat_idx == 0 {
                         tab_count - 1
@@ -2258,12 +2277,16 @@ pub fn run_ui(
                     state.reset_marquee();
                     state.remember_nav_state();
                     state.sync_wallpaper_for_active_platform();
+                    if tab_count > 1 {
+                        state.start_page_transition(-1, from_accent);
+                    }
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                     sync_theme_bgm(&state, &mut audio);
                 }
                 InputAction::NextCat => {
                     let tab_count = state.visible_tabs().len().max(1);
+                    let from_accent = state.current_display_accent(Instant::now());
                     trigger_sfx(&state, &mut audio, SfxKind::Tick);
                     state.cat_idx = (state.cat_idx + 1) % tab_count;
                     state.platform_idx = 0;
@@ -2275,6 +2298,9 @@ pub fn run_ui(
                     state.reset_marquee();
                     state.remember_nav_state();
                     state.sync_wallpaper_for_active_platform();
+                    if tab_count > 1 {
+                        state.start_page_transition(1, from_accent);
+                    }
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
                     sync_theme_bgm(&state, &mut audio);
@@ -2282,6 +2308,7 @@ pub fn run_ui(
                 InputAction::Left => {
                     let count = state.filtered_libraries().len();
                     if count > 0 {
+                        let from_accent = state.current_display_accent(Instant::now());
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.platform_idx = if state.platform_idx == 0 {
                             count - 1
@@ -2295,6 +2322,9 @@ pub fn run_ui(
                         state.reset_marquee();
                         state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
+                        if count > 1 {
+                            state.start_page_transition(-1, from_accent);
+                        }
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         sync_theme_bgm(&state, &mut audio);
@@ -2303,6 +2333,7 @@ pub fn run_ui(
                 InputAction::Right => {
                     let count = state.filtered_libraries().len();
                     if count > 0 {
+                        let from_accent = state.current_display_accent(Instant::now());
                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                         state.platform_idx = (state.platform_idx + 1) % count;
                         state.current_folder = None;
@@ -2312,6 +2343,9 @@ pub fn run_ui(
                         state.reset_marquee();
                         state.remember_nav_state();
                         state.sync_wallpaper_for_active_platform();
+                        if count > 1 {
+                            state.start_page_transition(1, from_accent);
+                        }
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         sync_theme_bgm(&state, &mut audio);
@@ -2430,12 +2464,14 @@ pub fn run_ui(
                 }
                 InputAction::Back => {
                     if state.is_virtual_tab() && state.virtual_platform_filter.is_some() {
+                        let from_accent = state.current_display_accent(Instant::now());
                         state.virtual_platform_filter = None;
                         state.game_idx = 0;
                         state.cursor_y_anim = 0.0;
                         state.cover_fade = 0.25;
                         state.reset_marquee();
                         state.remember_nav_state();
+                        state.start_page_transition(-1, from_accent);
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
                         state.set_toast("已显示全部平台");
