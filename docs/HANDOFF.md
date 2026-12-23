@@ -1,6 +1,6 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Antigravity` (Complete the 3-item **视觉与仪式感打磨包** on `feat/wifi-fan-icon` / PR #68, run CI & real-device visual/60 FPS verification, then hand back to `Gemini-Web`)
+- **Active Owner**: `Gemini-Web` (PR #68 3-item visual polish bundle + symmetric game transitions verified on CI & Pocket AIS real device; ready for review/merge confirmation)
 - **Branch**: `feat/wifi-fan-icon` (PR #68, based on `main` @ `06546f3b`)
 - **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`). Never push directly to `main`; never merge PR without explicit user approval.**
 
@@ -145,3 +145,33 @@
    - **分平台过渡**：进入/退出 GBA/PSP（`Handheld`）显示流畅 LCD 背光渐暗/渐亮；进入/退出 FC/SFC/PS1/街机显示 CRT 纵向收束 + 中心光点熄灭/展开；切换 `AnimationSpeed::Off` 后零延迟跳过。
    - **摇杆灯呼吸周期**：设置中切到「硬件呼吸」或「彩虹呼吸」时，`LedControl` 与 `LedEffect` 随亮度 `1..4` 实时显示 `~1.3s / ~2.5s / ~4.3s / ~5.7s`。
 3. 在下方追加验证报告并将 `Active Owner` 交回 `Gemini-Web`。
+
+---
+
+## Execution & Real-Device Verification Report (`Antigravity`)
+
+- **Branch / PR**: `feat/wifi-fan-icon` (PR #68)
+- **Commits**:
+  - `6853fc5` — `feat(ui): wire fan Wi-Fi icons, CRT/LCD launch transitions & LED breath periods`
+  - `9c0a01a` — `fix(ui): hand off launch_fx cleanly to CRT/LCD transition, warm up ExitGame & add AnimationSpeed setting`
+  - `9ca8833` — `feat(ui): symmetric dim->CRT-on/LCD-in enter & CRT-off/LCD-out->brighten exit transitions`
+- **CI Verification** (Run `51279902100`):
+  - `Host Check & Test`: **PASS** (54s) — **261 passed; 0 failed; 0 warnings** (`113 + 15 + 7 + 34 + 4 + 28 + 26 + 34`)
+  - `Build Pocket AIS (aarch64)`: **PASS** (2m06s) — **0 warnings**, `fluxui-pocket-ais.zip` staged cleanly
+  - *(注：本地 Windows `x86_64-pc-windows-gnu` 环境缺少 `gcc.exe` / `dlltool.exe`，全量测试与 `aarch64` 打包均由 GitHub Actions CI 完成并验证。)*
+- **改动摘要与实机迭代精修**：
+  1. **Task 1 — 扇形 Wi-Fi 图标** (`crates/flux-app/src/ui/render.rs`)：新增抗锯齿 `draw_wifi_icon`，替换 `render_status_cluster`、`render_layout_status_bar`、`draw_category_icon` (`SysCategory::Network`) 及 `draw_item_icon` (`WifiManager | NetworkServices`) 全部 4 处竖条信号柱，新增单测 `wifi_icon_renders_fan_arcs_connected_and_disconnected`。
+  2. **Task 2 — 分平台进/出游戏过渡动画** (`crates/flux-app/src/ui/page_fx.rs`, `crates/flux-app/src/ui/mod.rs`, `crates/flux-app/src/ui/ingame.rs`)：
+     - 接线并移除 `page_fx.rs` 的 `#[allow(dead_code)]`；`FastResume` 开机直启继续跳过 `EnterGame`。
+     - **实机精修 1**：`launch_fx` 原先在结尾淡至纯黑导致后续 `EnterGame` 抓取黑帧，改为按 `handoff_cap`（街机 `0.76` / 卡带与光盘 `0.82`）在最清晰画面处无缝交接。
+     - **实机精修 2**：外部模拟器（如 `PSP`）退出重开 KMSDRM 时首帧模式切换吃掉计时窗口，新增纯黑暖机帧（`warmup_black = true`）与每帧钳位 `dt <= 33.4ms` 推进进度。
+     - **实机精修 3**：按真机体感完成对称过渡（基于 `blit_game_frame_to_canvas` 截取真实首/末游戏帧）：
+       - **掌机 LCD**（`GBA`/`GB`/`GBC`/`GG`/`NGP`）：进游戏（含后台 `HOME` 恢复）为 UI/卡带 **LCD 渐暗** → 纯黑 → 首帧真实游戏画面 **LCD 渐亮**；退出/挂起为末帧游戏画面 **LCD 渐暗** → UI **LCD 渐亮**。
+       - **CRT**（`FC`/`SFC`/`MD`/`N64`/`PS1`/`SS`/街机等）：反转 `Crt` 方向使进游戏（含后台 `HOME` 恢复）为 **先渐暗** → 纯黑 → 首帧真实游戏画面 **CRT 开屏展开**（中心光点 → 横线 → 全屏）；退出/挂起为末帧游戏画面 **CRT 息屏收束**（全屏 → 横线 → 中心光点 → 纯黑）→ UI **渐亮**。
+       - **外部模拟器**（`PSP`/`NDS`/`DC`/`Ports`）：进游戏前平滑渐暗至纯黑，退出后黑屏暖机 + 渐亮回 UI。
+     - **实机精修 4**：原 `anim_speed` 仅存在于主题配置，新增 `UserPrefs.animation_speed: Option<AnimationSpeed>` 与 **系统设置 → 主界面 → 动画速度**（`流畅 / 快速 / 关闭`）选项并全局生效（`crates/flux-mod/src/lib.rs`、`menu.rs`、`state.rs`、`render.rs`、`mod.rs`）。
+  3. **Task 3 — 摇杆灯呼吸频率标注** (`crates/flux-app/src/ui/render.rs`)：新增 `led_breath_period_label`（`1..4` → `~1.3s / ~2.5s / ~4.3s / ~5.7s`）及单测，在 `Breath` / `RainbowBreath` 下更新 `LedControl` 与 `LedEffect` 文案。
+- **Pocket AIS 实机验收（`pocket-ais-baseos`）**：
+  - 部署路径：`/mnt/sdcard/Frontends/fluxui/bin/fluxui`（`mmcblk1p4`），**全程未向内部 eMMC `/dev/mmcblk0` 写入任何数据**；旧版备份于 `/tmp/fluxui.bak`。
+  - Headless `--dump-frame /tmp/fluxui-snap` 6 张快照全部正常生成。
+  - **全部验收项 PASS**（用户实机确认「完美」）：扇形 Wi-Fi 图标（联网高亮 / 断网灰暗带斜杠）、摇杆灯呼吸周期标注、掌机 LCD 渐暗→渐亮进/出、CRT 先渐暗→开屏展开进 / 息屏收束→渐亮退、外部模拟器（`PSP`）进出过渡、系统设置「动画速度」开关。
