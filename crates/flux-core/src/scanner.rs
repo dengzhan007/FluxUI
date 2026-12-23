@@ -1,3 +1,4 @@
+use crate::pegasus::PegasusMetaEntry;
 use crate::platform::{PlatformCatalog, PlatformDef};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -122,7 +123,8 @@ fn collect_rom_files_recursive(
     }
 }
 
-/// Scan one platform directory (up to 2 subdirectories deep) with multi-disc folding and optional gamelist.xml metadata.
+/// Scan one platform directory (up to 2 subdirectories deep) with multi-disc folding and
+/// optional `pegasus_meta.json` / `gamelist.xml` metadata.
 pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry> {
     let Some(dir) = find_platform_dir(games_root, &platform.rom_dir) else {
         return Vec::new();
@@ -135,6 +137,7 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
         .collect();
 
     let meta = load_gamelist_xml(&dir);
+    let pegasus_meta = load_pegasus_meta(&dir);
 
     let mut files: Vec<PathBuf> = Vec::new();
     collect_rom_files_recursive(&dir, &allowed, 2, &mut files);
@@ -189,9 +192,19 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
+        let stem_key = primary
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         let info = meta.get(&rel_key);
-        let title = info
-            .and_then(|m| m.name.clone())
+        let pegasus_title = pegasus_meta
+            .get(stem_key)
+            .or_else(|| pegasus_meta.get(&base_title))
+            .map(|e| e.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string);
+        let title = pegasus_title
+            .or_else(|| info.and_then(|m| m.name.clone()))
             .unwrap_or_else(|| base_title.clone());
         let cover_path = find_imgs_cover(&dir, &primary)
             .or_else(|| info.and_then(|m| m.image.clone()));
@@ -210,6 +223,14 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
             .then_with(|| a.title.cmp(&b.title))
     });
     result
+}
+
+fn load_pegasus_meta(platform_dir: &Path) -> BTreeMap<String, PegasusMetaEntry> {
+    let path = platform_dir.join("pegasus_meta.json");
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn find_imgs_cover(platform_dir: &Path, rom_path: &Path) -> Option<PathBuf> {
@@ -390,6 +411,49 @@ mod tests {
             game_rel_dir(&games[2].rom_path, &ports_dir).as_deref(),
             Some("celeste64")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_pegasus_meta_chinese_title_and_imgs_cover() {
+        let root = temp_dir("scanner-pegasus");
+        let gba_dir = root.join("GBA");
+        fs::create_dir_all(gba_dir.join("Imgs")).unwrap();
+        fs::write(gba_dir.join("zelda_minish.gba"), b"ROM").unwrap();
+        fs::write(gba_dir.join("Imgs/zelda_minish.png"), b"PNG").unwrap();
+        fs::write(
+            gba_dir.join("pegasus_meta.json"),
+            r#"{"zelda_minish":{"title":"塞尔达传说 缩小帽","description":"经典掌机佳作"}}"#,
+        )
+        .unwrap();
+
+        let gba = PlatformDef {
+            id: "gba".into(),
+            name: "Game Boy Advance".into(),
+            category: PlatformCategory::Handheld,
+            media_type: MediaType::Cart,
+            theme_color: "#6C5CE7".into(),
+            led_color: "blue".into(),
+            rom_dir: "GBA".into(),
+            extensions: vec!["gba".into()],
+            runner: RunnerKind::Retroarch,
+            core: "mgba_libretro.so".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            wayland: false,
+            save_rule: None,
+            perf_profile: None,
+        };
+
+        let games = scan_platform(&gba, &root);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].title, "塞尔达传说 缩小帽");
+        assert!(games[0]
+            .cover_path
+            .as_ref()
+            .unwrap()
+            .ends_with("Imgs/zelda_minish.png"));
 
         let _ = fs::remove_dir_all(&root);
     }
