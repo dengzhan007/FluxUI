@@ -1316,6 +1316,7 @@ mod tests {
             width: 128,
             height: 128,
             pixels: vec![0xFF22_C55E; 128 * 128],
+            is_opaque: true,
         };
         let platforms = [
             mock_platform("gba", "Game Boy Advance", MediaType::Cart, "#6366F1"),

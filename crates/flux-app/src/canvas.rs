@@ -50,6 +50,86 @@ pub struct DecodedImage {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
+    pub is_opaque: bool,
+}
+
+impl DecodedImage {
+    pub fn from_pixels(width: usize, height: usize, pixels: Vec<u32>) -> Self {
+        let is_opaque = pixels.iter().all(|&p| (p >> 24) == 255);
+        Self {
+            width,
+            height,
+            pixels,
+            is_opaque,
+        }
+    }
+
+    /// Downscale proportionally so `max(width, height) <= max_dim`, preserving `is_opaque`.
+    /// Uses fast integer box averaging so covers stay crisp without nearest-neighbor aliasing.
+    pub fn downscale_max_dim(self, max_dim: usize) -> Self {
+        if self.width == 0 || self.height == 0 || max_dim == 0 || self.width.max(self.height) <= max_dim
+        {
+            return self;
+        }
+        let (new_w, new_h) = if self.width >= self.height {
+            let nw = max_dim;
+            let nh = ((self.height as u64 * max_dim as u64 + self.width as u64 / 2)
+                / self.width as u64)
+                .max(1) as usize;
+            (nw, nh)
+        } else {
+            let nh = max_dim;
+            let nw = ((self.width as u64 * max_dim as u64 + self.height as u64 / 2)
+                / self.height as u64)
+                .max(1) as usize;
+            (nw, nh)
+        };
+
+        let mut out = Vec::with_capacity(new_w * new_h);
+        let src_w = self.width;
+        let src_h = self.height;
+        let opaque_in = self.is_opaque;
+        let mut all_opaque = true;
+
+        for dy in 0..new_h {
+            let sy0 = (dy * src_h) / new_h;
+            let sy1 = (((dy + 1) * src_h) / new_h).max(sy0 + 1).min(src_h);
+            for dx in 0..new_w {
+                let sx0 = (dx * src_w) / new_w;
+                let sx1 = (((dx + 1) * src_w) / new_w).max(sx0 + 1).min(src_w);
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut sa = 0u32;
+                let mut cnt = 0u32;
+                for sy in sy0..sy1 {
+                    let row = sy * src_w;
+                    for &p in &self.pixels[row + sx0..row + sx1] {
+                        sa += (p >> 24) & 0xFF;
+                        sr += (p >> 16) & 0xFF;
+                        sg += (p >> 8) & 0xFF;
+                        sb += p & 0xFF;
+                        cnt += 1;
+                    }
+                }
+                let a = if opaque_in { 255 } else { sa / cnt };
+                if a != 255 {
+                    all_opaque = false;
+                }
+                let r = sr / cnt;
+                let g = sg / cnt;
+                let b = sb / cnt;
+                out.push((a << 24) | (r << 16) | (g << 8) | b);
+            }
+        }
+
+        Self {
+            width: new_w,
+            height: new_h,
+            pixels: out,
+            is_opaque: opaque_in || all_opaque,
+        }
+    }
 }
 
 pub fn load_png(path: &Path) -> Option<DecodedImage> {
@@ -62,9 +142,13 @@ pub fn load_png(path: &Path) -> Option<DecodedImage> {
     let w = info.width as usize;
     let h = info.height as usize;
     let mut pixels = Vec::with_capacity(w * h);
-    match info.color_type {
+    let is_opaque = match info.color_type {
         png::ColorType::Rgba => {
+            let mut opaque = true;
             for c in bytes.chunks_exact(4) {
+                if c[3] != 255 {
+                    opaque = false;
+                }
                 pixels.push(
                     ((c[3] as u32) << 24)
                         | ((c[0] as u32) << 16)
@@ -72,6 +156,7 @@ pub fn load_png(path: &Path) -> Option<DecodedImage> {
                         | c[2] as u32,
                 );
             }
+            opaque
         }
         png::ColorType::Rgb => {
             for c in bytes.chunks_exact(3) {
@@ -79,25 +164,33 @@ pub fn load_png(path: &Path) -> Option<DecodedImage> {
                     0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
                 );
             }
+            true
         }
         png::ColorType::GrayscaleAlpha => {
+            let mut opaque = true;
             for c in bytes.chunks_exact(2) {
+                if c[1] != 255 {
+                    opaque = false;
+                }
                 let v = c[0] as u32;
                 pixels.push(((c[1] as u32) << 24) | (v << 16) | (v << 8) | v);
             }
+            opaque
         }
         png::ColorType::Grayscale => {
             for &v in bytes {
                 let v = v as u32;
                 pixels.push(0xFF00_0000 | (v << 16) | (v << 8) | v);
             }
+            true
         }
         _ => return None,
-    }
+    };
     Some(DecodedImage {
         width: w,
         height: h,
         pixels,
+        is_opaque,
     })
 }
 
@@ -115,16 +208,21 @@ pub fn decode_jpeg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     let decoded = decoder.decode().ok()?;
     let cs = decoder.get_output_colorspace()?;
     let mut pixels = Vec::with_capacity(w * h);
-    match cs {
+    let is_opaque = match cs {
         ColorSpace::RGB => {
             for c in decoded.chunks_exact(3) {
                 pixels.push(
                     0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
                 );
             }
+            true
         }
         ColorSpace::RGBA => {
+            let mut opaque = true;
             for c in decoded.chunks_exact(4) {
+                if c[3] != 255 {
+                    opaque = false;
+                }
                 pixels.push(
                     ((c[3] as u32) << 24)
                         | ((c[0] as u32) << 16)
@@ -132,21 +230,28 @@ pub fn decode_jpeg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
                         | c[2] as u32,
                 );
             }
+            opaque
         }
         ColorSpace::Luma => {
             for &v in &decoded {
                 let v = v as u32;
                 pixels.push(0xFF00_0000 | (v << 16) | (v << 8) | v);
             }
+            true
         }
         ColorSpace::LumaA => {
+            let mut opaque = true;
             for c in decoded.chunks_exact(2) {
+                if c[1] != 255 {
+                    opaque = false;
+                }
                 let v = c[0] as u32;
                 pixels.push(((c[1] as u32) << 24) | (v << 16) | (v << 8) | v);
             }
+            opaque
         }
         _ => return None,
-    }
+    };
     if pixels.len() != w * h {
         return None;
     }
@@ -154,6 +259,7 @@ pub fn decode_jpeg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
         width: w,
         height: h,
         pixels,
+        is_opaque,
     })
 }
 
@@ -429,35 +535,51 @@ impl Canvas {
     }
 
     /// Subtle quadratic falloff radial ambient glow for magazine depth.
+    /// Uses per-row circle span clamping and reciprocal `f32` multiply (zero inner-loop integer divisions).
     pub fn draw_radial_glow(&mut self, cx: i32, cy: i32, radius: i32, rgb: u32, max_alpha: f32) {
         if radius <= 0 || max_alpha <= 0.005 {
             return;
         }
-        let max_a = (max_alpha.clamp(0.0, 1.0) * 255.0) as i64;
+        let max_a_f = max_alpha.clamp(0.0, 1.0) * 255.0;
         let r2 = (radius as i64) * (radius as i64);
-        let x0 = (cx - radius).max(0);
+        let r2_f = r2 as f32;
+        let inv_r2 = 1.0 / r2_f;
         let y0 = (cy - radius).max(0);
-        let x1 = (cx + radius).min(SCREEN_W as i32);
         let y1 = (cy + radius).min(SCREEN_H as i32);
-        let base_rgb = rgb & 0x00FF_FFFF;
+        let sr = (rgb >> 16) & 0xFF;
+        let sg = (rgb >> 8) & 0xFF;
+        let sb = rgb & 0xFF;
 
         for py in y0..y1 {
             let dy = (py - cy) as i64;
             let dy2 = dy * dy;
+            if dy2 >= r2 {
+                continue;
+            }
+            let max_dx = ((r2 - dy2) as f32).sqrt().floor() as i32;
+            let x0 = (cx - max_dx).max(0);
+            let x1 = (cx + max_dx + 1).min(SCREEN_W as i32);
+            if x0 >= x1 {
+                continue;
+            }
             let row = py as usize * SCREEN_W;
+            let rem_y = (r2 - dy2) as f32;
             for px in x0..x1 {
-                let dx = (px - cx) as i64;
-                let d2 = dx * dx + dy2;
-                if d2 >= r2 {
+                let dx = (px - cx) as f32;
+                let rem = rem_y - dx * dx;
+                if rem <= 0.0 {
                     continue;
                 }
-                let rem = r2 - d2;
-                // Smooth quadratic falloff: ((r2 - d2) / r2)^2
-                let falloff = (rem * rem) / (r2 * (r2 / 256).max(1));
-                let a = ((max_a * falloff) / 256).clamp(0, 255) as u32;
+                let t = rem * inv_r2;
+                let a = (max_a_f * t * t) as u32;
                 if a > 0 {
-                    self.pixels[row + px as usize] =
-                        blend_pixel(self.pixels[row + px as usize], (a << 24) | base_rgb);
+                    let dst = &mut self.pixels[row + px as usize];
+                    let d = *dst;
+                    let inv = 255 - a;
+                    let r = div255(sr * a + ((d >> 16) & 0xFF) * inv);
+                    let g = div255(sg * a + ((d >> 8) & 0xFF) * inv);
+                    let b = div255(sb * a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
                 }
             }
         }
@@ -496,7 +618,7 @@ impl Canvas {
         let cut_y1 = y + h - cut_r;
         let has_cut = cut_x1 > cut_x0 && cut_y1 > cut_y0;
 
-        let rings = [(14, 18, 0.18), (9, 12, 0.28), (4, 6, 0.42)];
+        let rings = [(12, 14, 0.24), (5, 7, 0.44)];
         for (spread, y_off, weight) in rings {
             let a = (strength.clamp(0.0, 1.0) * weight * 255.0) as u32;
             if a == 0 {
@@ -555,16 +677,27 @@ impl Canvas {
         let x1 = (x + w).min(SCREEN_W as i32).max(0) as usize;
         let y1 = (y + h).min(SCREEN_H as i32).max(0) as usize;
         let a = (color >> 24) & 0xFF;
-        if a == 0 {
+        if a == 0 || x0 >= x1 || y0 >= y1 {
             return;
         }
-        for py in y0..y1 {
-            let row = py * SCREEN_W;
-            if a == 255 {
+        if a == 255 {
+            for py in y0..y1 {
+                let row = py * SCREEN_W;
                 self.pixels[row + x0..row + x1].fill(color);
-            } else {
-                for px in x0..x1 {
-                    self.pixels[row + px] = blend_pixel(self.pixels[row + px], color);
+            }
+        } else {
+            let inv = 255 - a;
+            let sr_a = ((color >> 16) & 0xFF) * a;
+            let sg_a = ((color >> 8) & 0xFF) * a;
+            let sb_a = (color & 0xFF) * a;
+            for py in y0..y1 {
+                let row = py * SCREEN_W;
+                for dst in &mut self.pixels[row + x0..row + x1] {
+                    let d = *dst;
+                    let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                    let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                    let b = div255(sb_a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
                 }
             }
         }
@@ -584,6 +717,10 @@ impl Canvas {
         let y0 = y.max(0);
         let y1 = (y + h).min(SCREEN_H as i32);
         let opaque = a == 255;
+        let inv = 255 - a;
+        let sr_a = ((color >> 16) & 0xFF) * a;
+        let sg_a = ((color >> 8) & 0xFF) * a;
+        let sb_a = (color & 0xFF) * a;
         for py in y0..y1 {
             let inset = if py < y + r {
                 let dy = ((y + r) - py) as f32;
@@ -607,7 +744,11 @@ impl Canvas {
                 slice.fill(color);
             } else {
                 for dst in slice.iter_mut() {
-                    *dst = blend_pixel(*dst, color);
+                    let d = *dst;
+                    let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                    let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                    let cb = div255(sb_a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
                 }
             }
         }
@@ -685,6 +826,7 @@ impl Canvas {
     }
 
     /// Draw image fitted inside box; returns actual drawn `(ox, oy, dw, dh)` for shadow/border alignment.
+    /// Uses 16.16 fixed-point horizontal stepping and an opaque fast path (zero inner-loop divisions).
     pub fn draw_image_fit(
         &mut self,
         img: &DecodedImage,
@@ -704,28 +846,42 @@ impl Canvas {
         let ox = x + (max_w - dw) / 2;
         let oy = y + (max_h - dh) / 2;
 
-        for dy in 0..dh {
-            let py = oy + dy;
-            if py < 0 || py >= SCREEN_H as i32 {
-                continue;
-            }
-            let sy = (dy as usize * img.height) / dh as usize;
+        let py0 = oy.max(0);
+        let py1 = (oy + dh).min(SCREEN_H as i32);
+        let px0 = ox.max(0);
+        let px1 = (ox + dw).min(SCREEN_W as i32);
+        if py0 >= py1 || px0 >= px1 {
+            return (ox, oy, dw, dh);
+        }
+
+        let step_x = (((img.width as u64) << 16) / (dw as u64)).max(1);
+        let max_sx = img.width - 1;
+        let start_dx = (px0 - ox) as u64;
+        let init_sx = start_dx * step_x;
+
+        for py in py0..py1 {
+            let dy = (py - oy) as usize;
+            let sy = ((dy * img.height) / dh as usize).min(img.height - 1);
             let row = py as usize * SCREEN_W;
-            let src_row = sy * img.width;
-            for dx in 0..dw {
-                let px = ox + dx;
-                if px < 0 || px >= SCREEN_W as i32 {
-                    continue;
+            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
+            let mut sx_acc = init_sx;
+            for dst in dst_slice.iter_mut() {
+                let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                sx_acc += step_x;
+                let src = src_row[sx];
+                if (src >> 24) == 255 {
+                    *dst = src;
+                } else {
+                    *dst = blend_pixel(*dst, src);
                 }
-                let sx = (dx as usize * img.width) / dw as usize;
-                let src = img.pixels[src_row + sx];
-                self.pixels[row + px as usize] = blend_pixel(self.pixels[row + px as usize], src);
             }
         }
         (ox, oy, dw, dh)
     }
 
     /// Draw image scaled to cover `[x, x + w) x [y, y + h)` with centered aspect-preserving crop.
+    /// Uses 16.16 fixed-point horizontal stepping and an opaque fast path (zero inner-loop divisions).
     pub fn draw_image_cover(
         &mut self,
         img: &DecodedImage,
@@ -743,28 +899,41 @@ impl Canvas {
         let crop_ox = (scaled_w - w as f32) * 0.5;
         let crop_oy = (scaled_h - h as f32) * 0.5;
 
-        for dy in 0..h {
-            let py = y + dy;
-            if py < 0 || py >= SCREEN_H as i32 {
-                continue;
-            }
-            let sy = (((dy as f32 + crop_oy) / scale) as usize).min(img.height - 1);
+        let py0 = y.max(0);
+        let py1 = (y + h).min(SCREEN_H as i32);
+        let px0 = x.max(0);
+        let px1 = (x + w).min(SCREEN_W as i32);
+        if py0 >= py1 || px0 >= px1 {
+            return;
+        }
+
+        let inv_scale = 1.0 / scale;
+        let step_x = ((inv_scale * 65536.0) as u64).max(1);
+        let init_sx = (((px0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+        let max_sx = img.width - 1;
+
+        for py in py0..py1 {
+            let dy = py - y;
+            let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
             let row = py as usize * SCREEN_W;
-            let src_row = sy * img.width;
-            for dx in 0..w {
-                let px = x + dx;
-                if px < 0 || px >= SCREEN_W as i32 {
-                    continue;
+            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
+            let mut sx_acc = init_sx;
+            for dst in dst_slice.iter_mut() {
+                let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                sx_acc += step_x;
+                let src = src_row[sx];
+                if (src >> 24) == 255 {
+                    *dst = src;
+                } else {
+                    *dst = blend_pixel(*dst, src);
                 }
-                let sx = (((dx as f32 + crop_ox) / scale) as usize).min(img.width - 1);
-                let src = img.pixels[src_row + sx];
-                self.pixels[row + px as usize] = blend_pixel(self.pixels[row + px as usize], src);
             }
         }
     }
 
     /// Draw image scaled to cover `[x, x + w) x [y, y + h)` clipped cleanly to a rounded rect.
-    /// Used for recessed cartridge labels and arcade CRT screens.
+    /// Used for recessed cartridge labels, cover cards, and arcade CRT screens.
     pub fn draw_image_round_cover(
         &mut self,
         img: &DecodedImage,
@@ -774,11 +943,27 @@ impl Canvas {
         h: i32,
         r: i32,
     ) {
+        self.draw_image_round_cover_dimmed(img, x, y, w, h, r, 0);
+    }
+
+    /// Single-pass rounded cover draw with optional darkening toward black (`darken_alpha`: 0..=255).
+    /// Eliminates redundant full-card veil blending passes on opaque cover images.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image_round_cover_dimmed(
+        &mut self,
+        img: &DecodedImage,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        darken_alpha: u8,
+    ) {
         if img.width == 0 || img.height == 0 || w <= 0 || h <= 0 {
             return;
         }
         let r = r.min(w / 2).min(h / 2).max(0);
-        if r == 0 {
+        if r == 0 && darken_alpha == 0 {
             self.draw_image_cover(img, x, y, w, h);
             return;
         }
@@ -789,38 +974,86 @@ impl Canvas {
         let crop_oy = (scaled_h - h as f32) * 0.5;
         let r2 = (r * r) as f32;
 
+        let inv_scale = 1.0 / scale;
+        let step_x = ((inv_scale * 65536.0) as u64).max(1);
+        let max_sx = img.width - 1;
+        let inv_dim = 255u32 - darken_alpha as u32;
+        let mid_px0 = x.max(0);
+        let mid_px1 = (x + w).min(SCREEN_W as i32);
+        let mid_init_sx = (((mid_px0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+
         let y0 = y.max(0);
         let y1 = (y + h).min(SCREEN_H as i32);
         for py in y0..y1 {
             let dy = py - y;
-            let inset = if py < y + r {
+            let (px0, px1, init_sx) = if r > 0 && py < y + r {
                 let d = ((y + r) - py) as f32;
                 let span = (r2 - d * d).max(0.0).sqrt().floor() as i32;
-                (r - span).max(0)
-            } else if py >= y + h - r {
+                let inset = (r - span).max(0);
+                let lx0 = (x + inset).max(0);
+                let lx1 = (x + w - inset).min(SCREEN_W as i32);
+                let lsx = (((lx0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+                (lx0, lx1, lsx)
+            } else if r > 0 && py >= y + h - r {
                 let d = (py - (y + h - r - 1)) as f32;
                 let span = (r2 - d * d).max(0.0).sqrt().floor() as i32;
-                (r - span).max(0)
+                let inset = (r - span).max(0);
+                let lx0 = (x + inset).max(0);
+                let lx1 = (x + w - inset).min(SCREEN_W as i32);
+                let lsx = (((lx0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+                (lx0, lx1, lsx)
             } else {
-                0
+                (mid_px0, mid_px1, mid_init_sx)
             };
-            let px0 = (x + inset).max(0);
-            let px1 = (x + w - inset).min(SCREEN_W as i32);
             if px0 >= px1 {
                 continue;
             }
-            let sy = (((dy as f32 + crop_oy) / scale) as usize).min(img.height - 1);
+            let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
             let row = py as usize * SCREEN_W;
-            let src_row = sy * img.width;
-            for px in px0..px1 {
-                let dx = px - x;
-                let sx = (((dx as f32 + crop_ox) / scale) as usize).min(img.width - 1);
-                let src = img.pixels[src_row + sx];
-                let dst = &mut self.pixels[row + px as usize];
-                if (src >> 24) == 255 {
-                    *dst = src;
-                } else {
-                    *dst = blend_pixel(*dst, src);
+            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
+            let mut sx_acc = init_sx;
+            if img.is_opaque && darken_alpha == 0 {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    *dst = src_row[sx];
+                }
+            } else if img.is_opaque {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    let cr = div255(((src >> 16) & 0xFF) * inv_dim);
+                    let cg = div255(((src >> 8) & 0xFF) * inv_dim);
+                    let cb = div255((src & 0xFF) * inv_dim);
+                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                }
+            } else if darken_alpha == 0 {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    if (src >> 24) == 255 {
+                        *dst = src;
+                    } else {
+                        *dst = blend_pixel(*dst, src);
+                    }
+                }
+            } else {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    let mixed = if (src >> 24) == 255 {
+                        src
+                    } else {
+                        blend_pixel(*dst, src)
+                    };
+                    let cr = div255(((mixed >> 16) & 0xFF) * inv_dim);
+                    let cg = div255(((mixed >> 8) & 0xFF) * inv_dim);
+                    let cb = div255((mixed & 0xFF) * inv_dim);
+                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
                 }
             }
         }
@@ -1490,6 +1723,7 @@ mod tests {
             width: 320,
             height: 180,
             pixels: vec![0xFF22_C55E; 320 * 180],
+            is_opaque: true,
         };
         canvas.pixels.fill(0xFF00_0000);
         canvas.draw_image_cover(&wide, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
@@ -1500,6 +1734,7 @@ mod tests {
             width: 180,
             height: 320,
             pixels: vec![0xFF38_BDF8; 180 * 320],
+            is_opaque: true,
         };
         canvas.pixels.fill(0xFF00_0000);
         canvas.draw_image_cover(&tall, -10, -10, SCREEN_W as i32 + 20, SCREEN_H as i32 + 20);
@@ -1514,6 +1749,7 @@ mod tests {
             width: 64,
             height: 64,
             pixels: vec![0xFF38_BDF8; 64 * 64],
+            is_opaque: true,
         };
         canvas.draw_image_round_cover(&img, 100, 100, 120, 120, 20);
         assert_eq!(canvas.pixels[100 * SCREEN_W + 100], 0xFF00_0000);
@@ -1528,6 +1764,7 @@ mod tests {
             width: 64,
             height: 64,
             pixels: vec![0xFF22_C55E; 64 * 64],
+            is_opaque: true,
         };
         canvas.draw_image_circle_rotated(&img, 300, 300, 100, 25, 0.75);
         // Center hub untouched
@@ -1546,5 +1783,49 @@ mod tests {
         let px = canvas.pixels[0];
         let r = (px >> 16) & 0xFF;
         assert!(r < 70 && r > 40, "expected darkened pixel, got r={r}");
+    }
+
+    #[test]
+    fn decoded_image_is_opaque_and_downscale_max_dim() {
+        let opaque = DecodedImage::from_pixels(800, 600, vec![0xFF80_4020; 800 * 600]);
+        assert!(opaque.is_opaque);
+        let scaled = opaque.downscale_max_dim(400);
+        assert_eq!((scaled.width, scaled.height), (400, 300));
+        assert!(scaled.is_opaque);
+        assert_eq!(scaled.pixels[0], 0xFF80_4020);
+
+        let tall = DecodedImage::from_pixels(300, 600, vec![0x80FF_FFFF; 300 * 600]);
+        assert!(!tall.is_opaque);
+        let tall_scaled = tall.downscale_max_dim(400);
+        assert_eq!((tall_scaled.width, tall_scaled.height), (200, 400));
+        assert!(!tall_scaled.is_opaque);
+
+        let small = DecodedImage::from_pixels(200, 150, vec![0xFF11_2233; 200 * 150]);
+        let unchanged = small.downscale_max_dim(400);
+        assert_eq!((unchanged.width, unchanged.height), (200, 150));
+        assert!(unchanged.is_opaque);
+    }
+
+    #[test]
+    fn draw_image_round_cover_dimmed_opaque_and_dimmed_paths() {
+        let mut canvas = Canvas::new();
+        canvas.pixels.fill(0xFF00_0000);
+        let img = DecodedImage::from_pixels(64, 64, vec![0xFFFF_FFFF; 64 * 64]);
+        canvas.draw_image_round_cover_dimmed(&img, 100, 100, 120, 120, 16, 128);
+        // Rounded corner stays untouched
+        assert_eq!(canvas.pixels[100 * SCREEN_W + 100], 0xFF00_0000);
+        // Center pixel is dimmed to roughly half brightness
+        let center = canvas.pixels[160 * SCREEN_W + 160];
+        let r = (center >> 16) & 0xFF;
+        let g = (center >> 8) & 0xFF;
+        let b = center & 0xFF;
+        assert!((120..=135).contains(&r), "expected dimmed r~127, got {r}");
+        assert_eq!(r, g);
+        assert_eq!(g, b);
+
+        // Undimmed opaque copy matches source exactly
+        canvas.pixels.fill(0xFF00_0000);
+        canvas.draw_image_round_cover_dimmed(&img, 100, 100, 120, 120, 16, 0);
+        assert_eq!(canvas.pixels[160 * SCREEN_W + 160], 0xFFFF_FFFF);
     }
 }

@@ -17,6 +17,7 @@ static LAST_APPLIED_STATE: Mutex<Option<(PerfProfile, bool)>> = Mutex::new(None)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerfContext {
     Menu,
+    MenuAnim,
     InGame,
     Paused,
     FastForward,
@@ -58,6 +59,13 @@ pub fn resolve_effective_perf_profile_with_hint(
                 PerfProfile::PowerSave
             } else {
                 global
+            }
+        }
+        PerfContext::MenuAnim => {
+            if global == PerfProfile::Max {
+                PerfProfile::Max
+            } else {
+                PerfProfile::Performance
             }
         }
         PerfContext::InGame => {
@@ -793,6 +801,24 @@ mod tests {
         assert_eq!(
             resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::Sleep),
             PerfProfile::PowerSave
+        );
+
+        // Short-lived menu animation boost: lifts PowerSave/Balanced/Performance to Performance; keeps Max
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::PowerSave, None, PerfContext::MenuAnim),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::MenuAnim),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::MenuAnim),
+            PerfProfile::Performance
+        );
+        assert_eq!(
+            resolve_effective_perf_profile(PerfProfile::Max, None, PerfContext::MenuAnim),
+            PerfProfile::Max
         );
     }
 

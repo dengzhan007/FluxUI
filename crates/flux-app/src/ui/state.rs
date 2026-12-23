@@ -5,8 +5,11 @@
 use super::details::GameDetailState;
 use super::guide::GuideReaderState;
 use super::menu::{PowerMenuState, SysMenuState};
+use super::page_fx::{PageTransitionFrame, PageTransitionState};
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
-use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
+use crate::canvas::{
+    Canvas, DecodedImage, extract_dominant_color, load_image, load_png, parse_hex_color,
+};
 use flux_core::{
     GameEntry, PlayStatsStore, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary,
     default_play_stats_path, find_platform_dir, game_rel_dir, match_score, now_unix_secs,
@@ -14,9 +17,10 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    AccentColorMode, BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme,
-    UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
-    discover_fonts, discover_themes, discover_wallpapers,
+    AccentColorMode, AnimationSpeed, BrowseMode, DiscoveredCoreMod, LedColorSource, ListStyle,
+    LoadedTheme, ThemeScheme, UserPrefs, default_fonts_dir, default_mods_roots,
+    default_wallpapers_dir, discover_core_mods, discover_fonts, discover_themes,
+    discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -473,7 +477,7 @@ pub struct AppState {
     pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
     pub theme_asset_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
-    pub bg_cache: Option<BgCache>,
+    pub bg_cache: Vec<BgCache>,
     pub fonts_dir: PathBuf,
     pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
@@ -495,7 +499,9 @@ pub struct AppState {
     pub sleeping: bool,
     pub last_activity: Instant,
     pub cursor_y_anim: f32,
+    pub carousel_offset: f32,
     pub cover_fade: f32,
+    pub page_transition: Option<PageTransitionState>,
     pub marquee_start: Instant,
     pub marquee_active: bool,
 }
@@ -698,7 +704,7 @@ impl AppState {
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
             bg_image: None,
-            bg_cache: None,
+            bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir,
             fonts,
             wallpapers_dir,
@@ -720,7 +726,9 @@ impl AppState {
             sleeping: false,
             last_activity: Instant::now(),
             cursor_y_anim: 0.0,
+            carousel_offset: 0.0,
             cover_fade: 1.0,
+            page_transition: None,
             marquee_start: Instant::now(),
             marquee_active: false,
         };
@@ -854,7 +862,7 @@ impl AppState {
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
             bg_image: None,
-            bg_cache: None,
+            bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
             fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
@@ -876,7 +884,9 @@ impl AppState {
             sleeping: false,
             last_activity: Instant::now(),
             cursor_y_anim: 0.0,
+            carousel_offset: 0.0,
             cover_fade: 1.0,
+            page_transition: None,
             marquee_start: Instant::now(),
             marquee_active: false,
         };
@@ -1136,6 +1146,93 @@ impl AppState {
         self.marquee_start = Instant::now();
     }
 
+    /// Return the currently displayed foreground accent ARGB (honoring any in-flight page transition).
+    pub fn current_display_accent(&self, now: Instant) -> u32 {
+        let target = parse_hex_color(&self.resolved_accent_hex(), 0xFF38_BDF8);
+        self.sample_page_transition(now, target).display_accent
+    }
+
+    /// Sample active page-turn transition parameters for the current frame.
+    pub fn sample_page_transition(&self, now: Instant, target_accent: u32) -> PageTransitionFrame {
+        if self.theme().anim_speed == AnimationSpeed::Off {
+            return PageTransitionFrame::resting(target_accent);
+        }
+        match self.page_transition {
+            Some(tr) => tr.sample_at(now, target_accent),
+            None => PageTransitionFrame::resting(target_accent),
+        }
+    }
+
+    /// Start (or smoothly interrupt) a directional platform/category page-turn transition.
+    pub fn start_page_transition(&mut self, dir: i8, from_accent: u32) {
+        self.page_transition = PageTransitionState::new(dir, from_accent, self.theme().anim_speed);
+    }
+
+    /// Advance page transition state; returns `true` while still animating, `false` once finished.
+    pub fn tick_page_transition(&mut self, now: Instant) -> bool {
+        if self.theme().anim_speed == AnimationSpeed::Off {
+            self.page_transition = None;
+            return false;
+        }
+        if let Some(tr) = self.page_transition {
+            if tr.is_finished_at(now) {
+                self.page_transition = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Return the primary game-list layout style of the active theme
+    /// (`Vertical` for classic/vertical themes, `Carousel` for Cover Gallery, `Grid` for cover walls).
+    pub fn active_list_style(&self) -> ListStyle {
+        self.theme()
+            .layout
+            .as_ref()
+            .and_then(|l| l.primary_list_style())
+            .unwrap_or(ListStyle::Vertical)
+    }
+
+    /// Apply a smooth carousel visual offset nudge when stepping between games in `ListStyle::Carousel`.
+    /// Positive `delta` (+1.0) shifts cards from the right into center (next game);
+    /// negative `delta` (-1.0) shifts cards from the left into center (prev game).
+    pub fn nudge_carousel(&mut self, delta: f32) {
+        if self.theme().anim_speed == AnimationSpeed::Off {
+            self.carousel_offset = 0.0;
+            return;
+        }
+        self.carousel_offset = (self.carousel_offset + delta).clamp(-3.0, 3.0);
+    }
+
+    /// Advance carousel glide animation with frame-rate-independent exponential decay.
+    /// Returns `true` while still visibly animating, `false` once snapped to rest (`0.0`).
+    pub fn tick_carousel_anim(&mut self, dt_secs: f32) -> bool {
+        if self.theme().anim_speed == AnimationSpeed::Off {
+            self.carousel_offset = 0.0;
+            return false;
+        }
+        if self.carousel_offset.abs() <= 0.004 {
+            self.carousel_offset = 0.0;
+            return false;
+        }
+        let dt = dt_secs.clamp(0.001, 0.06);
+        let lambda: f32 = match self.theme().anim_speed {
+            AnimationSpeed::Off => return false,
+            AnimationSpeed::Fast => 22.0,
+            AnimationSpeed::Full => 14.0,
+        };
+        self.carousel_offset *= (-lambda * dt).exp();
+        if self.carousel_offset.abs() <= 0.004 {
+            self.carousel_offset = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+
     pub fn theme(&self) -> &ThemeScheme {
         &self.themes[self.theme_idx].scheme
     }
@@ -1166,6 +1263,7 @@ impl AppState {
 
     pub fn set_theme_idx(&mut self, idx: usize, canvas: &mut Canvas) {
         self.theme_idx = idx % self.themes.len().max(1);
+        self.carousel_offset = 0.0;
         self.apply_theme_assets(canvas);
         self.user_prefs.theme_id = Some(self.theme().id.clone());
         self.save_user_prefs();
@@ -1240,7 +1338,7 @@ impl AppState {
 
     pub fn cycle_accent_mode(&mut self, dir: i8) {
         self.user_prefs.accent_mode = self.user_prefs.accent_mode.cycle(dir);
-        self.bg_cache = None;
+        self.bg_cache.clear();
         self.save_user_prefs();
     }
 
@@ -1272,7 +1370,7 @@ impl AppState {
         let cur = self.user_prefs.effective_wallpaper_dim();
         let next = ((cur + delta) * 100.0).round() / 100.0;
         self.user_prefs.wallpaper_dim = Some(next.clamp(0.0, 0.85));
-        self.bg_cache = None;
+        self.bg_cache.clear();
         self.save_user_prefs();
     }
 
@@ -1323,6 +1421,7 @@ impl AppState {
         self.current_folder = None;
         self.game_idx = 0;
         self.cursor_y_anim = 0.0;
+        self.carousel_offset = 0.0;
         self.cover_fade = 0.25;
         self.reset_marquee();
         self.save_user_prefs();
@@ -1405,7 +1504,7 @@ impl AppState {
         match self.user_prefs.game_cores.get(rom_key.as_ref()).map(String::as_str) {
             Some("default") => format!("内置核心 ({builtin})"),
             Some(id) => {
-                if let Some(m) = mods.into_iter().find(|m| m.entry.id == id) {
+                if let Some(m) = mods.into_iter().find(|m| &m.entry.id == id) {
                     format!("{} (Mod)", m.entry.name)
                 } else {
                     format!("跟随平台 ({})", self.active_core_label(platform))
@@ -1689,7 +1788,7 @@ impl AppState {
             .resolved_background_path()
             .and_then(|p| load_png(&p));
         self.theme_asset_cache.clear();
-        self.bg_cache = None;
+        self.bg_cache.clear();
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -1875,6 +1974,7 @@ impl AppState {
         self.current_folder = Some(rel_path);
         self.game_idx = 0;
         self.cursor_y_anim = 0.0;
+        self.carousel_offset = 0.0;
         self.cover_fade = 0.25;
         self.reset_marquee();
     }
@@ -1896,6 +1996,7 @@ impl AppState {
             .position(|it| matches!(it, BrowseItem::Folder { name, .. } if name == &prev_name))
             .unwrap_or(0);
         self.cursor_y_anim = visible_selected_row(self) as f32;
+        self.carousel_offset = 0.0;
         self.cover_fade = 0.25;
         self.reset_marquee();
         true
@@ -2012,6 +2113,9 @@ impl AppState {
             .collect();
         let (next_idx, key) = compute_initial_jump(&titles, self.game_idx, forward)?;
         self.game_idx = next_idx;
+        if self.active_list_style() == ListStyle::Carousel {
+            self.nudge_carousel(if forward { 1.15 } else { -1.15 });
+        }
         self.cover_fade = 0.35;
         self.reset_marquee();
         self.jump_osd = Some((key.clone(), Instant::now() + Duration::from_millis(1000)));
@@ -2135,7 +2239,7 @@ impl AppState {
             self.wallpaper_led_color = None;
         }
         self.wallpaper_version = self.wallpaper_version.wrapping_add(1);
-        self.bg_cache = None;
+        self.bg_cache.clear();
     }
 
     pub fn refresh_wallpaper(&mut self) {
@@ -2297,12 +2401,78 @@ impl AppState {
             }
             self.sync_wallpaper_for_active_platform();
         }
-        self.bg_cache = None;
+        self.bg_cache.clear();
+    }
+
+    pub const BG_CACHE_MAX_SLOTS: usize = 6;
+
+    pub fn bg_cache_get(
+        &mut self,
+        theme_idx: usize,
+        accent_argb: u32,
+        wallpaper_version: u64,
+        wallpaper_dim_pct: u8,
+        dst: &mut [u32],
+    ) -> bool {
+        if let Some(pos) = self.bg_cache.iter().position(|c| {
+            c.theme_idx == theme_idx
+                && c.accent_argb == accent_argb
+                && c.wallpaper_version == wallpaper_version
+                && c.wallpaper_dim_pct == wallpaper_dim_pct
+        }) {
+            let entry = self.bg_cache.remove(pos);
+            dst.copy_from_slice(&entry.pixels);
+            self.bg_cache.push(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn bg_cache_put(
+        &mut self,
+        theme_idx: usize,
+        accent_argb: u32,
+        wallpaper_version: u64,
+        wallpaper_dim_pct: u8,
+        src: &[u32],
+    ) {
+        if let Some(pos) = self.bg_cache.iter().position(|c| {
+            c.theme_idx == theme_idx
+                && c.accent_argb == accent_argb
+                && c.wallpaper_version == wallpaper_version
+                && c.wallpaper_dim_pct == wallpaper_dim_pct
+        }) {
+            let mut entry = self.bg_cache.remove(pos);
+            entry.pixels.copy_from_slice(src);
+            self.bg_cache.push(entry);
+            return;
+        }
+        if self.bg_cache.len() >= Self::BG_CACHE_MAX_SLOTS {
+            let mut entry = self.bg_cache.remove(0);
+            entry.theme_idx = theme_idx;
+            entry.accent_argb = accent_argb;
+            entry.wallpaper_version = wallpaper_version;
+            entry.wallpaper_dim_pct = wallpaper_dim_pct;
+            entry.pixels.copy_from_slice(src);
+            self.bg_cache.push(entry);
+        } else {
+            self.bg_cache.push(BgCache {
+                theme_idx,
+                accent_argb,
+                wallpaper_version,
+                wallpaper_dim_pct,
+                pixels: src.to_vec(),
+            });
+        }
     }
 
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {
         if !self.cover_cache.contains_key(path) {
-            self.cover_cache.insert(path.to_path_buf(), load_image(path));
+            self.cover_cache.insert(
+                path.to_path_buf(),
+                load_image(path).map(|img| img.downscale_max_dim(400)),
+            );
         }
         self.cover_cache.get(path).and_then(|o| o.as_ref())
     }
@@ -2971,5 +3141,50 @@ mod tests {
         assert!(state.resolve_user_font_path().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_transition_lifecycle_honors_animation_speed_and_ticks_to_rest() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        let from_accent = state.current_display_accent(Instant::now());
+        state.platform_idx = 1;
+        state.start_page_transition(1, from_accent);
+        assert!(state.page_transition.is_some());
+
+        let started = state.page_transition.unwrap().started_at;
+        assert!(state.tick_page_transition(started + Duration::from_millis(60)));
+        assert!(state.page_transition.is_some());
+        assert!(!state.tick_page_transition(started + Duration::from_millis(420)));
+        assert!(state.page_transition.is_none());
+
+        // AnimationSpeed::Off bypasses transition immediately
+        state.themes[state.theme_idx].scheme.anim_speed = AnimationSpeed::Off;
+        state.start_page_transition(-1, from_accent);
+        assert!(state.page_transition.is_none());
+    }
+
+    #[test]
+    fn carousel_anim_nudges_decays_and_respects_anim_speed() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        assert_eq!(state.active_list_style(), ListStyle::Vertical);
+        state.theme_idx = 2;
+        assert_eq!(state.active_list_style(), ListStyle::Carousel);
+
+        state.nudge_carousel(1.0);
+        assert!((state.carousel_offset - 1.0).abs() < 1e-5);
+        state.nudge_carousel(5.0);
+        assert!((state.carousel_offset - 3.0).abs() < 1e-5);
+
+        let mut ticks = 0;
+        while state.tick_carousel_anim(1.0 / 60.0) && ticks < 120 {
+            ticks += 1;
+        }
+        assert!(ticks > 5 && ticks < 90, "expected smooth decay, took {ticks} ticks");
+        assert_eq!(state.carousel_offset, 0.0);
+
+        state.themes[state.theme_idx].scheme.anim_speed = AnimationSpeed::Off;
+        state.nudge_carousel(-1.0);
+        assert_eq!(state.carousel_offset, 0.0);
+        assert!(!state.tick_carousel_anim(1.0 / 60.0));
     }
 }

@@ -172,6 +172,7 @@ impl Mp4PreviewPlayer {
                             width: PREVIEW_W,
                             height: PREVIEW_H,
                             pixels,
+                            is_opaque: true,
                         });
                     }
                     seq_bg.fetch_add(1, Ordering::Release);
