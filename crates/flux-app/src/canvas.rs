@@ -429,35 +429,51 @@ impl Canvas {
     }
 
     /// Subtle quadratic falloff radial ambient glow for magazine depth.
+    /// Uses per-row circle span clamping and reciprocal `f32` multiply (zero inner-loop integer divisions).
     pub fn draw_radial_glow(&mut self, cx: i32, cy: i32, radius: i32, rgb: u32, max_alpha: f32) {
         if radius <= 0 || max_alpha <= 0.005 {
             return;
         }
-        let max_a = (max_alpha.clamp(0.0, 1.0) * 255.0) as i64;
+        let max_a_f = max_alpha.clamp(0.0, 1.0) * 255.0;
         let r2 = (radius as i64) * (radius as i64);
-        let x0 = (cx - radius).max(0);
+        let r2_f = r2 as f32;
+        let inv_r2 = 1.0 / r2_f;
         let y0 = (cy - radius).max(0);
-        let x1 = (cx + radius).min(SCREEN_W as i32);
         let y1 = (cy + radius).min(SCREEN_H as i32);
-        let base_rgb = rgb & 0x00FF_FFFF;
+        let sr = (rgb >> 16) & 0xFF;
+        let sg = (rgb >> 8) & 0xFF;
+        let sb = rgb & 0xFF;
 
         for py in y0..y1 {
             let dy = (py - cy) as i64;
             let dy2 = dy * dy;
+            if dy2 >= r2 {
+                continue;
+            }
+            let max_dx = ((r2 - dy2) as f32).sqrt().floor() as i32;
+            let x0 = (cx - max_dx).max(0);
+            let x1 = (cx + max_dx + 1).min(SCREEN_W as i32);
+            if x0 >= x1 {
+                continue;
+            }
             let row = py as usize * SCREEN_W;
+            let rem_y = (r2 - dy2) as f32;
             for px in x0..x1 {
-                let dx = (px - cx) as i64;
-                let d2 = dx * dx + dy2;
-                if d2 >= r2 {
+                let dx = (px - cx) as f32;
+                let rem = rem_y - dx * dx;
+                if rem <= 0.0 {
                     continue;
                 }
-                let rem = r2 - d2;
-                // Smooth quadratic falloff: ((r2 - d2) / r2)^2
-                let falloff = (rem * rem) / (r2 * (r2 / 256).max(1));
-                let a = ((max_a * falloff) / 256).clamp(0, 255) as u32;
+                let t = rem * inv_r2;
+                let a = (max_a_f * t * t) as u32;
                 if a > 0 {
-                    self.pixels[row + px as usize] =
-                        blend_pixel(self.pixels[row + px as usize], (a << 24) | base_rgb);
+                    let dst = &mut self.pixels[row + px as usize];
+                    let d = *dst;
+                    let inv = 255 - a;
+                    let r = div255(sr * a + ((d >> 16) & 0xFF) * inv);
+                    let g = div255(sg * a + ((d >> 8) & 0xFF) * inv);
+                    let b = div255(sb * a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
                 }
             }
         }
@@ -555,16 +571,27 @@ impl Canvas {
         let x1 = (x + w).min(SCREEN_W as i32).max(0) as usize;
         let y1 = (y + h).min(SCREEN_H as i32).max(0) as usize;
         let a = (color >> 24) & 0xFF;
-        if a == 0 {
+        if a == 0 || x0 >= x1 || y0 >= y1 {
             return;
         }
-        for py in y0..y1 {
-            let row = py * SCREEN_W;
-            if a == 255 {
+        if a == 255 {
+            for py in y0..y1 {
+                let row = py * SCREEN_W;
                 self.pixels[row + x0..row + x1].fill(color);
-            } else {
-                for px in x0..x1 {
-                    self.pixels[row + px] = blend_pixel(self.pixels[row + px], color);
+            }
+        } else {
+            let inv = 255 - a;
+            let sr_a = ((color >> 16) & 0xFF) * a;
+            let sg_a = ((color >> 8) & 0xFF) * a;
+            let sb_a = (color & 0xFF) * a;
+            for py in y0..y1 {
+                let row = py * SCREEN_W;
+                for dst in &mut self.pixels[row + x0..row + x1] {
+                    let d = *dst;
+                    let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                    let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                    let b = div255(sb_a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
                 }
             }
         }
@@ -584,6 +611,10 @@ impl Canvas {
         let y0 = y.max(0);
         let y1 = (y + h).min(SCREEN_H as i32);
         let opaque = a == 255;
+        let inv = 255 - a;
+        let sr_a = ((color >> 16) & 0xFF) * a;
+        let sg_a = ((color >> 8) & 0xFF) * a;
+        let sb_a = (color & 0xFF) * a;
         for py in y0..y1 {
             let inset = if py < y + r {
                 let dy = ((y + r) - py) as f32;
@@ -607,7 +638,11 @@ impl Canvas {
                 slice.fill(color);
             } else {
                 for dst in slice.iter_mut() {
-                    *dst = blend_pixel(*dst, color);
+                    let d = *dst;
+                    let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                    let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                    let cb = div255(sb_a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
                 }
             }
         }
@@ -685,6 +720,7 @@ impl Canvas {
     }
 
     /// Draw image fitted inside box; returns actual drawn `(ox, oy, dw, dh)` for shadow/border alignment.
+    /// Uses 16.16 fixed-point horizontal stepping and an opaque fast path (zero inner-loop divisions).
     pub fn draw_image_fit(
         &mut self,
         img: &DecodedImage,
@@ -704,28 +740,42 @@ impl Canvas {
         let ox = x + (max_w - dw) / 2;
         let oy = y + (max_h - dh) / 2;
 
-        for dy in 0..dh {
-            let py = oy + dy;
-            if py < 0 || py >= SCREEN_H as i32 {
-                continue;
-            }
-            let sy = (dy as usize * img.height) / dh as usize;
+        let py0 = oy.max(0);
+        let py1 = (oy + dh).min(SCREEN_H as i32);
+        let px0 = ox.max(0);
+        let px1 = (ox + dw).min(SCREEN_W as i32);
+        if py0 >= py1 || px0 >= px1 {
+            return (ox, oy, dw, dh);
+        }
+
+        let step_x = (((img.width as u64) << 16) / (dw as u64)).max(1);
+        let max_sx = img.width - 1;
+        let start_dx = (px0 - ox) as u64;
+        let init_sx = start_dx * step_x;
+
+        for py in py0..py1 {
+            let dy = (py - oy) as usize;
+            let sy = ((dy * img.height) / dh as usize).min(img.height - 1);
             let row = py as usize * SCREEN_W;
-            let src_row = sy * img.width;
-            for dx in 0..dw {
-                let px = ox + dx;
-                if px < 0 || px >= SCREEN_W as i32 {
-                    continue;
+            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
+            let mut sx_acc = init_sx;
+            for dst in dst_slice.iter_mut() {
+                let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                sx_acc += step_x;
+                let src = src_row[sx];
+                if (src >> 24) == 255 {
+                    *dst = src;
+                } else {
+                    *dst = blend_pixel(*dst, src);
                 }
-                let sx = (dx as usize * img.width) / dw as usize;
-                let src = img.pixels[src_row + sx];
-                self.pixels[row + px as usize] = blend_pixel(self.pixels[row + px as usize], src);
             }
         }
         (ox, oy, dw, dh)
     }
 
     /// Draw image scaled to cover `[x, x + w) x [y, y + h)` with centered aspect-preserving crop.
+    /// Uses 16.16 fixed-point horizontal stepping and an opaque fast path (zero inner-loop divisions).
     pub fn draw_image_cover(
         &mut self,
         img: &DecodedImage,
@@ -743,28 +793,41 @@ impl Canvas {
         let crop_ox = (scaled_w - w as f32) * 0.5;
         let crop_oy = (scaled_h - h as f32) * 0.5;
 
-        for dy in 0..h {
-            let py = y + dy;
-            if py < 0 || py >= SCREEN_H as i32 {
-                continue;
-            }
-            let sy = (((dy as f32 + crop_oy) / scale) as usize).min(img.height - 1);
+        let py0 = y.max(0);
+        let py1 = (y + h).min(SCREEN_H as i32);
+        let px0 = x.max(0);
+        let px1 = (x + w).min(SCREEN_W as i32);
+        if py0 >= py1 || px0 >= px1 {
+            return;
+        }
+
+        let inv_scale = 1.0 / scale;
+        let step_x = ((inv_scale * 65536.0) as u64).max(1);
+        let init_sx = (((px0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+        let max_sx = img.width - 1;
+
+        for py in py0..py1 {
+            let dy = py - y;
+            let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
             let row = py as usize * SCREEN_W;
-            let src_row = sy * img.width;
-            for dx in 0..w {
-                let px = x + dx;
-                if px < 0 || px >= SCREEN_W as i32 {
-                    continue;
+            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
+            let mut sx_acc = init_sx;
+            for dst in dst_slice.iter_mut() {
+                let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                sx_acc += step_x;
+                let src = src_row[sx];
+                if (src >> 24) == 255 {
+                    *dst = src;
+                } else {
+                    *dst = blend_pixel(*dst, src);
                 }
-                let sx = (((dx as f32 + crop_ox) / scale) as usize).min(img.width - 1);
-                let src = img.pixels[src_row + sx];
-                self.pixels[row + px as usize] = blend_pixel(self.pixels[row + px as usize], src);
             }
         }
     }
 
     /// Draw image scaled to cover `[x, x + w) x [y, y + h)` clipped cleanly to a rounded rect.
-    /// Used for recessed cartridge labels and arcade CRT screens.
+    /// Used for recessed cartridge labels, cover cards, and arcade CRT screens.
     pub fn draw_image_round_cover(
         &mut self,
         img: &DecodedImage,
@@ -789,6 +852,10 @@ impl Canvas {
         let crop_oy = (scaled_h - h as f32) * 0.5;
         let r2 = (r * r) as f32;
 
+        let inv_scale = 1.0 / scale;
+        let step_x = ((inv_scale * 65536.0) as u64).max(1);
+        let max_sx = img.width - 1;
+
         let y0 = y.max(0);
         let y1 = (y + h).min(SCREEN_H as i32);
         for py in y0..y1 {
@@ -809,14 +876,15 @@ impl Canvas {
             if px0 >= px1 {
                 continue;
             }
-            let sy = (((dy as f32 + crop_oy) / scale) as usize).min(img.height - 1);
+            let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
             let row = py as usize * SCREEN_W;
-            let src_row = sy * img.width;
-            for px in px0..px1 {
-                let dx = px - x;
-                let sx = (((dx as f32 + crop_ox) / scale) as usize).min(img.width - 1);
-                let src = img.pixels[src_row + sx];
-                let dst = &mut self.pixels[row + px as usize];
+            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
+            let mut sx_acc = (((px0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+            for dst in dst_slice.iter_mut() {
+                let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                sx_acc += step_x;
+                let src = src_row[sx];
                 if (src >> 24) == 255 {
                     *dst = src;
                 } else {
