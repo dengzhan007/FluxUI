@@ -1040,12 +1040,12 @@ mod tests {
     fn hysteresis_prevents_spin_chatter_around_start_threshold() {
         let (root, hwmon, thermal) = setup_mock_sysfs("hyst");
         let mut user = UserPrefs::default();
-        user.fan.mode = FanMode::Balanced; // 45°C -> 0%, 55°C -> 35%, default hyst = 4°C
+        user.fan.mode = FanMode::Balanced; // 50°C -> 0%, 58°C -> 35%, default hyst = 4°C
         let mut last_pwm = None;
         let mut fan_running = false;
 
-        // 1. 43°C while stopped -> stays 0%
-        fs::write(thermal.join("thermal_zone0/temp"), "43000\n").unwrap();
+        // 1. 48°C while stopped -> stays 0%
+        fs::write(thermal.join("thermal_zone0/temp"), "48000\n").unwrap();
         let s1 = apply_fan_for_user_in_with_state(
             &user,
             None,
@@ -1057,8 +1057,8 @@ mod tests {
         assert_eq!(s1.target_duty_pct, 0);
         assert!(!fan_running);
 
-        // 2. Rise to 50°C -> spins up (> 0%), fan_running becomes true
-        fs::write(thermal.join("thermal_zone0/temp"), "50000\n").unwrap();
+        // 2. Rise to 55°C -> spins up (> 0%), fan_running becomes true
+        fs::write(thermal.join("thermal_zone0/temp"), "55000\n").unwrap();
         let s2 = apply_fan_for_user_in_with_state(
             &user,
             None,
@@ -1070,8 +1070,8 @@ mod tests {
         assert!(s2.target_duty_pct >= MIN_FAN_SPIN_DUTY_PCT);
         assert!(fan_running);
 
-        // 3. Drop to 43°C (>= 45 - 4 = 41°C) -> stays at MIN_FAN_SPIN_DUTY_PCT (16%)
-        fs::write(thermal.join("thermal_zone0/temp"), "43000\n").unwrap();
+        // 3. Drop to 48°C (>= 50 - 4 = 46°C) -> stays at MIN_FAN_SPIN_DUTY_PCT (16%)
+        fs::write(thermal.join("thermal_zone0/temp"), "48000\n").unwrap();
         let s3 = apply_fan_for_user_in_with_state(
             &user,
             None,
@@ -1083,8 +1083,8 @@ mod tests {
         assert_eq!(s3.target_duty_pct, MIN_FAN_SPIN_DUTY_PCT);
         assert!(fan_running);
 
-        // 4. Drop to 40°C (< 41°C) -> stops cleanly
-        fs::write(thermal.join("thermal_zone0/temp"), "40000\n").unwrap();
+        // 4. Drop to 45°C (< 46°C) -> stops cleanly
+        fs::write(thermal.join("thermal_zone0/temp"), "45000\n").unwrap();
         let s4 = apply_fan_for_user_in_with_state(
             &user,
             None,
@@ -1106,8 +1106,8 @@ mod tests {
         user.fan.mode = FanMode::Balanced;
         let mut state = FanControllerState::default();
 
-        // Idle at 42°C -> stopped, and kernel smart node is disabled to "0"
-        fs::write(thermal.join("thermal_zone0/temp"), "42000\n").unwrap();
+        // Idle at 46°C -> stopped, and kernel smart node is disabled to "0"
+        fs::write(thermal.join("thermal_zone0/temp"), "46000\n").unwrap();
         let s0 = apply_fan_smooth_in(&user, None, None, &hwmon, &thermal, &mut state, 0.0);
         assert_eq!(s0.pwm_raw, Some(0));
         assert_eq!(
@@ -1117,15 +1117,15 @@ mod tests {
             "0"
         );
 
-        // 1-second transient CPU burst to 68°C -> EMA softens to ~48.5°C, PWM starts gently at
+        // 1-second transient CPU burst to 68°C -> EMA softens to ~51.5°C, PWM starts gently at
         // MIN_SPIN_PWM (41) instead of slamming to high RPM (~180+)
         fs::write(thermal.join("thermal_zone0/temp"), "68000\n").unwrap();
         let s1 = apply_fan_smooth_in(&user, None, None, &hwmon, &thermal, &mut state, 1.0);
         let min_spin_pwm = pct_to_pwm(MIN_FAN_SPIN_DUTY_PCT);
         assert_eq!(s1.pwm_raw, Some(min_spin_pwm));
 
-        // Return to 42°C -> PWM stays gently at MIN_SPIN_PWM (never surges upward)
-        fs::write(thermal.join("thermal_zone0/temp"), "42000\n").unwrap();
+        // Return to 46°C -> PWM stays gently at MIN_SPIN_PWM (never surges upward)
+        fs::write(thermal.join("thermal_zone0/temp"), "46000\n").unwrap();
         let s2 = apply_fan_smooth_in(&user, None, None, &hwmon, &thermal, &mut state, 2.0);
         assert_eq!(s2.pwm_raw, Some(min_spin_pwm));
 
@@ -1205,14 +1205,14 @@ mod tests {
         let mut state = FanControllerState::default();
         let min_spin_pwm = pct_to_pwm(MIN_FAN_SPIN_DUTY_PCT);
 
-        // Start spinning at 55°C
-        fs::write(thermal.join("thermal_zone0/temp"), "55000\n").unwrap();
+        // Start spinning at 58°C
+        fs::write(thermal.join("thermal_zone0/temp"), "58000\n").unwrap();
         let s0 = apply_fan_smooth_in(&user, Some("gba"), None, &hwmon, &thermal, &mut state, 0.0);
         assert_eq!(s0.pwm_raw, Some(min_spin_pwm));
         assert!(state.fan_running);
 
-        // Drop to 43°C (inside 45-4=41°C hysteresis band) and simulate returning to menu 0.1s later
-        fs::write(thermal.join("thermal_zone0/temp"), "43000\n").unwrap();
+        // Drop to 48°C (inside 50-4=46°C hysteresis band) and simulate returning to menu 0.1s later
+        fs::write(thermal.join("thermal_zone0/temp"), "48000\n").unwrap();
         let s1 = apply_fan_smooth_in(&user, None, None, &hwmon, &thermal, &mut state, 0.1);
         assert_eq!(s1.pwm_raw, Some(min_spin_pwm));
         assert!(state.fan_running, "platform switch must not reset hysteresis");
