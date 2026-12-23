@@ -591,7 +591,7 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <div class="toast" id="toast"></div>
 <script>
 const BUTTONS=["back","home","start","select","a","b","x","y","l1","r1","l2","r2","l3","r3","up","down","left","right"];
-const ACTIONS=[["pause_menu","暂停菜单"],["exit_game","退出游戏"],["suspend_home","HOME 挂起"],["quick_save","即时存档"],["quick_load","即时读档"],["slot_prev","上一槽位"],["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],["open_guide","打开攻略"],["toggle_fps","切换 FPS"]];
+const ACTIONS=[["pause_menu","暂停菜单"],["exit_game","退出游戏"],["suspend_home","HOME 挂起"],["quick_save","即时存档"],["quick_load","即时读档"],["slot_prev","上一槽位"],["slot_next","下一槽位"],["aspect_cycle","画面比例"],["fast_forward_hold","按住快进"],["fast_forward","锁定快进"],["rewind","实时回溯"],["open_guide","打开攻略"],["toggle_fps","切换 FPS"],["shader_panel","实时画面预览"]];
 let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=null,gFsPath='',gFan=null,gServices=null,gHardware=null,gCurrentSection='overview';
 function setUiTheme(theme){const t=theme==='paper'?'paper':'dark';document.documentElement.setAttribute('data-theme',t);document.getElementById('theme-btn-dark').classList.toggle('active',t==='dark');document.getElementById('theme-btn-paper').classList.toggle('active',t==='paper');try{localStorage.setItem('fluxui_web_theme',t);}catch(_){}}
 (function initUiTheme(){try{const s=localStorage.getItem('fluxui_web_theme');if(s==='paper'||s==='dark')setUiTheme(s);}catch(_){}})();

@@ -784,12 +784,14 @@ pub fn run_ingame_loop(
     let mut netplay_rooms: Vec<DiscoveredRoom> = Vec::new();
     let mut netplay_idx: usize = 0;
 
-    // Bezel overlay (loaded once at game start)
-    let mod_root = state.themes[state.theme_idx].root_dir.as_deref();
+    // Bezel overlay (loaded at game start; hot-reloadable from the live display panel)
+    let bezels_dir = default_bezels_dir();
+    let mod_root_owned: Option<PathBuf> = state.themes[state.theme_idx].root_dir.clone();
+    let platform_bezel_files = discover_platform_bezels(&bezels_dir, &platform.id);
     let platform_bezel_pref = state.user_prefs.effective_platform_bezel(&platform.id);
-    let bezel_pixels = load_bezel_for_game(
-        &default_bezels_dir(),
-        mod_root,
+    let mut bezel_pixels = load_bezel_for_game(
+        &bezels_dir,
+        mod_root_owned.as_deref(),
         &platform.id,
         &game.rom_path,
         platform_bezel_pref,
@@ -842,6 +844,12 @@ pub fn run_ingame_loop(
     hotkeys.reset_with_held(init_joy, init_sys);
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
+    let mut shader_panel = ShaderPanelState::default();
+    let mut shader_panel_wait_release = false;
+    let mut prev_shader_panel_key: Option<DisplayPanelRenderKey> = None;
+    let panel_items = display_panel_items(&platform.id);
+    let mut reset_blend = true;
+    let lcd_response = flux_libretro::LcdResponse::for_platform(&platform.id);
 
     // Auto-load dedicated `resume.state` on fresh game start unless user long-pressed A (skip_auto_load).
     let resume_state_path = rom_resume_state_path(&saves_root, &platform.id, &game.rom_path);
@@ -1877,6 +1885,7 @@ pub fn run_ingame_loop(
 
             // Data-driven hotkey evaluation (always evaluated on raw physical buttons so remapping never locks out hotkeys)
             let hk = hotkeys.update(joy, sys_btns, now);
+            let mut shader_panel_toggled = false;
             for cmd in hk.commands {
                 match cmd {
                     HotkeyCommand::PauseMenu => {
@@ -2038,15 +2047,225 @@ pub fn run_ingame_loop(
                         ingame_toast =
                             Some((msg.to_string(), Instant::now() + Duration::from_millis(1100)));
                     }
+                    HotkeyCommand::ShaderPanel => {
+                        shader_panel.open = !shader_panel.open;
+                        shader_panel_toggled = true;
+                        shader_panel_wait_release = shader_panel.open;
+                        overlay_dirty = true;
+                        if !shader_panel.open {
+                            resume_mask = true;
+                        }
+                        trigger_sfx(
+                            state,
+                            audio,
+                            if shader_panel.open {
+                                SfxKind::Confirm
+                            } else {
+                                SfxKind::Back
+                            },
+                        );
+                    }
                     HotkeyCommand::Rewind => {}
                 }
             }
             if paused {
+                shader_panel.open = false;
+                shader_panel_wait_release = false;
+                reset_blend = true;
                 continue;
             }
 
+            // Non-pausing live Display Preview panel (game keeps running at 60 FPS behind it)
+            let panel_peek_hidden = shader_panel.open && joy.x;
+            if shader_panel.open && !shader_panel_toggled {
+                if shader_panel_wait_release {
+                    if !joy.a && !joy.b {
+                        shader_panel_wait_release = false;
+                    }
+                } else if !panel_peek_hidden {
+                    let total = panel_items.len().max(1);
+                    for &action in &actions {
+                        match action {
+                            InputAction::Up => {
+                                shader_panel.row = if shader_panel.row == 0 {
+                                    total - 1
+                                } else {
+                                    shader_panel.row - 1
+                                };
+                                shader_panel.ensure_visible(total);
+                                overlay_dirty = true;
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                            }
+                            InputAction::Down => {
+                                shader_panel.row = (shader_panel.row + 1) % total;
+                                shader_panel.ensure_visible(total);
+                                overlay_dirty = true;
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                            }
+                            InputAction::PrevCat => {
+                                shader_panel.row = shader_panel.row.saturating_sub(3);
+                                shader_panel.ensure_visible(total);
+                                overlay_dirty = true;
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                            }
+                            InputAction::NextCat => {
+                                shader_panel.row = (shader_panel.row + 3).min(total - 1);
+                                shader_panel.ensure_visible(total);
+                                overlay_dirty = true;
+                                trigger_sfx(state, audio, SfxKind::Tick);
+                            }
+                            InputAction::Left | InputAction::Right => {
+                                let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
+                                if let Some(&item) = panel_items.get(shader_panel.row) {
+                                    match item {
+                                        DisplayPanelItem::ShaderFilter => {
+                                            let next = state
+                                                .user_prefs
+                                                .effective_video_filter(&platform.id)
+                                                .cycle(dir);
+                                            state
+                                                .user_prefs
+                                                .platform_filters
+                                                .insert(platform.id.clone(), next);
+                                            state.save_user_prefs();
+                                        }
+                                        DisplayPanelItem::FrameBlend => {
+                                            let next = state
+                                                .user_prefs
+                                                .effective_frame_blend(&platform.id)
+                                                .cycle(dir);
+                                            state
+                                                .user_prefs
+                                                .platform_frame_blends
+                                                .insert(platform.id.clone(), next);
+                                            state.save_user_prefs();
+                                            reset_blend = true;
+                                        }
+                                        DisplayPanelItem::AspectRatio => {
+                                            session.aspect_mode = session.aspect_mode.cycle(dir);
+                                            state.user_prefs.platform_aspect.insert(
+                                                platform.id.clone(),
+                                                session.aspect_mode.as_str().to_string(),
+                                            );
+                                            state.save_user_prefs();
+                                        }
+                                        DisplayPanelItem::Bezel => {
+                                            let mut opts: Vec<Option<String>> =
+                                                vec![Some("off".to_string()), None];
+                                            for f in &platform_bezel_files {
+                                                opts.push(Some(f.clone()));
+                                            }
+                                            let cur_is_off = !state.user_prefs.bezel_enabled
+                                                || state
+                                                    .user_prefs
+                                                    .effective_platform_bezel(&platform.id)
+                                                    .is_some_and(|p| p.eq_ignore_ascii_case("off"));
+                                            let cur_idx = if cur_is_off {
+                                                0
+                                            } else {
+                                                let cur_pref = state
+                                                    .user_prefs
+                                                    .effective_platform_bezel(&platform.id);
+                                                opts.iter()
+                                                    .position(|o| o.as_deref() == cur_pref)
+                                                    .unwrap_or(1)
+                                            };
+                                            let next_idx = if dir < 0 {
+                                                if cur_idx == 0 {
+                                                    opts.len() - 1
+                                                } else {
+                                                    cur_idx - 1
+                                                }
+                                            } else {
+                                                (cur_idx + 1) % opts.len()
+                                            };
+                                            match &opts[next_idx] {
+                                                Some(v) if v.eq_ignore_ascii_case("off") => {
+                                                    state.user_prefs.platform_bezels.insert(
+                                                        platform.id.clone(),
+                                                        "off".to_string(),
+                                                    );
+                                                    bezel_pixels = None;
+                                                    presenter.clear_bezel();
+                                                }
+                                                other => {
+                                                    state.user_prefs.bezel_enabled = true;
+                                                    match other {
+                                                        None => {
+                                                            state
+                                                                .user_prefs
+                                                                .platform_bezels
+                                                                .remove(&platform.id);
+                                                        }
+                                                        Some(fname) => {
+                                                            state.user_prefs.platform_bezels.insert(
+                                                                platform.id.clone(),
+                                                                fname.clone(),
+                                                            );
+                                                        }
+                                                    }
+                                                    let new_pref = state
+                                                        .user_prefs
+                                                        .effective_platform_bezel(&platform.id);
+                                                    bezel_pixels = load_bezel_for_game(
+                                                        &bezels_dir,
+                                                        mod_root_owned.as_deref(),
+                                                        &platform.id,
+                                                        &game.rom_path,
+                                                        new_pref,
+                                                    );
+                                                    if let Some(bez) = &bezel_pixels {
+                                                        presenter.upload_bezel(
+                                                            bez.clone(),
+                                                            SCREEN_W as i32,
+                                                            SCREEN_H as i32,
+                                                        );
+                                                    } else {
+                                                        presenter.clear_bezel();
+                                                    }
+                                                }
+                                            }
+                                            state.save_user_prefs();
+                                        }
+                                        DisplayPanelItem::DynamicBezel => {
+                                            state.user_prefs.reflective_bezel =
+                                                !state.user_prefs.reflective_bezel;
+                                            state.save_user_prefs();
+                                        }
+                                        DisplayPanelItem::HandheldColor => {
+                                            state.cycle_handheld_color(dir);
+                                        }
+                                        DisplayPanelItem::GbPalette => {
+                                            state.cycle_gb_palette(dir);
+                                        }
+                                        DisplayPanelItem::BlueLight => {
+                                            state.cycle_blue_light(dir);
+                                        }
+                                    }
+                                    overlay_dirty = true;
+                                    trigger_sfx(state, audio, SfxKind::Toggle);
+                                }
+                            }
+                            InputAction::Back => {
+                                shader_panel.open = false;
+                                shader_panel_wait_release = false;
+                                overlay_dirty = true;
+                                resume_mask = true;
+                                trigger_sfx(state, audio, SfxKind::Back);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
             // Prepare masked joypad state for the core, then apply 16-button remap & Turbo
-            let mut core_joy = hk.masked_joy;
+            let mut core_joy = if shader_panel.open {
+                flux_libretro::JoypadState::default()
+            } else {
+                hk.masked_joy
+            };
             if resume_mask {
                 if !joy.a
                     && !joy.b
@@ -2234,10 +2453,29 @@ pub fn run_ingame_loop(
             let cur_rewind_hud_key =
                 rewinding.then(|| (rewind_bar_pct, (rewind_rem_secs * 10.0).round() as u32));
 
+            let active_blend = state.user_prefs.effective_frame_blend(&platform.id);
+            let active_bezel_label = format_panel_bezel_label(
+                state.user_prefs.bezel_enabled,
+                state.user_prefs.effective_platform_bezel(&platform.id),
+            );
+            let cur_shader_panel_key = shader_panel.open.then(|| DisplayPanelRenderKey {
+                row: shader_panel.row,
+                scroll: shader_panel.scroll,
+                peek_hidden: panel_peek_hidden,
+                filter: active_filter,
+                blend: active_blend,
+                aspect: session.aspect_mode,
+                bezel_label: active_bezel_label.clone(),
+                reflective_bezel: state.user_prefs.reflective_bezel,
+                handheld_color: state.user_prefs.display_color.handheld_color,
+                gb_palette: state.user_prefs.display_color.gb_palette,
+                blue_light: state.user_prefs.display_color.blue_light,
+            });
             let has_overlay = ingame_toast.is_some()
                 || state.volume_osd.is_some()
                 || state.user_prefs.show_fps
-                || rewinding;
+                || rewinding
+                || shader_panel.open;
             let cur_toast_text = ingame_toast.as_ref().map(|(m, _)| m.as_str());
             let cur_vol_val = state.volume_osd.map(|(v, _)| v);
             if has_overlay != prev_has_overlay
@@ -2245,6 +2483,7 @@ pub fn run_ingame_loop(
                 || cur_rewind_hud_key != prev_rewind_hud_key
                 || cur_toast_text != prev_toast_text.as_deref()
                 || cur_vol_val != prev_vol_val
+                || cur_shader_panel_key != prev_shader_panel_key
             {
                 overlay_dirty = true;
                 prev_has_overlay = has_overlay;
@@ -2252,6 +2491,7 @@ pub fn run_ingame_loop(
                 prev_rewind_hud_key = cur_rewind_hud_key;
                 prev_toast_text = cur_toast_text.map(str::to_string);
                 prev_vol_val = cur_vol_val;
+                prev_shader_panel_key = cur_shader_panel_key;
             }
 
             if has_overlay && overlay_dirty {
@@ -2283,6 +2523,24 @@ pub fn run_ingame_loop(
                 if let Some((vol, _)) = state.volume_osd {
                     render_ingame_volume_osd(canvas, &theme, vol, accent);
                 }
+                if shader_panel.open {
+                    let view = DisplayPanelView {
+                        items: &panel_items,
+                        selected_row: shader_panel.row,
+                        scroll: shader_panel.scroll,
+                        peek_hidden: panel_peek_hidden,
+                        filter: active_filter,
+                        blend: active_blend,
+                        lcd_response,
+                        aspect: session.aspect_mode,
+                        bezel_label: &active_bezel_label,
+                        reflective_bezel: state.user_prefs.reflective_bezel,
+                        handheld_color: state.user_prefs.display_color.handheld_color,
+                        gb_palette: state.user_prefs.display_color.gb_palette,
+                        blue_light: state.user_prefs.display_color.blue_light,
+                    };
+                    render_shader_panel_overlay(canvas, &theme, accent, &view);
+                }
                 presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
                 overlay_dirty = false;
             }
@@ -2297,12 +2555,16 @@ pub fn run_ingame_loop(
                     aspect_ratio: core.aspect_ratio(),
                     aspect_mode: session.aspect_mode,
                     filter: active_filter,
+                    frame_blend: active_blend,
+                    lcd_response,
+                    reset_blend,
                     draw_bezel: state.user_prefs.bezel_enabled,
                     reflective_bezel: state.user_prefs.reflective_bezel,
                     draw_overlay: has_overlay,
                     color: state.display_color_uniforms(Some(&platform.id)),
                 },
             );
+            reset_blend = false;
             let t3 = Instant::now();
 
             if bench_fps {
@@ -2411,6 +2673,310 @@ fn persist_sram_and_finish(
         }
     }
     audio.end_game_stream();
+}
+
+const DISPLAY_PANEL_VISIBLE_ROWS: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayPanelItem {
+    ShaderFilter,
+    FrameBlend,
+    AspectRatio,
+    Bezel,
+    DynamicBezel,
+    HandheldColor,
+    GbPalette,
+    BlueLight,
+}
+
+fn display_panel_items(platform_id: &str) -> Vec<DisplayPanelItem> {
+    let mut items = vec![
+        DisplayPanelItem::ShaderFilter,
+        DisplayPanelItem::FrameBlend,
+        DisplayPanelItem::AspectRatio,
+        DisplayPanelItem::Bezel,
+        DisplayPanelItem::DynamicBezel,
+        DisplayPanelItem::HandheldColor,
+    ];
+    if platform_id.eq_ignore_ascii_case("gb") {
+        items.push(DisplayPanelItem::GbPalette);
+    }
+    items.push(DisplayPanelItem::BlueLight);
+    items
+}
+
+fn format_panel_bezel_label(bezel_enabled: bool, pref: Option<&str>) -> String {
+    if !bezel_enabled || pref.is_some_and(|p| p.eq_ignore_ascii_case("off")) {
+        return "关闭".to_string();
+    }
+    match pref {
+        None => "自动".to_string(),
+        Some(fname) => fname
+            .strip_suffix(".png")
+            .or_else(|| fname.strip_suffix(".PNG"))
+            .unwrap_or(fname)
+            .to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplayPanelRenderKey {
+    row: usize,
+    scroll: usize,
+    peek_hidden: bool,
+    filter: flux_libretro::VideoFilter,
+    blend: flux_libretro::FrameBlend,
+    aspect: AspectMode,
+    bezel_label: String,
+    reflective_bezel: bool,
+    handheld_color: flux_mod::HandheldColorMode,
+    gb_palette: flux_mod::GbPalette,
+    blue_light: flux_mod::BlueLightFilter,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ShaderPanelState {
+    open: bool,
+    row: usize,
+    scroll: usize,
+}
+
+impl ShaderPanelState {
+    fn ensure_visible(&mut self, total: usize) {
+        if total <= DISPLAY_PANEL_VISIBLE_ROWS {
+            self.scroll = 0;
+            return;
+        }
+        if self.row < self.scroll {
+            self.scroll = self.row;
+        } else if self.row >= self.scroll + DISPLAY_PANEL_VISIBLE_ROWS {
+            self.scroll = self.row + 1 - DISPLAY_PANEL_VISIBLE_ROWS;
+        }
+        let max_scroll = total - DISPLAY_PANEL_VISIBLE_ROWS;
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+    }
+}
+
+struct DisplayPanelView<'a> {
+    items: &'a [DisplayPanelItem],
+    selected_row: usize,
+    scroll: usize,
+    peek_hidden: bool,
+    filter: flux_libretro::VideoFilter,
+    blend: flux_libretro::FrameBlend,
+    lcd_response: flux_libretro::LcdResponse,
+    aspect: AspectMode,
+    bezel_label: &'a str,
+    reflective_bezel: bool,
+    handheld_color: flux_mod::HandheldColorMode,
+    gb_palette: flux_mod::GbPalette,
+    blue_light: flux_mod::BlueLightFilter,
+}
+
+/// Translucent bottom-centered real-time Display Preview overlay (92% width, 5 visible rows).
+/// Rendered onto the in-game overlay layer while the game continues running at 60 FPS.
+/// Holding X temporarily hides the panel and displays a compact bottom-right restore pill.
+fn render_shader_panel_overlay(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    accent: u32,
+    view: &DisplayPanelView<'_>,
+) {
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF1_F5F9);
+    let txt_dim = parse_hex_color(&theme.text_muted, 0xFF94_A3B8);
+
+    if view.peek_hidden {
+        let pill_sz = theme.scaled_font(19);
+        let msg = "松开 X 恢复面板";
+        let tw = canvas.measure_text(pill_sz, msg);
+        let bw = tw + 32;
+        let bh = 40;
+        let bx = SCREEN_W as i32 - bw - 20;
+        let by = SCREEN_H as i32 - bh - 20;
+        fill_round_rect_raw(canvas, bx, by, bw, bh, 12, 0xB80C_121E);
+        canvas.stroke_round_rect(bx, by, bw, bh, 12, with_alpha(accent, 190));
+        canvas.draw_text_centered(
+            bx + bw / 2,
+            by + (bh - pill_sz as i32) / 2,
+            pill_sz,
+            txt_main,
+            bw - 12,
+            msg,
+        );
+        return;
+    }
+
+    let total = view.items.len();
+    let vis_count = total.min(DISPLAY_PANEL_VISIBLE_ROWS).max(1);
+    let pw = (SCREEN_W as i32 * 92) / 100;
+    let row_h = 56;
+    let row_gap = 8;
+    let header_h = 64;
+    let bottom_pad = 16;
+    let ph = header_h + vis_count as i32 * row_h + (vis_count as i32 - 1) * row_gap + bottom_pad;
+    let px = (SCREEN_W as i32 - pw) / 2;
+    let py = SCREEN_H as i32 - ph - 18;
+
+    // Translucent dark glass backdrop (raw ARGB alpha so alpha blending over game video works)
+    fill_round_rect_raw(canvas, px, py, pw, ph, 18, 0xCC0C_121E);
+    canvas.stroke_round_rect(px, py, pw, ph, 18, with_alpha(accent, 200));
+
+    // Header row
+    let hdr_sz = theme.scaled_font(26);
+    let hint_sz = theme.scaled_font(19);
+    let title = format!("实时画面预览 ({}/{})", (view.selected_row + 1).min(total), total);
+    canvas.draw_text(px + 24, py + 15, hdr_sz, accent, 360, &title);
+
+    let hint = "↑↓ 选行 · ◀▶ 调节 · 按住 X 隐藏 · B 关闭";
+    let hw = canvas.measure_text(hint_sz, hint);
+    canvas.draw_text(
+        px + pw - 24 - hw,
+        py + 21,
+        hint_sz,
+        txt_dim,
+        hw + 8,
+        hint,
+    );
+    canvas.fill_rect(px + 22, py + 56, pw - 44, 1, with_alpha(txt_dim, 75));
+
+    let lcd_tag = match view.lcd_response {
+        flux_libretro::LcdResponse::Dmg => "DMG",
+        flux_libretro::LcdResponse::Gbc => "GBC",
+        flux_libretro::LcdResponse::Gba => "GBA",
+    };
+
+    let has_scroll = total > DISPLAY_PANEL_VISIBLE_ROWS;
+    let right_inset = if has_scroll { 34 } else { 22 };
+    let row_w = pw - 22 - right_inset;
+    let start_y = py + header_h;
+    let lbl_sz = theme.scaled_font(25);
+    let val_sz = theme.scaled_font(24);
+
+    let start = view.scroll.min(total.saturating_sub(vis_count));
+    let end = (start + vis_count).min(total);
+
+    for (vis_idx, idx) in (start..end).enumerate() {
+        let item = view.items[idx];
+        let (label, value) = match item {
+            DisplayPanelItem::ShaderFilter => (
+                "画面着色器",
+                format!("◀  {}  ▶", view.filter.label()),
+            ),
+            DisplayPanelItem::FrameBlend => {
+                let v = if view.blend == flux_libretro::FrameBlend::Ghosting {
+                    format!("◀  {} ({})  ▶", view.blend.label(), lcd_tag)
+                } else {
+                    format!("◀  {}  ▶", view.blend.label())
+                };
+                ("GPU 帧混合", v)
+            }
+            DisplayPanelItem::AspectRatio => (
+                "画面比例",
+                format!("◀  {}  ▶", view.aspect.label()),
+            ),
+            DisplayPanelItem::Bezel => (
+                "遮罩",
+                format!("◀  {}  ▶", view.bezel_label),
+            ),
+            DisplayPanelItem::DynamicBezel => (
+                "动态反射遮罩",
+                format!(
+                    "◀  {}  ▶",
+                    if view.reflective_bezel { "开启" } else { "关闭" }
+                ),
+            ),
+            DisplayPanelItem::HandheldColor => (
+                "掌机校色",
+                format!("◀  {}  ▶", view.handheld_color.label()),
+            ),
+            DisplayPanelItem::GbPalette => (
+                "GB 调色板",
+                format!("◀  {}  ▶", view.gb_palette.label()),
+            ),
+            DisplayPanelItem::BlueLight => (
+                "护眼滤蓝光",
+                format!("◀  {}  ▶", view.blue_light.label()),
+            ),
+        };
+
+        let ry = start_y + vis_idx as i32 * (row_h + row_gap);
+        let active = idx == view.selected_row;
+        let bg = if active {
+            with_alpha(accent, 58)
+        } else {
+            0x4816_2032
+        };
+        canvas.fill_round_rect(px + 22, ry, row_w, row_h, 12, bg);
+        if active {
+            canvas.stroke_round_rect(px + 22, ry, row_w, row_h, 12, with_alpha(accent, 230));
+            canvas.fill_round_rect(px + 28, ry + 11, 6, row_h - 22, 3, accent);
+        }
+        let ty = ry + (row_h - lbl_sz as i32) / 2;
+        canvas.draw_text(
+            px + 46,
+            ty,
+            lbl_sz,
+            if active { txt_main } else { txt_dim },
+            320,
+            label,
+        );
+        let vw = canvas.measure_text(val_sz, &value);
+        let vy = ry + (row_h - val_sz as i32) / 2;
+        canvas.draw_text(
+            px + 22 + row_w - 20 - vw,
+            vy,
+            val_sz,
+            if active { accent } else { txt_main },
+            vw + 8,
+            &value,
+        );
+    }
+
+    // Compact vertical scrollbar when items exceed visible rows
+    if has_scroll {
+        let track_x = px + pw - 18;
+        let track_y = start_y + 4;
+        let track_h = vis_count as i32 * row_h + (vis_count as i32 - 1) * row_gap - 8;
+        canvas.fill_round_rect(track_x, track_y, 5, track_h, 3, 0x38FF_FFFF);
+        let thumb_h = ((track_h as usize * vis_count) / total).max(28) as i32;
+        let max_scroll = total - vis_count;
+        let thumb_y = track_y
+            + ((track_h - thumb_h) as usize * start / max_scroll.max(1)) as i32;
+        canvas.fill_round_rect(track_x, thumb_y, 5, thumb_h, 3, with_alpha(accent, 220));
+    }
+}
+
+fn fill_round_rect_raw(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = r.min(w / 2).min(h / 2).max(0);
+    let r2 = (r * r) as f32;
+    let y0 = y.max(0);
+    let y1 = (y + h).min(SCREEN_H as i32);
+    for py in y0..y1 {
+        let inset = if r == 0 {
+            0
+        } else if py < y + r {
+            let dy = ((y + r) - py) as f32;
+            let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+            (r - span).max(0)
+        } else if py >= y + h - r {
+            let dy = (py - (y + h - r - 1)) as f32;
+            let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+            (r - span).max(0)
+        } else {
+            0
+        };
+        let sx0 = (x + inset).max(0) as usize;
+        let sx1 = (x + w - inset).min(SCREEN_W as i32).max(0) as usize;
+        if sx0 < sx1 {
+            let row = py as usize * SCREEN_W;
+            canvas.pixels[row + sx0..row + sx1].fill(color);
+        }
+    }
 }
 
 fn render_ingame_volume_osd(canvas: &mut Canvas, theme: &ThemeScheme, vol: u8, accent: u32) {
@@ -3126,7 +3692,7 @@ fn render_hotkey_overview_submenu(
     canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
 
     let mods = &cfg.modifiers;
-    let rows: [(&str, String); 11] = [
+    let rows: [(&str, String); 12] = [
         ("呼出/关闭游戏菜单", format_hotkey_trigger(&cfg.pause_menu, mods)),
         ("保存并退出游戏", format_hotkey_trigger(&cfg.exit_game, mods)),
         ("挂起回主界面 (0ms)", format_hotkey_trigger(&cfg.suspend_home, mods)),
@@ -3152,10 +3718,11 @@ fn render_hotkey_overview_submenu(
         ("切换画面比例", format_hotkey_trigger(&cfg.aspect_cycle, mods)),
         ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
         ("切换 FPS 显示", format_hotkey_trigger(&cfg.toggle_fps, mods)),
+        ("实时画面预览", format_hotkey_trigger(&cfg.shader_panel, mods)),
     ];
 
-    let row_h = 41;
-    let start_y = my + 96;
+    let row_h = 38;
+    let start_y = my + 92;
     let lbl_sz = theme.scaled_font(19);
     let val_sz = theme.scaled_font(18);
     for (idx, (label, combo)) in rows.iter().enumerate() {
@@ -3338,6 +3905,43 @@ mod tests {
         render_rewind_indicator(&mut canvas, &theme, 0xFF4B_5EAA, 72, 14.5);
         render_ingame_volume_osd(&mut canvas, &theme, 75, 0xFF4B_5EAA);
         render_ingame_toast(&mut canvas, &theme, "即时存档已保存 (槽位 0)", 0xFF4B_5EAA);
+        assert_eq!(canvas.pixels.len(), SCREEN_W * SCREEN_H);
+    }
+
+    #[test]
+    fn live_display_panel_items_and_rendering_work_for_gb_and_non_gb() {
+        let gba_items = display_panel_items("gba");
+        assert_eq!(gba_items.len(), 7);
+        assert!(!gba_items.contains(&DisplayPanelItem::GbPalette));
+        let gb_items = display_panel_items("gb");
+        assert_eq!(gb_items.len(), 8);
+        assert!(gb_items.contains(&DisplayPanelItem::GbPalette));
+
+        assert_eq!(format_panel_bezel_label(false, None), "关闭");
+        assert_eq!(format_panel_bezel_label(true, Some("off")), "关闭");
+        assert_eq!(format_panel_bezel_label(true, None), "自动");
+        assert_eq!(format_panel_bezel_label(true, Some("sp_black.png")), "sp_black");
+
+        let mut canvas = Canvas::new();
+        let theme = ThemeScheme::editorial_dark();
+        let view = DisplayPanelView {
+            items: &gb_items,
+            selected_row: 6,
+            scroll: 2,
+            peek_hidden: false,
+            filter: flux_libretro::VideoFilter::FourPass,
+            blend: flux_libretro::FrameBlend::Ghosting,
+            lcd_response: flux_libretro::LcdResponse::Dmg,
+            aspect: AspectMode::SmartInteger,
+            bezel_label: "sp_black",
+            reflective_bezel: true,
+            handheld_color: flux_mod::HandheldColorMode::Auto,
+            gb_palette: flux_mod::GbPalette::DmgGreen,
+            blue_light: flux_mod::BlueLightFilter::Light,
+        };
+        render_shader_panel_overlay(&mut canvas, &theme, 0xFF38_BDF8, &view);
+        let peek_view = DisplayPanelView { peek_hidden: true, ..view };
+        render_shader_panel_overlay(&mut canvas, &theme, 0xFF38_BDF8, &peek_view);
         assert_eq!(canvas.pixels.len(), SCREEN_W * SCREEN_H);
     }
 

@@ -14,7 +14,7 @@ pub use fan::{
     FanPrefs, MAX_CUSTOM_FAN_PRESETS, MAX_FAN_HYSTERESIS_C, MIN_FAN_SPIN_DUTY_PCT,
     ResolvedFanTarget, clamp_fan_curve, clamp_spin_duty, default_fan_curve,
 };
-pub use flux_libretro::VideoFilter;
+pub use flux_libretro::{FrameBlend, LcdResponse, VideoFilter};
 pub use layout::{
     CategoryHighlightStyle, CoverMode, ElementKind, GradientDir, ImageFit, LayoutElement,
     LayoutRect, ListStyle, SelectionStyle, TextAlign, ThemeLayout, is_safe_theme_asset_rel,
@@ -1516,6 +1516,12 @@ fn default_toggle_fps_trigger() -> HotkeyTrigger {
     }
 }
 
+fn default_shader_panel_trigger() -> HotkeyTrigger {
+    HotkeyTrigger::ModifierCombo {
+        key: HotkeyButton::A,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
@@ -1548,6 +1554,9 @@ pub struct HotkeyConfig {
     /// Toggle FPS overlay trigger (default: Modifier + Y).
     #[serde(default = "default_toggle_fps_trigger")]
     pub toggle_fps: HotkeyTrigger,
+    /// Toggle non-pausing live shader & frame-blend overlay (default: Modifier + A).
+    #[serde(default = "default_shader_panel_trigger")]
+    pub shader_panel: HotkeyTrigger,
 }
 
 impl Default for HotkeyConfig {
@@ -1586,6 +1595,7 @@ impl Default for HotkeyConfig {
             rewind: default_rewind_trigger(),
             open_guide: default_open_guide_trigger(),
             toggle_fps: default_toggle_fps_trigger(),
+            shader_panel: default_shader_panel_trigger(),
         }
     }
 }
@@ -1956,6 +1966,10 @@ pub struct UserPrefs {
     pub led_color_source: LedColorSource,
     pub video_filter: VideoFilter,
     pub platform_filters: BTreeMap<String, VideoFilter>,
+    #[serde(default)]
+    pub frame_blend: FrameBlend,
+    #[serde(default)]
+    pub platform_frame_blends: BTreeMap<String, FrameBlend>,
     #[serde(default = "default_enabled")]
     pub bezel_enabled: bool,
     /// Optional per-platform bezel selection (`platform_id -> "off"` or `.png` filename inside `Bezels/<platform_id>/`).
@@ -2054,6 +2068,8 @@ impl Default for UserPrefs {
             led_color_source: LedColorSource::default(),
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
+            frame_blend: FrameBlend::default(),
+            platform_frame_blends: BTreeMap::new(),
             bezel_enabled: true,
             platform_bezels: BTreeMap::new(),
             reflective_bezel: true,
@@ -2146,6 +2162,13 @@ impl UserPrefs {
             .get(platform_id)
             .copied()
             .unwrap_or(self.video_filter)
+    }
+
+    pub fn effective_frame_blend(&self, platform_id: &str) -> FrameBlend {
+        self.platform_frame_blends
+            .get(platform_id)
+            .copied()
+            .unwrap_or(self.frame_blend)
     }
 
     /// Resolve per-platform bezel override (`None` = auto, `Some("off")` = disabled for platform,

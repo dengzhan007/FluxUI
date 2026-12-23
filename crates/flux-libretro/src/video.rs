@@ -15,23 +15,42 @@ use std::time::{Duration, Instant};
 pub enum VideoFilter {
     #[default]
     None,
+    SharpBilinear,
     Scanline,
     LcdGrid,
-    SharpBilinear,
+    Lcd3x,
+    Halftone,
+    Simpletex,
+    FourPass,
 }
 
 impl VideoFilter {
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::SharpBilinear,
+        Self::Scanline,
+        Self::LcdGrid,
+        Self::Lcd3x,
+        Self::Halftone,
+        Self::Simpletex,
+        Self::FourPass,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "无滤镜",
+            Self::SharpBilinear => "锐利柔化",
             Self::Scanline => "扫描线",
             Self::LcdGrid => "LCD 点阵",
-            Self::SharpBilinear => "锐利柔化",
+            Self::Lcd3x => "LCD 3x",
+            Self::Halftone => "点阵柔光",
+            Self::Simpletex => "纸纹 LCD",
+            Self::FourPass => "掌机四通道 LCD",
         }
     }
 
     pub fn cycle(self, dir: i8) -> Self {
-        let all = [Self::None, Self::Scanline, Self::LcdGrid, Self::SharpBilinear];
+        let all = Self::ALL;
         let idx = all.iter().position(|&f| f == self).unwrap_or(0);
         let next = if dir < 0 {
             if idx == 0 { all.len() - 1 } else { idx - 1 }
@@ -39,6 +58,88 @@ impl VideoFilter {
             (idx + 1) % all.len()
         };
         all[next]
+    }
+}
+
+/// GPU frame blending mode applied at native source resolution before the main shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameBlend {
+    #[default]
+    Off,
+    /// 50/50 temporal mix (eliminates 30 Hz shadow/transparency flicker).
+    Mix,
+    /// Exponential LCD pixel rise/fall response curve (authentic handheld ghosting).
+    Ghosting,
+}
+
+impl FrameBlend {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Mix, Self::Ghosting];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Mix => "混合 (50/50)",
+            Self::Ghosting => "液晶拖影",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        let all = Self::ALL;
+        let idx = all.iter().position(|&m| m == self).unwrap_or(0);
+        let next = if dir < 0 {
+            if idx == 0 { all.len() - 1 } else { idx - 1 }
+        } else {
+            (idx + 1) % all.len()
+        };
+        all[next]
+    }
+
+    /// Return `[keep_rise, keep_fall]` blend weights for the GPU `GhostPass`,
+    /// or `None` when frame blending is disabled.
+    pub fn keep_factors(self, response: LcdResponse) -> Option<[f32; 2]> {
+        match self {
+            Self::Off => None,
+            Self::Mix => Some([0.5, 0.5]),
+            Self::Ghosting => Some(response.keep_factors()),
+        }
+    }
+}
+
+/// Handheld LCD pixel rise/fall response timing profile for `FrameBlend::Ghosting`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LcdResponse {
+    Dmg,
+    Gbc,
+    #[default]
+    Gba,
+}
+
+impl LcdResponse {
+    /// Resolve the closest authentic handheld LCD response curve from a platform ID.
+    pub fn for_platform(platform_id: &str) -> Self {
+        match platform_id.trim().to_ascii_lowercase().as_str() {
+            "gb" | "sgb" | "pokemini" | "ws" => Self::Dmg,
+            "gbc" | "gg" | "lynx" | "ngp" | "ngpc" | "wsc" => Self::Gbc,
+            _ => Self::Gba,
+        }
+    }
+
+    /// `(rise_ms, fall_ms)` exponential time constants at 59.73 Hz.
+    pub fn response_ms(self) -> (f32, f32) {
+        match self {
+            Self::Dmg => (61.0, 21.0),
+            Self::Gbc => (16.0, 8.0),
+            Self::Gba => (20.0, 10.0),
+        }
+    }
+
+    /// Convert `(rise_ms, fall_ms)` into per-frame retention weights `exp(-1000 / 59.73 / ms)`.
+    pub fn keep_factors(self) -> [f32; 2] {
+        let (rise_ms, fall_ms) = self.response_ms();
+        let frame_ms = 1000.0_f32 / 59.73_f32;
+        [(-frame_ms / rise_ms).exp(), (-frame_ms / fall_ms).exp()]
     }
 }
 
@@ -580,7 +681,7 @@ pub fn blit_to_canvas_filtered(
 
     let lcd_scale_x = dw / src_w;
     let lcd_scale_y = dh / src_h;
-    let lcd_active = filter == VideoFilter::LcdGrid && lcd_scale_x >= 2 && lcd_scale_y >= 2;
+    let lcd_active = matches!(filter, VideoFilter::LcdGrid | VideoFilter::Lcd3x | VideoFilter::Halftone | VideoFilter::Simpletex | VideoFilter::FourPass) && lcd_scale_x >= 2 && lcd_scale_y >= 2;
 
     let mut sb_x_idx = [0usize; 2048];
     let mut sb_x_frac = [0u16; 2048];
@@ -638,7 +739,7 @@ pub fn blit_to_canvas_filtered(
                     }
                 }
             }
-            VideoFilter::LcdGrid => {
+            VideoFilter::LcdGrid | VideoFilter::Lcd3x | VideoFilter::Halftone | VideoFilter::Simpletex | VideoFilter::FourPass => {
                 if lcd_active {
                     let y_border = (row % lcd_scale_y) == (lcd_scale_y - 1);
                     if y_border {

@@ -1705,6 +1705,16 @@ pub fn run_ui(
                                     state.save_user_prefs();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::FrameBlend => {
+                                    let next = state
+                                        .user_prefs
+                                        .effective_frame_blend(&active_plat_id)
+                                        .cycle(dir);
+                                    state.user_prefs.frame_blend = next;
+                                    state.user_prefs.platform_frame_blends.remove(&active_plat_id);
+                                    state.save_user_prefs();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
                                 SysMenuItem::HandheldColor => {
                                     state.cycle_handheld_color(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);

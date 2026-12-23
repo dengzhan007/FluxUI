@@ -1,0 +1,41 @@
+Screen-glow ("reflection") pass adapted for FluxUI (via linkSlot / LUCKLUCK-SLOT)
+=================================================================================
+
+Source: https://github.com/RetroGame66/LUCKLUCK-SLOT
+Upstream commit: 25e39ec7131ac05fc5187181c4de77d75bedad7c (branch 66-mods)
+Upstream files:
+  crates/slot-gfx/src/shaders.rs   BLUR_FRAG, REFLECT_FRAG
+  crates/slot-gfx/src/fbo.rs       draw_reflection, resize_blur and their GL resource setup
+
+FluxUI adaptation:
+  crates/flux-app/src/sdl2/gles2.rs   GlowPass (two-pass 3x3 blur + bezel-masked edge-spill glow)
+
+The upstream fork is a modification of slot by Brandon T. Kowalski. Both the
+original work and RetroGame66's modifications are used under the MIT License
+reproduced below.
+
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2026 Brandon T. Kowalski
+
+Modifications in this fork, Copyright (c) 2026 RetroGame66
+(see NOTICE.md for what those modifications are and which upstream commit they start from)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
