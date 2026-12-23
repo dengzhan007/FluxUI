@@ -127,16 +127,16 @@
   - `gpsp_libretro.so`：实机 `file` 确认是 **32 位 ARM (`ELFCLASS32`)**，不能被 64 位进程加载。
   - `vbam_libretro.so` / `bsnes_mercury_performance_libretro.so` / `mesen_libretro.so`：实机 `--smoke-core` 均 `Segmentation fault (RC=139)`。
   - `fbalpha2019_libretro.so` / `mame2010_libretro.so`：同 `fbneo`，缺 `GLIBC_2.40`。
-- **已开放切换的 17 项验证核心**：
-  - **GBA**：`VBA Next · 轻量高速`、`Beetle GBA · 精准兼容`（`Direct`，与默认 `mGBA` 在 `釉色` 同帧表现一致）
+- **已开放切换的 14 项验证核心（用户已实机确认其余全部正常）**：
+  - **GBA**：`VBA Next · 轻量高速`、`Beetle GBA · 精准兼容`（`Direct`，与默认 `mGBA` 在 `釉色` 同帧表现一致；实机试玩正常）
   - **SFC**：`Snes9x 2005+ · 高速省电`、`Snes9x 2002 · 极速轻量`、`Supafaust · 低延迟`（`Direct`）
   - **MD**：`PicoDrive · 轻量高速`、`Genesis+ Wide · 宽屏增强`（`Direct`）
-  - **GB / GBC**：`Gearboy · 精准轻量`、`SameBoy · 高精度`、`TGB Dual · 双机联机`（`Direct`）
+  - **GB / GBC**：`Gearboy · 精准轻量`、`SameBoy · 高精度`、`TGB Dual · 双机联机`（`Direct`；实机试玩正常）
   - **FC**：`Nestopia · 高精度`、`QuickNES · 极速省电`（`Direct`）
   - **PCE**：`Beetle PCE · 高精度`（`Direct`, `REAL_OUTPUT`）
-  - **PS1**：`SwanStation · 高清增强`、`DuckStation · 硬件渲染`（`Retroarch`）
   - **N64**：`ParaLLEl N64 · 备选核心`（`Retroarch`）
-  - **MAME**：`MAME 2015 · 直通兼容`（`Direct`, `REAL_OUTPUT`）
+  - **PS1**：仅保留默认 `pcsx_rearmed_libretro.so`（ARM 优化直通稳定）；已移除实机闪退且在 RK3562 无明显优势的 `SwanStation`、`DuckStation`
+  - **MAME**：仅保留默认 `mame2003_plus_libretro.so`（RetroArch）；已移除实机闪退回诊断页的 `MAME 2015`
   - **SS**：仅保留独立版 Wayland `/usr/bin/yabasanshiro`（`HOME` 菜单已实机验证正常）；已移除实机极卡不可用的 `YabaSanshiro · RA 备选`（`yabasanshiro_libretro.so`）
 
 ### `--dump-frame` 回归快照
@@ -147,7 +147,8 @@
   1. **SS 独立版 `yabasanshiro` `HOME` 键无菜单**：实机 `strings` + 日志定位 `yabasanshiro` 读取 `/storage/.config/yabasanshiro/input.cfg`，且菜单键 `select_button_` 绑定自 XML 中 `name="select"`（而非仅 `hotkeyenable`）；已在 `crates/flux-core/src/launcher.rs` 新增 `YABASANSHIRO_RK3562_INPUT_CFG` 与 `yabasanshiro_input_cfg_needs_heal()`（`hotkeyenable` 与 `select` 均设 `id="10"`，同步更新 `YABASANSHIRO_RK3562_KEYMAP`），实机复测输出 `Added known joystick rk3562-joystick` 与 `select_device_ = 0, select_button_ = 10`；**用户实机已确认 `HOME` 菜单正常**。
   2. **手动切换 `YabaSanshiro · RA 备选`（及内置备选核心走 RetroArch）闪退**：`/tmp/fluxui.log` 定位到传入 chroot RetroArch `-L` 的是宿主机路径 `/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so`（`code=1`）；已在 `resolve_chroot_core_path()` 自动剥离 `/run/emmc-sys/` 前缀（一并修复所有内置备选核心走 RetroArch 的路径），并补齐单测。
   3. **已部署实机**：`bin/fluxui` SHA-256 `d9dcad92f401ae29f9395393199af0db674cf099499a0d3c2d4e2e9d1e300570`（67 个文件，2.202s，零写 `/dev/mmcblk0`）并重启（`boot_id`: `66e4bac3-a1a1-432f-a07e-9a0a78b94395`）。
-- **追加精简（`6771460`，CI Run [`51342099531`](https://github.com/dengzhan007/FluxUI/actions/runs/51342099531) 运行中，留待下一轮一并部署）**：
-  - 用户实机确认 `YabaSanshiro · RA 备选` 极卡不可用，已从 `crates/flux-mod/src/lib.rs` `BUILTIN_ALT_CORES` 中移除 `builtin-ss-yaba-ra`（同步更新单测），SS 仅保留独立版 Wayland `/usr/bin/yabasanshiro`。
+- **追加精简（`6771460` + 本次提交，留待下一版一并部署）**：
+  - 用户实机确认 `YabaSanshiro · RA 备选` 极卡不可用，已在 `6771460` 移除 `builtin-ss-yaba-ra`。
+  - 用户实机反馈 PS1 的 `DuckStation` / `SwanStation` 闪退（内置 `pcsx_rearmed` 正常）且 `MAME 2015` 闪退回诊断页，其余备选核心全部正常；三者在 RK3562 上均无不可替代优势，已一并从 `BUILTIN_ALT_CORES` 移除并更新单测。
 
-- **待上游/下一轮确认**：审阅 `verify_frames/pr70/` 快照、关注 CI Run `51342099531` 结果，并在下一轮改动后一并部署复测 `PCE` 直启及各平台备选核心切换，满意后再合并 PR #70。
+- **待上游/下一轮确认**：审阅 `verify_frames/pr70/` 快照与最新 CI 结果，随下一版改动一并部署到掌机后合并 PR #70。

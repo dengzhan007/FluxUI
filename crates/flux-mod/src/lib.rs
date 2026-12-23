@@ -1340,21 +1340,6 @@ const BUILTIN_ALT_CORES: &[BuiltinAltCoreSpec] = &[
         so_file: "beetle_pce_libretro.so",
         runner: CoreRunnerPreference::Direct,
     },
-    // PS1 (default: pcsx_rearmed). HW_RENDER / cd-env cores route through RetroArch.
-    BuiltinAltCoreSpec {
-        id: "builtin-ps1-swanstation",
-        name: "SwanStation · 高清增强",
-        platforms: &["ps1"],
-        so_file: "swanstation_libretro.so",
-        runner: CoreRunnerPreference::Retroarch,
-    },
-    BuiltinAltCoreSpec {
-        id: "builtin-ps1-duckstation",
-        name: "DuckStation · 硬件渲染",
-        platforms: &["ps1"],
-        so_file: "duckstation_libretro.so",
-        runner: CoreRunnerPreference::Retroarch,
-    },
     // N64 (default: mupen64plus_next).
     BuiltinAltCoreSpec {
         id: "builtin-n64-parallel",
@@ -1362,14 +1347,6 @@ const BUILTIN_ALT_CORES: &[BuiltinAltCoreSpec] = &[
         platforms: &["n64"],
         so_file: "parallel_n64_libretro.so",
         runner: CoreRunnerPreference::Retroarch,
-    },
-    // MAME (default: mame2003_plus via RA). mame2015 passes `--smoke-core` (`REAL_OUTPUT`).
-    BuiltinAltCoreSpec {
-        id: "builtin-mame-2015",
-        name: "MAME 2015 · 直通兼容",
-        platforms: &["mame"],
-        so_file: "mame2015_libretro.so",
-        runner: CoreRunnerPreference::Direct,
     },
 ];
 
@@ -3356,28 +3333,40 @@ priority = 200
         for f in [
             "vba_next_libretro.so",
             "picodrive_libretro.so",
-            "swanstation_libretro.so",
-            "mame2015_libretro.so",
-            "yabasanshiro_libretro.so",
+            "parallel_n64_libretro.so",
         ] {
             fs::write(dir.join(f), b"stub").unwrap();
         }
-        // gpsp is ELF32 and yabasanshiro_libretro is unusable on Pocket AIS; neither should appear.
-        fs::write(dir.join("gpsp_libretro.so"), b"stub32").unwrap();
+        // gpsp is ELF32; yabasanshiro_libretro, swanstation, duckstation, and mame2015
+        // are removed after real-device failures on Pocket AIS.
+        for f in [
+            "gpsp_libretro.so",
+            "yabasanshiro_libretro.so",
+            "swanstation_libretro.so",
+            "duckstation_libretro.so",
+            "mame2015_libretro.so",
+        ] {
+            fs::write(dir.join(f), b"stub_excluded").unwrap();
+        }
 
         let found = discover_builtin_alt_cores_in(&[dir.clone()]);
-        assert_eq!(found.len(), 4);
+        assert_eq!(found.len(), 3);
         assert!(found.iter().all(|m| m.mod_id == BUILTIN_ALT_CORE_MOD_ID));
         assert!(found.iter().all(|m| m.entry.priority == 0));
-        assert!(!found.iter().any(|m| m.entry.core_so == "gpsp_libretro.so"));
-        assert!(!found.iter().any(|m| m.entry.core_so == "yabasanshiro_libretro.so"));
+        for excluded in [
+            "gpsp_libretro.so",
+            "yabasanshiro_libretro.so",
+            "swanstation_libretro.so",
+            "duckstation_libretro.so",
+            "mame2015_libretro.so",
+        ] {
+            assert!(!found.iter().any(|m| m.entry.core_so == excluded));
+        }
 
         let vba = found.iter().find(|m| m.entry.id == "builtin-gba-vba-next").unwrap();
         assert_eq!(vba.entry.runner, CoreRunnerPreference::Direct);
-        let swan = found.iter().find(|m| m.entry.id == "builtin-ps1-swanstation").unwrap();
-        assert_eq!(swan.entry.runner, CoreRunnerPreference::Retroarch);
-        let mame15 = found.iter().find(|m| m.entry.id == "builtin-mame-2015").unwrap();
-        assert_eq!(mame15.entry.runner, CoreRunnerPreference::Direct);
+        let n64 = found.iter().find(|m| m.entry.id == "builtin-n64-parallel").unwrap();
+        assert_eq!(n64.entry.runner, CoreRunnerPreference::Retroarch);
 
         let _ = fs::remove_dir_all(&dir);
     }
