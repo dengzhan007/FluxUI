@@ -97,6 +97,7 @@ pub fn render_frame_with_net(
             &layout,
             sys,
             &palette,
+            target_accent,
             page_fx,
             is_light,
             marquee_secs,
@@ -1450,19 +1451,47 @@ fn render_declarative_layout(
     layout: &ThemeLayout,
     sys: &SystemStatus,
     pal: &LayoutPalette,
+    target_accent: u32,
     page_fx: PageTransitionFrame,
     is_light: bool,
     marquee_secs: f32,
     rapid_scrolling: bool,
 ) {
-    canvas.clear_gradient(pal.bg_top, pal.bg_bot);
     let has_wallpaper_el = layout
         .elements
         .iter()
         .any(|el| el.visible && el.kind == ElementKind::Wallpaper);
-    if !has_wallpaper_el && layout.ambient_glow && theme.ambient_glow > 0.005 {
-        canvas.draw_radial_glow(820, 180, 440, pal.accent, theme.ambient_glow);
-        canvas.draw_radial_glow(160, 680, 280, pal.accent, theme.ambient_glow * 0.35);
+
+    // Cache static declarative gradient + radial ambient glow in `state.bg_cache` keyed on
+    // `target_accent`, avoiding per-frame 1024x768 radial glow recomputation during paging.
+    if !has_wallpaper_el {
+        let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
+        let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
+            c.theme_idx == state.theme_idx
+                && c.accent_argb == target_accent
+                && c.wallpaper_version == state.wallpaper_version
+                && c.wallpaper_dim_pct == wallpaper_dim_pct
+        });
+        if cache_hit {
+            if let Some(c) = state.bg_cache.as_ref() {
+                canvas.pixels.copy_from_slice(&c.pixels);
+            }
+        } else {
+            canvas.clear_gradient(pal.bg_top, pal.bg_bot);
+            if layout.ambient_glow && theme.ambient_glow > 0.005 {
+                canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
+                canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
+            }
+            state.bg_cache = Some(BgCache {
+                theme_idx: state.theme_idx,
+                accent_argb: target_accent,
+                wallpaper_version: state.wallpaper_version,
+                wallpaper_dim_pct,
+                pixels: canvas.pixels.clone(),
+            });
+        }
+    } else {
+        canvas.clear_gradient(pal.bg_top, pal.bg_bot);
     }
 
     let content_pal = LayoutPalette {
@@ -1489,7 +1518,19 @@ fn render_declarative_layout(
 
         match el.kind {
             ElementKind::Wallpaper => {
-                render_layout_wallpaper(canvas, state, theme, layout, el, pal, x, y, w, h);
+                render_layout_wallpaper(
+                    canvas,
+                    state,
+                    theme,
+                    layout,
+                    el,
+                    target_accent,
+                    pal,
+                    x,
+                    y,
+                    w,
+                    h,
+                );
             }
             ElementKind::Rect => {
                 render_layout_rect(canvas, theme, el, pal, x, y, w, h);
@@ -1498,19 +1539,20 @@ fn render_declarative_layout(
                 render_layout_image(canvas, state, theme, el, pal, &tpl_ctx, x, y, w, h);
             }
             ElementKind::Text => {
-                let (tx, tpal) = if is_page_bound_text_template(el) {
-                    (x + page_fx.list_dx, &content_pal)
+                let (tx, alpha_mul) = if is_page_bound_text_template(el) {
+                    (x + page_fx.list_dx, page_fx.content_alpha)
                 } else {
-                    (x, pal)
+                    (x, 1.0)
                 };
                 render_layout_text(
                     canvas,
                     state,
                     theme,
                     el,
-                    tpal,
+                    pal,
                     &tpl_ctx,
                     marquee_secs,
+                    alpha_mul,
                     tx,
                     y,
                     w,
@@ -1635,16 +1677,39 @@ fn render_declarative_layout(
 #[allow(clippy::too_many_arguments)]
 fn render_layout_wallpaper(
     canvas: &mut Canvas,
-    state: &AppState,
+    state: &mut AppState,
     theme: &ThemeScheme,
     layout: &ThemeLayout,
     el: &LayoutElement,
+    target_accent: u32,
     pal: &LayoutPalette,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
 ) {
+    let dim = el
+        .dim
+        .unwrap_or_else(|| state.user_prefs.effective_wallpaper_dim())
+        .clamp(0.0, 0.95);
+    let dim_pct = (dim * 100.0).round() as u8;
+    let is_fullscreen = x == 0 && y == 0 && w == SCREEN_W as i32 && h == SCREEN_H as i32 && el.radius <= 0;
+
+    if is_fullscreen {
+        let cache_hit = state.bg_cache.as_ref().is_some_and(|c| {
+            c.theme_idx == state.theme_idx
+                && c.accent_argb == target_accent
+                && c.wallpaper_version == state.wallpaper_version
+                && c.wallpaper_dim_pct == dim_pct
+        });
+        if cache_hit {
+            if let Some(c) = state.bg_cache.as_ref() {
+                canvas.pixels.copy_from_slice(&c.pixels);
+                return;
+            }
+        }
+    }
+
     if let Some(wp) = state.wallpaper_image.as_ref() {
         if el.radius > 0 {
             canvas.draw_image_round_cover(wp, x, y, w, h, el.radius);
@@ -1655,10 +1720,6 @@ fn render_layout_wallpaper(
         canvas.draw_image_fit(bg, x, y, w, h);
     }
 
-    let dim = el
-        .dim
-        .unwrap_or_else(|| state.user_prefs.effective_wallpaper_dim())
-        .clamp(0.0, 0.95);
     let dim_alpha = (dim * 255.0).round() as u8;
     if dim_alpha > 0 {
         let dim_col = with_alpha(0x0000_0000, dim_alpha);
@@ -1670,8 +1731,19 @@ fn render_layout_wallpaper(
     }
 
     if layout.ambient_glow && theme.ambient_glow > 0.005 {
-        canvas.draw_radial_glow(x + (w * 4) / 5, y + h / 4, (w / 2).max(200), pal.accent, theme.ambient_glow);
-        canvas.draw_radial_glow(x + w / 6, y + (h * 5) / 6, (w / 3).max(160), pal.accent, theme.ambient_glow * 0.35);
+        let glow_accent = if is_fullscreen { target_accent } else { pal.accent };
+        canvas.draw_radial_glow(x + (w * 4) / 5, y + h / 4, (w / 2).max(200), glow_accent, theme.ambient_glow);
+        canvas.draw_radial_glow(x + w / 6, y + (h * 5) / 6, (w / 3).max(160), glow_accent, theme.ambient_glow * 0.35);
+    }
+
+    if is_fullscreen {
+        state.bg_cache = Some(BgCache {
+            theme_idx: state.theme_idx,
+            accent_argb: target_accent,
+            wallpaper_version: state.wallpaper_version,
+            wallpaper_dim_pct: dim_pct,
+            pixels: canvas.pixels.clone(),
+        });
     }
 }
 
@@ -1782,6 +1854,7 @@ fn render_layout_text(
     pal: &LayoutPalette,
     ctx: &LayoutTemplateCtx,
     marquee_secs: f32,
+    alpha_mul: f32,
     x: i32,
     y: i32,
     w: i32,
@@ -1801,7 +1874,7 @@ fn render_layout_text(
         .as_deref()
         .and_then(|s| resolve_layout_color(s, pal))
         .unwrap_or(pal.txt_main);
-    let color = apply_alpha_mul(color, el.alpha);
+    let color = apply_alpha_mul(color, el.alpha * alpha_mul);
 
     if el.max_lines > 1 {
         let lines = canvas.wrap_text_lines(font_sz, w, el.max_lines, &expanded);
@@ -4780,6 +4853,11 @@ fn update_rapid_scroll_damping(move_stamp: Instant) -> bool {
     })
 }
 
+#[inline(always)]
+fn div255_fast(v: u32) -> u32 {
+    (v + 1 + (v >> 8)) >> 8
+}
+
 /// Fill a horizontal gradient rectangle whose alpha fades smoothly from `start_alpha` at `x`
 /// to `end_alpha` at `x + w - 1` using a quadratic ease-out curve when fading down.
 #[allow(clippy::too_many_arguments)]
@@ -4803,12 +4881,15 @@ fn fill_horizontal_fade_rect(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let rgb = color & 0x00FF_FFFF;
+    let sr = (color >> 16) & 0xFF;
+    let sg = (color >> 8) & 0xFF;
+    let sb = color & 0xFF;
+    let opaque_src = 0xFF00_0000 | (sr << 16) | (sg << 8) | sb;
     let denom = (w - 1).max(1) as f32;
     let sa = start_alpha as f32;
     let ea = end_alpha as f32;
-    let mut col_colors = [0u32; SCREEN_W];
-    for (px, slot) in col_colors.iter_mut().enumerate().take(x1).skip(x0) {
+    let mut col_alpha = [0u8; SCREEN_W];
+    for (px, slot) in col_alpha.iter_mut().enumerate().take(x1).skip(x0) {
         let t = ((px as i32 - x) as f32 / denom).clamp(0.0, 1.0);
         let a_f = if sa >= ea {
             let inv = 1.0 - t;
@@ -4816,20 +4897,25 @@ fn fill_horizontal_fade_rect(
         } else {
             sa + (ea - sa) * t
         };
-        let a = a_f.round().clamp(0.0, 255.0) as u32;
-        *slot = (a << 24) | rgb;
+        *slot = a_f.round().clamp(0.0, 255.0) as u8;
     }
     for py in y0..y1 {
         let row = py * SCREEN_W;
-        for (px, &src) in col_colors.iter().enumerate().take(x1).skip(x0) {
-            let a = src >> 24;
-            if a == 0 {
+        let dst_row = &mut canvas.pixels[row + x0..row + x1];
+        for (dst, &a8) in dst_row.iter_mut().zip(col_alpha[x0..x1].iter()) {
+            if a8 == 0 {
                 continue;
             }
-            if a == 255 {
-                canvas.pixels[row + px] = src;
+            if a8 == 255 {
+                *dst = opaque_src;
             } else {
-                canvas.pixels[row + px] = blend_pixel(canvas.pixels[row + px], src);
+                let a = a8 as u32;
+                let inv = 255 - a;
+                let d = *dst;
+                let r = div255_fast(sr * a + ((d >> 16) & 0xFF) * inv);
+                let g = div255_fast(sg * a + ((d >> 8) & 0xFF) * inv);
+                let b = div255_fast(sb * a + (d & 0xFF) * inv);
+                *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
             }
         }
     }
@@ -5076,7 +5162,7 @@ mod tests {
                 dir,
                 from_accent,
                 AnimationSpeed::Full,
-                Instant::now() - Duration::from_millis(80),
+                Instant::now() - Duration::from_millis(120),
             );
             render_frame(&mut canvas, &mut state, &sys);
             assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
@@ -5092,10 +5178,13 @@ mod tests {
                 dir,
                 from_accent,
                 AnimationSpeed::Full,
-                Instant::now() - Duration::from_millis(80),
+                Instant::now() - Duration::from_millis(120),
             );
             render_frame(&mut canvas, &mut state, &sys);
             assert!(canvas.pixels.iter().any(|&p| p != canvas.pixels[0]));
+            let cache = state.bg_cache.as_ref().expect("declarative bg_cache populated");
+            assert_eq!(cache.theme_idx, 2);
+            assert_eq!(cache.accent_argb, target_accent);
         }
     }
 }
