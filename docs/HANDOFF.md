@@ -1,63 +1,53 @@
 # FluxUI ↔ Antigravity Handoff
 
-- **Active Owner**: `Gemini-Web` (Review Round-3 Verification Report & Decide Next Step / PR #66 Merge)
-- **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-3 目标：全场景锁 60 FPS / `total <= 16.67ms`，待实机达标并获用户明确确认后再合并**)
+- **Active Owner**: `Antigravity` (PR #66 Round-4 Final 60-FPS Lock & Marquee Power-Save Fix)
+- **PR / Branch**: PR #66 — `feat/platform-page-transition` (**Round-4 目标：修复长标题跑马灯锁高频功耗问题 + 砍掉最后 `0.3–4.1ms` 达成全场景 `total <= 16.67ms`，待实机达标并获用户明确确认后再合并**)
 - **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`), no direct push to `main`, and no merging PR #66 without explicit user approval.**
 
-## PR #66 Round-3 Implementation & Real-Device Verification Checklist (for Antigravity)
+## PR #66 Round-4 Implementation & Real-Device Verification Checklist (for Antigravity)
 
-Round-2 功能与视觉已通过，但 `FLUXUI_BENCH_FPS=1` 实测仍未达到全场景满帧（`editorial-dark` 翻页 `17.19–22.75ms`，`cover-gallery` 轮播 `29.59–30.11ms`）。代码排查已定位 3 处直接瓶颈，请在 `feat/platform-page-transition` 上依次落地以下 3 项改动并完成纯帧率实机验证：
+Round-3 已将 `present` 压至 `5.62–5.94ms`（`editorial-dark` 跑马灯/常规翻页已稳锁 60 FPS），距离**全场景锁 60 FPS（`render <= 10.5ms` → `total <= 16.67ms`）**仅剩 `0.3–4.1ms`，且需同步修复长标题跑马灯阻止 `PowerSave` 回落的功耗细节。请在 `feat/platform-page-transition` 上落地以下 4 项改动并完成实机验证：
 
-### Part A — 3 项源码精准优化
+### Part A — 4 项源码精准收口
 
-1. **`crates/flux-app/src/ui/render.rs` — 消除每帧全图 `Vec<u32>` 深拷贝与热路径开销**
-   - **零拷贝封面/图标引用**：`draw_cover_card_content`、`render_layout_media_stage`、`render_layout_platform_icon` 当前对 `state.get_cover(p)` / 平台图标调用了 `.cloned()`，导致轮播每帧深拷贝 4–7 张完整 `DecodedImage`（`Vec<u32>`）。改为与 `editorial-dark` 相同的零拷贝裸指针模式（绘制期间 `state` 不发生变更，安全）：
-     ```rust
-     let cover_ptr = game
-         .cover_path
-         .as_ref()
-         .and_then(|p| state.get_cover(p))
-         .map(|img| img as *const DecodedImage);
-     if let Some(ptr) = cover_ptr {
-         let img = unsafe { &*ptr };
-         // 直接绘制，避免每帧 Vec<u32> clone
-     }
-     ```
-     （`render_layout_media_stage` 与 `render_layout_platform_icon` 同步去除 `.cloned()`。）
-   - **卡片底色走不透明快路径**：在 `draw_cover_card_content` 中，将卡片背景填充从半透明 `with_alpha(pal.card_bg, if selected { 246 } else { 220 })` 改为完全不透明 `with_alpha(pal.card_bg, 255)`，命中 `canvas.rs` 零混合快路径（未选中卡片随后已由 `veil_alpha` 压暗）。
-   - **限制远端卡片多环阴影**：在 `render_layout_game_list_carousel` 中，将高开销的多环 `canvas.draw_drop_shadow(...)` 限制为仅在 `abs_d < 1.5`（当前焦点卡 + 左右紧邻卡）时绘制，远端卡片跳过。
-   - *（可选顺手打磨）*：在 `cover-gallery` `page_transition` `dir = -1` 滑入期间，将底部详情卡文字裁剪到详情卡内矩形区域，避免左边缘短暂溢出。
+1. **`crates/flux-app/src/ui/mod.rs` — 收窄 `PerfContext::MenuAnim` 触发条件（修复长标题跑马灯功耗）**
+   - 将帧调度用的 `animating` 与升频用的 `interactive_animating` 拆分：
+     - `interactive_animating` 仅包含交互过渡动画：`page_transition` 活跃、`carousel_offset.abs() > 0.004`、`cursor_y_anim` 移动中、`cover_fade < 0.99`（**不包含 `marquee_active`**）。
+     - 仅当 `interactive_animating` 为 `true` 时切入 `PerfContext::MenuAnim` 并刷新 350ms 冷却；停止交互过渡 350ms 后即回落 `PerfContext::Menu`（`PowerSave`: CPU `1008 MHz` / GPU `400 MHz`），即使停在长标题跑马灯游戏上也能正常省电。
 
-2. **`crates/flux-app/src/sdl2/gles2.rs` — UI 纹理双缓冲（Ping-Pong）消除 Mali-G52 上传停顿**
-   - 当前 `Gles2Pipeline` 每帧通过 `glTexSubImage2D` 向**单个** `self.tex_id: c_uint` 上传 `1024×768` RGBA（3 MB），在上一帧 GPU 仍在采样该纹理时触发驱动管线停顿/隐式拷贝（实测菜单 `present ≈ 8ms`）。
-   - 将 `tex_id: c_uint` 替换为 `tex_ids: [c_uint; 2]` + `tex_idx: std::cell::Cell<usize>`：
-     - `Gles2Pipeline::new` 分配 6 个纹理（原 5 个 + 1 个），对 `tex_ids[0]` 与 `tex_ids[1]` 均完成 `GL_LINEAR` / `GL_CLAMP_TO_EDGE` 与 `glTexImage2D(..., width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)` 初始化。
-     - `draw_argb` 每次交替选用 `tex_ids[idx]` 并翻转 `tex_idx`（`idx ^ 1`）执行 `glTexSubImage2D` 与绘制。
-     - `Drop` 中一并释放两个 UI 纹理及其他 4 个纹理。
-   - **注意**：**务必保留 `glClear(GL_COLOR_BUFFER_BIT)`**（Mali TBDR 架构必需的 tile 丢弃提示，移除会导致回读 RAM 反向变慢）。
+2. **`crates/flux-app/src/ui/state.rs` + `crates/flux-app/src/ui/render.rs` — 6 槽 `bg_cache` LRU 缓存（干掉高频跨平台翻页 `1.8ms` 尖峰）**
+   - 将 `AppState::bg_cache: Option<BgCache>` 升级为 `pub bg_cache: Vec<BgCache>`（上限 **6 槽**，约 18 MB 封顶）：
+     - 查找匹配 `(theme_idx, accent_argb, wallpaper_version, wallpaper_dim_pct)`：命中则直接 `copy_from_slice`（并移到队尾/队首保活）；未命中则重绘并插入，超 6 槽时淘汰最久未用槽位。
+     - 原先所有 `self.bg_cache = None;` 位置改为 `self.bg_cache.clear();`。
 
-3. **`crates/flux-app/src/ui/hwctrl.rs` + `crates/flux-app/src/ui/mod.rs` — 仅动画期间短时升频 `PerfContext::MenuAnim`**
-   - 当前 `PerfContext::Menu` 会将 `Balanced` 降为 `PowerSave`（CPU `408–1008 MHz` / GPU `300–400 MHz`），导致菜单动效算力受限。
-   - 在 `hwctrl.rs` 新增 `PerfContext::MenuAnim`：将 `Balanced` / `PowerSave` / `Performance` 映射为 `PerfProfile::Performance`（CPU `1008–1800 MHz` / GPU `500–800 MHz`），`Max` 保持 `PerfProfile::Max`；补充对应单元测试。
-   - 在 `ui/mod.rs` 菜单主循环中维护 `menu_anim_boosted: bool` 与 `menu_anim_hold_until: Option<Instant>`：
-     - 当 `animating` 为 `true` 时，应用 `PerfContext::MenuAnim`（`LAST_APPLIED_STATE` 自动去重，无冗余 sysfs 写入），并将 `menu_anim_hold_until` 刷新为 `Some(now + Duration::from_millis(350))`。
-     - 当 `!animating` 且超过 350ms 冷却时间后，立即切回 `PerfContext::Menu`（`PowerSave`）并清空状态。
-     - 在休眠/唤醒、启动/退出游戏、热重载路径中重置 `menu_anim_boosted = false; menu_anim_hold_until = None`。
+3. **`crates/flux-app/src/canvas.rs` + `crates/flux-app/src/ui/render.rs` — 封面卡片 3-Pass 合并为 1-Pass + 阴影减环（砍掉 `cover-gallery` `4–6ms`）**
+   - 为 `DecodedImage` 增加 `pub is_opaque: bool`（解码时一次性判定：`Rgb` / `Grayscale` / `Luma` 直接 `true`，带 Alpha 格式扫描 `pixels.iter().all(|&p| (p >> 24) == 255)`）。
+   - 在 `canvas.rs` 新增 `draw_image_round_cover_dimmed(&mut self, img: &DecodedImage, x: i32, y: i32, w: i32, h: i32, r: i32, darken_alpha: u8)`（原 `draw_image_round_cover` 委托调用 `darken_alpha = 0`）：
+     - **不透明无遮罩快路径**（`img.is_opaque && darken_alpha == 0`）：内循环零分支直接 `*dst = src_row[sx]`。
+     - **不透明融合压暗快路径**（`img.is_opaque && darken_alpha > 0`）：单趟采样同时按 `inv = 255 - darken_alpha as u32` 压暗写入 `*dst`，彻底省掉一次全卡片 read-modify-write 的 `fill_round_rect(veil_alpha)`。
+     - 对中间 `h - 2*r` 行（`inset == 0`）跳过圆角 `sqrt` 计算并复用行首 `sx_acc`。
+   - 在 `render.rs` `draw_cover_card_content` 中：当存在封面且 `img.is_opaque` 时，**跳过**会被封面完全覆盖的整卡 `fill_round_rect(..., card_bg)`，直接调用 `draw_image_round_cover_dimmed(..., veil_alpha)`（不再额外调用 `fill_round_rect(..., veil_alpha)`）。无封面或非不透明图保留原逻辑。
+   - 在 `canvas.rs` `draw_drop_shadow` 中将 3 环阴影精简为 2 环（`[(12, 14, 0.24), (5, 7, 0.44)]`），视觉层次基本一致但阴影混合开销直降 33%。
+
+4. **`crates/flux-app/src/canvas.rs` + `crates/flux-app/src/ui/state.rs` — 封面加载时一次性缩放到最大边 `400px`（提升 RK3562 L2 Cache 命中率）**
+   - 在 `canvas.rs` 为 `DecodedImage` 新增 `pub fn downscale_max_dim(self, max_dim: usize) -> Self`（若 `width.max(height) <= max_dim` 直接返回；否则按比例快速缩放并保留 `is_opaque`）。
+   - 在 `state.rs` `get_cover()` 解码后调用 `.map(|img| img.downscale_max_dim(400))`（`1024×768` 屏幕上最大封面框约 `340px`，400px 既无损清晰度，又能把 4–7 张大封面压进 L2 Cache 减少 DRAM 抖动）。
+   - 在 `canvas.rs` 补充单元测试覆盖 `is_opaque`、`downscale_max_dim` 与 `draw_image_round_cover_dimmed`。
 
 ### Part B — 编译、测试、部署与实机验收清单
 
-1. **本地单测与 CI 双绿**：运行 `cargo test`（确保原有测试 + 新增 `PerfContext::MenuAnim` 单测全绿），推送至 `feat/platform-page-transition`，确认 GitHub Actions `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 双绿。
-2. **部署实机**：将 CI 产出的 `aarch64` 构建部署到 Pocket AIS `/mnt/sdcard/Frontends/fluxui`，确认冷启正常（`GLES2 ready: 1024x768`，零 panic/warning）。
+1. **本地单测与 CI 双绿**：运行 `cargo test`（确认全绿、零警告），推送至 `feat/platform-page-transition`，确认 GitHub Actions `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 双绿。
+2. **部署实机**：将 CI `aarch64` 构建部署到 Pocket AIS `/mnt/sdcard/Frontends/fluxui`，确认冷启正常（`GLES2 ready: 1024x768`，零 panic/warning）。
 3. **纯 `FLUXUI_BENCH_FPS=1` 全场景压测（禁开 `FLUXUI_TEST_HOOK=1`）**：
-   - **`editorial-dark`**：纯静止（`0` 重绘）、跑马灯静止、平台/分类翻页（`Right` / 连续快按 / `R1`）。
-   - **`cover-gallery`**：纯静止（`0` 重绘）、跑马灯静止、水平封面轮播滑动（`Left`/`Right` + 连续交替快按）、垂直切平台（`Up`/`Down`）。
-   - **验收门槛**：上述全部活跃动效场景达到锁 60 FPS（**`total <= 16.67ms`**），纯静止保持 **`0` 重绘**。
-4. **空闲回落 `PowerSave` 验证**：动效停止约 `0.5–1.0s` 后执行单行命令确认频点已自动回落：
+   - **`editorial-dark`**：纯静止（`0` 重绘）、跑马灯静止（`PowerSave` 下）、常规翻页、高频连按翻页（`R/L/R1/L1`）。
+   - **`cover-gallery`**：纯静止（`0` 重绘）、跑马灯静止（`PowerSave` 下）、水平封面轮播快按（`Left`/`Right` 连续交替）、垂直切平台（`Up`/`Down`）。
+   - **验收门槛**：全场景活跃动效均达 **`total <= 16.67ms`（锁 60 FPS）**，纯静止保持 **`0` 重绘**。
+4. **长标题跑马灯 + 短标题双场景频点回落验证**：分别停在**短标题**与**长标题跑马灯**游戏上静置约 `0.5–1.0s` 后执行：
    ```bash
    adb shell 'cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq; cat /sys/class/devfreq/*/max_freq 2>/dev/null'
    ```
-   确认 CPU `scaling_max_freq` 回到 `1008000`、GPU `max_freq` 回到 `400000000`。
-5. **恢复设备与回填报告**：恢复原始 `user.toml`，清理 `/tmp/fluxui_bench_*.log`，干净重启 `launch.sh`；在下方追加 **Round-3 Real-Device Verification Report**（含各场景 `render` / `present` / `total` ms 区间、FPS 与空闲频点回落实测），然后将 `Active Owner` 交回 `Gemini-Web`。
+   确认**两者均回落**至 `1008000` / `400000000`（`PowerSave`），仅在交互过渡动画期间升频至 `1800000` / `800000000`。
+5. **恢复设备与回填报告**：恢复原始 `user.toml`，清理临时日志，干净重启 `launch.sh`；在下方追加 **Round-4 Real-Device Verification Report** 并把 `Active Owner` 交回 `Gemini-Web`。
 
 ---
 
