@@ -5,8 +5,11 @@
 use super::details::GameDetailState;
 use super::guide::GuideReaderState;
 use super::menu::{PowerMenuState, SysMenuState};
+use super::page_fx::{PageTransitionFrame, PageTransitionState};
 use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
-use crate::canvas::{Canvas, DecodedImage, extract_dominant_color, load_image, load_png};
+use crate::canvas::{
+    Canvas, DecodedImage, extract_dominant_color, load_image, load_png, parse_hex_color,
+};
 use flux_core::{
     GameEntry, PlayStatsStore, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary,
     default_play_stats_path, find_platform_dir, game_rel_dir, match_score, now_unix_secs,
@@ -14,9 +17,9 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    AccentColorMode, BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme, ThemeScheme,
-    UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir, discover_core_mods,
-    discover_fonts, discover_themes, discover_wallpapers,
+    AccentColorMode, AnimationSpeed, BrowseMode, DiscoveredCoreMod, LedColorSource, LoadedTheme,
+    ThemeScheme, UserPrefs, default_fonts_dir, default_mods_roots, default_wallpapers_dir,
+    discover_core_mods, discover_fonts, discover_themes, discover_wallpapers,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -496,6 +499,7 @@ pub struct AppState {
     pub last_activity: Instant,
     pub cursor_y_anim: f32,
     pub cover_fade: f32,
+    pub page_transition: Option<PageTransitionState>,
     pub marquee_start: Instant,
     pub marquee_active: bool,
 }
@@ -721,6 +725,7 @@ impl AppState {
             last_activity: Instant::now(),
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
+            page_transition: None,
             marquee_start: Instant::now(),
             marquee_active: false,
         };
@@ -877,6 +882,7 @@ impl AppState {
             last_activity: Instant::now(),
             cursor_y_anim: 0.0,
             cover_fade: 1.0,
+            page_transition: None,
             marquee_start: Instant::now(),
             marquee_active: false,
         };
@@ -1134,6 +1140,46 @@ impl AppState {
 
     pub fn reset_marquee(&mut self) {
         self.marquee_start = Instant::now();
+    }
+
+    /// Return the currently displayed foreground accent ARGB (honoring any in-flight page transition).
+    pub fn current_display_accent(&self, now: Instant) -> u32 {
+        let target = parse_hex_color(&self.resolved_accent_hex(), 0xFF38_BDF8);
+        self.sample_page_transition(now, target).display_accent
+    }
+
+    /// Sample active page-turn transition parameters for the current frame.
+    pub fn sample_page_transition(&self, now: Instant, target_accent: u32) -> PageTransitionFrame {
+        if self.theme().anim_speed == AnimationSpeed::Off {
+            return PageTransitionFrame::resting(target_accent);
+        }
+        match self.page_transition {
+            Some(tr) => tr.sample_at(now, target_accent),
+            None => PageTransitionFrame::resting(target_accent),
+        }
+    }
+
+    /// Start (or smoothly interrupt) a directional platform/category page-turn transition.
+    pub fn start_page_transition(&mut self, dir: i8, from_accent: u32) {
+        self.page_transition = PageTransitionState::new(dir, from_accent, self.theme().anim_speed);
+    }
+
+    /// Advance page transition state; returns `true` while still animating, `false` once finished.
+    pub fn tick_page_transition(&mut self, now: Instant) -> bool {
+        if self.theme().anim_speed == AnimationSpeed::Off {
+            self.page_transition = None;
+            return false;
+        }
+        if let Some(tr) = self.page_transition {
+            if tr.is_finished_at(now) {
+                self.page_transition = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
     }
 
     pub fn theme(&self) -> &ThemeScheme {
@@ -2971,5 +3017,25 @@ mod tests {
         assert!(state.resolve_user_font_path().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_transition_lifecycle_honors_animation_speed_and_ticks_to_rest() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        let from_accent = state.current_display_accent(Instant::now());
+        state.platform_idx = 1;
+        state.start_page_transition(1, from_accent);
+        assert!(state.page_transition.is_some());
+
+        let started = state.page_transition.unwrap().started_at;
+        assert!(state.tick_page_transition(started + Duration::from_millis(60)));
+        assert!(state.page_transition.is_some());
+        assert!(!state.tick_page_transition(started + Duration::from_millis(300)));
+        assert!(state.page_transition.is_none());
+
+        // AnimationSpeed::Off bypasses transition immediately
+        state.themes[state.theme_idx].scheme.anim_speed = AnimationSpeed::Off;
+        state.start_page_transition(-1, from_accent);
+        assert!(state.page_transition.is_none());
     }
 }
