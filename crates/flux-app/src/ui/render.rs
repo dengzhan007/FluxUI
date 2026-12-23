@@ -3698,7 +3698,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx - 7, cy - 1, 10, 2, with_alpha(color, 190));
             canvas.fill_rect(cx - 7, cy + 3, 12, 2, with_alpha(color, 150));
         }
-        SysMenuItem::SystemVolume | SysMenuItem::UiSfx | SysMenuItem::BgmToggle | SysMenuItem::BgmVolume => {
+        SysMenuItem::SystemVolume | SysMenuItem::UiSfx | SysMenuItem::BgmToggle => {
             canvas.fill_round_rect(cx - 7, cy - 3, 4, 6, 1, color);
             canvas.fill_round_rect(cx - 4, cy - 5, 4, 10, 1, color);
             canvas.fill_rect(cx + 2, cy - 3, 2, 6, color);
@@ -4124,13 +4124,10 @@ fn sys_item_value_label(
         }
         SysMenuItem::BgmToggle => {
             if state.user_prefs.bgm_enabled {
-                "◀  开启  ▶".into()
+                "◀  开 (跟随系统音量)  ▶".into()
             } else {
-                "◀  关闭  ▶".into()
+                "◀  已关闭  ▶".into()
             }
-        }
-        SysMenuItem::BgmVolume => {
-            format!("◀  {}%  ▶", state.user_prefs.effective_bgm_volume())
         }
         SysMenuItem::MainControlsHelp => "A 查看 ›".into(),
         SysMenuItem::FastForwardRate => {

@@ -88,8 +88,6 @@ pub enum SysMenuItem {
     SystemVolume,
     UiSfx,
     BgmToggle,
-    #[allow(dead_code)]
-    BgmVolume,
     MainControlsHelp,
 
     // 3. 游戏 (Game)
@@ -147,7 +145,6 @@ impl SysMenuItem {
             Self::SystemVolume => "系统音量",
             Self::UiSfx => "界面音效",
             Self::BgmToggle => "背景音乐",
-            Self::BgmVolume => "BGM 音量",
             Self::MainControlsHelp => "主界面按键说明",
 
             Self::FastForwardRate => "快进倍率",
@@ -478,7 +475,7 @@ mod tests {
         assert!(display.contains(&SysMenuItem::AnimationSpeed));
         assert!(!main_ui.contains(&SysMenuItem::AnimationSpeed));
         assert!(main_ui.contains(&SysMenuItem::BgmToggle));
-        assert!(!main_ui.contains(&SysMenuItem::BgmVolume));
+        assert!(main_ui.iter().all(|item| item.label() != "BGM 音量"));
     }
 
     #[test]

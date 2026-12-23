@@ -137,12 +137,19 @@ pub fn render_framed_cover(
 
     match platform.media_type {
         MediaType::Cart => {
+            let img_ar = (img.width as f32 / img.height.max(1) as f32).clamp(0.65, 1.60);
             let profile = cart_profile(&platform.id);
-            let (base_w, base_h) = match profile {
-                CartProfile::WideHandheld => (336, 286),
-                CartProfile::ClassicHandheld => (284, 344),
-                CartProfile::ConsoleCart => (302, 346),
+            // 自适应贴纸槽尺寸：以基准面积为锚点，使竖版(2:3)、方版(1:1)、横版(3:2)天马G盒封均完整铺满贴纸槽
+            let base_lh = if img_ar < 0.88 {
+                268.0f32
+            } else if img_ar > 1.22 {
+                214.0f32
+            } else {
+                254.0f32
             };
+            let base_lw = (base_lh * img_ar).clamp(182.0, 316.0);
+            let base_w = (base_lw + 40.0).round() as i32;
+            let base_h = (base_lh + 80.0).round() as i32;
             let sc = (pad_w as f32 / base_w as f32)
                 .min(pad_h as f32 / base_h as f32)
                 .min(1.18);
@@ -336,9 +343,17 @@ pub fn render_framed_cover(
             canvas.stroke_circle(cx, cy, hole_r, with_alpha(0x00FF_FFFF, 68));
         }
         MediaType::Arcade => {
-            let sc = (pad_w as f32 / 380.0).min(pad_h as f32 / 306.0).min(1.16);
-            let cw = ((380.0 * sc).round() as i32).max(160);
-            let ch = ((306.0 * sc).round() as i32).max(140);
+            let img_ar = (img.width as f32 / img.height.max(1) as f32).clamp(0.68, 1.65);
+            // 竖版海报/传单自动呈现经典纵版(TATE)街机框体，横版截图呈现横屏街机框体
+            let screen_h = if img_ar < 0.90 { 248.0f32 } else { 208.0f32 };
+            let screen_w = (screen_h * img_ar).clamp(184.0, 344.0);
+            let base_w = (screen_w + 40.0).round() as i32;
+            let base_h = (screen_h + 98.0).round() as i32;
+            let sc = (pad_w as f32 / base_w as f32)
+                .min(pad_h as f32 / base_h as f32)
+                .min(1.16);
+            let cw = ((base_w as f32 * sc).round() as i32).max(160);
+            let ch = ((base_h as f32 * sc).round() as i32).max(140);
             let ox = cx - cw / 2;
             let oy = cy - ch / 2;
             let rad = (18.0 * sc).round().clamp(10.0, 20.0) as i32;
@@ -1350,6 +1365,83 @@ mod tests {
                 green_px > 4000,
                 "framed cover for {} should render cover artwork pixels (got {green_px})",
                 plat.id
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_framed_cover_matches_pegasus_aspect_ratios_without_overflow() {
+        let mut canvas = Canvas::new();
+        let theme = ThemeScheme::editorial_dark();
+        let marker = 0xFF10_B981u32;
+        let bg = 0xFF0D_1016u32;
+        let stage = (566, 74, 426, 376);
+        let ratios = [(200usize, 300usize), (256, 256), (320, 200)];
+
+        for plat in [
+            mock_platform("gba", "Game Boy Advance", MediaType::Cart, "#6366F1"),
+            mock_platform("neogeo", "Neo Geo", MediaType::Arcade, "#F59E0B"),
+        ] {
+            let mut spans = Vec::new();
+            for &(cw, ch) in &ratios {
+                let cover = DecodedImage {
+                    width: cw,
+                    height: ch,
+                    pixels: vec![marker; cw * ch],
+                    is_opaque: true,
+                };
+                canvas.pixels.fill(bg);
+                render_framed_cover(
+                    &mut canvas,
+                    &theme,
+                    &plat,
+                    "Aspect Test",
+                    Some(&cover),
+                    0.0,
+                    0xFF38_BDF8,
+                    0xFF13_1720,
+                    0xFF1B_212E,
+                    0xFFF4_F6FA,
+                    0xFF8B_96AC,
+                    0x24FF_FFFF,
+                    0.0,
+                    false,
+                    stage.0,
+                    stage.1,
+                    stage.2,
+                    stage.3,
+                );
+                let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0usize, usize::MAX, 0usize);
+                let mut count = 0usize;
+                for y in 0..crate::canvas::SCREEN_H {
+                    for x in 0..crate::canvas::SCREEN_W {
+                        if canvas.pixels[y * crate::canvas::SCREEN_W + x] == marker {
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                            count += 1;
+                        }
+                    }
+                }
+                assert!(count > 4000, "cover pixels missing for {} {cw}x{ch}", plat.id);
+                assert!(
+                    min_x >= stage.0 as usize
+                        && max_x < (stage.0 + stage.2) as usize
+                        && min_y >= stage.1 as usize
+                        && max_y < (stage.1 + stage.3) as usize,
+                    "cover pixels out of stage bounds for {} {cw}x{ch}: ({min_x}..={max_x}, {min_y}..={max_y})",
+                    plat.id
+                );
+                let rendered_w = (max_x - min_x + 1) as f32;
+                let rendered_h = (max_y - min_y + 1) as f32;
+                spans.push(rendered_w / rendered_h);
+            }
+            assert!(
+                spans[0] < spans[1] && spans[1] < spans[2],
+                "expected adaptive aspect ratio to grow portrait < square < landscape for {}, got {:?}",
+                plat.id,
+                spans
             );
         }
     }

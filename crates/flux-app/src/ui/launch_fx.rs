@@ -21,7 +21,6 @@ pub const RIGHT_STAGE_RECT: (i32, i32, i32, i32) = (566, 74, 426, 376);
 
 /// Centered hero cover rect for `ListStyle::Carousel` (cover-gallery) themes so launch
 /// animations zoom smoothly outward from screen center instead of flying in from the right.
-#[allow(dead_code)]
 pub const GALLERY_CENTER_RECT: (i32, i32, i32, i32) = (342, 198, 340, 352);
 
 const CART_CATCH_IN: f32 = 0.42;
@@ -82,7 +81,7 @@ fn lerp_rect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), t: f32) -> (i32, 
 
 /// Render a single 60fps launch frame starting from an explicit `origin_rect` (use
 /// `GALLERY_CENTER_RECT` for `ListStyle::Carousel` and `RIGHT_STAGE_RECT` for split themes).
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn render_launch_fx_from_rect(
     canvas: &mut Canvas,
     base_pixels: &[u32],
@@ -217,7 +216,7 @@ pub fn render_launch_fx(
 }
 
 /// Continuous 60fps optical disc spin renderer starting from `origin_rect`.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn render_disc_spin_frame_from_rect(
     canvas: &mut Canvas,
     base_pixels: &[u32],

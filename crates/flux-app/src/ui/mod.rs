@@ -39,7 +39,8 @@ use ingame::{
     try_load_direct_core,
 };
 use launch_fx::{
-    launch_duration_ms, render_disc_spin_frame, render_launch_fx, render_launch_fx_fast,
+    GALLERY_CENTER_RECT, RIGHT_STAGE_RECT, launch_duration_ms, render_disc_spin_frame_from_rect,
+    render_launch_fx, render_launch_fx_from_rect,
 };
 use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
@@ -194,8 +195,11 @@ fn trigger_sfx(state: &AppState, audio: &mut AudioEngine, kind: SfxKind) {
     }
 }
 
+/// Balanced software gain used when BGM is enabled so loudness follows RK817 system volume directly.
+const BGM_SYSTEM_FOLLOW_GAIN: u8 = 75;
+
 fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
-    audio.set_bgm_volume(state.user_prefs.effective_bgm_volume());
+    audio.set_bgm_volume(BGM_SYSTEM_FOLLOW_GAIN);
     if !state.user_prefs.bgm_enabled {
         audio.stop_bgm();
         return;
@@ -899,6 +903,45 @@ pub fn run_ui(
                     continue;
                 }
                 _ => {}
+            }
+
+            // Pressing physical HOME while any menu/modal overlay is open closes all overlays
+            // cleanly back to the pre-menu UI position without accidentally resuming a suspended game.
+            let any_overlay_open = state.power_menu.open
+                || state.cloud_sync_overlay.is_some()
+                || state.emmc_hook_modal.is_some()
+                || state.info_modal.is_some()
+                || state.guide_reader.is_some()
+                || state.game_detail.is_some()
+                || state.disc_select.is_some()
+                || state.start_modal.is_some()
+                || state.search_modal.is_some()
+                || state.network_page != NetworkPage::None
+                || state.sys_menu.open
+                || state.show_grid;
+            if action == InputAction::Home && any_overlay_open {
+                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                if state
+                    .emmc_hook_modal
+                    .as_ref()
+                    .is_some_and(|m| m.first_boot)
+                {
+                    let _ = run_emmc_hook_action("prompt-first-boot --choice no");
+                }
+                state.power_menu.close();
+                state.cloud_sync_overlay = None;
+                state.emmc_hook_modal = None;
+                state.info_modal = None;
+                state.guide_reader = None;
+                state.game_detail = None;
+                state.disc_select = None;
+                state.start_modal = None;
+                state.search_modal = None;
+                state.wifi_osk = None;
+                state.network_page = NetworkPage::None;
+                state.sys_menu.close();
+                state.show_grid = false;
+                continue;
             }
 
             // Topmost interactive modal: Long-Press Power Menu (重启 / 关机[default] / 休眠)
@@ -1962,11 +2005,6 @@ pub fn run_ui(
                                     sync_theme_bgm(&state, &mut audio);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
-                                SysMenuItem::BgmVolume => {
-                                    state.adjust_bgm_volume(dir * 5);
-                                    audio.set_bgm_volume(state.user_prefs.effective_bgm_volume());
-                                    trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                                }
                                 SysMenuItem::MainControlsHelp if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                     state.info_modal = Some((
@@ -2956,6 +2994,11 @@ fn launch_game_now_opts(
     } else {
         launch_duration_ms(anim_speed)
     };
+    let origin_rect = if state.active_list_style() == ListStyle::Carousel {
+        GALLERY_CENTER_RECT
+    } else {
+        RIGHT_STAGE_RECT
+    };
     let theme_snapshot = state.effective_theme();
     let cover_owned = game
         .cover_path
@@ -3037,13 +3080,14 @@ fn launch_game_now_opts(
                 }
             }
 
-            render_disc_spin_frame(
+            render_disc_spin_frame_from_rect(
                 canvas,
                 &base_pixels,
                 &theme_snapshot,
                 platform,
                 &game.title,
                 cover_owned.as_ref(),
+                origin_rect,
                 intro_p,
                 angle_rad,
             );
@@ -3089,7 +3133,7 @@ fn launch_game_now_opts(
                 led.beat(4, &plan.led_color);
                 beat_sent = true;
             }
-            render_launch_fx_fast(
+            render_launch_fx_from_rect(
                 canvas,
                 &base_pixels,
                 &theme_snapshot,
@@ -3097,6 +3141,7 @@ fn launch_game_now_opts(
                 &game.title,
                 cover_owned.as_ref(),
                 cover_pres,
+                origin_rect,
                 p * handoff_cap,
             );
             let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
