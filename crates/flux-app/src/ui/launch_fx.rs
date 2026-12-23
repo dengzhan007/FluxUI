@@ -3,20 +3,25 @@
 //! - Uses a pre-captured snapshot of the main UI (`base_pixels`) dimmed in a single pass
 //!   instead of calling `render_frame()` or expensive per-frame glows/drop shadows, keeping
 //!   frame times well under 16ms on RK3562 for smooth 60fps playback.
-//! - Right-side cover/media glides smoothly from `RIGHT_STAGE_RECT` to screen center while
-//!   dimming the background.
+//! - Supports theme-aware origin rectangles: split-column themes glide smoothly from
+//!   `RIGHT_STAGE_RECT` to screen center, while centered cover-gallery themes (`ListStyle::Carousel`)
+//!   zoom cleanly in-place from `GALLERY_CENTER_RECT` without jarring horizontal flight.
 //! - Cartridge insertion adopts `linkslot`'s two-stage tactile catch curve (initial slide,
 //!   slight pin-catch creep, decisive snap home).
-//! - Optical disc exposes `render_disc_spin_frame` for continuous spinning until background
-//!   core loading completes (no artificial fixed duration).
+//! - Optical disc exposes `render_disc_spin_frame` / `render_disc_spin_frame_from_rect` for
+//!   continuous spinning until background core loading completes (no artificial fixed duration).
 
-use super::silhouettes::render_framed_cover;
+use super::silhouettes::{is_modern_port_platform, render_framed_cover};
 use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
 use flux_core::{MediaType, PlatformDef};
 use flux_mod::{AnimationSpeed, CoverPresentation, ThemeScheme, ThemeVariant};
 
-/// Matches the right-side showcase rect in `render::render_main_screen`.
+/// Matches the right-side showcase rect in split-column themes (`render::render_main_screen`).
 pub const RIGHT_STAGE_RECT: (i32, i32, i32, i32) = (566, 74, 426, 376);
+
+/// Centered hero cover rect for `ListStyle::Carousel` (cover-gallery) themes so launch
+/// animations zoom smoothly outward from screen center instead of flying in from the right.
+pub const GALLERY_CENTER_RECT: (i32, i32, i32, i32) = (342, 198, 340, 352);
 
 const CART_CATCH_IN: f32 = 0.42;
 const CART_CATCH_OUT: f32 = 0.62;
@@ -74,9 +79,10 @@ fn lerp_rect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), t: f32) -> (i32, 
     )
 }
 
-/// Render a single 60fps launch frame using a pre-captured `base_pixels` UI snapshot.
+/// Render a single 60fps launch frame starting from an explicit `origin_rect` (use
+/// `GALLERY_CENTER_RECT` for `ListStyle::Carousel` and `RIGHT_STAGE_RECT` for split themes).
 #[allow(clippy::too_many_arguments)]
-pub fn render_launch_fx_fast(
+pub fn render_launch_fx_from_rect(
     canvas: &mut Canvas,
     base_pixels: &[u32],
     theme: &ThemeScheme,
@@ -84,6 +90,7 @@ pub fn render_launch_fx_fast(
     game_title: &str,
     cover: Option<&DecodedImage>,
     cover_pres: CoverPresentation,
+    origin_rect: (i32, i32, i32, i32),
     p: f32,
 ) {
     let p = p.clamp(0.0, 1.0);
@@ -95,6 +102,28 @@ pub fn render_launch_fx_fast(
     let txt_muted = parse_hex_color(&theme.text_muted, 0xFF8B_96AC);
     let hairline = with_alpha(if is_light { 0x0000_0000 } else { 0x00FF_FFFF }, 40);
 
+    if is_modern_port_platform(platform) {
+        render_port_fx_fast(
+            canvas,
+            base_pixels,
+            theme,
+            platform,
+            game_title,
+            cover,
+            cover_pres,
+            origin_rect,
+            accent,
+            card_bg,
+            surface,
+            txt_main,
+            txt_muted,
+            hairline,
+            is_light,
+            p,
+        );
+        return;
+    }
+
     match platform.media_type {
         MediaType::Cart => render_cart_fx_fast(
             canvas,
@@ -104,6 +133,7 @@ pub fn render_launch_fx_fast(
             game_title,
             cover,
             cover_pres,
+            origin_rect,
             accent,
             card_bg,
             surface,
@@ -116,13 +146,14 @@ pub fn render_launch_fx_fast(
         MediaType::Disc => {
             let intro_p = (p / 0.30).clamp(0.0, 1.0);
             let angle = p * 12.0;
-            render_disc_spin_frame(
+            render_disc_spin_frame_from_rect(
                 canvas,
                 base_pixels,
                 theme,
                 platform,
                 game_title,
                 cover,
+                origin_rect,
                 intro_p,
                 angle,
             );
@@ -145,6 +176,7 @@ pub fn render_launch_fx_fast(
             game_title,
             cover,
             cover_pres,
+            origin_rect,
             accent,
             card_bg,
             surface,
@@ -155,6 +187,32 @@ pub fn render_launch_fx_fast(
             p,
         ),
     }
+}
+
+/// Render a single 60fps launch frame using a pre-captured `base_pixels` UI snapshot
+/// starting from the default split-column `RIGHT_STAGE_RECT`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_launch_fx_fast(
+    canvas: &mut Canvas,
+    base_pixels: &[u32],
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    game_title: &str,
+    cover: Option<&DecodedImage>,
+    cover_pres: CoverPresentation,
+    p: f32,
+) {
+    render_launch_fx_from_rect(
+        canvas,
+        base_pixels,
+        theme,
+        platform,
+        game_title,
+        cover,
+        cover_pres,
+        RIGHT_STAGE_RECT,
+        p,
+    );
 }
 
 /// Backward-compatible wrapper used by headless `--dump-frame` and unit tests.
@@ -179,19 +237,16 @@ pub fn render_launch_fx(
     );
 }
 
-/// Continuous 60fps optical disc spin renderer with NO fixed duration:
-/// - `intro_p` (`0.0..=1.0`, ~220ms) glides & enlarges the disc from `RIGHT_STAGE_RECT`
-///   to screen center while dimming `base_pixels`.
-/// - `angle_rad` continuously rotates the printed disc label and outer data-track sweep
-///   until background core loading finishes.
+/// Continuous 60fps optical disc spin renderer starting from `origin_rect`.
 #[allow(clippy::too_many_arguments)]
-pub fn render_disc_spin_frame(
+pub fn render_disc_spin_frame_from_rect(
     canvas: &mut Canvas,
     base_pixels: &[u32],
     theme: &ThemeScheme,
     platform: &PlatformDef,
     game_title: &str,
     cover: Option<&DecodedImage>,
+    origin_rect: (i32, i32, i32, i32),
     intro_p: f32,
     angle_rad: f32,
 ) {
@@ -210,7 +265,7 @@ pub fn render_disc_spin_frame(
     let cx = SCREEN_W as i32 / 2;
     let cy = SCREEN_H as i32 / 2 - 14;
     let target_rect = (cx - 202, cy - 202, 404, 404);
-    let (sx, sy, sw, sh) = lerp_rect(RIGHT_STAGE_RECT, target_rect, intro);
+    let (sx, sy, sw, sh) = lerp_rect(origin_rect, target_rect, intro);
     let cur_cx = sx + sw / 2;
     let cur_cy = sy + sh / 2;
 
@@ -277,6 +332,31 @@ pub fn render_disc_spin_frame(
     }
 }
 
+/// Continuous 60fps optical disc spin renderer with NO fixed duration (default `RIGHT_STAGE_RECT`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_disc_spin_frame(
+    canvas: &mut Canvas,
+    base_pixels: &[u32],
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    game_title: &str,
+    cover: Option<&DecodedImage>,
+    intro_p: f32,
+    angle_rad: f32,
+) {
+    render_disc_spin_frame_from_rect(
+        canvas,
+        base_pixels,
+        theme,
+        platform,
+        game_title,
+        cover,
+        RIGHT_STAGE_RECT,
+        intro_p,
+        angle_rad,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_cart_fx_fast(
     canvas: &mut Canvas,
@@ -286,6 +366,7 @@ fn render_cart_fx_fast(
     title: &str,
     cover: Option<&DecodedImage>,
     cover_pres: CoverPresentation,
+    origin_rect: (i32, i32, i32, i32),
     accent: u32,
     card_bg: u32,
     surface: u32,
@@ -298,7 +379,7 @@ fn render_cart_fx_fast(
     let cx = SCREEN_W as i32 / 2;
     let cy = SCREEN_H as i32 / 2;
 
-    // Phase 1 (0..0.30): glide & enlarge right-side cartridge to center while dimming UI
+    // Phase 1 (0..0.30): glide/zoom cartridge from `origin_rect` to center while dimming UI
     let intro = if p < 0.30 {
         ease_out_cubic(p / 0.30)
     } else {
@@ -308,7 +389,7 @@ fn render_cart_fx_fast(
     canvas.dim_pixels_into(base_pixels, dim_alpha);
 
     let center_rect = (cx - 196, cy - 224, 392, 412);
-    let (mut sx, mut sy, sw, sh) = lerp_rect(RIGHT_STAGE_RECT, center_rect, intro);
+    let (mut sx, mut sy, sw, sh) = lerp_rect(origin_rect, center_rect, intro);
 
     // Phase 2 (0.30..0.82): two-stage linkslot tactile insertion downward into slot
     if p >= 0.30 {
@@ -373,6 +454,7 @@ fn render_arcade_fx_fast(
     title: &str,
     cover: Option<&DecodedImage>,
     cover_pres: CoverPresentation,
+    origin_rect: (i32, i32, i32, i32),
     accent: u32,
     card_bg: u32,
     surface: u32,
@@ -423,7 +505,7 @@ fn render_arcade_fx_fast(
     canvas.dim_pixels_into(base_pixels, (intro * 228.0) as u8);
 
     let center_rect = (cx - 224, cy - 196, 448, 362);
-    let (sx, sy, sw, sh) = lerp_rect(RIGHT_STAGE_RECT, center_rect, intro);
+    let (sx, sy, sw, sh) = lerp_rect(origin_rect, center_rect, intro);
 
     if cover_pres == CoverPresentation::Raw {
         if let Some(img) = cover {
@@ -468,6 +550,117 @@ fn render_arcade_fx_fast(
     }
 }
 
+/// 现代移植平台（PortMaster / DOS / ScummVM / Flash）专属 60fps 载入动效：
+/// 0.0..0.38 居中放大 → 0.38..0.78 主题光晕 + 底部「正在启动…」扫光进度条 → 0.78..1.0 轻推放大渐黑进入游戏。
+#[allow(clippy::too_many_arguments)]
+fn render_port_fx_fast(
+    canvas: &mut Canvas,
+    base_pixels: &[u32],
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    title: &str,
+    cover: Option<&DecodedImage>,
+    cover_pres: CoverPresentation,
+    origin_rect: (i32, i32, i32, i32),
+    accent: u32,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_muted: u32,
+    hairline: u32,
+    is_light: bool,
+    p: f32,
+) {
+    let cx = SCREEN_W as i32 / 2;
+    let cy = SCREEN_H as i32 / 2;
+
+    let intro = if p < 0.38 {
+        ease_out_cubic(p / 0.38)
+    } else {
+        1.0
+    };
+    canvas.dim_pixels_into(base_pixels, (intro * 226.0) as u8);
+
+    let center_rect = (cx - 190, cy - 220, 380, 404);
+    let (mut sx, mut sy, mut sw, mut sh) = lerp_rect(origin_rect, center_rect, intro);
+
+    // Phase 3 (0.78..1.0): 轻推放大进入游戏画面
+    if p > 0.78 {
+        let push = ease_in_quad((p - 0.78) / 0.22);
+        let grow_w = (push * 34.0).round() as i32;
+        let grow_h = (push * 36.0).round() as i32;
+        sx -= grow_w / 2;
+        sy -= grow_h / 2;
+        sw += grow_w;
+        sh += grow_h;
+    }
+
+    // 柔光外轮廓（居中后平滑浮现）
+    if intro > 0.50 {
+        let glow_t = ((intro - 0.50) / 0.50).clamp(0.0, 1.0);
+        let glow_a = (glow_t * 90.0) as u8;
+        canvas.stroke_round_rect(sx - 3, sy - 3, sw + 6, sh + 6, 18, with_alpha(accent, glow_a));
+    }
+
+    if cover_pres == CoverPresentation::Raw {
+        if let Some(img) = cover {
+            canvas.draw_image_fit(img, sx + 12, sy + 12, sw - 24, sh - 24);
+        } else {
+            render_framed_cover(
+                canvas, theme, platform, title, None, 0.0, accent, card_bg, surface, txt_main,
+                txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+            );
+        }
+    } else {
+        render_framed_cover(
+            canvas, theme, platform, title, cover, 0.0, accent, card_bg, surface, txt_main,
+            txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+        );
+    }
+
+    // 底部现代启动状态胶囊 + 动态扫光进度条（告别街机 COIN · START）
+    if intro > 0.42 {
+        let ui_t = ((intro - 0.42) / 0.58).clamp(0.0, 1.0);
+        let pill_a = (ui_t * 224.0) as u8;
+        let pill_w = 248;
+        let pill_h = 44;
+        let pill_x = cx - pill_w / 2;
+        let pill_y = center_rect.1 + center_rect.3 + 22;
+        canvas.fill_round_rect(pill_x, pill_y, pill_w, pill_h, 22, with_alpha(0x0010_1522, pill_a));
+        canvas.stroke_round_rect(pill_x, pill_y, pill_w, pill_h, 22, with_alpha(accent, pill_a));
+        let lbl_sz = theme.scaled_font(17);
+        canvas.draw_text_centered(
+            cx,
+            pill_y + 8,
+            lbl_sz,
+            with_alpha(0x00F4_F6FA, pill_a),
+            pill_w - 24,
+            "正在启动…",
+        );
+
+        // 胶囊底部极细扫光进度条
+        let bar_w = pill_w - 44;
+        let bar_x = cx - bar_w / 2;
+        let bar_y = pill_y + pill_h - 9;
+        canvas.fill_round_rect(bar_x, bar_y, bar_w, 3, 1, with_alpha(0x00FF_FFFF, (ui_t * 36.0) as u8));
+        let fill_p = ((p - 0.25) / 0.65).clamp(0.08, 1.0);
+        let fill_w = ((bar_w as f32) * fill_p).round().max(12.0) as i32;
+        canvas.fill_round_rect(bar_x, bar_y, fill_w, 3, 1, with_alpha(accent, pill_a));
+    }
+
+    // Phase 3 渐黑收尾
+    if p > 0.78 {
+        let fade = ease_in_quad((p - 0.78) / 0.22);
+        canvas.fill_rect(
+            0,
+            0,
+            SCREEN_W as i32,
+            SCREEN_H as i32,
+            with_alpha(0x0000_0000, (fade * 255.0) as u8),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +682,88 @@ mod tests {
         assert!((b - 0.46).abs() < 1e-4);
         assert!((c - 0.49).abs() < 1e-4);
         assert!((d - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gallery_center_rect_is_horizontally_centered_and_renders_cleanly() {
+        assert_eq!(GALLERY_CENTER_RECT.0 + GALLERY_CENTER_RECT.2 / 2, SCREEN_W as i32 / 2);
+        let mut canvas = Canvas::new();
+        let base = vec![0xFF10_141C; SCREEN_W * SCREEN_H];
+        let theme = ThemeScheme::editorial_dark();
+        for media_type in [MediaType::Cart, MediaType::Disc, MediaType::Arcade] {
+            let plat = PlatformDef {
+                id: "test".into(),
+                name: "Test Platform".into(),
+                rom_dir: "TEST".into(),
+                category: flux_core::PlatformCategory::Handheld,
+                media_type,
+                theme_color: "#38BDF8".into(),
+                led_color: "cyan".into(),
+                runner: flux_core::RunnerKind::Retroarch,
+                core: "test_libretro.so".into(),
+                extensions: vec!["bin".into()],
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                wayland: false,
+                save_rule: None,
+                perf_profile: None,
+            };
+            render_launch_fx_from_rect(
+                &mut canvas,
+                &base,
+                &theme,
+                &plat,
+                "画廊测试",
+                None,
+                CoverPresentation::Framed,
+                GALLERY_CENTER_RECT,
+                0.15,
+            );
+        }
+    }
+
+    #[test]
+    fn ports_launch_fx_renders_cleanly_across_full_progress() {
+        let mut canvas = Canvas::new();
+        let base = vec![0xFF10_141C; SCREEN_W * SCREEN_H];
+        let theme = ThemeScheme::editorial_dark();
+        let ports = PlatformDef {
+            id: "ports".into(),
+            name: "PortMaster".into(),
+            rom_dir: "PORTS".into(),
+            category: flux_core::PlatformCategory::Ports,
+            media_type: MediaType::Arcade,
+            theme_color: "#22C55E".into(),
+            led_color: "green".into(),
+            runner: flux_core::RunnerKind::EmmcBridge,
+            core: "start_portmaster.sh".into(),
+            extensions: vec!["sh".into()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            wayland: false,
+            save_rule: None,
+            perf_profile: None,
+        };
+        for p in [0.0, 0.20, 0.45, 0.65, 0.85, 1.0] {
+            canvas.pixels.fill(0xFF00_0000);
+            render_launch_fx_from_rect(
+                &mut canvas,
+                &base,
+                &theme,
+                &ports,
+                "星露谷物语",
+                None,
+                CoverPresentation::Framed,
+                RIGHT_STAGE_RECT,
+                p,
+            );
+            if p == 1.0 {
+                assert!(
+                    canvas.pixels.iter().all(|&px| px == 0xFF00_0000),
+                    "ports launch fx should fade cleanly to black at p=1.0"
+                );
+            }
+        }
     }
 
     #[test]

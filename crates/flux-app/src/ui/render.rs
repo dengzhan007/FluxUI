@@ -7,7 +7,9 @@
 use super::menu::{PowerAction, SysCategory, SysMenuItem};
 use super::network::NetworkSnapshot;
 use super::page_fx::{PageTransitionFrame, TransitionAxis, render_page_sweep_rail};
-use super::silhouettes::{render_framed_cover, render_platform_media_badge, render_tactile_media};
+use super::silhouettes::{
+    render_framed_cover, render_platform_media_badge_for_platform, render_tactile_media,
+};
 use super::state::{
     AppState, BrowseItem, CategoryTab, CloudSyncOverlayState, CloudSyncStage, DiscSelectState,
     EmmcHookModalState, EmmcHookStatus, NetworkPage, SearchFocus, SearchModalState,
@@ -2110,9 +2112,9 @@ fn render_layout_platform_icon(
         let side = w.min(h).max(20);
         let ox = x + (w - side) / 2;
         let oy = y + (h - side) / 2;
-        render_platform_media_badge(
+        render_platform_media_badge_for_platform(
             canvas,
-            plat.media_type,
+            &plat,
             ox,
             oy,
             side,
@@ -2630,6 +2632,11 @@ fn dim_color_toward_black(color: u32, darken_alpha: u8) -> u32 {
 }
 
 /// Returns `true` if `veil_alpha` was fused directly into the opaque card draw (skipping a second full-card pass).
+struct CoverCardDrawResult {
+    veil_fused: bool,
+    floating_media: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_cover_card_content(
     canvas: &mut Canvas,
@@ -2642,6 +2649,7 @@ fn draw_cover_card_content(
     show_stars: bool,
     show_badges: bool,
     marquee_secs: f32,
+    use_framed: bool,
     cx: i32,
     cy: i32,
     cw: i32,
@@ -2649,11 +2657,11 @@ fn draw_cover_card_content(
     radius: i32,
     title_sz: u16,
     veil_alpha: u8,
-) -> bool {
+) -> CoverCardDrawResult {
     let gold_star = 0xFFFA_CC15;
     let green_live = 0xFF22_C55E;
-    let footer_h = (title_sz as i32 + 16).clamp(32, 48);
-    let art_h = (ch - footer_h).max(24);
+    let footer_h = (title_sz as i32 + 12).clamp(28, 42);
+    let art_h = (ch - footer_h).max(32);
 
     match item {
         BrowseItem::Folder {
@@ -2681,7 +2689,10 @@ fn draw_cover_card_content(
             );
             let ty = cy + art_h + (footer_h - title_sz as i32) / 2;
             canvas.draw_text_centered(cx + cw / 2, ty, title_sz, if selected { pal.txt_main } else { pal.txt_subtle }, cw - 16, name);
-            false
+            CoverCardDrawResult {
+                veil_fused: false,
+                floating_media: false,
+            }
         }
         BrowseItem::Game(row) => {
             let game = &row.game;
@@ -2693,116 +2704,87 @@ fn draw_cover_card_content(
                 .and_then(|p| state.get_cover(p))
                 .map(|img| img as *const DecodedImage);
 
-            let fused_opaque_dark = cover_ptr.is_some_and(|ptr| {
-                let img = unsafe { &*ptr };
-                img.is_opaque && (!is_light || veil_alpha == 0)
-            });
-            let fused_placeholder_dark = cover_ptr.is_none() && (!is_light || veil_alpha == 0);
-            let veil_fused = fused_opaque_dark || fused_placeholder_dark;
-            let effective_veil = if veil_fused { veil_alpha } else { 0 };
+            // 决策 1：仅当 Raw 模式且有封面图时保留平铺圆角原图；
+            // 其余情况（Framed 有封面、或任意模式下无封面）统一接入 `render_framed_cover()`（悬浮无外框）。
+            let is_raw_with_cover = !use_framed && cover_ptr.is_some();
+            let effective_veil: u8;
+            let veil_fused: bool;
+            let floating_media: bool;
 
-            if fused_opaque_dark {
+            if is_raw_with_cover {
                 let img = unsafe { &*cover_ptr.unwrap() };
-                let foot_overlap = radius.min(art_h);
-                let footer_bg = dim_color_toward_black(with_alpha(pal.card_bg, 255), veil_alpha);
-                canvas.fill_round_rect(
-                    cx,
-                    cy + art_h - foot_overlap,
-                    cw,
-                    footer_h + foot_overlap,
-                    radius,
-                    footer_bg,
-                );
-                canvas.draw_image_round_cover_dimmed(img, cx, cy, cw, art_h, radius, veil_alpha);
-            } else if fused_placeholder_dark {
-                // Single-pass opaque placeholder card: pre-blend tint & veil on CPU so
-                // zero full-card alpha read-modify-write passes happen during carousel glide.
-                let foot_overlap = radius.min(art_h);
-                let card_bg_d = dim_color_toward_black(with_alpha(pal.card_bg, 255), effective_veil);
-                let tint = if is_light {
-                    with_alpha(pcol, 42)
+                let fused_opaque_dark = img.is_opaque && (!is_light || veil_alpha == 0);
+                veil_fused = fused_opaque_dark;
+                effective_veil = if veil_fused { veil_alpha } else { 0 };
+                floating_media = false;
+                if fused_opaque_dark {
+                    let foot_overlap = radius.min(art_h);
+                    let footer_bg = dim_color_toward_black(with_alpha(pal.card_bg, 255), veil_alpha);
+                    canvas.fill_round_rect(
+                        cx,
+                        cy + art_h - foot_overlap,
+                        cw,
+                        footer_h + foot_overlap,
+                        radius,
+                        footer_bg,
+                    );
+                    canvas.draw_image_round_cover_dimmed(img, cx, cy, cw, art_h, radius, veil_alpha);
                 } else {
-                    with_alpha(pcol, 68)
-                };
-                let art_bg_d = dim_color_toward_black(blend_pixel(pal.surface, tint), effective_veil);
-                let pcol_d = dim_color_toward_black(pcol, effective_veil);
-                let tag_col_d = dim_color_toward_black(with_alpha(pal.txt_main, 210), effective_veil);
-
-                canvas.fill_round_rect(
-                    cx,
-                    cy + art_h - foot_overlap,
-                    cw,
-                    footer_h + foot_overlap,
-                    radius,
-                    card_bg_d,
-                );
-                canvas.fill_round_rect(cx, cy, cw, art_h, radius, art_bg_d);
-                // Top accent stripe
-                canvas.fill_round_rect(cx + 14, cy + 14, (cw - 28).max(16), 5, 2, pcol_d);
-                // Center platform media emblem
-                let badge_side = (cw.min(art_h) / 3).clamp(28, 64);
-                render_platform_media_badge(
-                    canvas,
-                    plat.media_type,
-                    cx + (cw - badge_side) / 2,
-                    cy + (art_h - badge_side) / 2 - 8,
-                    badge_side,
-                    pcol_d,
-                    card_bg_d,
-                );
-                let tag_sz = theme.scaled_font(15);
-                let tag = plat.id.to_uppercase();
-                canvas.draw_text_centered(
-                    cx + cw / 2,
-                    cy + art_h - 26,
-                    tag_sz,
-                    tag_col_d,
-                    (cw - 16).max(24),
-                    &tag,
-                );
-            } else {
-                canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, 255));
-                if let Some(ptr) = cover_ptr {
-                    let img = unsafe { &*ptr };
+                    canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(pal.card_bg, 255));
                     canvas.draw_image_round_cover(img, cx + 4, cy + 4, cw - 8, art_h - 4, (radius - 3).max(4));
-                } else {
-                    // Light-theme translucent veil path keeps exact original tint + post-veil order
-                    let art_x = cx + 4;
-                    let art_y = cy + 4;
-                    let art_w = (cw - 8).max(12);
-                    let art_inner_h = (art_h - 4).max(16);
-                    let art_r = (radius - 3).max(4);
-                    let tint = if is_light {
-                        with_alpha(pcol, 42)
-                    } else {
-                        with_alpha(pcol, 68)
-                    };
-                    let art_bg = blend_pixel(pal.surface, tint);
-                    canvas.fill_round_rect(art_x, art_y, art_w, art_inner_h, art_r, art_bg);
-                    // Top accent stripe
-                    canvas.fill_round_rect(art_x + 12, art_y + 12, (art_w - 24).max(16), 5, 2, pcol);
-                    // Center platform media emblem
-                    let badge_side = (art_w.min(art_inner_h) / 3).clamp(28, 64);
-                    render_platform_media_badge(
-                        canvas,
-                        plat.media_type,
-                        art_x + (art_w - badge_side) / 2,
-                        art_y + (art_inner_h - badge_side) / 2 - 8,
-                        badge_side,
-                        pcol,
-                        pal.card_bg,
-                    );
-                    let tag_sz = theme.scaled_font(15);
-                    let tag = plat.id.to_uppercase();
-                    canvas.draw_text_centered(
-                        art_x + art_w / 2,
-                        art_y + art_inner_h - 26,
-                        tag_sz,
-                        with_alpha(pal.txt_main, 210),
-                        art_w - 16,
-                        &tag,
-                    );
                 }
+            } else {
+                // 悬浮实体载体：去掉大黑/灰卡片外框，仅对聚焦卡渲染投影（邻卡/小卡强制 0.0 保 60fps）。
+                // 通过直接压暗实体颜色实现景深，避免矩形半透明遮罩在光盘/卡带周围留下方框暗影。
+                floating_media = true;
+                veil_fused = true;
+                effective_veil = veil_alpha;
+                let shadow = if selected {
+                    theme.shadow_strength.max(0.35)
+                } else {
+                    0.0
+                };
+                let dim = |c: u32| -> u32 {
+                    if veil_alpha > 0 {
+                        dim_color_toward_black(c, veil_alpha)
+                    } else {
+                        c
+                    }
+                };
+                let eff_accent = dim(pcol);
+                let eff_card_bg = dim(pal.card_bg);
+                let eff_surface = dim(pal.surface);
+                let eff_txt_main = dim(pal.txt_main);
+                let eff_txt_subtle = dim(pal.txt_subtle);
+                let eff_hairline = with_alpha(
+                    if is_light { 0x0000_0000 } else { 0x00FF_FFFF },
+                    if veil_alpha > 0 {
+                        ((40u32 * (255 - veil_alpha as u32)) / 255) as u8
+                    } else {
+                        40
+                    },
+                );
+                let img_opt = cover_ptr.map(|ptr| unsafe { &*ptr });
+                render_framed_cover(
+                    canvas,
+                    theme,
+                    plat,
+                    &game.title,
+                    img_opt,
+                    0.0,
+                    eff_accent,
+                    eff_card_bg,
+                    eff_surface,
+                    eff_txt_main,
+                    eff_txt_subtle,
+                    eff_hairline,
+                    shadow,
+                    is_light,
+                    cx,
+                    cy,
+                    cw,
+                    art_h,
+                );
             }
 
             if show_stars && state.play_stats.is_favorite(&game.rom_path.to_string_lossy()) {
@@ -2836,7 +2818,10 @@ fn draw_cover_card_content(
             } else {
                 canvas.draw_text_centered(cx + cw / 2, ty, title_sz, tcol, (cw - 16).max(24), &game.title);
             }
-            veil_fused
+            CoverCardDrawResult {
+                veil_fused,
+                floating_media,
+            }
         }
     }
 }
@@ -2881,6 +2866,12 @@ fn render_layout_game_list_grid(
     let base_sz = theme.scaled_font(el.effective_font_size(18));
     let sel_sz = theme.scaled_font(el.selected_font_size.unwrap_or_else(|| el.effective_font_size(18) + 2));
 
+    let use_framed = match el.cover_mode {
+        CoverMode::Framed => true,
+        CoverMode::Raw => false,
+        CoverMode::Auto => state.user_prefs.cover_presentation == CoverPresentation::Framed,
+    };
+
     for (slot, item) in browse_items.iter().skip(page_offset).take(per_page).enumerate() {
         let abs_idx = page_offset + slot;
         let selected = abs_idx == clamped_idx;
@@ -2889,10 +2880,7 @@ fn render_layout_game_list_grid(
         let cx = x + col * (cell_w + gap);
         let cy = y + row * (cell_h + gap);
 
-        if selected {
-            canvas.draw_drop_shadow(cx, cy, cell_w, cell_h, radius, theme.shadow_strength);
-        }
-        draw_cover_card_content(
+        let res = draw_cover_card_content(
             canvas,
             state,
             theme,
@@ -2903,6 +2891,7 @@ fn render_layout_game_list_grid(
             el.show_stars,
             el.show_badges,
             marquee_secs,
+            use_framed,
             cx,
             cy,
             cell_w,
@@ -2911,6 +2900,9 @@ fn render_layout_game_list_grid(
             if selected { sel_sz } else { base_sz },
             0,
         );
+        if selected && !res.floating_media {
+            canvas.draw_drop_shadow(cx, cy, cell_w, cell_h, radius, theme.shadow_strength);
+        }
 
         if selected {
             match el.selection_style {
@@ -2963,11 +2955,16 @@ fn render_layout_game_list_carousel(
     let gap = el.gap.clamp(8, 40) as f32;
     let radius = el.radius.max(12);
 
-    let center_h = (h as f32) * 0.90;
-    let center_w = (center_h * 0.78).min((w as f32) * 0.36);
-    let step1 = center_w * 0.5 + gap + center_w * 0.78 * 0.5;
-    let step2 = center_w * 0.64 + gap;
+    let center_h = (h as f32) * 0.94;
+    let center_w = (center_h * 0.98).min((w as f32) * 0.36);
+    let step1 = center_w * 0.5 + gap + center_w * 0.76 * 0.5;
+    let step2 = center_w * 0.60 + gap;
     let carousel_off = state.carousel_offset;
+    let use_framed = match el.cover_mode {
+        CoverMode::Framed => true,
+        CoverMode::Raw => false,
+        CoverMode::Auto => state.user_prefs.cover_presentation == CoverPresentation::Framed,
+    };
 
     let unsel_sz = theme.scaled_font(el.effective_font_size(18));
     let sel_sz = theme.scaled_font(el.selected_font_size.unwrap_or_else(|| el.effective_font_size(18) + 4));
@@ -3010,18 +3007,14 @@ fn render_layout_game_list_carousel(
 
         let focus_weight = (1.0 - abs_d).clamp(0.0, 1.0);
         let selected = abs_d < 0.5;
-        if abs_d < 1.5 {
-            let shadow = theme.shadow_strength * (0.45 + 0.55 * focus_weight);
-            canvas.draw_drop_shadow(cx, cy, cw, ch, radius, shadow);
-        }
 
         let veil_alpha = if is_light {
             (abs_d * 34.0).clamp(0.0, 95.0).round() as u8
         } else {
-            (abs_d * 46.0).clamp(0.0, 125.0).round() as u8
+            (abs_d * 52.0).clamp(0.0, 130.0).round() as u8
         };
 
-        let veil_fused = draw_cover_card_content(
+        let res = draw_cover_card_content(
             canvas,
             state,
             theme,
@@ -3032,6 +3025,7 @@ fn render_layout_game_list_carousel(
             el.show_stars,
             el.show_badges,
             marquee_secs,
+            use_framed,
             cx,
             cy,
             cw,
@@ -3041,12 +3035,26 @@ fn render_layout_game_list_carousel(
             veil_alpha,
         );
 
-        if !veil_fused && veil_alpha > 0 {
+        if !res.veil_fused && veil_alpha > 0 {
             let veil_rgb = if is_light { 0x00F6_F4EE } else { 0x0006_080D };
             canvas.fill_round_rect(cx, cy, cw, ch, radius, with_alpha(veil_rgb, veil_alpha));
         }
 
-        if focus_weight > 0.02 {
+        if res.floating_media {
+            // 悬浮实体载体不套矩形边框；聚焦态用标题下方精致强调短条提示
+            if focus_weight > 0.02 && el.selection_style != SelectionStyle::None {
+                let accent_a = (255.0 * focus_weight).round().clamp(0.0, 255.0) as u8;
+                let bar_w = ((cw as f32 * 0.38).round() as i32).clamp(48, 136);
+                canvas.fill_round_rect(
+                    cx + (cw - bar_w) / 2,
+                    cy + ch - 3,
+                    bar_w,
+                    3,
+                    2,
+                    with_alpha(pal.accent, accent_a),
+                );
+            }
+        } else if focus_weight > 0.02 {
             let accent_a = (255.0 * focus_weight).round().clamp(0.0, 255.0) as u8;
             let inner_a = (210.0 * focus_weight).round().clamp(0.0, 255.0) as u8;
             match el.selection_style {
@@ -3698,7 +3706,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx - 7, cy - 1, 10, 2, with_alpha(color, 190));
             canvas.fill_rect(cx - 7, cy + 3, 12, 2, with_alpha(color, 150));
         }
-        SysMenuItem::SystemVolume | SysMenuItem::UiSfx | SysMenuItem::BgmToggle | SysMenuItem::BgmVolume => {
+        SysMenuItem::SystemVolume | SysMenuItem::UiSfx | SysMenuItem::BgmToggle => {
             canvas.fill_round_rect(cx - 7, cy - 3, 4, 6, 1, color);
             canvas.fill_round_rect(cx - 4, cy - 5, 4, 10, 1, color);
             canvas.fill_rect(cx + 2, cy - 3, 2, 6, color);
@@ -3890,9 +3898,9 @@ fn render_platform_grid(
             } else {
                 card_bg
             };
-            render_platform_media_badge(
+            render_platform_media_badge_for_platform(
                 canvas,
-                plat.media_type,
+                plat,
                 cx + card_w - 52,
                 cy + (card_h - 38) / 2,
                 38,
@@ -4124,13 +4132,10 @@ fn sys_item_value_label(
         }
         SysMenuItem::BgmToggle => {
             if state.user_prefs.bgm_enabled {
-                "◀  开启  ▶".into()
+                "◀  开 (跟随系统音量)  ▶".into()
             } else {
-                "◀  关闭  ▶".into()
+                "◀  已关闭  ▶".into()
             }
-        }
-        SysMenuItem::BgmVolume => {
-            format!("◀  {}%  ▶", state.user_prefs.effective_bgm_volume())
         }
         SysMenuItem::MainControlsHelp => "A 查看 ›".into(),
         SysMenuItem::FastForwardRate => {

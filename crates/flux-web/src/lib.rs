@@ -18,8 +18,8 @@ use flux_cloud::{
     sync_platform_with_games, test_webdav_connection_in,
 };
 use flux_core::{
-    PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, find_platform_dir,
-    matches_query, scan_library, scan_platform,
+    PlatformCatalog, PlatformDef, PlayStatsStore, discover_emmc_cores, execute_pegasus_import,
+    find_platform_dir, matches_query, plan_pegasus_import, scan_library, scan_platform,
 };
 use flux_led::{extract_dominant_color_argb, led_preset_hex, nearest_led_color};
 use flux_libretro::{
@@ -2590,6 +2590,151 @@ fn handle_request(
                 Err(e) => err_response(400, e),
             }
         }
+        (Method::Post, "/api/pegasus/preview") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(bytes) => {
+                #[derive(Deserialize)]
+                struct PegasusPreviewReq {
+                    platform_id: String,
+                    source_dir: String,
+                }
+                match serde_json::from_slice::<PegasusPreviewReq>(&bytes) {
+                    Ok(body) => {
+                        let plat_id = body.platform_id.trim();
+                        let src_str = body.source_dir.trim();
+                        if plat_id.is_empty() || src_str.is_empty() {
+                            err_response(400, "platform_id and source_dir are required")
+                        } else {
+                            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+                            let Some(plat) = find_platform(&catalog, plat_id).cloned() else {
+                                let _ = req.respond(err_response(404, "unknown platform_id"));
+                                return;
+                            };
+                            let src_path = PathBuf::from(src_str);
+                            if !src_path.is_dir() {
+                                err_response(400, "source_dir does not exist or is not a directory")
+                            } else {
+                                match plan_pegasus_import(
+                                    &src_path,
+                                    &plat.id,
+                                    &plat.rom_dir,
+                                    &ctx.games_dir,
+                                ) {
+                                    Ok(plan) => {
+                                        let covers_found = plan
+                                            .items
+                                            .iter()
+                                            .filter(|i| i.src_cover.is_some())
+                                            .count();
+                                        let items: Vec<serde_json::Value> = plan
+                                            .items
+                                            .iter()
+                                            .map(|i| {
+                                                json!({
+                                                    "title": i.title,
+                                                    "rom_stem": i.rom_stem,
+                                                    "src_rom": i.src_rom,
+                                                    "dst_rom": i.dst_rom,
+                                                    "has_cover": i.src_cover.is_some(),
+                                                    "dst_cover": i.dst_cover,
+                                                    "developer": i.developer,
+                                                    "genre": i.genre,
+                                                    "release": i.release,
+                                                })
+                                            })
+                                            .collect();
+                                        json_response(
+                                            200,
+                                            json!({
+                                                "ok": true,
+                                                "platform_id": plan.platform_id,
+                                                "rom_dir_name": plan.rom_dir_name,
+                                                "collection_name": plan.collection_name,
+                                                "metadata_file": plan.metadata_file,
+                                                "total_items": items.len(),
+                                                "covers_found": covers_found,
+                                                "missing_roms": plan.missing_roms,
+                                                "items": items,
+                                            }),
+                                        )
+                                    }
+                                    Err(e) => err_response(400, &e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/pegasus/import") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(bytes) => {
+                #[derive(Deserialize)]
+                struct PegasusImportReq {
+                    platform_id: String,
+                    source_dir: String,
+                    #[serde(default)]
+                    overwrite: bool,
+                }
+                match serde_json::from_slice::<PegasusImportReq>(&bytes) {
+                    Ok(body) => {
+                        let plat_id = body.platform_id.trim();
+                        let src_str = body.source_dir.trim();
+                        if plat_id.is_empty() || src_str.is_empty() {
+                            err_response(400, "platform_id and source_dir are required")
+                        } else {
+                            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+                            let Some(plat) = find_platform(&catalog, plat_id).cloned() else {
+                                let _ = req.respond(err_response(404, "unknown platform_id"));
+                                return;
+                            };
+                            let src_path = PathBuf::from(src_str);
+                            if !src_path.is_dir() {
+                                err_response(400, "source_dir does not exist or is not a directory")
+                            } else {
+                                match plan_pegasus_import(
+                                    &src_path,
+                                    &plat.id,
+                                    &plat.rom_dir,
+                                    &ctx.games_dir,
+                                ) {
+                                    Ok(plan) => {
+                                        let missing_roms = plan.missing_roms.clone();
+                                        match execute_pegasus_import(
+                                            &plan,
+                                            &ctx.games_dir,
+                                            body.overwrite,
+                                        ) {
+                                            Ok(rep) => {
+                                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                                json_response(
+                                                    200,
+                                                    json!({
+                                                        "ok": true,
+                                                        "platform_id": rep.platform_id,
+                                                        "roms_copied": rep.roms_copied,
+                                                        "roms_skipped": rep.roms_skipped,
+                                                        "covers_copied": rep.covers_copied,
+                                                        "covers_skipped": rep.covers_skipped,
+                                                        "metadata_entries_written": rep.metadata_entries_written,
+                                                        "metadata_sidecar_path": rep.metadata_sidecar_path,
+                                                        "missing_roms": missing_roms,
+                                                    }),
+                                                )
+                                            }
+                                            Err(e) => err_response(500, &e),
+                                        }
+                                    }
+                                    Err(e) => err_response(400, &e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
         (Method::Post, "/api/covers/upload") => {
             let plat_id = header_val(&req, "X-Platform-Id").unwrap_or_default();
             let raw_stem = header_val(&req, "X-Rom-Stem").unwrap_or_default();
@@ -4676,6 +4821,138 @@ args = ["--mod", "{mod_dir}", "{rom}"]
             Some(v) => std::env::set_var("FLUXUI_CORES_DIR", v),
             None => std::env::remove_var("FLUXUI_CORES_DIR"),
         }
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pegasus_preview_and_import_endpoints_copy_roms_covers_and_chinese_meta() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_web_pegasus_test_{nanos}"));
+        let cfg = root.join("cfg");
+        let games = root.join("Roms");
+        let src = root.join("pegasus_gba");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&games).unwrap();
+        fs::create_dir_all(src.join("media/zelda_minish")).unwrap();
+
+        fs::write(src.join("zelda_minish.gba"), b"GBA_ROM").unwrap();
+        fs::write(src.join("media/zelda_minish/boxFront.png"), b"PNG_BYTES").unwrap();
+        fs::write(
+            src.join("metadata.pegasus.txt"),
+            "collection: Game Boy Advance\nshortname: gba\n\ngame: 塞尔达传说 缩小帽\nfile: zelda_minish.gba\ndeveloper: Capcom\ndescription: 经典佳作\n\ngame: 缺失ROM\nfile: missing.gba\n",
+        )
+        .unwrap();
+
+        let base_plat = cfg.join("platforms.toml");
+        fs::write(
+            &base_plat,
+            r##"
+[[platforms]]
+id = "gba"
+name = "Game Boy Advance"
+category = "handheld"
+media_type = "cart"
+theme_color = "#6366F1"
+led_color = "blue"
+rom_dir = "GBA"
+extensions = ["gba", "zip"]
+runner = "retroarch"
+core = "mgba_libretro.so"
+"##,
+        )
+        .unwrap();
+
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: cfg.join("user.toml"),
+            play_stats_path: cfg.join("play_stats.json"),
+            wallpapers_dir: cfg.join("wallpapers"),
+            fonts_dir: cfg.join("fonts"),
+            platforms_overlay_dir: cfg.join("platforms"),
+            base_platforms_path: base_plat,
+            themes_root: cfg.join("themes"),
+            mods_roots: vec![],
+            games_dir: games.clone(),
+            cloud_config_path: cfg.join("cloud.toml"),
+            saves_dir: cfg.join("saves"),
+            bezels_dir: cfg.join("bezels"),
+            cheats_dir: cfg.join("cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+            netplay: NetplayManager::new(),
+        };
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // 1. Preview
+        let payload = serde_json::to_vec(&json!({
+            "platform_id": "gba",
+            "source_dir": src.to_string_lossy(),
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/pegasus/preview",
+            &[("Content-Type", "application/json")],
+            &payload,
+        );
+        assert_eq!(code, 200, "preview failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["total_items"], 1);
+        assert_eq!(v["covers_found"], 1);
+        assert_eq!(v["missing_roms"], json!(["missing.gba"]));
+        assert_eq!(v["items"][0]["title"], "塞尔达传说 缩小帽");
+
+        // 2. Import
+        let imp_payload = serde_json::to_vec(&json!({
+            "platform_id": "gba",
+            "source_dir": src.to_string_lossy(),
+            "overwrite": false,
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/pegasus/import",
+            &[("Content-Type", "application/json")],
+            &imp_payload,
+        );
+        assert_eq!(code, 200, "import failed: {body}");
+        let r: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(r["roms_copied"], 1);
+        assert_eq!(r["covers_copied"], 1);
+        assert_eq!(r["metadata_entries_written"], 1);
+        assert!(games.join("GBA/zelda_minish.gba").is_file());
+        assert!(games.join("GBA/Imgs/zelda_minish.png").is_file());
+        assert!(games.join("GBA/pegasus_meta.json").is_file());
+        assert!(reload_seq.load(Ordering::Acquire) >= 1);
+
+        // 3. Unknown platform returns 404
+        let bad = serde_json::to_vec(&json!({
+            "platform_id": "nonexistent",
+            "source_dir": src.to_string_lossy(),
+        }))
+        .unwrap();
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/pegasus/preview",
+            &[("Content-Type", "application/json")],
+            &bad,
+        );
+        assert_eq!(code, 404);
+
         drop(handle);
         let _ = fs::remove_dir_all(&root);
     }

@@ -1802,12 +1802,6 @@ impl AppState {
         self.save_user_prefs();
     }
 
-    pub fn adjust_bgm_volume(&mut self, delta: i8) {
-        let cur = self.user_prefs.effective_bgm_volume() as i16;
-        self.user_prefs.bgm_volume = (cur + delta as i16).clamp(0, 100) as u8;
-        self.save_user_prefs();
-    }
-
     pub fn adjust_volume(&mut self, delta: i8) {
         let next = (self.system_volume as i16 + delta as i16).clamp(0, 100) as u8;
         self.system_volume = next;

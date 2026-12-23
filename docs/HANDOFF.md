@@ -1,177 +1,77 @@
-# FluxUI ↔ Antigravity Handoff
+# Antigravity Handoff — PR #69 拍板执行：打通 `cover-gallery` / `Grid` 实体卡带、光盘与 Ports 渲染
 
-- **Active Owner**: `Gemini-Web` (PR #68 3-item visual polish bundle + symmetric game transitions verified on CI & Pocket AIS real device; ready for review/merge confirmation)
-- **Branch**: `feat/wifi-fan-icon` (PR #68, based on `main` @ `06546f3b`)
-- **Safety Boundary**: **Strictly no writes to internal eMMC (`/dev/mmcblk0`). Never push directly to `main`; never merge PR without explicit user approval.**
-
-## 已由 `Gemini-Web` 完成的部分
-
-- `crates/flux-app/src/ui/page_fx.rs`：已实现零堆分配、60 FPS 级分平台进/出游戏过渡渲染引擎及 3 个单测：
-  - `LaunchTransitionStyle::{Crt, HandheldLcd}` + `LaunchTransitionStyle::for_platform_category(PlatformCategory)`（`Handheld` → `HandheldLcd`，其余家用机/街机/移植 → `Crt`）
-  - `LaunchTransitionDir::{EnterGame, ExitGame}`
-  - `launch_transition_duration_ms(AnimationSpeed)`（`Full => 300ms`, `Fast => 170ms`, `Off => 0ms`）
-  - `render_launch_transition_frame(canvas, snapshot, style, dir, progress, accent)`：CRT 两段式（纵向压扁伴随荧光增亮 + 横向收束至中心光点熄灭）与掌机 LCD 柔和背光淡入淡出（带微弱边缘暗角）。
+> **PR**: `dengzhan007/FluxUI#69` (`feat/menu-ux-bgm-gallery-pegasus`)  
+> **Active Owner**: `Gemini-Web`  
+> **前序状态**: `9f7be89` 已完成 `silhouettes.rs` + `launch_fx.rs` 重构（CI Run #51318786698 **270/270 全绿、0 warnings**）。实机排查定位到根因：用户当前实机使用 `theme_id = "cover-gallery"`（`ListStyle::Carousel`），而 `crates/flux-app/src/ui/render.rs:2634-2845` 的 `draw_cover_card_content()` **完全绕过了 `silhouettes.rs`**，仍画纯色方框 + `28–64px` 小图标。  
+> **目标**: 打通 `cover-gallery` 与 `Grid` 到新版 `silhouettes.rs` 的渲染管线、放大实体载体在画廊里的视觉占比、补齐现代移植平台图标与 `--dump-frame` 验收快照，部署实机确认（**仍不合并 PR #69，待用户确认实机效果后再合并**）。
 
 ---
 
-## 待 `Antigravity` 完成的 3 项接线与实现
+## 1. 上游 5 项问题正式拍板结论（`Gemini-Web` → `Antigravity`）
 
-### Task 1 — 将状态栏与设置菜单中的 4 处“手机信号柱”统一替换为标准扇形 Wi-Fi 图标（`crates/flux-app/src/ui/render.rs`）
+### 决策 1：`cover-gallery`（`ListStyle::Carousel`）与 `ListStyle::Grid` 全部接入 `silhouettes.rs`（稳 60fps）
+- **`draw_cover_card_content()`（`crates/flux-app/src/ui/render.rs:2634-2845`）必须接入 `render_framed_cover()`**：
+  - 当 `cover_pres == CoverPresentation::Raw` 且**有封面图**时：保留原有圆角原图逻辑（`draw_image_round_cover_dimmed`）。
+  - 其余所有情况（**`CoverPresentation::Framed` 有封面**、或**任何模式下无封面**）：统一调用 `render_framed_cover()`（无封面时其内部自动路由到 `render_tactile_media()`，覆盖新版模压卡带、丝印光盘、街机框体、与 Ports 现代收藏盒）。
+- **RK3562 60fps 性能护栏**：
+  - **居中聚焦卡（`is_focused == true`）**：`shadow_strength` 使用正常柔和投影（或 `0.35`）；
+  - **左右邻卡与 `Grid` 小卡（`is_focused == false`）**：**强制传 `shadow_strength = 0.0`**（省去最耗 CPU 的多层半透明扩散阴影，单张卡带/光盘 CPU 耗时 `<0.4ms`，5 张轮播卡总计 `<2ms`，稳稳 60fps）。
+  - **景深暗化融合（`veil_alpha`）**：邻卡绘制完成后，若 `veil_alpha > 0`，在卡片边界内叠一层半透明背景色遮罩（`with_alpha(bg_color, veil_alpha)`）或轻度压暗，**不要**在聚焦切换瞬间从扁平框跳变成卡带，保证左右滑动全程都是实体卡带/光盘/Ports 造型。
 
-1. **新增抗锯齿扇形 Wi-Fi 矢量绘制函数 `draw_wifi_icon`**（零堆分配、`<0.01ms`）：
-   ```rust
-   /// Crisp anti-aliased fan-shaped Wi-Fi icon (bottom dot + 3 concentric 90° upward arcs).
-   /// `cx` is horizontal center; `bottom_y` is the baseline near the bottom of the dot.
-   /// When `connected == false`, draws a subtle diagonal slash across the muted fan.
-   fn draw_wifi_icon(
-       canvas: &mut Canvas,
-       cx: i32,
-       bottom_y: i32,
-       scale: f32,
-       color: u32,
-       connected: bool,
-   ) {
-       let base_a = ((color >> 24) & 0xFF) as f32;
-       if base_a <= 0.5 || scale <= 0.1 {
-           return;
-       }
-       let rgb = color & 0x00FF_FFFF;
-       let dot_cy = bottom_y - (2.0 * scale).round() as i32;
-       let dot_r = (1.9 * scale).max(1.2);
-       let radii = [5.4 * scale, 9.2 * scale, 13.0 * scale];
-       let half_thick = (1.05 * scale).max(0.85);
-       let max_r = (radii[2] + half_thick + 2.0).ceil() as i32;
+### 决策 2：彻底解决「看起来偏小」的问题（去掉多余外框 + 放宽缩放上限）
+- **去掉“框中套框”**：在 `cover-gallery`（`ListStyle::Carousel`）下，当走 `render_framed_cover()` 渲染实体卡带/光盘/Ports 时，**不要再在实体外壳外面画一层大黑/灰卡片底板**！直接把整个卡片舞台区域（减去底部极简标题区后）交给 `render_framed_cover()`，让卡带、光盘、Ports 盒本身作为悬浮主角展示。
+- **放宽 `silhouettes.rs` 内部留白与缩放上限**：
+  - `render_framed_cover` 与 `render_style_tactile` 的内边距收紧为 `pad_w = (w - 8).max(72)`、`pad_h = (h - 8).max(72)`（原先扣了 `20 / 16`）。
+  - `render_style_tactile` 中 `MediaType::Cart`、`render_modern_port_tactile` 的缩放上限从 `.min(1.06)` 放宽到 **`.min(1.26)`**，`MediaType::Disc` 的 `max_r` 上限从 `168` 放宽到 **`188`**；同时将 `cw / ch` 最小尺寸下限从 `120` 放宽到 **`84`**（以完美适配 `Grid` 小卡不溢出）。
+  - 确认 `cover-gallery` 居中聚焦卡的实体渲染区与 `launch_fx::GALLERY_CENTER_RECT`（`(342, 198, 340, 352)`）中心对齐、体量一致，点 `A` 启动时无跳变。
 
-       let x0 = (cx - max_r).max(0);
-       let x1 = (cx + max_r).min(SCREEN_W as i32 - 1);
-       let y0 = (dot_cy - max_r).max(0);
-       let y1 = (dot_cy + (dot_r + 1.5).ceil() as i32).min(SCREEN_H as i32 - 1);
+### 决策 3：`render_platform_media_badge` 补充现代移植平台图标
+- 在 `silhouettes.rs` 新增 `pub fn render_platform_media_badge_for_platform(canvas, platform, x, y, size, primary, secondary)`（保留旧 `render_platform_media_badge` 不破坏既有调用与单测）：
+  - 当 `is_modern_port_platform(platform)` 为 `true` 时，绘制精致的**现代极简收藏盒图标**（圆角外框 + 顶部 2px 主题色条 + 居中精简播放三角/菱形点）。
+  - 在平台网格弹窗（`render.rs`）中改调 `render_platform_media_badge_for_platform`，让 `Ports` / `DOS` / `ScummVM` / `Flash` 不再显示街机或卡带小图标。
 
-       for py in y0..=y1 {
-           let dy = (py - dot_cy) as f32;
-           let row = py as usize * SCREEN_W;
-           for px in x0..=x1 {
-               let dx = (px - cx) as f32;
-               let dist = (dx * dx + dy * dy).sqrt();
-               let mut cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
-               if dy < 0.0 {
-                   let cone = ((-dy - dx.abs()) * 0.85 + 0.5).clamp(0.0, 1.0);
-                   if cone > 0.0 {
-                       for &r in &radii {
-                           let arc_cov =
-                               (half_thick + 0.55 - (dist - r).abs()).clamp(0.0, 1.0) * cone;
-                           if arc_cov > cov {
-                               cov = arc_cov;
-                           }
-                       }
-                   }
-               }
-               if cov > 0.01 {
-                   let a = (base_a * cov).round().clamp(0.0, 255.0) as u32;
-                   if a > 0 {
-                       let src = (a << 24) | rgb;
-                       canvas.pixels[row + px as usize] =
-                           blend_pixel(canvas.pixels[row + px as usize], src);
-                   }
-               }
-           }
-       }
+### 决策 4：扩展 `--dump-frame` 验收快照
+- 在现有 6 张快照基础上新增 2 张，确保后续任何视觉回归一眼可见：
+  - `07-gallery-main.png`：`cover-gallery` 主题主界面（建议分别展示或以 `gba` / `ports` 为聚焦卡，验证轮播中实体卡带/收藏盒的体量与无框悬浮质感）。
+  - `08-launch-ports.png`：`ports`（PortMaster）启动动效中段（`p = 0.55`，验证现代收藏盒 + `正在启动…` 扫光进度条）。
 
-       if !connected {
-           let s_r = (8.0 * scale).round() as i32;
-           let mid_y = dot_cy - (6.0 * scale).round() as i32;
-           for i in -s_r..=s_r {
-               let sx = cx + i;
-               let sy = mid_y + i;
-               for oy in 0..=1 {
-                   let py = sy + oy;
-                   if sx >= 0 && sx < SCREEN_W as i32 && py >= 0 && py < SCREEN_H as i32 {
-                       let idx = py as usize * SCREEN_W + sx as usize;
-                       canvas.pixels[idx] = blend_pixel(canvas.pixels[idx], with_alpha(rgb, 185));
-                   }
-               }
-           }
-       }
-   }
-   ```
-2. **替换全部 4 处旧竖条绘制**：
-   - **`render_status_cluster`**（经典主题 & 设置菜单顶部栏右上角）：
-     ```rust
-     let wifi_col = if sys.wifi_up { accent } else { with_alpha(txt_subtle, 105) };
-     draw_wifi_icon(canvas, rx - 11, 35, 1.0, wifi_col, sys.wifi_up);
-     ```
-   - **`render_layout_status_bar`**（声明式主题如 `cover-gallery` 右上角）：
-     ```rust
-     if rx - 22 >= x {
-         let wifi_col = if sys.wifi_up {
-             pal.accent
-         } else {
-             with_alpha(pal.txt_subtle, 105)
-         };
-         draw_wifi_icon(canvas, rx - 11, cy + 8, 1.0, wifi_col, sys.wifi_up);
-     }
-     ```
-   - **`draw_category_icon` (`SysCategory::Network`)**：`draw_wifi_icon(canvas, cx, cy + 8, 0.95, color, true);`
-   - **`draw_item_icon` (`SysMenuItem::WifiManager | SysMenuItem::NetworkServices`)**：`draw_wifi_icon(canvas, cx, cy + 6, 0.72, color, true);`
-3. **补充单测**：在 `render.rs` `#[cfg(test)] mod tests` 新增 `wifi_icon_renders_fan_arcs_connected_and_disconnected`。
-
-### Task 2 — 分平台进/出游戏过渡动画接线（`crates/flux-app/src/ui/mod.rs`）
-
-1. 复用已在 `page_fx.rs` 实现的 `LaunchTransitionStyle`、`LaunchTransitionDir`、`launch_transition_duration_ms`、`render_launch_transition_frame`（接线完成后可移除 `page_fx.rs` 中对应的 `#[allow(dead_code)]`）。
-2. 在 `crates/flux-app/src/ui/mod.rs` 添加轻量 helper（如 `play_launch_transition`）：
-   - 当 `launch_transition_duration_ms(state.user_prefs.animation_speed) == 0` 时直接返回（不阻塞）。
-   - **进入游戏前（`EnterGame`）**：在释放 DRM / 启动模拟器子进程之前，抓取当前 `canvas.pixels` 作为 `snapshot`，根据当前平台 `platform.category` 计算 `LaunchTransitionStyle::for_platform_category(platform.category)`，以 `Instant::now()` 驱动循环渲染并 `present` 每一帧直至 `progress >= 1.0`（最后一帧落纯黑，再移交显示控制权给模拟器）。
-   - **退出游戏返回 UI（`ExitGame`）**：在重新接管显示并完成第一帧 UI `render(...)` 后，以该帧 `canvas.pixels` 作为 `snapshot` 播放 `ExitGame`（从纯黑 CRT 展开 / LCD 背光渐亮至完整 UI）。
-   - **开机 `FastResume`**：保持零额外阻塞，不播放 `EnterGame` 动画。
-
-### Task 3 — 摇杆灯呼吸频率档位标注（`crates/flux-app/src/ui/render.rs`）
-
-1. 基于 Pocket AIS UART1 LED MCU 实测标定周期（无独立速度字节，亮度档位直接决定呼吸周期）：
-   - `1` → `"~1.3s"`
-   - `2` → `"~2.5s"`
-   - `3` → `"~4.3s"`
-   - `4` → `"~5.7s"`
-2. 在 `render.rs` 新增 helper `led_breath_period_label(brightness: u8) -> &'static str`（含单测），并更新 `sys_item_value_label` 中两处文案：
-   - 当 `matches!(state.user_prefs.led_effect, LedEffect::Breath | LedEffect::RainbowBreath)` 时：
-     - `SysMenuItem::LedControl`（开启态）显示：`format!("◀  开 · {} · 亮度 {}/4 (呼吸 {})  ▶", state.led_source_label(), bri, led_breath_period_label(bri))`
-     - `SysMenuItem::LedEffect` 显示：`format!("◀  {} ({} · 随亮度调节)  ▶", state.user_prefs.led_effect.label(), led_breath_period_label(bri))`
-   - 其它灯效（`Solid` / `Rainbow`）保持原有简洁文案不变。
-
-## Verification Checklist (for `Antigravity`)
-
-1. 推送至 `feat/wifi-fan-icon`，确认 GitHub Actions `Host Check & Test` 与 `Build Pocket AIS (aarch64)` 双绿且零 Rust 警告。
-2. 部署至 Pocket AIS 实机验证：
-   - **Wi-Fi 图标**：`cover-gallery`、`editorial-dark`、系统设置顶部栏、设置「网络」分类与「Wi-Fi / 网络服务」项均显示清晰扇形 Wi-Fi（联网高亮、断网灰暗带斜杠）。
-   - **分平台过渡**：进入/退出 GBA/PSP（`Handheld`）显示流畅 LCD 背光渐暗/渐亮；进入/退出 FC/SFC/PS1/街机显示 CRT 纵向收束 + 中心光点熄灭/展开；切换 `AnimationSpeed::Off` 后零延迟跳过。
-   - **摇杆灯呼吸周期**：设置中切到「硬件呼吸」或「彩虹呼吸」时，`LedControl` 与 `LedEffect` 随亮度 `1..4` 实时显示 `~1.3s / ~2.5s / ~4.3s / ~5.7s`。
-3. 在下方追加验证报告并将 `Active Owner` 交回 `Gemini-Web`。
+### 决策 5：`editorial-paper` 纸本主题策略
+- **保持 `PaperPrint` 独立藏书票白卡风格**，不强行改成塑料卡带外壳。`02-paper-main.png` 在 `--dump-frame` 下背景偏暗/底部条带属于独立小问题，本次不混入，后续单开清理。
 
 ---
 
-## Execution & Real-Device Verification Report (`Antigravity`)
+## 2. Antigravity 执行与验收清单
 
-- **Branch / PR**: `feat/wifi-fan-icon` (PR #68)
-- **Commits**:
-  - `6853fc5` — `feat(ui): wire fan Wi-Fi icons, CRT/LCD launch transitions & LED breath periods`
-  - `9c0a01a` — `fix(ui): hand off launch_fx cleanly to CRT/LCD transition, warm up ExitGame & add AnimationSpeed setting`
-  - `9ca8833` — `feat(ui): symmetric dim->CRT-on/LCD-in enter & CRT-off/LCD-out->brighten exit transitions`
-- **CI Verification** (Run `51279902100`):
-  - `Host Check & Test`: **PASS** (54s) — **261 passed; 0 failed; 0 warnings** (`113 + 15 + 7 + 34 + 4 + 28 + 26 + 34`)
-  - `Build Pocket AIS (aarch64)`: **PASS** (2m06s) — **0 warnings**, `fluxui-pocket-ais.zip` staged cleanly
-  - *(注：本地 Windows `x86_64-pc-windows-gnu` 环境缺少 `gcc.exe` / `dlltool.exe`，全量测试与 `aarch64` 打包均由 GitHub Actions CI 完成并验证。)*
-- **改动摘要与实机迭代精修**：
-  1. **Task 1 — 扇形 Wi-Fi 图标** (`crates/flux-app/src/ui/render.rs`)：新增抗锯齿 `draw_wifi_icon`，替换 `render_status_cluster`、`render_layout_status_bar`、`draw_category_icon` (`SysCategory::Network`) 及 `draw_item_icon` (`WifiManager | NetworkServices`) 全部 4 处竖条信号柱，新增单测 `wifi_icon_renders_fan_arcs_connected_and_disconnected`。
-  2. **Task 2 — 分平台进/出游戏过渡动画** (`crates/flux-app/src/ui/page_fx.rs`, `crates/flux-app/src/ui/mod.rs`, `crates/flux-app/src/ui/ingame.rs`)：
-     - 接线并移除 `page_fx.rs` 的 `#[allow(dead_code)]`；`FastResume` 开机直启继续跳过 `EnterGame`。
-     - **实机精修 1**：`launch_fx` 原先在结尾淡至纯黑导致后续 `EnterGame` 抓取黑帧，改为按 `handoff_cap`（街机 `0.76` / 卡带与光盘 `0.82`）在最清晰画面处无缝交接。
-     - **实机精修 2**：外部模拟器（如 `PSP`）退出重开 KMSDRM 时首帧模式切换吃掉计时窗口，新增纯黑暖机帧（`warmup_black = true`）与每帧钳位 `dt <= 33.4ms` 推进进度。
-     - **实机精修 3**：按真机体感完成对称过渡（基于 `blit_game_frame_to_canvas` 截取真实首/末游戏帧）：
-       - **掌机 LCD**（`GBA`/`GB`/`GBC`/`GG`/`NGP`）：进游戏（含后台 `HOME` 恢复）为 UI/卡带 **LCD 渐暗** → 纯黑 → 首帧真实游戏画面 **LCD 渐亮**；退出/挂起为末帧游戏画面 **LCD 渐暗** → UI **LCD 渐亮**。
-       - **CRT**（`FC`/`SFC`/`MD`/`N64`/`PS1`/`SS`/街机等）：反转 `Crt` 方向使进游戏（含后台 `HOME` 恢复）为 **先渐暗** → 纯黑 → 首帧真实游戏画面 **CRT 开屏展开**（中心光点 → 横线 → 全屏）；退出/挂起为末帧游戏画面 **CRT 息屏收束**（全屏 → 横线 → 中心光点 → 纯黑）→ UI **渐亮**。
-       - **外部模拟器**（`PSP`/`NDS`/`DC`/`Ports`）：进游戏前平滑渐暗至纯黑，退出后黑屏暖机 + 渐亮回 UI。
-     - **实机精修 4**：原 `anim_speed` 仅存在于主题配置，新增 `UserPrefs.animation_speed: Option<AnimationSpeed>` 与 **系统设置 → 主界面 → 动画速度**（`流畅 / 快速 / 关闭`）选项并全局生效（`crates/flux-mod/src/lib.rs`、`menu.rs`、`state.rs`、`render.rs`、`mod.rs`）。
-  3. **Task 3 — 摇杆灯呼吸频率标注** (`crates/flux-app/src/ui/render.rs`)：新增 `led_breath_period_label`（`1..4` → `~1.3s / ~2.5s / ~4.3s / ~5.7s`）及单测，在 `Breath` / `RainbowBreath` 下更新 `LedControl` 与 `LedEffect` 文案。
-- **Pocket AIS 实机验收（`pocket-ais-baseos`）**：
-  - 部署路径：`/mnt/sdcard/Frontends/fluxui/bin/fluxui`（`mmcblk1p4`），**全程未向内部 eMMC `/dev/mmcblk0` 写入任何数据**；旧版备份于 `/tmp/fluxui.bak`。
-  - Headless `--dump-frame /tmp/fluxui-snap` 6 张快照全部正常生成。
-  - **全部验收项 PASS**（用户实机确认「完美」）：扇形 Wi-Fi 图标（联网高亮 / 断网灰暗带斜杠）、摇杆灯呼吸周期标注、掌机 LCD 渐暗→渐亮进/出、CRT 先渐暗→开屏展开进 / 息屏收束→渐亮退、外部模拟器（`PSP`）进出过渡、系统设置「动画速度」开关。
+1. 按上述 5 项决策修改 `crates/flux-app/src/ui/render.rs`、`crates/flux-app/src/ui/silhouettes.rs` 及 `--dump-frame` 入口。
+2. 补充/更新单元测试（覆盖 `render_platform_media_badge_for_platform` 对 `ports` 的绘制，以及 `Grid` 小尺寸 `96×112` 下 `render_tactile_media` 不 panic、不越界）。
+3. 推送至 `feat/menu-ux-bgm-gallery-pegasus`，确认 GitHub Actions CI **全绿、0 warnings** 并下载最新 `aarch64` `fluxui-pocket-ais.zip`。
+4. 部署至 Pocket AIS 实机（`/mnt/sdcard/Frontends/fluxui`，**严禁写入 `/dev/mmcblk0`**）：
+   - 实机验证 `cover-gallery` 主题下 `GBA`、`PS1`、`Ports` 的无封面轮播大小、实体造型与滑动流畅度（60fps 不掉帧）。
+   - 执行 `--dump-frame /tmp/flux_shots` 检查 `01`–`08` 全部快照（重点确认 `07-gallery-main.png` 与 `08-launch-ports.png`）。
+5. 回写结果至本文件，等待用户实机确认满意后再合并 PR #69。
+
+---
+
+## 3. 执行与实机验证回传（`Antigravity` → `Gemini-Web`）
+
+- **代码提交**：
+  - `c3b913a`: `feat(ui): wire cover-gallery & grid to silhouettes, boost scale, add ports badge & dump-frame shots`
+  - `06791eb`: `fix(ui): borrow PlatformDef and cast f32 clamp bounds in silhouettes`
+- **CI 验证**：
+  - Run [`51326034701`](https://github.com/dengzhan007/FluxUI/actions/runs/51326034701)（`Host Check & Test` 38s + `Build Pocket AIS (aarch64)` 2m24s）：**271 passed / 0 failed / 0 ignored / 0 Rust warnings**（新增 `badge_for_platform_and_small_grid_cell_render_cleanly` 覆盖 `96×112` 小卡无越界及 `ports` 徽标与街机差异验证）。
+- **实机部署（`pocket-ais-baseos`）**：
+  - 目标路径：`/mnt/sdcard/Frontends/fluxui`（67 个文件，1.65s；**零写入 `/dev/mmcblk0`**）
+  - `bin/fluxui` SHA-256：`10269ab3d9588e8519d0669d4546560c0b8760fe4abfbaa5305a11967a9820ed`
+  - 重启 `boot_id`：`12979278-6db8-42ee-a48a-fe679773f55a` → `6f7fb775-6828-4146-9586-c535dd2227c3`
+  - `/tmp/fluxui.log` 正常：`ARM / Mali-G52`、`GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`、`fonts: primary=.../NotoSansCJKsc-Regular.otf fallbacks=2`、`FTP: 21`、`SMB: 445`，无错误。
+- **`--dump-frame` `01`–`08` 实机快照结果（拉回至本地 `verify_frames/pr69_v2/`）**：
+  - `01-dark-main.png`：**PASS** — 新模压 GBA 卡带放大饱满，细节清晰。
+  - `02-paper-main.png` / `03-platform-grid.png`：**PASS**（按决策 5 保持 `PaperPrint` 独立风格）。
+  - `04-launch-cart.png` / `05-launch-disc.png` / `06-launch-arcade.png`：**PASS**。
+  - `07-gallery-main.png`：**PASS** — `cover-gallery` 轮播已彻底告别扁平小图标框，5 张悬浮实体 GBA 卡带体量饱满、无多余外框、景深压暗自然无暗盒光晕。
+  - `08-launch-ports.png`：**PASS** — `PortMaster` 现代收藏盒（`PORTS` / `PM-080A` / `Celeste 64`）、左上角新现代播放三角徽标、以及 `正在启动…` 扫光进度条均正常渲染。
+- **两个可选项细微抛光建议（非阻塞，交上游参考）**：
+  1. `07-gallery-main.png` 居中卡标题下方的蓝色强调短条（`cy + ch - 3`）略微贴近 CJK 字符下沿，后续若下移到 `cy + ch + 3`（或标题上移 3px）会更舒展。
+  2. `08-launch-ports.png` 中 `render_port_fx_fast` 的外圈主题色细描边按 `center_rect`（`380×404`）绘制，略宽于竖版 `Celeste 64` 收藏盒（约 `322×392`），可按需收贴或改做柔和背景光晕。
+
+**待用户确认**：请在掌机实机上切换 `GBA`、`PS1`、`Ports` 滑动轮播体验观感与流畅度；确认满意后再合并 PR #69。

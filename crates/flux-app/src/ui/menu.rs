@@ -3,7 +3,8 @@
 //! Design contract:
 //! - Main UI settings menu is summoned/closed by physical `BACK` (`InputAction::Menu`).
 //! - Inside the settings menu, `B` (`InputAction::Back`) navigates up one level (sub-items ->
-//!   top-level categories -> close).
+//!   top-level categories -> close), while `HOME` (`InputAction::Home`) exits all open menus
+//!   directly back to the pre-menu UI position.
 //! - Long-press Power (`>= 900ms`, `InputAction::PowerLongPress`) opens the 3-item Power Menu
 //!   with default selection on `关机` (index `1`).
 
@@ -41,7 +42,7 @@ impl SysCategory {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            SysCategory::Display => "亮度 · 滤镜 · 校色 · 边框 · 主题与壁纸",
+            SysCategory::Display => "亮度 · 滤镜 · 校色 · 边框 · 主题与动效",
             SysCategory::MainUi => "字号 · 封面样式 · 列表模式 · 音量与音效",
             SysCategory::Game => "快进倍率 · FPS 显示 · 自动读档与保存",
             SysCategory::Controls => "快捷键一览 · 按键映射 · 十字键防抖",
@@ -77,17 +78,16 @@ pub enum SysMenuItem {
     AccentMode,
     Wallpaper,
     WallpaperDim,
+    AnimationSpeed,
 
     // 2. 主界面 (MainUi)
     FontScale,
     CoverPresentation,
     ListLayout,
     ShowRecentTab,
-    AnimationSpeed,
     SystemVolume,
     UiSfx,
     BgmToggle,
-    BgmVolume,
     MainControlsHelp,
 
     // 3. 游戏 (Game)
@@ -136,16 +136,15 @@ impl SysMenuItem {
             Self::AccentMode => "强调色模式",
             Self::Wallpaper => "背景壁纸",
             Self::WallpaperDim => "壁纸暗化遮罩",
+            Self::AnimationSpeed => "动画速度",
 
             Self::FontScale => "界面字号",
             Self::CoverPresentation => "封面展示样式",
             Self::ListLayout => "列表浏览模式",
             Self::ShowRecentTab => "显示最近游玩",
-            Self::AnimationSpeed => "动画速度",
             Self::SystemVolume => "系统音量",
             Self::UiSfx => "界面音效",
             Self::BgmToggle => "背景音乐",
-            Self::BgmVolume => "BGM 音量",
             Self::MainControlsHelp => "主界面按键说明",
 
             Self::FastForwardRate => "快进倍率",
@@ -180,7 +179,7 @@ impl SysMenuItem {
             Self::Brightness => Some("屏幕与亮度"),
             Self::AspectRatio => Some("画面效果"),
             Self::BezelOverlay => Some("遮罩"),
-            Self::ThemeSelect => Some("主题与壁纸"),
+            Self::ThemeSelect => Some("主题与动效"),
             Self::FontScale => Some("外观与显示"),
             Self::SystemVolume => Some("声音与音效"),
             Self::MainControlsHelp => Some("主界面按键"),
@@ -209,17 +208,16 @@ impl SysMenuItem {
                 Self::AccentMode,
                 Self::Wallpaper,
                 Self::WallpaperDim,
+                Self::AnimationSpeed,
             ],
             SysCategory::MainUi => vec![
                 Self::FontScale,
                 Self::CoverPresentation,
                 Self::ListLayout,
                 Self::ShowRecentTab,
-                Self::AnimationSpeed,
                 Self::SystemVolume,
                 Self::UiSfx,
                 Self::BgmToggle,
-                Self::BgmVolume,
                 Self::MainControlsHelp,
             ],
             SysCategory::Game => vec![Self::FastForwardRate, Self::ShowFps, Self::AutoSaveLoad],
@@ -468,6 +466,16 @@ mod tests {
         assert_eq!(SysCategory::Controls.title(), "按键与快捷键");
         assert_eq!(SysCategory::Network.title(), "网络");
         assert_eq!(SysCategory::System.title(), "系统");
+    }
+
+    #[test]
+    fn animation_speed_lives_in_display_and_bgm_volume_is_hidden() {
+        let display = SysMenuItem::items_for_category(SysCategory::Display, false);
+        let main_ui = SysMenuItem::items_for_category(SysCategory::MainUi, false);
+        assert!(display.contains(&SysMenuItem::AnimationSpeed));
+        assert!(!main_ui.contains(&SysMenuItem::AnimationSpeed));
+        assert!(main_ui.contains(&SysMenuItem::BgmToggle));
+        assert!(main_ui.iter().all(|item| item.label() != "BGM 音量"));
     }
 
     #[test]

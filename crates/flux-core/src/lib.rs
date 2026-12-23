@@ -1,6 +1,7 @@
 pub mod fast_resume;
 pub mod history;
 pub mod launcher;
+pub mod pegasus;
 pub mod platform;
 pub mod portmaster;
 pub mod scanner;
@@ -20,6 +21,11 @@ pub use launcher::{
     WaylandBezelHole, build_chroot_retroarch_cfg_with_opts, build_launch_plan,
     execute_launch_plan, execute_launch_plan_cancellable,
     execute_launch_plan_cancellable_with_opts,
+};
+pub use pegasus::{
+    PegasusCollection, PegasusGame, PegasusImportItem, PegasusImportPlan, PegasusImportReport,
+    PegasusMetaEntry, execute_pegasus_import, find_pegasus_metadata_file, parse_pegasus_metadata,
+    plan_pegasus_import,
 };
 pub use platform::{
     MediaType, PlatformCatalog, PlatformCategory, PlatformDef, PlatformSaveRule, RunnerKind,
