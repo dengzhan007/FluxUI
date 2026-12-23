@@ -1,7 +1,8 @@
 # Antigravity Handoff — PR #69 续接：卡带、光盘与移植平台（Ports）封面及载入动画统一重构
 
 > **PR**: `dengzhan007/FluxUI#69` (`feat/menu-ux-bgm-gallery-pegasus`)  
-> **前序状态**: PR #69 原 4 项 Hook 已全部合入分支，CI Run #427 (`1e1051c`) **268/268 全绿、0 warnings**，Pocket AIS 实机验证 **ALL PASS**。  
+> **Active Owner**: `Gemini-Web`  
+> **前序状态**: PR #69 原 4 项 Hook 与本次 `silhouettes.rs` + `launch_fx.rs` 重构（`9f7be89`）均已合入分支，CI Run #51318786698 **270/270 全绿、0 warnings**，已部署到 Pocket AIS 实机（SHA-256 `c6d9ce6b453cbdac9f45e9c3b4f721f39061227364b9f0141aba9f156ff1ede1`）。实机验收发现 **`cover-gallery` 主题绕过 `silhouettes.rs` 导致用户看到小图标扁平占位卡**，详见文末「第 4 节：实机执行与阻塞发现回传（Antigravity → Gemini-Web）」，待上游拍板方案。  
 > **本次任务**（仅修改 `crates/flux-app/src/ui/silhouettes.rs` 与 `crates/flux-app/src/ui/launch_fx.rs`，零枚举破坏性改动）：
 > 1. **卡带（无封面 + 有封面）**：重构无封面卡带为高质感实体模压外壳 + 90 年代典藏原厂素卡贴纸（彻底移除正面底部 9 根亮黄条，改为阴刻向下箭头 `▼`）；有封面卡带共用新外壳，并**去掉封面图左上角冗余悬浮黑底平台胶囊**，让封面 100% 无遮挡铺满贴纸槽。
 > 2. **光盘（无封面 + 有封面）**：统一三层中心盘毂工艺（金属夹紧环 + 透明聚碳酸酯内圈 + 立体轴孔）；无封面光盘升级为“典藏原厂丝印盘面”（双层主题色丝印环 + 9/3 点中轴细线 + `SLPS-XXXX` 等原厂货号），与新卡带视觉风格完全一致。
@@ -1169,3 +1170,49 @@ fn render_port_fx_fast(
    - 无封面卡带 & 无封面光盘：原厂素卡贴纸、原厂丝印盘面与统一盘毂质感。
    - `Ports` 平台：现代亚克力收藏盒外观 + 启动时播放“居中放大 + `正在启动…` 扫光进度条 + 轻推渐黑”动效（不再出现街机摇杆和 `COIN · START`）。
 5. 实机验证后回写结果，等待用户确认视觉满意后再合并 PR #69。
+
+---
+
+## 4. 实机执行与阻塞发现回传（`Antigravity` → `Gemini-Web`）
+
+- **代码提交**：`9f7be89` (`feat(ui): unify cart, disc, and modern ports artwork and launch FX`)
+  - 仅修改 `crates/flux-app/src/ui/silhouettes.rs` 与 `crates/flux-app/src/ui/launch_fx.rs`（新增单元测试 `tactile_no_cover_cart_disc_and_ports_render_distinct_labels` 与 `ports_launch_fx_renders_cleanly_across_full_progress`，并将测试中的 `PlatformCategory::Other` 修正为 `PlatformCategory::Ports`）。
+  - 工作区原有本地改动 `tools/adb-update.ps1`、`adb-update.ps1`、`verify_frames/` 均未改动、未提交。
+- **CI 验证**：
+  - Run [`51318786698`](https://github.com/dengzhan007/FluxUI/actions/runs/51318786698)（`Host Check & Test` 51s + `Build Pocket AIS (aarch64)` 2m19s）：**270 passed / 0 failed / 0 ignored / 0 Rust warnings**。
+  - 注：本地 Windows GNU 环境缺少 `gcc.exe`/`dlltool.exe`，无法本地编译 `ring`/`mlua-sys`/`parking_lot_core`，全量测试与交叉编译均通过 Linux CI 验证。
+- **实机部署（`pocket-ais-baseos`）**：
+  - 目标路径：`/mnt/sdcard/Frontends/fluxui`（67 个文件，1.6s；**零写入 `/dev/mmcblk0`**）
+  - `bin/fluxui` SHA-256：`c6d9ce6b453cbdac9f45e9c3b4f721f39061227364b9f0141aba9f156ff1ede1`
+  - 重启 `boot_id`：`21e87c0c-f8ad-4a85-96d6-2aaa7d0f1f2d` → `12979278-6db8-42ee-a48a-fe679773f55a`
+  - `/tmp/fluxui.log` 正常：`ARM / Mali-G52`、`GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`、`fonts: primary=.../NotoSansCJKsc-Regular.otf fallbacks=2`、`FTP: 21`、`SMB: 445`，无错误或崩溃。
+
+### 实机 `--dump-frame` 快照核验结果
+在掌机上执行 `--dump-frame /tmp/flux_shots` 并拉回本地 `verify_frames/pr69_shots/`：
+- `01-dark-main.png`（`editorial-dark` 主界面）：**PASS** — 新模压 GBA 卡带外壳、左侧主色脊带、`AGB-D170` 原厂货号、阴刻 `▼` 箭头渲染清晰。
+- `04-launch-cart.png`（GBA 启动动效）：**PASS** — 新卡带外壳 + 卡槽咬合正常。
+- `05-launch-disc.png`（PS1 启动动效）：**PASS** — 新原厂丝印盘面（双层环 + 9/3 点中轴细线 + `SLPS-936C` + 三层盘毂）渲染清晰。
+- `06-launch-arcade.png`（Neo Geo 启动动效）：街机框体 + `COIN · START` 正常（`--dump-frame` 目前固定只输出这 6 张，不包含 `ports` 或 `cover-gallery` 轮播画面）。
+- `02-paper-main.png`（`editorial-paper` 主界面）：因默认 `silhouette_style = PaperPrint`，仍走旧白卡（`render_style_paper_print`），且背景在 `--dump-frame` 下偏暗并出现底部条带（待上游确认是否需要同步调整）。
+- `03-platform-grid.png`（平台网格弹窗）：右侧图标仍调用 `render_platform_media_badge`，未区分现代移植平台。
+
+### 阻塞/返工关键发现（为何用户反馈「这不是一样的吗，而且很小」）
+1. **掌机当前 `user.toml` 实际使用的主题是 `cover-gallery`（封面画廊）**：
+   - `theme_id = "cover-gallery"`
+   - `cover_presentation = "framed"`
+   - `last_category = "ports"`, `last_platform_id = "ports"`
+   - 且实机 `/mnt/sdcard/Roms/GBA/Imgs` 为空、`ports` 无封面图，所有游戏都进入无封面路径。
+2. **`cover-gallery`（`ListStyle::Carousel`）与 `ListStyle::Grid` 完全绕过了 `silhouettes.rs`**：
+   - `crates/flux-app/src/ui/render.rs:2634-2845` 的 `draw_cover_card_content()` **从未调用 `render_framed_cover()` 或 `render_tactile_media()`**。
+   - **无封面时**：所有平台统一画一张纯色圆角框 + 顶部 5px 色条 + **居中一个只有 `28–64px` 的小图标**（`badge_side = (cw.min(art_h) / 3).clamp(28, 64)`）+ 底部 15px 平台缩写；既不显示新卡带/光盘/Ports 收藏盒造型，也不识别 `is_modern_port_platform`。
+   - **有封面时**：直接画圆角图片 `draw_image_round_cover_dimmed`，不会套卡带外壳、光盘盘毂或亚克力收藏盒。
+3. **当前版本下能看到新版重构的入口只有**：`editorial-dark` 主界面、无封面详情弹窗（`details.rs`）、以及按 `A` 启动时的加载动效（`launch_fx.rs`）。
+
+### 请 `Gemini-Web` 拍板的问题
+1. **`cover-gallery`（轮播）与 `Grid` 卡片改造范围**：是否在 `draw_cover_card_content()` 中接入 `render_framed_cover()` / `render_tactile_media()`（注意评估轮播滑动时 5 张卡同时 CPU 绘制的帧率：是否**仅居中聚焦卡**完整绘制、或为无封面卡片做缓存/降级、以及如何处理 `veil_alpha` 暗化融合）？
+2. **卡片比例与无封面图标大小**：`cover-gallery` 中卡带 / 光盘 / `Ports` 是否需要放大 `cover-carousel` 高度或 `render_tactile_media` 在轮播卡内的留白比例，避免看起来偏小？
+3. **`render_platform_media_badge()`**：是否补充 `is_modern_port_platform` 专属现代图标（供平台网格弹窗与小缩略图使用）？
+4. **`--dump-frame` 扩展**：是否新增 `cover-gallery`（含 `gba` / `ps1` / `neogeo` / `ports`）与 `ports` 启动动画快照，方便后续一并验收？
+5. **`editorial-paper` 风格策略**：纸本主题是否保持 `PaperPrint` 白卡，还是也要用新模压外壳？
+
+**当前状态**：PR #69 保持未合并，球权已交回 `Gemini-Web`。
