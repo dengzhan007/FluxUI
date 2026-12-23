@@ -535,6 +535,19 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
     }
 }
 
+unsafe extern "C" fn retro_log_cb(level: c_uint, fmt: *const c_char) {
+    if fmt.is_null() {
+        return;
+    }
+    if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+        let text = CStr::from_ptr(fmt).to_string_lossy();
+        eprint!("FluxUI libretro [log:{level}]: {text}");
+        if !text.ends_with('\n') {
+            eprintln!();
+        }
+    }
+}
+
 pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
     with_active_ctx(
         |ctx| match cmd {
@@ -733,7 +746,25 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                     false
                 }
             }
-            RETRO_ENVIRONMENT_GET_LOG_INTERFACE => false,
+            RETRO_ENVIRONMENT_GET_LOG_INTERFACE => {
+                if data.is_null() {
+                    return false;
+                }
+                (*(data as *mut RetroLogCallback)).log = Some(retro_log_cb);
+                true
+            }
+            RETRO_ENVIRONMENT_SET_MESSAGE => {
+                if !data.is_null() && std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    let msg = &*(data as *const RetroMessage);
+                    if !msg.msg.is_null() {
+                        eprintln!(
+                            "FluxUI libretro [msg]: {}",
+                            CStr::from_ptr(msg.msg).to_string_lossy()
+                        );
+                    }
+                }
+                true
+            }
             other => {
                 if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
                     eprintln!("FluxUI libretro: unhandled env cmd={other} (0x{other:x})");
@@ -1986,6 +2017,43 @@ mod tests {
             assert_eq!(CStr::from_ptr((*out_ptr).ext).to_str().unwrap(), expected_ext);
         }
 
+        unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_cb_handles_extended_core_queries_safely() {
+        use std::ffi::CString;
+        use std::ptr;
+        let mut ctx = unix_core::CallbackContext::new(
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp/core.so").unwrap(),
+        );
+        unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
+        unsafe {
+            let mut av_enable: c_uint = 0;
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE,
+                &mut av_enable as *mut c_uint as *mut c_void
+            ));
+            assert_eq!(av_enable, 0b11);
+            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, ptr::null_mut()));
+            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, ptr::null_mut()));
+            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ptr::null_mut()));
+            assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, ptr::null_mut()));
+            assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, ptr::null_mut()));
+            let mut log_cb = RetroLogCallback { log: None };
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_LOG_INTERFACE,
+                &mut log_cb as *mut RetroLogCallback as *mut c_void
+            ));
+            assert!(log_cb.log.is_some());
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_MESSAGE,
+                ptr::null_mut()
+            ));
+        }
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }
 

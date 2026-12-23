@@ -209,6 +209,21 @@ pub struct RetroVariable {
     pub value: *const c_char,
 }
 
+pub type RetroLogPrintfFn = unsafe extern "C" fn(level: c_uint, fmt: *const c_char);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroLogCallback {
+    pub log: Option<RetroLogPrintfFn>,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroMessage {
+    pub msg: *const c_char,
+    pub frames: c_uint,
+}
+
 // Host callbacks registered with the core
 pub type RetroEnvironmentFn = unsafe extern "C" fn(cmd: c_uint, data: *mut c_void) -> bool;
 pub type RetroVideoRefreshFn =
