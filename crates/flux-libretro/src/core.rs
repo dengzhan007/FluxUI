@@ -1248,6 +1248,7 @@ mod unix_core {
     frame_width: usize,
     frame_height: usize,
     rotation: u32,
+    extra_rotation: u32,
     rotate_scratch: Vec<u32>,
     last_raw_w: usize,
     last_raw_h: usize,
@@ -1302,6 +1303,7 @@ impl CallbackContext {
             frame_width: 0,
             frame_height: 0,
             rotation: 0,
+            extra_rotation: 0,
             rotate_scratch: Vec::new(),
             last_raw_w: 0,
             last_raw_h: 0,
@@ -1906,7 +1908,8 @@ unsafe extern "C" fn video_refresh_cb(
             ctx.last_raw_w = w;
             ctx.last_raw_h = h;
             ctx.last_raw_pitch = pitch;
-            if ctx.rotation & 3 == 0 {
+            let eff_rot = (ctx.rotation + ctx.extra_rotation) & 3;
+            if eff_rot == 0 {
                 convert_raw_frame_to_argb8888(
                     data as *const u8,
                     w,
@@ -1930,7 +1933,7 @@ unsafe extern "C" fn video_refresh_cb(
                     &ctx.rotate_scratch,
                     w,
                     h,
-                    ctx.rotation,
+                    eff_rot,
                     &mut ctx.frame_pixels,
                 );
                 ctx.frame_width = rw;
@@ -2491,21 +2494,31 @@ impl LibretroCore {
     }
 
     pub fn rotation(&self) -> u32 {
-        self.ctx.rotation
+        (self.ctx.rotation + self.ctx.extra_rotation) & 3
+    }
+
+    /// Set extra user-requested CCW rotation in 90° steps (`0` = none, `1` = 90° CCW TATE).
+    pub fn set_extra_rotation(&mut self, rot: u32) {
+        self.ctx.extra_rotation = rot & 3;
     }
 
     pub fn aspect_ratio(&self) -> f32 {
         let ar = self.ctx.av_info.geometry.aspect_ratio;
-        if ar.is_finite() && ar > 0.05 {
+        let base_ar = if ar.is_finite() && ar > 0.05 {
             if self.ctx.rotation % 2 == 1 && ar > 1.0 {
                 1.0 / ar
             } else {
                 ar
             }
         } else if self.ctx.frame_width > 0 && self.ctx.frame_height > 0 {
-            self.ctx.frame_width as f32 / self.ctx.frame_height as f32
+            return self.ctx.frame_width as f32 / self.ctx.frame_height as f32;
         } else {
             4.0 / 3.0
+        };
+        if self.ctx.extra_rotation % 2 == 1 {
+            1.0 / base_ar
+        } else {
+            base_ar
         }
     }
 
@@ -3014,6 +3027,8 @@ impl LibretroCore {
     pub fn rotation(&self) -> u32 {
         0
     }
+
+    pub fn set_extra_rotation(&mut self, _rot: u32) {}
 
     pub fn aspect_ratio(&self) -> f32 {
         4.0 / 3.0
