@@ -1,7 +1,7 @@
 # Antigravity Handoff — 游戏加载提速与体感等待优化（独立 PR，Phase 2 前置）
 
 > **Branch**: `feat/fast-launch-loading-ux` → `main`  
-> **Active Owner**: `Antigravity`  
+> **Active Owner**: `Gemini-Web`  
 > **前置已完成**: PR #71（Phase 1 FBNeo 5 大街机直通）已合并至 `main`（`1d0da3f`）；本 PR 独立于 Phase 2（`HW_RENDER`），优先解决大体积 ROM（Neo Geo / CPS3 / 光盘）的实耗时与黑屏等待体感，同时为 Phase 2 铺好异步加载底座。  
 > **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui` 与 `/mnt/sdcard/Cores`；**不要自行合并 PR**。
 
@@ -97,3 +97,32 @@
    - `/tmp/fluxui.log` 输出 `prewarm_ms`、`auto_load_ms`、`dim_ms`、`wait_after_dim_ms`（理想情况下 `wait_after_dim_ms = 0` 或极小）。
    - 实机抽验：`FBNEO/sfiii3.zip`（带 10.3 MB `.resume.state` 续玩）、`NEOGEO/mslug3.zip`（续玩 + 长按 A 从头冷启）、`GBA/重装骑士.gba`（掌机 LCD 渐亮），确认开屏动画与首帧严丝合缝、无爆音、无闪绿屏。
    - 补齐/更新单测，确保 `cargo test --workspace` 与 CI 全绿、**0 新增警告**，回传后交由用户确认合并 PR #72。
+
+---
+
+## 8. Execution Report（任务 5 增量，`Antigravity` 回传）
+
+### 8.1 改动摘要
+- **`crates/flux-libretro/src/core.rs`**：新增 `LibretroCore::clear_audio_buffers()`（同时清空 `raw_audio_buf` 与 `resampled_audio_buf`，非 unix stub 为 no-op），确保静默预热帧产生的音频采样完全丢弃，进游戏零爆音/杂音。
+- **`crates/flux-app/src/ui/page_fx.rs`**：新增 `launch_dim_out_duration_ms()`（`Full` **`200 ms`**、`Fast` **`140 ms`**、`Off` `0 ms`），保持游戏开屏展开与退屏动画为 `300 / 170 ms`；补充单测断言。
+- **`crates/flux-app/src/ui/ingame.rs`**：
+  - 新增 `PrewarmedStart` 与 `prewarm_direct_core(core, resume_state_path)`：在后台预热线程内静默执行 `.resume.state` 反序列化（记录 `auto_load_ms` / `auto_loaded_bytes` / `auto_load_err`），并步进最多 3 帧拿到首个有效视频帧后立即调用 `core.clear_audio_buffers()`。
+  - 新增 `run_ingame_loop_with_prewarm(...)`（保留原 `run_ingame_loop(...)` 兼容包装）：当承接预热结果时跳过重复 `.resume.state` 读档、直接复用已就绪首帧驱动 **CRT 亮线展开 / LCD 渐亮**开屏动画，正常保留「`已从自动存档续玩`」提示。
+- **`crates/flux-app/src/ui/mod.rs`**：
+  - 新增 `play_launch_transition_with_duration_ms(...)`（保留 `play_launch_transition_with_style(...)` 包装）。
+  - 在 `launch_game_now_opts()` 中保持 **`PerfContext::GameLoad`（2016 MHz）** 覆盖整个预热窗口；当 `!core_requires_main_thread_load && !fast_resume_mode && launch_transition_duration_ms(anim_speed) > 0` 时，启动后台预热线程并**并行**播放 `launch_dim_out_duration_ms` 渐暗收场过渡；渐暗至纯黑后 `join` 预热线程，日志输出 `prewarm_ms` / `auto_load_ms` / `dim_ms` / `wait_after_dim_ms` / `frame_ready`，随后再切回 `PerfContext::InGame` 进入 `run_ingame_loop_with_prewarm()`。
+  - `AnimationSpeed::Off`、`fast_resume_mode` 或未来 `HW_RENDER` 核心自动回退原有路径，无回归；加载失败或线程异常同样正确恢复性能档位。
+
+### 8.2 本地测试与交叉编译验证
+- WSL Ubuntu 24.04 `cargo test --workspace -- --test-threads=4`：**279 passed / 0 failed**，**0 新增警告**（`flux-app` test 既有 12 条、`flux-app` bin 既有 19 条、`flux-web` 既有 1 条均未变化）。
+- WSL `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app`：成功（9.8 MB，SHA256 `438fa3adf3d71674c1be09fe8faa5a426344a38698330711d1b3827f923b4de1`）。
+
+### 8.3 实机部署与验证状态（Pocket AIS，零写入 `/dev/mmcblk0`）
+- 已部署至 `/mnt/sdcard/Frontends/fluxui/bin/fluxui`（SHA256 校验一致），`adb reboot` 冷启动验证通过：`FluxUI GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`，菜单空闲回归 `schedutil / 1008 MHz`。
+- 待用户手持真机抽验以下 3 项体感与 `/tmp/fluxui.log` 的 `FluxUI prewarm` 日志行（未自动模拟按键以免干扰真实 `.resume.state` 存档）：
+  1. `FBNEO/sfiii3.zip`（10.3 MB `.resume.state` 续玩）：确认暗场并行读档后开屏展开严丝合缝、无闪绿屏、无爆音。
+  2. `NEOGEO/mslug3.zip`（续玩 + 长按 A 从头冷启）：确认两路径均顺滑且冷启正常。
+  3. `GBA/重装骑士.gba`：确认掌机 LCD 渐亮首帧就绪无黑屏停顿。
+
+### 8.4 Open Questions
+- 无阻塞问题；请 `Gemini-Web` 审阅 diff 与 CI 状态后交由用户确认合并 PR #72（**未自行合并 PR**）。

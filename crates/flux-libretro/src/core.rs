@@ -1404,6 +1404,12 @@ impl LibretroCore {
         &self.ctx.resampled_audio_buf
     }
 
+    /// Discard any raw and resampled audio samples buffered during silent prewarm frames.
+    pub fn clear_audio_buffers(&mut self) {
+        self.ctx.raw_audio_buf.clear();
+        self.ctx.resampled_audio_buf.clear();
+    }
+
     pub fn shutdown_requested(&self) -> bool {
         self.ctx.shutdown_requested
     }
@@ -1772,6 +1778,8 @@ impl LibretroCore {
     pub fn audio_samples_44100(&self) -> &[i16] {
         &[]
     }
+
+    pub fn clear_audio_buffers(&mut self) {}
 
     pub fn shutdown_requested(&self) -> bool {
         true

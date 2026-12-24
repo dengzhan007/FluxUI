@@ -35,8 +35,9 @@ use flux_mod::{
 use flux_web::{NetServicesManager, WebConfig, WebServerContext, spawn_server};
 use guide::GuideReaderState;
 use ingame::{
-    InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
-    try_load_direct_core,
+    InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended,
+    prewarm_direct_core, rom_resume_state_path, run_ingame_loop, run_ingame_loop_with_prewarm,
+    saves_root_dir, try_load_direct_core,
 };
 use launch_fx::{
     GALLERY_CENTER_RECT, RIGHT_STAGE_RECT, launch_duration_ms,
@@ -46,8 +47,8 @@ use launch_fx::{
 use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
 use page_fx::{
-    LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_transition_duration_ms,
-    render_launch_transition_frame,
+    LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_dim_out_duration_ms,
+    launch_transition_duration_ms, render_launch_transition_frame,
 };
 use render::{render_frame, render_frame_with_net};
 use state::{
@@ -3291,17 +3292,8 @@ fn launch_game_now_opts(
             let (gov, mhz) = hwctrl::read_cpu_freq_info();
             (res, ms, gov, mhz)
         });
-        // Immediately drop from `GameLoad` (2016 MHz) back to the platform's `InGame` profile
-        // on both success (before `run_ingame_loop`) and failure (before RetroArch fallback).
-        hwctrl::apply_perf_profile_for_platform_with_hint(
-            state.user_prefs.perf_profile,
-            state.user_prefs.platform_perf.get(&platform.id).copied(),
-            platform_perf_hint,
-            &platform.id,
-            hwctrl::PerfContext::InGame,
-        );
         match load_res {
-            Ok(core) => {
+            Ok(mut core) => {
                 eprintln!(
                     "FluxUI direct libretro load ok [{} / {}] rom='{}' in {}ms (cpu={} {:?}MHz, async={})",
                     launch_platform.id,
@@ -3312,6 +3304,95 @@ fn launch_game_now_opts(
                     load_mhz,
                     spawn_bg_load
                 );
+                let play_start = Instant::now();
+                let _ = flux_core::save_fast_resume(
+                    &default_fast_resume_dir(),
+                    &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, "direct"),
+                );
+
+                // Overlap `.resume.state` deserialization + silent first-frame prewarm with the
+                // dim-out transition (`Full` 200ms / `Fast` 140ms) while keeping `GameLoad` (2016 MHz)
+                // active, so the open-screen CRT/LCD animation starts on a ready frame with 0ms stall.
+                let can_prewarm = !core_requires_main_thread_load(&launch_platform.core)
+                    && !fast_resume_mode
+                    && launch_transition_duration_ms(anim_speed) > 0;
+                let (core, prewarmed) = if can_prewarm {
+                    let resume_path = if !skip_auto_load
+                        && state.user_prefs.effective_auto_load_state(&platform.id)
+                    {
+                        Some(rom_resume_state_path(
+                            &saves_root_dir(),
+                            &platform.id,
+                            &game.rom_path,
+                        ))
+                    } else {
+                        None
+                    };
+                    let prewarm_handle = std::thread::spawn(move || {
+                        let pw = prewarm_direct_core(&mut core, resume_path.as_deref());
+                        (core, pw)
+                    });
+                    let dim_t0 = Instant::now();
+                    play_launch_transition_with_duration_ms(
+                        sdl_slot.as_mut().unwrap(),
+                        canvas,
+                        LaunchTransitionStyle::HandheldLcd,
+                        launch_dim_out_duration_ms(anim_speed),
+                        LaunchTransitionDir::EnterGame,
+                        state.current_display_accent(Instant::now()),
+                        false,
+                    );
+                    let dim_ms = dim_t0.elapsed().as_millis() as u64;
+                    let join_t0 = Instant::now();
+                    let (core, pw) = match prewarm_handle.join() {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            hwctrl::apply_perf_profile_for_platform_with_hint(
+                                state.user_prefs.perf_profile,
+                                state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                platform_perf_hint,
+                                &platform.id,
+                                hwctrl::PerfContext::Menu,
+                            );
+                            return Err("FluxUI prewarm thread panicked".to_string());
+                        }
+                    };
+                    let wait_after_dim_ms = join_t0.elapsed().as_millis() as u64;
+                    eprintln!(
+                        "FluxUI prewarm [{}]: prewarm_ms={}ms auto_load_ms={:?}ms dim_ms={}ms wait_after_dim_ms={}ms frame_ready={}",
+                        launch_platform.id,
+                        pw.prewarm_ms,
+                        pw.auto_load_ms,
+                        dim_ms,
+                        wait_after_dim_ms,
+                        pw.first_frame_ready
+                    );
+                    (core, Some(pw))
+                } else {
+                    if !fast_resume_mode {
+                        play_launch_transition_with_duration_ms(
+                            sdl_slot.as_mut().unwrap(),
+                            canvas,
+                            LaunchTransitionStyle::HandheldLcd,
+                            launch_dim_out_duration_ms(anim_speed),
+                            LaunchTransitionDir::EnterGame,
+                            state.current_display_accent(Instant::now()),
+                            false,
+                        );
+                    }
+                    (core, None)
+                };
+
+                // Drop from `GameLoad` (2016 MHz) back to the platform's `InGame` profile once
+                // core loading and prewarm (`.resume.state` + first frame) are complete.
+                hwctrl::apply_perf_profile_for_platform_with_hint(
+                    state.user_prefs.perf_profile,
+                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    platform_perf_hint,
+                    &platform.id,
+                    hwctrl::PerfContext::InGame,
+                );
+
                 let mut sess = SuspendedSession {
                     platform: launch_platform.clone(),
                     game: game.clone(),
@@ -3325,26 +3406,7 @@ fn launch_game_now_opts(
                         ..InGameSessionState::default()
                     },
                 };
-                let play_start = Instant::now();
-                let _ = flux_core::save_fast_resume(
-                    &default_fast_resume_dir(),
-                    &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, "direct"),
-                );
-                if !fast_resume_mode {
-                    // Always dim out UI / launch card smoothly to pure black first;
-                    // `run_ingame_loop` then plays LCD fade-in (handhelds) or CRT power-ON (consoles/arcade)
-                    // directly on the live first game frame.
-                    play_launch_transition_with_style(
-                        sdl_slot.as_mut().unwrap(),
-                        canvas,
-                        LaunchTransitionStyle::HandheldLcd,
-                        anim_speed,
-                        LaunchTransitionDir::EnterGame,
-                        state.current_display_accent(Instant::now()),
-                        false,
-                    );
-                }
-                let run_res = run_ingame_loop(
+                let run_res = run_ingame_loop_with_prewarm(
                     sdl_slot.as_mut().unwrap(),
                     canvas,
                     audio,
@@ -3353,6 +3415,7 @@ fn launch_game_now_opts(
                     &sess.game,
                     &mut sess.core,
                     &mut sess.session,
+                    prewarmed,
                 );
                 let play_secs = play_start.elapsed().as_secs();
                 let is_exited = matches!(run_res, Ok(InGameExit::Exited));
@@ -3378,6 +3441,13 @@ fn launch_game_now_opts(
                 return Ok(());
             }
             Err(err) => {
+                hwctrl::apply_perf_profile_for_platform_with_hint(
+                    state.user_prefs.perf_profile,
+                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    platform_perf_hint,
+                    &platform.id,
+                    hwctrl::PerfContext::InGame,
+                );
                 // Hook point for future missing/invalid BIOS modal alert before RetroArch fallback.
                 eprintln!(
                     "FluxUI direct libretro unavailable [{} / {}] rom='{}' in {}ms (cpu={} {:?}MHz, async={}): {err}; falling back to RetroArch",
@@ -3554,7 +3624,26 @@ pub(super) fn play_launch_transition_with_style(
     accent: u32,
     warmup_black: bool,
 ) {
-    let duration_ms = launch_transition_duration_ms(anim_speed);
+    play_launch_transition_with_duration_ms(
+        sdl,
+        canvas,
+        style,
+        launch_transition_duration_ms(anim_speed),
+        dir,
+        accent,
+        warmup_black,
+    );
+}
+
+pub(super) fn play_launch_transition_with_duration_ms(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    style: LaunchTransitionStyle,
+    duration_ms: u32,
+    dir: LaunchTransitionDir,
+    accent: u32,
+    warmup_black: bool,
+) {
     if duration_ms == 0 {
         return;
     }

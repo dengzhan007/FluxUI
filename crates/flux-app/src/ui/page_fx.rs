@@ -297,6 +297,16 @@ pub fn launch_transition_duration_ms(speed: AnimationSpeed) -> u32 {
     }
 }
 
+/// Slightly tighter duration for the pre-game dim-out window that overlaps `.resume.state`
+/// deserialization and silent first-frame prewarm (keeping open-screen & exit at 300/170ms).
+pub fn launch_dim_out_duration_ms(speed: AnimationSpeed) -> u32 {
+    match speed {
+        AnimationSpeed::Full => 200,
+        AnimationSpeed::Fast => 140,
+        AnimationSpeed::Off => 0,
+    }
+}
+
 /// Render a single frame of a per-platform game launch / exit transition onto `canvas`.
 ///
 /// `snapshot` must contain the full `SCREEN_W * SCREEN_H` ARGB8888 UI frame captured before
@@ -664,6 +674,9 @@ mod tests {
         assert_eq!(launch_transition_duration_ms(AnimationSpeed::Full), 300);
         assert_eq!(launch_transition_duration_ms(AnimationSpeed::Fast), 170);
         assert_eq!(launch_transition_duration_ms(AnimationSpeed::Off), 0);
+        assert_eq!(launch_dim_out_duration_ms(AnimationSpeed::Full), 200);
+        assert_eq!(launch_dim_out_duration_ms(AnimationSpeed::Fast), 140);
+        assert_eq!(launch_dim_out_duration_ms(AnimationSpeed::Off), 0);
     }
 
     #[test]
