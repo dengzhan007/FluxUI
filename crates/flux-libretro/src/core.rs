@@ -1165,6 +1165,7 @@ mod unix_core {
     last_raw_pitch: usize,
     raw_audio_buf: Vec<i16>,
     resampled_audio_buf: Vec<i16>,
+    logged_unhandled_envs: Vec<c_uint>,
 }
 
 impl CallbackContext {
@@ -1207,6 +1208,7 @@ impl CallbackContext {
             last_raw_pitch: 0,
             raw_audio_buf: Vec::with_capacity(4096),
             resampled_audio_buf: Vec::with_capacity(4096),
+            logged_unhandled_envs: Vec::new(),
         }
     }
 
@@ -1284,6 +1286,33 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "yabasanshiro_resolution_mode" => Some(c"original"),
         "yabasanshiro_rbg_resolution_mode" => Some(c"original"),
         "yabasanshiro_rbg_use_compute_shader" => Some(c"disabled"),
+        // PlayStation Portable (ppsspp): upstream initializes iInternalResolution = 0 and relies on
+        // the frontend supplying `ppsspp_internal_resolution`, otherwise av_info is 0x0 / NaN.
+        "ppsspp_backend" => Some(c"auto"),
+        "ppsspp_internal_resolution" => Some(c"480x272"),
+        "ppsspp_software_rendering" => Some(c"disabled"),
+        "ppsspp_cpu_core" => Some(c"JIT"),
+        "ppsspp_fast_memory" => Some(c"enabled"),
+        "ppsspp_ignore_bad_memory_access" => Some(c"enabled"),
+        "ppsspp_io_timing_method" => Some(c"Fast"),
+        "ppsspp_auto_frameskip" => Some(c"enabled"),
+        "ppsspp_frameskip" => Some(c"disabled"),
+        "ppsspp_frame_duplication" => Some(c"disabled"),
+        "ppsspp_skip_buffer_effects" => Some(c"disabled"),
+        "ppsspp_skip_gpu_readbacks" => Some(c"enabled"),
+        "ppsspp_inflight_frames" => Some(c"Up to 2"),
+        "ppsspp_depth_raster" => Some(c"off"),
+        "ppsspp_lower_resolution_for_effects" => Some(c"Balanced"),
+        "ppsspp_texture_anisotropic_filtering" => Some(c"disabled"),
+        "ppsspp_texture_filtering" => Some(c"Auto"),
+        "ppsspp_texture_scaling_level" => Some(c"disabled"),
+        "ppsspp_texture_scaling_type" => Some(c"xbrz"),
+        "ppsspp_texture_deposterize" => Some(c"disabled"),
+        "ppsspp_texture_shader" => Some(c"disabled"),
+        "ppsspp_enable_wlan" => Some(c"disabled"),
+        "ppsspp_cheats" => Some(c"disabled"),
+        "ppsspp_button_preference" => Some(c"Cross"),
+        "ppsspp_language" => Some(c"Automatic"),
         _ => None,
     }
 }
@@ -1641,7 +1670,10 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 true
             }
             other => {
-                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1")
+                    && !ctx.logged_unhandled_envs.contains(&other)
+                {
+                    ctx.logged_unhandled_envs.push(other);
                     eprintln!("FluxUI libretro: unhandled env cmd={other} (0x{other:x})");
                 }
                 false
