@@ -531,6 +531,7 @@ mod unix_core {
         bind_buffer: Option<unsafe extern "C" fn(c_uint, c_uint)>,
         bind_vertex_array: Option<unsafe extern "C" fn(c_uint)>,
         flush: Option<unsafe extern "C" fn()>,
+        get_error: Option<unsafe extern "C" fn() -> c_uint>,
     }
 
     impl HwGlFns {
@@ -659,6 +660,7 @@ mod unix_core {
                 bind_buffer: opt!(b"glBindBuffer\0", unsafe extern "C" fn(c_uint, c_uint)),
                 bind_vertex_array: opt!(b"glBindVertexArray\0", unsafe extern "C" fn(c_uint)),
                 flush: opt!(b"glFlush\0", unsafe extern "C" fn()),
+                get_error: opt!(b"glGetError\0", unsafe extern "C" fn() -> c_uint),
             })
         }
     }
@@ -686,6 +688,8 @@ mod unix_core {
         frame_w: u32,
         frame_h: u32,
         frame_ready: bool,
+        single_fbo_mode: bool,
+        debug_err_frames: u8,
         logged_first_frame: bool,
     }
 
@@ -865,6 +869,7 @@ mod unix_core {
             (gl.gen_framebuffers)(2, fbo_ids.as_mut_ptr());
             (gl.gen_textures)(2, tex_ids.as_mut_ptr());
 
+            let single_fbo_mode = std::env::var("FLUXUI_HW_SINGLE_FBO").is_ok_and(|v| v == "1");
             let mut st = Self {
                 gl,
                 slots: [
@@ -890,6 +895,8 @@ mod unix_core {
                 frame_w: 0,
                 frame_h: 0,
                 frame_ready: false,
+                single_fbo_mode,
+                debug_err_frames: 0,
                 logged_first_frame: false,
             };
             if let Err(err) = st.configure_all_slots(w, h) {
@@ -898,7 +905,7 @@ mod unix_core {
             }
             ACTIVE_HW_FBO.store(st.slots[st.ring.write_idx()].fbo_id as usize, Ordering::Release);
             eprintln!(
-                "FluxUI HW_RENDER FBO ring ready: [{}/tex={}, {}/tex={}] {}x{} (depth={} stencil={} packed_ds={} bottom_left={} ES{}.0 max_tex={} flush={})",
+                "FluxUI HW_RENDER FBO ring ready: [{}/tex={}, {}/tex={}] {}x{} (depth={} stencil={} packed_ds={} bottom_left={} ES{}.0 max_tex={} flush={} single_fbo={})",
                 st.slots[0].fbo_id,
                 st.slots[0].color_tex_id,
                 st.slots[1].fbo_id,
@@ -911,7 +918,8 @@ mod unix_core {
                 st.bottom_left_origin,
                 st.active_gles_major,
                 st.max_tex_size,
-                st.gl.flush.is_some()
+                st.gl.flush.is_some(),
+                st.single_fbo_mode
             );
             Ok(st)
         }
@@ -946,10 +954,19 @@ mod unix_core {
         }
 
         /// Called on `RETRO_HW_FRAME_BUFFER_VALID`: latch `present_idx`, swap `ACTIVE_HW_FBO`
-        /// to the alternate ring slot, and issue non-blocking `glFlush()` so the GPU kicks off
-        /// rasterization immediately while the CPU prepares the next frame.
+        /// to the alternate ring slot (unless `FLUXUI_HW_SINGLE_FBO=1`), and issue non-blocking
+        /// `glFlush()` so the GPU kicks off rasterization immediately while the CPU prepares the
+        /// next frame.
         unsafe fn commit_presented_frame(&mut self, w: u32, h: u32) -> usize {
-            let present_idx = self.ring.commit_frame();
+            let present_idx = if self.single_fbo_mode {
+                self.ring.reset();
+                let done = self.ring.commit_frame();
+                self.ring.reset();
+                self.ring.present_idx = Some(done);
+                done
+            } else {
+                self.ring.commit_frame()
+            };
             self.frame_w = w;
             self.frame_h = h;
             self.frame_ready = true;
@@ -959,6 +976,20 @@ mod unix_core {
             );
             if let Some(flush) = self.gl.flush {
                 flush();
+            }
+            if self.debug_err_frames < 5
+                && std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1")
+            {
+                self.debug_err_frames += 1;
+                if let Some(get_err) = self.gl.get_error {
+                    let err = get_err();
+                    if err != 0 {
+                        eprintln!(
+                            "FluxUI libretro: GL error 0x{err:x} after HW frame #{} (slot={present_idx} {w}x{h})",
+                            self.debug_err_frames
+                        );
+                    }
+                }
             }
             present_idx
         }
@@ -1232,6 +1263,27 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "flycast_texupscale" => Some(c"1"),
         "flycast_threaded_rendering" => Some(c"enabled"),
         "flycast_volume_modifier_enable" => Some(c"enabled"),
+        // Nintendo 64 (mupen64plus_next / GLideN64): disable ThreadedRenderer because the
+        // host runs a single non-shared EGL/GLES3 context, and avoid costly RDRAM readbacks.
+        "mupen64plus-rdp-plugin" => Some(c"gliden64"),
+        "mupen64plus-rsp-plugin" => Some(c"hle"),
+        "mupen64plus-cpucore" => Some(c"dynamic_recompiler"),
+        "mupen64plus-43screensize" => Some(c"640x480"),
+        "mupen64plus-EnableFBEmulation" => Some(c"True"),
+        "mupen64plus-EnableCopyColorToRDRAM" => Some(c"Off"),
+        "mupen64plus-EnableCopyDepthToRDRAM" => Some(c"Off"),
+        "mupen64plus-EnableN64DepthCompare" => Some(c"False"),
+        "mupen64plus-EnableShadersStorage" => Some(c"False"),
+        "mupen64plus-ThreadedRenderer" => Some(c"False"),
+        "mupen64plus-FrameDuping" => Some(c"False"),
+        "mupen64plus-Framerate" => Some(c"Original"),
+        // Sega Saturn (yabasanshiro): native resolution + SH2 dynarec + no compute shader stall.
+        "yabasanshiro_frameskip" => Some(c"enabled"),
+        "yabasanshiro_sh2coretype" => Some(c"dynarec"),
+        "yabasanshiro_polygon_mode" => Some(c"perspective_correction"),
+        "yabasanshiro_resolution_mode" => Some(c"original"),
+        "yabasanshiro_rbg_resolution_mode" => Some(c"original"),
+        "yabasanshiro_rbg_use_compute_shader" => Some(c"disabled"),
         _ => None,
     }
 }
