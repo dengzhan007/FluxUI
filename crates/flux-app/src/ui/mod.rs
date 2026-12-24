@@ -35,18 +35,20 @@ use flux_mod::{
 use flux_web::{NetServicesManager, WebConfig, WebServerContext, spawn_server};
 use guide::GuideReaderState;
 use ingame::{
-    InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended, run_ingame_loop,
-    try_load_direct_core,
+    InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended,
+    prewarm_direct_core, rom_resume_state_path, run_ingame_loop, run_ingame_loop_with_prewarm,
+    saves_root_dir, try_load_direct_core,
 };
 use launch_fx::{
-    GALLERY_CENTER_RECT, RIGHT_STAGE_RECT, launch_duration_ms, render_disc_spin_frame_from_rect,
-    render_launch_fx, render_launch_fx_from_rect,
+    GALLERY_CENTER_RECT, RIGHT_STAGE_RECT, launch_duration_ms,
+    render_disc_spin_frame_with_status_from_rect, render_launch_fx, render_launch_fx_from_rect,
+    render_load_keepalive_frame_from_rect,
 };
 use menu::{PowerAction, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
 use page_fx::{
-    LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_transition_duration_ms,
-    render_launch_transition_frame,
+    LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_dim_out_duration_ms,
+    launch_transition_duration_ms, render_launch_transition_frame,
 };
 use render::{render_frame, render_frame_with_net};
 use state::{
@@ -2886,6 +2888,12 @@ fn launch_game_now(
     )
 }
 
+/// Phase 2 `HW_RENDER` hook: cores requiring main-thread EGL/GLES3 context creation during
+/// `retro_load_game` will return `true` here so loading runs synchronously on the UI thread.
+fn core_requires_main_thread_load(_core_name: &str) -> bool {
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_game_now_opts(
     platform: &flux_core::PlatformDef,
@@ -2943,13 +2951,6 @@ fn launch_game_now_opts(
         .perf_profile
         .as_deref()
         .and_then(flux_mod::PerfProfile::from_str_opt);
-    hwctrl::apply_perf_profile_for_platform_with_hint(
-        state.user_prefs.perf_profile,
-        state.user_prefs.platform_perf.get(&platform.id).copied(),
-        platform_perf_hint,
-        &platform.id,
-        hwctrl::PerfContext::InGame,
-    );
     let _fan_guard = ActivePlatformGuard::enter(
         web_active_platform,
         &platform.id,
@@ -2987,6 +2988,21 @@ fn launch_game_now_opts(
             .as_ref()
             .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
 
+    // Boost CPU/GPU to Max (2016 MHz on RK3562) during in-process core/ROM loading to speed up
+    // large archive decompression and decryption; restored to `InGame` right after load finishes.
+    let initial_perf_ctx = if try_direct {
+        hwctrl::PerfContext::GameLoad
+    } else {
+        hwctrl::PerfContext::InGame
+    };
+    hwctrl::apply_perf_profile_for_platform_with_hint(
+        state.user_prefs.perf_profile,
+        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        platform_perf_hint,
+        &platform.id,
+        initial_perf_ctx,
+    );
+
     // Pre-capture the main UI once and clone cover once so launch animations run at solid 60fps.
     let anim_speed = state.effective_anim_speed();
     let total_ms = if fast_resume_mode {
@@ -3020,25 +3036,43 @@ fn launch_game_now_opts(
     };
     trigger_sfx(state, audio, launch_sfx);
 
-    // Optical disc direct launch: continuous 60fps spin while loading core in background thread,
-    // transitioning to gameplay as soon as loading completes — with peak-aligned LED breathing-to-solid.
-    let mut preloaded_direct = None;
-    if platform.media_type == MediaType::Disc && try_direct && total_ms > 0 {
+    // Unified background core loading for all `try_direct` media types (`Disc` / `Arcade` / `Cart`).
+    // Short loads complete within `total_ms` with zero extra delay; long loads seamlessly enter a
+    // 60 FPS keep-alive pulse with peak-aligned LED breathing-to-solid and a 450ms status pill.
+    let spawn_bg_load =
+        try_direct && !core_requires_main_thread_load(&launch_platform.core) && total_ms > 0;
+    let load_rx = if spawn_bg_load {
         let lp_bg = launch_platform.clone();
         let game_bg = game.clone();
         let cm_bg = core_mod.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let t0 = Instant::now();
             let res = try_load_direct_core(&lp_bg, &game_bg, cm_bg.as_ref());
-            let _ = tx.send(res);
+            let load_ms = t0.elapsed().as_millis() as u64;
+            let (gov, mhz) = hwctrl::read_cpu_freq_info();
+            let _ = tx.send((res, load_ms, gov, mhz));
         });
+        Some(rx)
+    } else {
+        None
+    };
 
-        let led_on = led.is_enabled();
-        let target_bri = led.user_brightness().clamp(1, 4);
+    let mut preloaded_direct: Option<(
+        Result<flux_libretro::LibretroCore, flux_libretro::LoadError>,
+        u64,
+        String,
+        Option<u32>,
+    )> = None;
+    let led_on = led.is_enabled();
+    let target_bri = led.user_brightness().clamp(1, 4);
+
+    if platform.media_type == MediaType::Disc && spawn_bg_load {
+        let rx = load_rx.as_ref().unwrap();
         if led_on {
             led.mode(&plan.led_color);
         }
-        // Start breathing at peak (PI) so initial transition from menu solid LED is seamless
+        // Start breathing at peak (PI) so initial transition from menu solid LED is seamless.
         let mut breath_phase = std::f32::consts::PI;
         let mut last_bri: u8 = target_bri;
         let mut angle_rad: f32 = 0.0;
@@ -3054,25 +3088,23 @@ fn launch_game_now_opts(
                 .clamp(0.004, 0.05);
             last_frame = frame_t0;
 
-            let elapsed_secs = spin_start.elapsed().as_secs_f32();
+            let elapsed_ms = spin_start.elapsed().as_millis() as u64;
+            let elapsed_secs = elapsed_ms as f32 / 1000.0;
             let intro_p = (elapsed_secs / 0.22).clamp(0.0, 1.0);
             let omega = 2.4 + 5.6 * intro_p;
             angle_rad = (angle_rad + omega * dt) % std::f32::consts::TAU;
 
             if preloaded_direct.is_none() {
-                if let Ok(res) = rx.try_recv() {
-                    preloaded_direct = Some(res);
+                if let Ok(payload) = rx.try_recv() {
+                    preloaded_direct = Some(payload);
                     load_done_at = Some(Instant::now());
                 }
             }
 
-            // Smooth LED breathing during spin; once loading finishes, if breathing is dim,
-            // continue smoothly along the breathing curve until reaching peak brightness,
-            // then lock solid before entering gameplay (zero abrupt brightness jump).
             if led_on && target_bri > 1 {
                 let speed = if load_done_at.is_some() { 4.2 } else { 2.85 };
                 breath_phase = (breath_phase + speed * dt).rem_euclid(std::f32::consts::TAU);
-                let wave = 0.5 - 0.5 * breath_phase.cos(); // 0.0 at 0/2π, 1.0 peak at π
+                let wave = 0.5 - 0.5 * breath_phase.cos();
                 let bri = (1.0 + wave * (target_bri - 1) as f32).round() as u8;
                 if bri != last_bri {
                     led.brightness(bri);
@@ -3080,7 +3112,7 @@ fn launch_game_now_opts(
                 }
             }
 
-            render_disc_spin_frame_from_rect(
+            render_disc_spin_frame_with_status_from_rect(
                 canvas,
                 &base_pixels,
                 &theme_snapshot,
@@ -3090,6 +3122,7 @@ fn launch_game_now_opts(
                 origin_rect,
                 intro_p,
                 angle_rad,
+                elapsed_ms,
             );
             let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
 
@@ -3129,10 +3162,28 @@ fn launch_game_now_opts(
             let frame_t0 = Instant::now();
             let elapsed = start.elapsed().as_millis() as u64;
             let p = (elapsed as f32 / total_ms as f32).min(1.0);
+            if let Some(ref rx) = load_rx {
+                if preloaded_direct.is_none() {
+                    if let Ok(payload) = rx.try_recv() {
+                        preloaded_direct = Some(payload);
+                    }
+                }
+            }
             if !beat_sent && p >= 0.42 {
                 led.beat(4, &plan.led_color);
                 beat_sent = true;
             }
+            // If a cartridge ROM is still loading past the connector catch, hold right at the catch
+            // position so transitioning into the keep-alive pulse is visually seamless.
+            let render_p = if spawn_bg_load
+                && preloaded_direct.is_none()
+                && platform.media_type == MediaType::Cart
+                && p > 0.50
+            {
+                0.50
+            } else {
+                p * handoff_cap
+            };
             render_launch_fx_from_rect(
                 canvas,
                 &base_pixels,
@@ -3142,7 +3193,7 @@ fn launch_game_now_opts(
                 cover_owned.as_ref(),
                 cover_pres,
                 origin_rect,
-                p * handoff_cap,
+                render_p,
             );
             let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
             if elapsed >= total_ms {
@@ -3153,15 +3204,195 @@ fn launch_game_now_opts(
                 std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
             }
         }
+
+        // Long-load keep-alive phase for `Arcade` / `Cart` (and modern Ports if ever direct):
+        // stay at 60 FPS with breathing glow + peak-aligned LED breathing + 450ms status pill.
+        if let Some(ref rx) = load_rx {
+            if preloaded_direct.is_none() {
+                if led_on {
+                    led.mode(&plan.led_color);
+                }
+                let mut breath_phase = std::f32::consts::PI;
+                let mut last_bri: u8 = target_bri;
+                let mut last_frame = Instant::now();
+                let mut load_done_at: Option<Instant> = None;
+
+                loop {
+                    let frame_t0 = Instant::now();
+                    let dt = frame_t0
+                        .duration_since(last_frame)
+                        .as_secs_f32()
+                        .clamp(0.004, 0.05);
+                    last_frame = frame_t0;
+                    let total_elapsed_ms = start.elapsed().as_millis() as u64;
+
+                    if preloaded_direct.is_none() {
+                        if let Ok(payload) = rx.try_recv() {
+                            preloaded_direct = Some(payload);
+                            load_done_at = Some(Instant::now());
+                        }
+                    }
+
+                    let speed = if load_done_at.is_some() { 4.2 } else { 2.85 };
+                    breath_phase = (breath_phase + speed * dt).rem_euclid(std::f32::consts::TAU);
+                    if led_on && target_bri > 1 {
+                        let wave = 0.5 - 0.5 * breath_phase.cos();
+                        let bri = (1.0 + wave * (target_bri - 1) as f32).round() as u8;
+                        if bri != last_bri {
+                            led.brightness(bri);
+                            last_bri = bri;
+                        }
+                    }
+
+                    render_load_keepalive_frame_from_rect(
+                        canvas,
+                        &base_pixels,
+                        &theme_snapshot,
+                        platform,
+                        &game.title,
+                        cover_owned.as_ref(),
+                        cover_pres,
+                        origin_rect,
+                        breath_phase,
+                        total_elapsed_ms,
+                    );
+                    let _ = sdl_slot.as_mut().unwrap().present(&canvas.pixels);
+
+                    if let Some(done_t) = load_done_at {
+                        let near_peak = !led_on
+                            || target_bri <= 1
+                            || last_bri >= target_bri
+                            || (breath_phase - std::f32::consts::PI).abs() < 0.20
+                            || done_t.elapsed().as_millis() >= 1400;
+                        if near_peak {
+                            if led_on {
+                                led.mode(&plan.led_color);
+                                led.brightness(target_bri);
+                            }
+                            break;
+                        }
+                    }
+
+                    let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+                    if elapsed_us < 16_600 {
+                        std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+                    }
+                }
+            }
+        }
     } else {
         led.beat(4, &plan.led_color);
     }
 
     if try_direct {
-        let load_res = preloaded_direct
-            .unwrap_or_else(|| try_load_direct_core(&launch_platform, game, core_mod.as_ref()));
+        let (load_res, load_ms, load_gov, load_mhz) = preloaded_direct.unwrap_or_else(|| {
+            let t0 = Instant::now();
+            let res = try_load_direct_core(&launch_platform, game, core_mod.as_ref());
+            let ms = t0.elapsed().as_millis() as u64;
+            let (gov, mhz) = hwctrl::read_cpu_freq_info();
+            (res, ms, gov, mhz)
+        });
         match load_res {
-            Ok(core) => {
+            Ok(mut core) => {
+                eprintln!(
+                    "FluxUI direct libretro load ok [{} / {}] rom='{}' in {}ms (cpu={} {:?}MHz, async={})",
+                    launch_platform.id,
+                    launch_platform.core,
+                    game.rom_path.display(),
+                    load_ms,
+                    load_gov,
+                    load_mhz,
+                    spawn_bg_load
+                );
+                let play_start = Instant::now();
+                let _ = flux_core::save_fast_resume(
+                    &default_fast_resume_dir(),
+                    &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, "direct"),
+                );
+
+                // Overlap `.resume.state` deserialization + silent first-frame prewarm with the
+                // dim-out transition (`Full` 200ms / `Fast` 140ms) while keeping `GameLoad` (2016 MHz)
+                // active, so the open-screen CRT/LCD animation starts on a ready frame with 0ms stall.
+                let can_prewarm = !core_requires_main_thread_load(&launch_platform.core)
+                    && !fast_resume_mode
+                    && launch_transition_duration_ms(anim_speed) > 0;
+                let (core, prewarmed) = if can_prewarm {
+                    let resume_path = if !skip_auto_load
+                        && state.user_prefs.effective_auto_load_state(&platform.id)
+                    {
+                        Some(rom_resume_state_path(
+                            &saves_root_dir(),
+                            &platform.id,
+                            &game.rom_path,
+                        ))
+                    } else {
+                        None
+                    };
+                    let prewarm_handle = std::thread::spawn(move || {
+                        let pw = prewarm_direct_core(&mut core, resume_path.as_deref());
+                        (core, pw)
+                    });
+                    let dim_t0 = Instant::now();
+                    play_launch_transition_with_duration_ms(
+                        sdl_slot.as_mut().unwrap(),
+                        canvas,
+                        LaunchTransitionStyle::HandheldLcd,
+                        launch_dim_out_duration_ms(anim_speed),
+                        LaunchTransitionDir::EnterGame,
+                        state.current_display_accent(Instant::now()),
+                        false,
+                    );
+                    let dim_ms = dim_t0.elapsed().as_millis() as u64;
+                    let join_t0 = Instant::now();
+                    let (core, pw) = match prewarm_handle.join() {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            hwctrl::apply_perf_profile_for_platform_with_hint(
+                                state.user_prefs.perf_profile,
+                                state.user_prefs.platform_perf.get(&platform.id).copied(),
+                                platform_perf_hint,
+                                &platform.id,
+                                hwctrl::PerfContext::Menu,
+                            );
+                            return Err("FluxUI prewarm thread panicked".to_string());
+                        }
+                    };
+                    let wait_after_dim_ms = join_t0.elapsed().as_millis() as u64;
+                    eprintln!(
+                        "FluxUI prewarm [{}]: prewarm_ms={}ms auto_load_ms={:?}ms dim_ms={}ms wait_after_dim_ms={}ms frame_ready={}",
+                        launch_platform.id,
+                        pw.prewarm_ms,
+                        pw.auto_load_ms,
+                        dim_ms,
+                        wait_after_dim_ms,
+                        pw.first_frame_ready
+                    );
+                    (core, Some(pw))
+                } else {
+                    if !fast_resume_mode {
+                        play_launch_transition_with_duration_ms(
+                            sdl_slot.as_mut().unwrap(),
+                            canvas,
+                            LaunchTransitionStyle::HandheldLcd,
+                            launch_dim_out_duration_ms(anim_speed),
+                            LaunchTransitionDir::EnterGame,
+                            state.current_display_accent(Instant::now()),
+                            false,
+                        );
+                    }
+                    (core, None)
+                };
+
+                // Drop from `GameLoad` (2016 MHz) back to the platform's `InGame` profile once
+                // core loading and prewarm (`.resume.state` + first frame) are complete.
+                hwctrl::apply_perf_profile_for_platform_with_hint(
+                    state.user_prefs.perf_profile,
+                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    platform_perf_hint,
+                    &platform.id,
+                    hwctrl::PerfContext::InGame,
+                );
+
                 let mut sess = SuspendedSession {
                     platform: launch_platform.clone(),
                     game: game.clone(),
@@ -3175,26 +3406,7 @@ fn launch_game_now_opts(
                         ..InGameSessionState::default()
                     },
                 };
-                let play_start = Instant::now();
-                let _ = flux_core::save_fast_resume(
-                    &default_fast_resume_dir(),
-                    &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, "direct"),
-                );
-                if !fast_resume_mode {
-                    // Always dim out UI / launch card smoothly to pure black first;
-                    // `run_ingame_loop` then plays LCD fade-in (handhelds) or CRT power-ON (consoles/arcade)
-                    // directly on the live first game frame.
-                    play_launch_transition_with_style(
-                        sdl_slot.as_mut().unwrap(),
-                        canvas,
-                        LaunchTransitionStyle::HandheldLcd,
-                        anim_speed,
-                        LaunchTransitionDir::EnterGame,
-                        state.current_display_accent(Instant::now()),
-                        false,
-                    );
-                }
-                let run_res = run_ingame_loop(
+                let run_res = run_ingame_loop_with_prewarm(
                     sdl_slot.as_mut().unwrap(),
                     canvas,
                     audio,
@@ -3203,6 +3415,7 @@ fn launch_game_now_opts(
                     &sess.game,
                     &mut sess.core,
                     &mut sess.session,
+                    prewarmed,
                 );
                 let play_secs = play_start.elapsed().as_secs();
                 let is_exited = matches!(run_res, Ok(InGameExit::Exited));
@@ -3228,9 +3441,23 @@ fn launch_game_now_opts(
                 return Ok(());
             }
             Err(err) => {
+                hwctrl::apply_perf_profile_for_platform_with_hint(
+                    state.user_prefs.perf_profile,
+                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    platform_perf_hint,
+                    &platform.id,
+                    hwctrl::PerfContext::InGame,
+                );
+                // Hook point for future missing/invalid BIOS modal alert before RetroArch fallback.
                 eprintln!(
-                    "FluxUI direct libretro unavailable [{} / {}]: {err}; falling back to RetroArch",
-                    launch_platform.id, launch_platform.core
+                    "FluxUI direct libretro unavailable [{} / {}] rom='{}' in {}ms (cpu={} {:?}MHz, async={}): {err}; falling back to RetroArch",
+                    launch_platform.id,
+                    launch_platform.core,
+                    game.rom_path.display(),
+                    load_ms,
+                    load_gov,
+                    load_mhz,
+                    spawn_bg_load
                 );
             }
         }
@@ -3350,6 +3577,7 @@ fn launch_game_now_opts(
         .unwrap()
         .set_display_color(state.display_color_uniforms(None));
     hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    state.selected_resume_cache = None;
     audio.resume();
     sync_theme_bgm(state, audio);
     led_throttler.reset();
@@ -3396,7 +3624,26 @@ pub(super) fn play_launch_transition_with_style(
     accent: u32,
     warmup_black: bool,
 ) {
-    let duration_ms = launch_transition_duration_ms(anim_speed);
+    play_launch_transition_with_duration_ms(
+        sdl,
+        canvas,
+        style,
+        launch_transition_duration_ms(anim_speed),
+        dir,
+        accent,
+        warmup_black,
+    );
+}
+
+pub(super) fn play_launch_transition_with_duration_ms(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    style: LaunchTransitionStyle,
+    duration_ms: u32,
+    dir: LaunchTransitionDir,
+    accent: u32,
+    warmup_black: bool,
+) {
     if duration_ms == 0 {
         return;
     }
@@ -3448,6 +3695,7 @@ fn finish_ingame_return(
     let _ = sdl.poll_actions(axis_state);
     sdl.set_display_color(state.display_color_uniforms(None));
     hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    state.selected_resume_cache = None;
     state.last_activity = Instant::now();
     led_throttler.reset();
     *dirty_frames = 2;

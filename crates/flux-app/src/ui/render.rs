@@ -599,21 +599,26 @@ pub fn render_frame_with_net(
                             );
                         }
 
-                        // Top-right cover badge when the highlighted game is currently suspended in background
-                        if is_susp {
-                            let btxt = "● HOME 秒回";
+                        // Top-right cover badge when highlighted game is suspended in background or has `.resume.state`
+                        let has_resume = !is_susp && state.selected_has_resume_state(&plat.id, &game.rom_path);
+                        if is_susp || has_resume {
+                            let (btxt, bcol) = if is_susp {
+                                ("● HOME 秒回", green_live)
+                            } else {
+                                ("● 续玩", accent)
+                            };
                             let bsz = theme.scaled_font(19);
                             let bw = canvas.measure_text(bsz, btxt) + 22;
                             let bh = 34;
                             let bx = stage_x + stage_w - bw - 14;
                             let by = stage_y + 14;
                             canvas.fill_round_rect(bx, by, bw, bh, 17, 0xE00B_1018);
-                            canvas.stroke_round_rect(bx, by, bw, bh, 17, with_alpha(green_live, 220));
+                            canvas.stroke_round_rect(bx, by, bw, bh, 17, with_alpha(bcol, 220));
                             canvas.draw_text_centered(
                                 bx + bw / 2,
                                 by + (bh - bsz as i32) / 2,
                                 bsz,
-                                green_live,
+                                bcol,
                                 bw - 8,
                                 btxt,
                             );
@@ -2436,16 +2441,23 @@ fn render_layout_media_stage(
                 );
             }
 
-            if is_susp && el.show_suspended_badge {
-                let btxt = "● HOME 秒回";
+            let has_resume = !is_susp
+                && el.show_suspended_badge
+                && state.selected_has_resume_state(&plat.id, &game.rom_path);
+            if (is_susp && el.show_suspended_badge) || has_resume {
+                let (btxt, bcol) = if is_susp {
+                    ("● HOME 秒回", green_live)
+                } else {
+                    ("● 续玩", pal.accent)
+                };
                 let bsz = theme.scaled_font(19);
                 let bw = canvas.measure_text(bsz, btxt) + 22;
                 let bh = 34;
                 let bx = x + w - bw - 14;
                 let by = sy + 14;
                 canvas.fill_round_rect(bx, by, bw, bh, 17, 0xE00B_1018);
-                canvas.stroke_round_rect(bx, by, bw, bh, 17, with_alpha(green_live, 220));
-                canvas.draw_text_centered(bx + bw / 2, by + (bh - bsz as i32) / 2, bsz, green_live, bw - 8, btxt);
+                canvas.stroke_round_rect(bx, by, bw, bh, 17, with_alpha(bcol, 220));
+                canvas.draw_text_centered(bx + bw / 2, by + (bh - bsz as i32) / 2, bsz, bcol, bw - 8, btxt);
             }
         }
         None => {}

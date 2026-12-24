@@ -473,6 +473,8 @@ pub struct AppState {
     pub play_stats_path: Option<PathBuf>,
     pub core_mods: Vec<DiscoveredCoreMod>,
     pub suspended_game: Option<SuspendedGameBadge>,
+    /// Single-entry cache for the highlighted game's `.resume.state` existence check (zero disk scan).
+    pub selected_resume_cache: Option<(PathBuf, bool)>,
     pub disc_select: Option<DiscSelectState>,
     pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
@@ -702,6 +704,7 @@ impl AppState {
             play_stats_path,
             core_mods,
             suspended_game: None,
+            selected_resume_cache: None,
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
@@ -862,6 +865,7 @@ impl AppState {
             play_stats_path: None,
             core_mods: Vec::new(),
             suspended_game: None,
+            selected_resume_cache: None,
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
@@ -2098,6 +2102,22 @@ impl AppState {
         self.suspended_game
             .as_ref()
             .is_some_and(|s| s.rom_path == rom_path)
+    }
+
+    /// Cached single-path `stat` check for the highlighted ROM's dedicated `.resume.state`.
+    pub fn selected_has_resume_state(&mut self, platform_id: &str, rom_path: &Path) -> bool {
+        if !self.user_prefs.effective_auto_load_state(platform_id) {
+            return false;
+        }
+        if let Some((ref cached_path, exists)) = self.selected_resume_cache {
+            if cached_path == rom_path {
+                return exists;
+            }
+        }
+        let saves_root = super::ingame::saves_root_dir();
+        let exists = super::ingame::rom_resume_state_path(&saves_root, platform_id, rom_path).is_file();
+        self.selected_resume_cache = Some((rom_path.to_path_buf(), exists));
+        exists
     }
 
     pub fn save_play_stats(&self) {

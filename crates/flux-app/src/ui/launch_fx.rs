@@ -27,12 +27,64 @@ const CART_CATCH_IN: f32 = 0.42;
 const CART_CATCH_OUT: f32 = 0.62;
 const CART_CREEP: f32 = 0.03;
 
+/// Delay before fading in the loading status pill so fast ROM loads (< 450ms) stay text-free.
+pub const LOADING_STATUS_DELAY_MS: u64 = 450;
+
 pub fn launch_duration_ms(speed: AnimationSpeed) -> u64 {
     match speed {
         AnimationSpeed::Full => 540,
         AnimationSpeed::Fast => 260,
         AnimationSpeed::Off => 0,
     }
+}
+
+/// Progressive status copy displayed only after `LOADING_STATUS_DELAY_MS`.
+pub fn loading_status_text(media_type: MediaType) -> &'static str {
+    match media_type {
+        MediaType::Arcade => "正在读取并解密街机 ROM…",
+        MediaType::Disc => "正在载入光盘镜像…",
+        MediaType::Cart => "正在载入游戏…",
+    }
+}
+
+/// Smooth alpha ramp for the loading status pill (returns `0` up to 450ms).
+pub fn loading_status_alpha(elapsed_ms: u64) -> u8 {
+    if elapsed_ms <= LOADING_STATUS_DELAY_MS {
+        return 0;
+    }
+    let fade_ms = (elapsed_ms - LOADING_STATUS_DELAY_MS) as f32;
+    let t = (fade_ms / 320.0).clamp(0.0, 1.0);
+    (t * 224.0).round() as u8
+}
+
+fn draw_loading_status_pill(
+    canvas: &mut Canvas,
+    cx: i32,
+    pill_y: i32,
+    theme: &ThemeScheme,
+    accent: u32,
+    media_type: MediaType,
+    elapsed_ms: u64,
+) {
+    let pill_a = loading_status_alpha(elapsed_ms);
+    if pill_a == 0 {
+        return;
+    }
+    let text = loading_status_text(media_type);
+    let lbl_sz = theme.scaled_font(18);
+    let pill_w = (canvas.measure_text(lbl_sz, text) + 48).max(220);
+    let pill_h = 38;
+    let pill_x = cx - pill_w / 2;
+    canvas.fill_round_rect(pill_x, pill_y, pill_w, pill_h, 19, with_alpha(0x0010_1522, pill_a));
+    canvas.stroke_round_rect(pill_x, pill_y, pill_w, pill_h, 19, with_alpha(accent, pill_a));
+    canvas.draw_text_centered(
+        cx,
+        pill_y + (pill_h - lbl_sz as i32) / 2,
+        lbl_sz,
+        with_alpha(0x00F4_F6FA, pill_a),
+        pill_w - 20,
+        text,
+    );
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -237,9 +289,10 @@ pub fn render_launch_fx(
     );
 }
 
-/// Continuous 60fps optical disc spin renderer starting from `origin_rect`.
+/// Continuous 60fps optical disc spin renderer starting from `origin_rect`, fading in the
+/// loading status pill only after `LOADING_STATUS_DELAY_MS`.
 #[allow(clippy::too_many_arguments)]
-pub fn render_disc_spin_frame_from_rect(
+pub fn render_disc_spin_frame_with_status_from_rect(
     canvas: &mut Canvas,
     base_pixels: &[u32],
     theme: &ThemeScheme,
@@ -249,6 +302,7 @@ pub fn render_disc_spin_frame_from_rect(
     origin_rect: (i32, i32, i32, i32),
     intro_p: f32,
     angle_rad: f32,
+    loading_elapsed_ms: u64,
 ) {
     let intro = ease_out_cubic(intro_p.clamp(0.0, 1.0));
     let is_light = theme.variant == ThemeVariant::Light;
@@ -311,24 +365,253 @@ pub fn render_disc_spin_frame_from_rect(
         }
     }
 
-    // Subtle status pill below the spinning disc
     if intro > 0.35 {
-        let pill_a = (((intro - 0.35) / 0.65).clamp(0.0, 1.0) * 215.0) as u8;
-        let pill_w = 240;
-        let pill_h = 38;
-        let pill_x = cx - pill_w / 2;
-        let pill_y = cy + 224;
-        canvas.fill_round_rect(pill_x, pill_y, pill_w, pill_h, 19, with_alpha(0x0010_1522, pill_a));
-        canvas.stroke_round_rect(pill_x, pill_y, pill_w, pill_h, 19, with_alpha(accent, pill_a));
-        let lbl_sz = theme.scaled_font(18);
-        canvas.draw_text_centered(
+        draw_loading_status_pill(
+            canvas,
             cx,
-            pill_y + (pill_h - lbl_sz as i32) / 2,
-            lbl_sz,
-            with_alpha(0x00F4_F6FA, pill_a),
-            pill_w - 20,
-            "正在读取光盘…",
+            cy + 224,
+            theme,
+            accent,
+            MediaType::Disc,
+            loading_elapsed_ms,
         );
+    }
+}
+
+/// Continuous 60fps optical disc spin renderer starting from `origin_rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_disc_spin_frame_from_rect(
+    canvas: &mut Canvas,
+    base_pixels: &[u32],
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    game_title: &str,
+    cover: Option<&DecodedImage>,
+    origin_rect: (i32, i32, i32, i32),
+    intro_p: f32,
+    angle_rad: f32,
+) {
+    render_disc_spin_frame_with_status_from_rect(
+        canvas,
+        base_pixels,
+        theme,
+        platform,
+        game_title,
+        cover,
+        origin_rect,
+        intro_p,
+        angle_rad,
+        LOADING_STATUS_DELAY_MS + 320,
+    );
+}
+
+/// Lightweight 60fps breathing/pulse keep-alive frame displayed when a background `try_direct`
+/// load takes longer than the intro animation (`total_ms`), preventing black-screen freezes for
+/// `Arcade`, `Cart`, and modern port ROMs.
+#[allow(clippy::too_many_arguments)]
+pub fn render_load_keepalive_frame_from_rect(
+    canvas: &mut Canvas,
+    base_pixels: &[u32],
+    theme: &ThemeScheme,
+    platform: &PlatformDef,
+    game_title: &str,
+    cover: Option<&DecodedImage>,
+    cover_pres: CoverPresentation,
+    origin_rect: (i32, i32, i32, i32),
+    pulse_phase_rad: f32,
+    loading_elapsed_ms: u64,
+) {
+    if platform.media_type == MediaType::Disc {
+        render_disc_spin_frame_with_status_from_rect(
+            canvas,
+            base_pixels,
+            theme,
+            platform,
+            game_title,
+            cover,
+            origin_rect,
+            1.0,
+            pulse_phase_rad,
+            loading_elapsed_ms,
+        );
+        return;
+    }
+
+    let is_light = theme.variant == ThemeVariant::Light;
+    let accent = parse_hex_color(&platform.theme_color, 0xFF38_BDF8);
+    let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
+    let txt_muted = parse_hex_color(&theme.text_muted, 0xFF8B_96AC);
+    let hairline = with_alpha(if is_light { 0x0000_0000 } else { 0x00FF_FFFF }, 40);
+
+    canvas.dim_pixels_into(base_pixels, 228);
+
+    let cx = SCREEN_W as i32 / 2;
+    let cy = SCREEN_H as i32 / 2;
+    let wave = 0.5 - 0.5 * pulse_phase_rad.cos(); // 0.0 -> 1.0 smooth breathing
+    let float_dy = (-2.5 * wave).round() as i32;
+    let glow_a = (68.0 + wave * 110.0).round() as u8;
+    let outer_glow_a = (glow_a / 3).max(16);
+
+    if is_modern_port_platform(platform) {
+        let (sx, sy, sw, sh) = (cx - 190, cy - 220 + float_dy, 380, 404);
+        let (gx, gy, gw, gh, grad) = port_box_bounds(sx, sy, sw, sh, cover, cover_pres);
+        canvas.stroke_round_rect(
+            gx - 3,
+            gy - 3,
+            gw + 6,
+            gh + 6,
+            grad + 2,
+            with_alpha(accent, glow_a),
+        );
+        canvas.stroke_round_rect(
+            gx - 8,
+            gy - 8,
+            gw + 16,
+            gh + 16,
+            grad + 6,
+            with_alpha(accent, outer_glow_a),
+        );
+        if cover_pres == CoverPresentation::Raw {
+            if let Some(img) = cover {
+                canvas.draw_image_fit(img, sx + 12, sy + 12, sw - 24, sh - 24);
+            } else {
+                render_framed_cover(
+                    canvas, theme, platform, game_title, None, 0.0, accent, card_bg, surface,
+                    txt_main, txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+                );
+            }
+        } else {
+            render_framed_cover(
+                canvas, theme, platform, game_title, cover, 0.0, accent, card_bg, surface,
+                txt_main, txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+            );
+        }
+        draw_loading_status_pill(
+            canvas,
+            cx,
+            cy + 206,
+            theme,
+            accent,
+            platform.media_type,
+            loading_elapsed_ms,
+        );
+        return;
+    }
+
+    match platform.media_type {
+        MediaType::Cart => {
+            // Hover at the connector catch position so the cover stays readable above the slot.
+            let drop_px = (cart_insert_curve(0.50) * 142.0).round() as i32;
+            let (sx, sy, sw, sh) = (cx - 196, cy - 224 + drop_px + float_dy, 392, 412);
+            canvas.stroke_round_rect(
+                sx - 4,
+                sy - 4,
+                sw + 8,
+                sh + 8,
+                16,
+                with_alpha(accent, glow_a / 2),
+            );
+            canvas.stroke_round_rect(
+                sx - 9,
+                sy - 9,
+                sw + 18,
+                sh + 18,
+                20,
+                with_alpha(accent, outer_glow_a),
+            );
+            if cover_pres == CoverPresentation::Raw {
+                if let Some(img) = cover {
+                    canvas.draw_image_fit(img, sx + 16, sy + 14, sw - 32, sh - 28);
+                } else {
+                    render_framed_cover(
+                        canvas, theme, platform, game_title, None, 0.0, accent, card_bg, surface,
+                        txt_main, txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+                    );
+                }
+            } else {
+                render_framed_cover(
+                    canvas, theme, platform, game_title, cover, 0.0, accent, card_bg, surface,
+                    txt_main, txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+                );
+            }
+
+            let slot_y = cy + 164;
+            canvas.fill_round_rect(cx - 224, slot_y, 448, 160, 16, 0xFF0A_0D14);
+            canvas.stroke_round_rect(
+                cx - 224,
+                slot_y,
+                448,
+                160,
+                16,
+                with_alpha(0x00FF_FFFF, 38),
+            );
+            canvas.fill_rect(cx - 214, slot_y, 428, 7, 0xFF03_0407);
+            canvas.fill_rect(cx - 220, slot_y, 440, 1, with_alpha(0x00FF_FFFF, 90));
+            let seam_w = (120.0 + 280.0 * wave).round() as i32;
+            canvas.fill_round_rect(
+                cx - seam_w / 2,
+                slot_y,
+                seam_w,
+                3,
+                2,
+                with_alpha(accent, (145.0 + wave * 100.0).round() as u8),
+            );
+            draw_loading_status_pill(
+                canvas,
+                cx,
+                slot_y + 52,
+                theme,
+                accent,
+                MediaType::Cart,
+                loading_elapsed_ms,
+            );
+        }
+        MediaType::Arcade => {
+            let (sx, sy, sw, sh) = (cx - 224, cy - 196 + float_dy, 448, 362);
+            canvas.stroke_round_rect(
+                sx - 4,
+                sy - 4,
+                sw + 8,
+                sh + 8,
+                16,
+                with_alpha(accent, glow_a),
+            );
+            canvas.stroke_round_rect(
+                sx - 10,
+                sy - 10,
+                sw + 20,
+                sh + 20,
+                21,
+                with_alpha(accent, outer_glow_a),
+            );
+            if cover_pres == CoverPresentation::Raw {
+                if let Some(img) = cover {
+                    canvas.draw_image_fit(img, sx + 16, sy + 14, sw - 32, sh - 28);
+                } else {
+                    render_framed_cover(
+                        canvas, theme, platform, game_title, None, 0.0, accent, card_bg, surface,
+                        txt_main, txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+                    );
+                }
+            } else {
+                render_framed_cover(
+                    canvas, theme, platform, game_title, cover, 0.0, accent, card_bg, surface,
+                    txt_main, txt_muted, hairline, 0.0, is_light, sx, sy, sw, sh,
+                );
+            }
+            draw_loading_status_pill(
+                canvas,
+                cx,
+                cy + 190,
+                theme,
+                accent,
+                MediaType::Arcade,
+                loading_elapsed_ms,
+            );
+        }
+        MediaType::Disc => unreachable!(),
     }
 }
 
@@ -887,6 +1170,69 @@ mod tests {
             for p in [-0.2, 0.0, 0.55, 1.0, 1.5] {
                 render_launch_fx(&mut canvas, &theme, &plat, "测试游戏", None, p);
             }
+        }
+    }
+
+    #[test]
+    fn loading_status_pill_fades_in_only_after_450ms_and_keepalive_renders() {
+        assert_eq!(loading_status_alpha(0), 0);
+        assert_eq!(loading_status_alpha(LOADING_STATUS_DELAY_MS), 0);
+        assert!(loading_status_alpha(LOADING_STATUS_DELAY_MS + 160) > 0);
+        assert_eq!(loading_status_alpha(1200), 224);
+        assert_eq!(loading_status_text(MediaType::Arcade), "正在读取并解密街机 ROM…");
+        assert_eq!(loading_status_text(MediaType::Disc), "正在载入光盘镜像…");
+        assert_eq!(loading_status_text(MediaType::Cart), "正在载入游戏…");
+
+        let mut canvas_short = Canvas::new();
+        let mut canvas_long = Canvas::new();
+        let base = vec![0xFF10_141C; SCREEN_W * SCREEN_H];
+        let theme = ThemeScheme::editorial_dark();
+        for media_type in [MediaType::Cart, MediaType::Disc, MediaType::Arcade] {
+            let plat = PlatformDef {
+                id: "test".into(),
+                name: "Test".into(),
+                rom_dir: "TEST".into(),
+                category: flux_core::PlatformCategory::Arcade,
+                media_type,
+                theme_color: "#38BDF8".into(),
+                led_color: "cyan".into(),
+                runner: flux_core::RunnerKind::Retroarch,
+                core: "test_libretro.so".into(),
+                extensions: vec!["zip".into()],
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                wayland: false,
+                save_rule: None,
+                perf_profile: None,
+            };
+            render_load_keepalive_frame_from_rect(
+                &mut canvas_short,
+                &base,
+                &theme,
+                &plat,
+                "合金弹头 3",
+                None,
+                CoverPresentation::Framed,
+                RIGHT_STAGE_RECT,
+                std::f32::consts::PI,
+                200,
+            );
+            render_load_keepalive_frame_from_rect(
+                &mut canvas_long,
+                &base,
+                &theme,
+                &plat,
+                "合金弹头 3",
+                None,
+                CoverPresentation::Framed,
+                RIGHT_STAGE_RECT,
+                std::f32::consts::PI,
+                1200,
+            );
+            assert_ne!(
+                canvas_short.pixels, canvas_long.pixels,
+                "{media_type:?} keep-alive frame should display status pill after 450ms"
+            );
         }
     }
 }

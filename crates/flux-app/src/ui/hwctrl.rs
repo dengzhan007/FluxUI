@@ -18,6 +18,9 @@ static LAST_APPLIED_STATE: Mutex<Option<(PerfProfile, bool)>> = Mutex::new(None)
 pub enum PerfContext {
     Menu,
     MenuAnim,
+    /// Temporary full-speed boost during core/ROM load (`try_load_direct_core`) to accelerate
+    /// large archive decompression and decryption before restoring the platform's `InGame` profile.
+    GameLoad,
     InGame,
     Paused,
     FastForward,
@@ -79,7 +82,7 @@ pub fn resolve_effective_perf_profile_with_hint(
                 global
             }
         }
-        PerfContext::FastForward => PerfProfile::Max,
+        PerfContext::GameLoad | PerfContext::FastForward => PerfProfile::Max,
     }
 }
 
@@ -759,7 +762,7 @@ mod tests {
 
     #[test]
     fn resolve_effective_perf_profile_covers_all_five_contexts() {
-        // Balanced global: Menu/Paused/Sleep drop to PowerSave; InGame uses Balanced or override; FastForward -> Max
+        // Balanced global: Menu/Paused/Sleep drop to PowerSave; InGame uses Balanced or override; FastForward/GameLoad -> Max
         assert_eq!(
             resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Menu),
             PerfProfile::PowerSave
@@ -788,6 +791,17 @@ mod tests {
             resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::FastForward),
             PerfProfile::Max
         );
+        for global in [
+            PerfProfile::PowerSave,
+            PerfProfile::Balanced,
+            PerfProfile::Performance,
+            PerfProfile::Max,
+        ] {
+            assert_eq!(
+                resolve_effective_perf_profile(global, None, PerfContext::GameLoad),
+                PerfProfile::Max
+            );
+        }
 
         // User-locked Performance: Menu/Paused stay Performance, Sleep still PowerSave
         assert_eq!(

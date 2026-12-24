@@ -762,6 +762,60 @@ fn run_ingame_sleep(
     audio.begin_game_stream();
 }
 
+/// Outcome of the background prewarm thread overlapped with the UI dim-out transition.
+#[derive(Debug, Clone, Default)]
+pub struct PrewarmedStart {
+    pub auto_load_done: bool,
+    pub auto_loaded_bytes: Option<usize>,
+    pub auto_load_ms: Option<u64>,
+    pub auto_load_err: Option<String>,
+    pub first_frame_ready: bool,
+    pub prewarm_ms: u64,
+}
+
+/// Silently deserialize `.resume.state` (when requested and present) and step 1–3 core frames
+/// until the first valid video frame is available, discarding all generated audio samples so
+/// gameplay opens cleanly with zero pop or crackle.
+pub fn prewarm_direct_core(
+    core: &mut LibretroCore,
+    resume_state_path: Option<&Path>,
+) -> PrewarmedStart {
+    let t0 = Instant::now();
+    let mut out = PrewarmedStart {
+        auto_load_done: true,
+        ..PrewarmedStart::default()
+    };
+
+    if let Some(path) = resume_state_path {
+        if path.is_file() {
+            let load_t0 = Instant::now();
+            match load_state_file(core, path, 0) {
+                Ok(bytes) => {
+                    out.auto_loaded_bytes = Some(bytes);
+                    out.auto_load_ms = Some(load_t0.elapsed().as_millis() as u64);
+                }
+                Err(err) => {
+                    out.auto_load_err = Some(err);
+                    out.auto_load_ms = Some(load_t0.elapsed().as_millis() as u64);
+                }
+            }
+        }
+    }
+
+    let neutral = flux_libretro::JoypadState::default();
+    for _ in 0..3 {
+        core.run_frame(&neutral);
+        let (fw, fh) = core.frame_size();
+        if fw > 0 && fh > 0 {
+            out.first_frame_ready = true;
+            break;
+        }
+    }
+    core.clear_audio_buffers();
+    out.prewarm_ms = t0.elapsed().as_millis() as u64;
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_ingame_loop(
     sdl: &mut SdlVideo,
@@ -772,6 +826,21 @@ pub fn run_ingame_loop(
     game: &GameEntry,
     core: &mut LibretroCore,
     session: &mut InGameSessionState,
+) -> Result<InGameExit, String> {
+    run_ingame_loop_with_prewarm(sdl, canvas, audio, state, platform, game, core, session, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_ingame_loop_with_prewarm(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    audio: &mut AudioEngine,
+    state: &mut AppState,
+    platform: &PlatformDef,
+    game: &GameEntry,
+    core: &mut LibretroCore,
+    session: &mut InGameSessionState,
+    prewarmed: Option<PrewarmedStart>,
 ) -> Result<InGameExit, String> {
     let saves_root = saves_root_dir();
     let (sram_path, _) = rom_save_paths(&saves_root, &platform.id, &game.rom_path);
@@ -880,16 +949,38 @@ pub fn run_ingame_loop(
     let mut reset_blend = true;
     let lcd_response = flux_libretro::LcdResponse::for_platform(&platform.id);
 
-    // Auto-load dedicated `resume.state` on fresh game start unless user long-pressed A (skip_auto_load).
+    // Auto-load dedicated `resume.state` on fresh game start unless already handled by prewarm
+    // or user long-pressed A (skip_auto_load).
     let resume_state_path = rom_resume_state_path(&saves_root, &platform.id, &game.rom_path);
-    if !session.skip_auto_load
+    let prewarm_frame_ready = prewarmed.as_ref().is_some_and(|pw| pw.first_frame_ready);
+    if let Some(pw) = prewarmed {
+        if pw.auto_load_done {
+            if let Some(bytes) = pw.auto_loaded_bytes {
+                eprintln!(
+                    "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) in {}ms (prewarmed) <- {}",
+                    pw.auto_load_ms.unwrap_or(0),
+                    resume_state_path.display()
+                );
+                ingame_toast = Some((
+                    "已从自动存档续玩".to_string(),
+                    Instant::now() + Duration::from_secs(2),
+                ));
+            } else if let Some(err) = pw.auto_load_err {
+                eprintln!(
+                    "FluxUI libretro: auto-load resume.state skipped ({err}); starting fresh"
+                );
+            }
+        }
+    } else if !session.skip_auto_load
         && state.user_prefs.effective_auto_load_state(&platform.id)
         && resume_state_path.is_file()
     {
+        let load_t0 = Instant::now();
         match load_state_file(core, &resume_state_path, 0) {
             Ok(bytes) => {
                 eprintln!(
-                    "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) <- {}",
+                    "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) in {}ms <- {}",
+                    load_t0.elapsed().as_millis(),
                     resume_state_path.display()
                 );
                 ingame_toast = Some((
@@ -941,7 +1032,7 @@ pub fn run_ingame_loop(
     if !session.fast_resume_active
         && super::page_fx::launch_transition_duration_ms(anim_speed) > 0
     {
-        if core.frame_size() == (0, 0) {
+        if !prewarm_frame_ready && core.frame_size() == (0, 0) {
             core.run_frame(&flux_libretro::JoypadState::default());
         }
         let (src_w, src_h) = core.frame_size();
