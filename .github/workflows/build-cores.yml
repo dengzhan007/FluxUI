@@ -108,7 +108,7 @@ jobs:
             gcc-aarch64-linux-gnu \
             g++-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu \
-            pkg-config-aarch64-linux-gnu \
+            pkgconf \
             libgles-dev:arm64 \
             libegl-dev:arm64 \
             zlib1g-dev:arm64 \
@@ -122,20 +122,16 @@ jobs:
 
       - name: Cross-compile mupen64plus_next_libretro.so for RK3562 Cortex-A53 (aarch64 GLES3)
         working-directory: /tmp/mupen64plus-nx
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
         run: |
           set -euo pipefail
           make -j"$(nproc)" \
-            platform=unix \
-            ARCH=aarch64 \
-            WITH_DYNAREC=aarch64 \
-            FORCE_GLES3=1 \
-            HAVE_NEON=0 \
+            platform=arm64_cortex_a53_gles3 \
             HAVE_THR_AL=0 \
             CC=aarch64-linux-gnu-gcc \
             CXX=aarch64-linux-gnu-g++ \
-            AR=aarch64-linux-gnu-ar \
-            PKG_CONFIG=aarch64-linux-gnu-pkg-config \
-            CPUFLAGS="-mcpu=cortex-a53"
+            AR=aarch64-linux-gnu-ar
           aarch64-linux-gnu-strip --strip-unneeded mupen64plus_next_libretro.so
 
       - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
@@ -201,17 +197,10 @@ jobs:
         run: |
           set -euo pipefail
           make -j"$(nproc)" \
-            platform=unix \
-            ARCH_IS_LINUX=1 \
-            FORCE_GLES=1 \
-            DYNAREC=3 \
-            HAVE_SSE=0 \
+            platform=arm64_cortex_a53_gles3 \
             CC=aarch64-linux-gnu-gcc \
             CXX=aarch64-linux-gnu-g++ \
-            AR=aarch64-linux-gnu-ar \
-            EXTRA_CFLAGS="-mcpu=cortex-a53" \
-            EXTRA_CXXFLAGS="-mcpu=cortex-a53" \
-            LDFLAGS="-latomic"
+            AR=aarch64-linux-gnu-ar
           aarch64-linux-gnu-strip --strip-unneeded yabasanshiro_libretro.so
 
       - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
@@ -261,7 +250,7 @@ jobs:
             gcc-aarch64-linux-gnu \
             g++-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu \
-            pkg-config-aarch64-linux-gnu \
+            pkgconf \
             libgles-dev:arm64 \
             libegl-dev:arm64 \
             zlib1g-dev:arm64 \
@@ -276,6 +265,8 @@ jobs:
 
       - name: Cross-compile ppsspp_libretro.so for RK3562 Cortex-A53 (aarch64 GLES)
         working-directory: /tmp/ppsspp
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
         run: |
           set -euo pipefail
           cat << 'EOF' > /tmp/aarch64-toolchain.cmake
@@ -309,26 +300,27 @@ jobs:
             -DUSE_SYSTEM_LIBPNG=OFF \
             -DUSE_SYSTEM_SNAPPY=OFF \
             -DUSE_SYSTEM_LIBZIP=OFF \
+            -DUSE_SYSTEM_ZSTD=OFF \
             -DUSE_SYSTEM_MINIUPNPC=OFF
           cmake --build build --target ppsspp_libretro -j"$(nproc)"
-          aarch64-linux-gnu-strip --strip-unneeded build/lib/ppsspp_libretro.so
+          aarch64-linux-gnu-strip --strip-unneeded build/ppsspp_libretro.so
 
       - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
         working-directory: /tmp/ppsspp
         run: |
           set -euo pipefail
-          ls -lh build/lib/ppsspp_libretro.so
-          file build/lib/ppsspp_libretro.so | grep -q "ARM aarch64"
+          ls -lh build/ppsspp_libretro.so
+          file build/ppsspp_libretro.so | grep -q "ARM aarch64"
           echo "=== Needed shared libraries ==="
-          aarch64-linux-gnu-readelf -d build/lib/ppsspp_libretro.so | grep NEEDED || true
+          aarch64-linux-gnu-readelf -d build/ppsspp_libretro.so | grep NEEDED || true
           echo "=== GLIBC symbol versions ==="
-          aarch64-linux-gnu-readelf -V build/lib/ppsspp_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
-          if aarch64-linux-gnu-readelf -V build/lib/ppsspp_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+          aarch64-linux-gnu-readelf -V build/ppsspp_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V build/ppsspp_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
             echo "ERROR: ppsspp_libretro.so requires GLIBC >= 2.40!" >&2
             exit 1
           fi
           mkdir -p /tmp/cores-out/system/PPSSPP
-          cp build/lib/ppsspp_libretro.so /tmp/cores-out/ppsspp_libretro.so
+          cp build/ppsspp_libretro.so /tmp/cores-out/ppsspp_libretro.so
           cp -r assets/* /tmp/cores-out/system/PPSSPP/
           (cd /tmp/cores-out && sha256sum ppsspp_libretro.so > ppsspp_libretro.so.sha256 && zip -9 -r ppsspp-libretro-aarch64.zip ppsspp_libretro.so ppsspp_libretro.so.sha256 system)
 
