@@ -3170,7 +3170,27 @@ fn launch_game_now_opts(
         }
     }
     let plan = build_launch_plan(&launch_platform, game);
-    let try_direct = launch_platform.runner == RunnerKind::Retroarch
+    let mut direct_platform = launch_platform.clone();
+    if core_mod.is_none() && direct_platform.runner == RunnerKind::EmmcBridge {
+        let mut dirs: Vec<std::path::PathBuf> =
+            Vec::with_capacity(flux_libretro::DEFAULT_CORE_SEARCH_DIRS.len() + 1);
+        if let Some(custom) = std::env::var_os("FLUXUI_CORES_DIR") {
+            if !custom.is_empty() {
+                dirs.push(std::path::PathBuf::from(custom));
+            }
+        }
+        for d in flux_libretro::DEFAULT_CORE_SEARCH_DIRS {
+            let pb = std::path::PathBuf::from(d);
+            if !dirs.contains(&pb) {
+                dirs.push(pb);
+            }
+        }
+        if let Some(tf_so) = ingame::resolve_optional_tf_direct_core(&platform.id, &dirs) {
+            direct_platform.runner = RunnerKind::Retroarch;
+            direct_platform.core = tf_so.to_string_lossy().into_owned();
+        }
+    }
+    let try_direct = direct_platform.runner == RunnerKind::Retroarch
         && core_mod
             .as_ref()
             .is_none_or(|m| m.entry.runner == CoreRunnerPreference::Direct);
@@ -3231,9 +3251,9 @@ fn launch_game_now_opts(
     // Short loads complete within `total_ms` with zero extra delay; long loads seamlessly enter a
     // 60 FPS keep-alive pulse with peak-aligned LED breathing-to-solid and a 450ms status pill.
     let spawn_bg_load =
-        try_direct && !core_requires_main_thread_load(&launch_platform.core) && total_ms > 0;
+        try_direct && !core_requires_main_thread_load(&direct_platform.core) && total_ms > 0;
     let load_rx = if spawn_bg_load {
-        let lp_bg = launch_platform.clone();
+        let lp_bg = direct_platform.clone();
         let game_bg = game.clone();
         let cm_bg = core_mod.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3480,7 +3500,7 @@ fn launch_game_now_opts(
             let t0 = Instant::now();
             let hw_host = sdl_slot.as_ref().map(SdlVideo::hw_render_host);
             let res = try_load_direct_core_with_hw(
-                &launch_platform,
+                &direct_platform,
                 game,
                 core_mod.as_ref(),
                 hw_host,
@@ -3493,8 +3513,8 @@ fn launch_game_now_opts(
             Ok(mut core) => {
                 eprintln!(
                     "FluxUI direct libretro load ok [{} / {}] rom='{}' in {}ms (cpu={} {:?}MHz, async={})",
-                    launch_platform.id,
-                    launch_platform.core,
+                    direct_platform.id,
+                    direct_platform.core,
                     game.rom_path.display(),
                     load_ms,
                     load_gov,
@@ -3510,7 +3530,7 @@ fn launch_game_now_opts(
                 // Overlap `.resume.state` deserialization + silent first-frame prewarm with the
                 // dim-out transition (`Full` 200ms / `Fast` 140ms) while keeping `GameLoad` (2016 MHz)
                 // active, so the open-screen CRT/LCD animation starts on a ready frame with 0ms stall.
-                let can_prewarm = !core_requires_main_thread_load(&launch_platform.core)
+                let can_prewarm = !core_requires_main_thread_load(&direct_platform.core)
                     && !fast_resume_mode
                     && launch_transition_duration_ms(anim_speed) > 0;
                 let (core, prewarmed) = if can_prewarm {
@@ -3592,7 +3612,7 @@ fn launch_game_now_opts(
                 );
 
                 let mut sess = SuspendedSession {
-                    platform: launch_platform.clone(),
+                    platform: direct_platform.clone(),
                     game: game.clone(),
                     core,
                     session: InGameSessionState {
@@ -3656,14 +3676,19 @@ fn launch_game_now_opts(
                 );
                 // Hook point for future missing/invalid BIOS modal alert before RetroArch fallback.
                 eprintln!(
-                    "FluxUI direct libretro unavailable [{} / {}] rom='{}' in {}ms (cpu={} {:?}MHz, async={}): {err}; falling back to RetroArch",
-                    launch_platform.id,
-                    launch_platform.core,
+                    "FluxUI direct libretro unavailable [{} / {}] rom='{}' in {}ms (cpu={} {:?}MHz, async={}): {err}; falling back to {}",
+                    direct_platform.id,
+                    direct_platform.core,
                     game.rom_path.display(),
                     load_ms,
                     load_gov,
                     load_mhz,
-                    spawn_bg_load
+                    spawn_bg_load,
+                    if launch_platform.runner == RunnerKind::EmmcBridge {
+                        "standalone emmc_bridge"
+                    } else {
+                        "RetroArch"
+                    }
                 );
             }
         }

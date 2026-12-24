@@ -262,6 +262,46 @@ pub struct HwFrameInfo {
     pub bottom_left_origin: bool,
 }
 
+/// Pure 2-slot ring index state machine for double-buffered `HW_RENDER` offscreen FBOs.
+/// Alternates `write_idx` (returned by `get_current_framebuffer()`) and `present_idx`
+/// (sampled by the frontend blit pass before `eglSwapBuffers`) so CPU core rendering
+/// and GPU rasterization/presentation overlap without serializing on a single FBO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HwFboRingIndex {
+    write_idx: usize,
+    present_idx: Option<usize>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl HwFboRingIndex {
+    pub(crate) const fn new() -> Self {
+        Self {
+            write_idx: 0,
+            present_idx: None,
+        }
+    }
+
+    pub(crate) const fn write_idx(self) -> usize {
+        self.write_idx
+    }
+
+    pub(crate) const fn present_idx(self) -> Option<usize> {
+        self.present_idx
+    }
+
+    pub(crate) fn commit_frame(&mut self) -> usize {
+        let done = self.write_idx;
+        self.present_idx = Some(done);
+        self.write_idx = (done + 1) % 2;
+        done
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.write_idx = 0;
+        self.present_idx = None;
+    }
+}
+
 /// Return whether a requested libretro HW context type can be served by an active GLES context.
 pub fn hw_context_supported(
     context_type: c_uint,
@@ -490,6 +530,7 @@ mod unix_core {
         active_texture: Option<unsafe extern "C" fn(c_uint)>,
         bind_buffer: Option<unsafe extern "C" fn(c_uint, c_uint)>,
         bind_vertex_array: Option<unsafe extern "C" fn(c_uint)>,
+        flush: Option<unsafe extern "C" fn()>,
     }
 
     impl HwGlFns {
@@ -617,17 +658,24 @@ mod unix_core {
                 active_texture: opt!(b"glActiveTexture\0", unsafe extern "C" fn(c_uint)),
                 bind_buffer: opt!(b"glBindBuffer\0", unsafe extern "C" fn(c_uint, c_uint)),
                 bind_vertex_array: opt!(b"glBindVertexArray\0", unsafe extern "C" fn(c_uint)),
+                flush: opt!(b"glFlush\0", unsafe extern "C" fn()),
             })
         }
     }
 
-    pub(super) struct HwFboState {
-        gl: HwGlFns,
+    #[derive(Clone, Copy, Default)]
+    struct HwFboSlot {
         fbo_id: c_uint,
         color_tex_id: c_uint,
         depth_rbo_id: c_uint,
         stencil_rbo_id: c_uint,
         packed_ds: bool,
+    }
+
+    pub(super) struct HwFboState {
+        gl: HwGlFns,
+        slots: [HwFboSlot; 2],
+        ring: HwFboRingIndex,
         fbo_w: u32,
         fbo_h: u32,
         max_tex_size: u32,
@@ -647,12 +695,19 @@ mod unix_core {
             (w.clamp(640, cap), h.clamp(480, cap))
         }
 
-        unsafe fn configure_attachments(&mut self, w: u32, h: u32) -> Result<(), LoadError> {
+        unsafe fn configure_slot_attachments(
+            &mut self,
+            slot_idx: usize,
+            w: u32,
+            h: u32,
+        ) -> Result<(), LoadError> {
             let iw = w as c_int;
             let ih = h as c_int;
+            let fbo_id = self.slots[slot_idx].fbo_id;
+            let color_tex_id = self.slots[slot_idx].color_tex_id;
 
-            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo_id);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.color_tex_id);
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_id);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, color_tex_id);
             (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -672,21 +727,21 @@ mod unix_core {
                 GL_FRAMEBUFFER,
                 GL_COLOR_ATTACHMENT0,
                 GL_TEXTURE_2D,
-                self.color_tex_id,
+                color_tex_id,
                 0,
             );
 
-            if self.depth_rbo_id != 0 {
-                let d = self.depth_rbo_id;
+            if self.slots[slot_idx].depth_rbo_id != 0 {
+                let d = self.slots[slot_idx].depth_rbo_id;
                 (self.gl.delete_renderbuffers)(1, &d);
-                self.depth_rbo_id = 0;
+                self.slots[slot_idx].depth_rbo_id = 0;
             }
-            if self.stencil_rbo_id != 0 {
-                let s = self.stencil_rbo_id;
+            if self.slots[slot_idx].stencil_rbo_id != 0 {
+                let s = self.slots[slot_idx].stencil_rbo_id;
                 (self.gl.delete_renderbuffers)(1, &s);
-                self.stencil_rbo_id = 0;
+                self.slots[slot_idx].stencil_rbo_id = 0;
             }
-            self.packed_ds = false;
+            self.slots[slot_idx].packed_ds = false;
 
             if self.depth && self.stencil && self.active_gles_major >= 3 {
                 let mut rbo: c_uint = 0;
@@ -700,8 +755,8 @@ mod unix_core {
                     rbo,
                 );
                 if (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE {
-                    self.depth_rbo_id = rbo;
-                    self.packed_ds = true;
+                    self.slots[slot_idx].depth_rbo_id = rbo;
+                    self.slots[slot_idx].packed_ds = true;
                 } else {
                     (self.gl.framebuffer_renderbuffer)(
                         GL_FRAMEBUFFER,
@@ -713,7 +768,7 @@ mod unix_core {
                 }
             }
 
-            if !self.packed_ds && self.depth {
+            if !self.slots[slot_idx].packed_ds && self.depth {
                 let mut rbo: c_uint = 0;
                 (self.gl.gen_renderbuffers)(1, &mut rbo);
                 (self.gl.bind_renderbuffer)(GL_RENDERBUFFER, rbo);
@@ -739,10 +794,10 @@ mod unix_core {
                         ih,
                     );
                 }
-                self.depth_rbo_id = rbo;
+                self.slots[slot_idx].depth_rbo_id = rbo;
             }
 
-            if !self.packed_ds && self.stencil {
+            if !self.slots[slot_idx].packed_ds && self.stencil {
                 let mut rbo: c_uint = 0;
                 (self.gl.gen_renderbuffers)(1, &mut rbo);
                 (self.gl.bind_renderbuffer)(GL_RENDERBUFFER, rbo);
@@ -753,14 +808,14 @@ mod unix_core {
                     GL_RENDERBUFFER,
                     rbo,
                 );
-                self.stencil_rbo_id = rbo;
+                self.slots[slot_idx].stencil_rbo_id = rbo;
             }
 
             let status = (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
                 return Err(LoadError::Dlopen(format!(
-                    "HW_RENDER FBO incomplete (status=0x{status:x}, {w}x{h})"
+                    "HW_RENDER FBO slot {slot_idx} incomplete (status=0x{status:x}, {w}x{h})"
                 )));
             }
 
@@ -780,6 +835,12 @@ mod unix_core {
             (self.gl.bind_renderbuffer)(GL_RENDERBUFFER, 0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            Ok(())
+        }
+
+        unsafe fn configure_all_slots(&mut self, w: u32, h: u32) -> Result<(), LoadError> {
+            self.configure_slot_attachments(0, w, h)?;
+            self.configure_slot_attachments(1, w, h)?;
             self.fbo_w = w;
             self.fbo_h = h;
             Ok(())
@@ -799,18 +860,26 @@ mod unix_core {
             let max_tex_size = max_tex.max(640) as u32;
             let (w, h) = Self::clamp_dims(max_tex_size, req_w, req_h);
 
-            let mut fbo_id: c_uint = 0;
-            let mut color_tex_id: c_uint = 0;
-            (gl.gen_framebuffers)(1, &mut fbo_id);
-            (gl.gen_textures)(1, &mut color_tex_id);
+            let mut fbo_ids = [0 as c_uint; 2];
+            let mut tex_ids = [0 as c_uint; 2];
+            (gl.gen_framebuffers)(2, fbo_ids.as_mut_ptr());
+            (gl.gen_textures)(2, tex_ids.as_mut_ptr());
 
             let mut st = Self {
                 gl,
-                fbo_id,
-                color_tex_id,
-                depth_rbo_id: 0,
-                stencil_rbo_id: 0,
-                packed_ds: false,
+                slots: [
+                    HwFboSlot {
+                        fbo_id: fbo_ids[0],
+                        color_tex_id: tex_ids[0],
+                        ..HwFboSlot::default()
+                    },
+                    HwFboSlot {
+                        fbo_id: fbo_ids[1],
+                        color_tex_id: tex_ids[1],
+                        ..HwFboSlot::default()
+                    },
+                ],
+                ring: HwFboRingIndex::new(),
                 fbo_w: 0,
                 fbo_h: 0,
                 max_tex_size,
@@ -823,23 +892,26 @@ mod unix_core {
                 frame_ready: false,
                 logged_first_frame: false,
             };
-            if let Err(err) = st.configure_attachments(w, h) {
+            if let Err(err) = st.configure_all_slots(w, h) {
                 st.destroy();
                 return Err(err);
             }
-            ACTIVE_HW_FBO.store(st.fbo_id as usize, Ordering::Release);
+            ACTIVE_HW_FBO.store(st.slots[st.ring.write_idx()].fbo_id as usize, Ordering::Release);
             eprintln!(
-                "FluxUI HW_RENDER FBO ready: id={} tex={} {}x{} (depth={} stencil={} packed_ds={} bottom_left={} ES{}.0 max_tex={})",
-                st.fbo_id,
-                st.color_tex_id,
+                "FluxUI HW_RENDER FBO ring ready: [{}/tex={}, {}/tex={}] {}x{} (depth={} stencil={} packed_ds={} bottom_left={} ES{}.0 max_tex={} flush={})",
+                st.slots[0].fbo_id,
+                st.slots[0].color_tex_id,
+                st.slots[1].fbo_id,
+                st.slots[1].color_tex_id,
                 st.fbo_w,
                 st.fbo_h,
                 st.depth,
                 st.stencil,
-                st.packed_ds,
+                st.slots[0].packed_ds && st.slots[1].packed_ds,
                 st.bottom_left_origin,
                 st.active_gles_major,
-                st.max_tex_size
+                st.max_tex_size,
+                st.gl.flush.is_some()
             );
             Ok(st)
         }
@@ -854,17 +926,41 @@ mod unix_core {
             if nw == self.fbo_w && nh == self.fbo_h {
                 return;
             }
-            match self.configure_attachments(nw, nh) {
+            match self.configure_all_slots(nw, nh) {
                 Ok(()) => {
+                    self.ring.reset();
+                    self.frame_ready = false;
+                    ACTIVE_HW_FBO.store(
+                        self.slots[self.ring.write_idx()].fbo_id as usize,
+                        Ordering::Release,
+                    );
                     eprintln!(
-                        "FluxUI HW_RENDER FBO resized: id={} -> {}x{}",
-                        self.fbo_id, self.fbo_w, self.fbo_h
+                        "FluxUI HW_RENDER FBO ring resized: [{}, {}] -> {}x{}",
+                        self.slots[0].fbo_id, self.slots[1].fbo_id, self.fbo_w, self.fbo_h
                     );
                 }
                 Err(err) => {
-                    eprintln!("FluxUI HW_RENDER FBO resize failed: {err}");
+                    eprintln!("FluxUI HW_RENDER FBO ring resize failed: {err}");
                 }
             }
+        }
+
+        /// Called on `RETRO_HW_FRAME_BUFFER_VALID`: latch `present_idx`, swap `ACTIVE_HW_FBO`
+        /// to the alternate ring slot, and issue non-blocking `glFlush()` so the GPU kicks off
+        /// rasterization immediately while the CPU prepares the next frame.
+        unsafe fn commit_presented_frame(&mut self, w: u32, h: u32) -> usize {
+            let present_idx = self.ring.commit_frame();
+            self.frame_w = w;
+            self.frame_h = h;
+            self.frame_ready = true;
+            ACTIVE_HW_FBO.store(
+                self.slots[self.ring.write_idx()].fbo_id as usize,
+                Ordering::Release,
+            );
+            if let Some(flush) = self.gl.flush {
+                flush();
+            }
+            present_idx
         }
 
         unsafe fn reset_gl_baseline(&self) {
@@ -891,12 +987,13 @@ mod unix_core {
         }
 
         fn frame_info(&self) -> Option<HwFrameInfo> {
-            if !self.frame_ready || self.frame_w == 0 || self.frame_h == 0 || self.color_tex_id == 0
-            {
+            let idx = self.ring.present_idx()?;
+            let tex_id = self.slots[idx].color_tex_id;
+            if !self.frame_ready || self.frame_w == 0 || self.frame_h == 0 || tex_id == 0 {
                 return None;
             }
             Some(HwFrameInfo {
-                tex_id: self.color_tex_id,
+                tex_id,
                 fbo_w: self.fbo_w,
                 fbo_h: self.fbo_h,
                 frame_w: self.frame_w.min(self.fbo_w),
@@ -906,30 +1003,35 @@ mod unix_core {
         }
 
         unsafe fn destroy(&mut self) {
-            if ACTIVE_HW_FBO.load(Ordering::Acquire) == self.fbo_id as usize {
+            let cur = ACTIVE_HW_FBO.load(Ordering::Acquire);
+            if cur == self.slots[0].fbo_id as usize || cur == self.slots[1].fbo_id as usize {
                 ACTIVE_HW_FBO.store(0, Ordering::Release);
             }
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-            if self.depth_rbo_id != 0 {
-                let d = self.depth_rbo_id;
-                (self.gl.delete_renderbuffers)(1, &d);
-                self.depth_rbo_id = 0;
+            for slot in &mut self.slots {
+                if slot.depth_rbo_id != 0 {
+                    let d = slot.depth_rbo_id;
+                    (self.gl.delete_renderbuffers)(1, &d);
+                    slot.depth_rbo_id = 0;
+                }
+                if slot.stencil_rbo_id != 0 {
+                    let s = slot.stencil_rbo_id;
+                    (self.gl.delete_renderbuffers)(1, &s);
+                    slot.stencil_rbo_id = 0;
+                }
+                if slot.color_tex_id != 0 {
+                    let t = slot.color_tex_id;
+                    (self.gl.delete_textures)(1, &t);
+                    slot.color_tex_id = 0;
+                }
+                if slot.fbo_id != 0 {
+                    let f = slot.fbo_id;
+                    (self.gl.delete_framebuffers)(1, &f);
+                    slot.fbo_id = 0;
+                }
+                slot.packed_ds = false;
             }
-            if self.stencil_rbo_id != 0 {
-                let s = self.stencil_rbo_id;
-                (self.gl.delete_renderbuffers)(1, &s);
-                self.stencil_rbo_id = 0;
-            }
-            if self.color_tex_id != 0 {
-                let t = self.color_tex_id;
-                (self.gl.delete_textures)(1, &t);
-                self.color_tex_id = 0;
-            }
-            if self.fbo_id != 0 {
-                let f = self.fbo_id;
-                (self.gl.delete_framebuffers)(1, &f);
-                self.fbo_id = 0;
-            }
+            self.ring.reset();
             self.frame_ready = false;
         }
     }
@@ -1519,17 +1621,18 @@ unsafe extern "C" fn video_refresh_cb(
                 ctx.frame_width = w as usize;
                 ctx.frame_height = h as usize;
                 if let Some(ref mut fbo) = ctx.hw_fbo {
-                    fbo.frame_w = w;
-                    fbo.frame_h = h;
-                    fbo.frame_ready = true;
+                    let present_idx = fbo.commit_presented_frame(w, h);
                     if w > fbo.fbo_w || h > fbo.fbo_h {
                         ctx.hw_resize_pending = true;
                     }
                     if !fbo.logged_first_frame {
                         fbo.logged_first_frame = true;
                         eprintln!(
-                            "FluxUI libretro: first HW frame {w}x{h} tex={} fbo={}x{} bottom_left={}",
-                            fbo.color_tex_id, fbo.fbo_w, fbo.fbo_h, fbo.bottom_left_origin
+                            "FluxUI libretro: first HW frame {w}x{h} slot={present_idx} tex={} fbo={}x{} bottom_left={}",
+                            fbo.slots[present_idx].color_tex_id,
+                            fbo.fbo_w,
+                            fbo.fbo_h,
+                            fbo.bottom_left_origin
                         );
                     }
                 }
@@ -3187,5 +3290,28 @@ mod tests {
         assert!(matches!(err_big, LoadError::RomReadFailed(_)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hw_fbo_ring_alternates_write_and_present_slots() {
+        let mut ring = HwFboRingIndex::new();
+        assert_eq!(ring.write_idx(), 0);
+        assert_eq!(ring.present_idx(), None);
+
+        assert_eq!(ring.commit_frame(), 0);
+        assert_eq!(ring.present_idx(), Some(0));
+        assert_eq!(ring.write_idx(), 1);
+
+        assert_eq!(ring.commit_frame(), 1);
+        assert_eq!(ring.present_idx(), Some(1));
+        assert_eq!(ring.write_idx(), 0);
+
+        assert_eq!(ring.commit_frame(), 0);
+        assert_eq!(ring.present_idx(), Some(0));
+        assert_eq!(ring.write_idx(), 1);
+
+        ring.reset();
+        assert_eq!(ring.write_idx(), 0);
+        assert_eq!(ring.present_idx(), None);
     }
 }
