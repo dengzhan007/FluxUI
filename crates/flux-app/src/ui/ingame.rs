@@ -12,7 +12,7 @@ use super::controls::{CapturePollResult, RemapMenuState, apply_controls, render_
 use super::guide::{GuideReaderState, find_guide_files, render_guide_reader};
 use super::hotkeys::{HotkeyCommand, HotkeyStateMachine};
 use super::menu::{PowerAction, PowerMenuState};
-use super::render::{render_power_menu_modal, render_volume_osd};
+use super::render::{render_osd_bar, render_power_menu_modal, render_volume_osd};
 use super::state::AppState;
 use super::sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
 use crate::canvas::{
@@ -35,7 +35,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 7;
+const PAUSE_MENU_COUNT: usize = 8;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
@@ -708,6 +708,7 @@ fn run_ingame_sleep(
     state: &AppState,
     platform: &PlatformDef,
     platform_perf_hint: Option<flux_mod::PerfProfile>,
+    game_perf_override: Option<flux_mod::PerfProfile>,
     core: &LibretroCore,
     sram_path: &Path,
     axis_state: &mut (i8, i8),
@@ -722,7 +723,7 @@ fn run_ingame_sleep(
     }
     super::hwctrl::apply_perf_profile_for_platform_with_hint(
         state.user_prefs.perf_profile,
-        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        state.user_prefs.platform_perf_override(&platform.id),
         platform_perf_hint,
         &platform.id,
         super::hwctrl::PerfContext::Sleep,
@@ -779,9 +780,10 @@ fn run_ingame_sleep(
     } else {
         super::hwctrl::PerfContext::InGame
     };
-    super::hwctrl::apply_perf_profile_for_platform_with_hint(
+    super::hwctrl::apply_perf_profile_for_game_with_hint(
         state.user_prefs.perf_profile,
-        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        state.user_prefs.platform_perf_override(&platform.id),
+        game_perf_override,
         platform_perf_hint,
         &platform.id,
         wake_ctx,
@@ -982,6 +984,13 @@ pub fn run_ingame_loop_with_prewarm(
     let mut shader_panel = ShaderPanelState::default();
     let mut shader_panel_wait_release = false;
     let mut prev_shader_panel_key: Option<DisplayPanelRenderKey> = None;
+    let mut pause_popup_anim = super::state::PopupAnim::default();
+    let mut power_popup_anim = super::state::PopupAnim::with_slide(-28);
+    let mut shader_panel_anim = super::state::PopupAnim::default();
+    let mut prev_pause_sub_key: u8 = 0;
+    let mut prev_power_open = false;
+    let mut prev_osd_anim_active = false;
+    let rom_perf_key = game.rom_path.to_string_lossy().into_owned();
     let panel_items = display_panel_items(&platform.id);
     let mut reset_blend = true;
     let lcd_response = flux_libretro::LcdResponse::for_platform(&platform.id);
@@ -1055,9 +1064,10 @@ pub fn run_ingame_loop_with_prewarm(
     } else {
         super::hwctrl::PerfContext::InGame
     };
-    super::hwctrl::apply_perf_profile_for_platform_with_hint(
+    super::hwctrl::apply_perf_profile_for_game_with_hint(
         state.user_prefs.perf_profile,
-        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        state.user_prefs.platform_perf_override(&platform.id),
+        state.user_prefs.game_perf_override(&rom_perf_key),
         platform_perf_hint,
         &platform.id,
         init_perf_ctx,
@@ -1115,16 +1125,54 @@ pub fn run_ingame_loop_with_prewarm(
     let res = (|| -> Result<InGameExit, String> {
         loop {
             let now = Instant::now();
-            if let Some((_, until)) = &state.volume_osd {
-                if now >= *until {
-                    state.volume_osd = None;
-                    if power_menu.open {
-                        power_dirty = power_dirty.max(2);
-                    } else if paused {
-                        pause_dirty = pause_dirty.max(2);
-                    }
+            let osd_speed = state.effective_anim_speed();
+            if power_menu.open && !prev_power_open {
+                power_popup_anim.trigger(now);
+            } else if !power_menu.open && prev_power_open {
+                power_popup_anim.clear();
+            }
+            prev_power_open = power_menu.open;
+            let prev_vol_vis = state.volume_osd_anim.is_visible();
+            let vol_tick = state.volume_osd_anim.tick(now, 0.016, osd_speed);
+            let vol_animating = vol_tick.is_some_and(|t| t.3);
+            if vol_tick.is_none() && (prev_vol_vis || state.volume_osd.is_some()) {
+                state.volume_osd = None;
+                overlay_dirty = true;
+                if power_menu.open {
+                    power_dirty = power_dirty.max(2);
+                } else if paused {
+                    pause_dirty = pause_dirty.max(2);
                 }
             }
+            let prev_bri_vis = state.brightness_osd_anim.is_visible();
+            let bri_tick = state.brightness_osd_anim.tick(now, 0.016, osd_speed);
+            let bri_animating = bri_tick.is_some_and(|t| t.3);
+            if bri_tick.is_none() && (prev_bri_vis || state.brightness_osd.is_some()) {
+                state.brightness_osd = None;
+                overlay_dirty = true;
+                if power_menu.open {
+                    power_dirty = power_dirty.max(2);
+                } else if paused {
+                    pause_dirty = pause_dirty.max(2);
+                }
+            }
+            let osd_animating = vol_animating || bri_animating;
+            if osd_animating {
+                overlay_dirty = true;
+                if power_menu.open {
+                    power_dirty = power_dirty.max(1);
+                } else if paused {
+                    pause_dirty = pause_dirty.max(1);
+                }
+            } else if prev_osd_anim_active {
+                overlay_dirty = true;
+                if power_menu.open {
+                    power_dirty = power_dirty.max(2);
+                } else if paused {
+                    pause_dirty = pause_dirty.max(2);
+                }
+            }
+            prev_osd_anim_active = osd_animating;
             if let Some((_, until)) = &ingame_toast {
                 if now >= *until {
                     ingame_toast = None;
@@ -1155,6 +1203,7 @@ pub fn run_ingame_loop_with_prewarm(
                     state,
                     platform,
                     platform_perf_hint,
+                    state.user_prefs.game_perf_override(&rom_perf_key),
                     core,
                     &sram_path,
                     &mut axis_state,
@@ -1271,6 +1320,7 @@ pub fn run_ingame_loop_with_prewarm(
                                         state,
                                         platform,
                                         platform_perf_hint,
+                                        state.user_prefs.game_perf_override(&rom_perf_key),
                                         core,
                                         &sram_path,
                                         &mut axis_state,
@@ -1319,6 +1369,14 @@ pub fn run_ingame_loop_with_prewarm(
                             }
                         }
                     }
+                    let (pwr_a, pwr_dy, pwr_anim) =
+                        power_popup_anim.sample(now, osd_speed, true);
+                    if pwr_anim {
+                        power_dirty = power_dirty.max(1);
+                    }
+                    if pwr_dy != 0 || pwr_a < 0.999 {
+                        canvas.set_draw_transform(pwr_dy, pwr_a);
+                    }
                     render_power_menu_modal(
                         canvas,
                         &theme,
@@ -1326,12 +1384,11 @@ pub fn run_ingame_loop_with_prewarm(
                         power_battery_pct,
                         accent,
                     );
+                    canvas.reset_draw_transform();
                     if let Some((msg, _)) = &ingame_toast {
                         render_ingame_toast(canvas, &theme, msg, accent);
                     }
-                    if let Some((vol, _)) = state.volume_osd {
-                        render_ingame_volume_osd(canvas, &theme, vol, accent);
-                    }
+                    render_ingame_osd_pills(canvas, &theme, state, accent, now);
                     last_flip_start = Instant::now();
                     if let Some(ref presenter) = async_presenter {
                         presenter.present_canvas_sync(
@@ -1340,7 +1397,11 @@ pub fn run_ingame_loop_with_prewarm(
                         )?;
                     } else {
                         let is_light = theme.variant == ThemeVariant::Light;
-                        let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+                        let base_scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+                        let scrim = with_alpha(
+                            base_scrim,
+                            (((base_scrim >> 24) & 0xFF) as f32 * pwr_a).round() as u8,
+                        );
                         replace_exact_scrim_with_alpha(&mut canvas.pixels, scrim);
                         sdl.upload_overlay(&canvas.pixels, SCREEN_W as i32, SCREEN_H as i32)?;
                         if let Some(hw) = core.hw_render_frame() {
@@ -1861,6 +1922,26 @@ pub fn run_ingame_loop_with_prewarm(
                                         pause_idx = (pause_idx + 1) % PAUSE_MENU_COUNT;
                                         pause_dirty = 2;
                                     }
+                                    InputAction::Left | InputAction::Right => {
+                                        if pause_idx == 1 {
+                                            let dir = if action == InputAction::Left { -1 } else { 1 };
+                                            let next = state.cycle_game_perf(&rom_perf_key, dir);
+                                            let lbl = next
+                                                .map(|p| p.label().to_string())
+                                                .unwrap_or_else(|| {
+                                                    state.game_perf_override_label(
+                                                        platform,
+                                                        &rom_perf_key,
+                                                    )
+                                                });
+                                            ingame_toast = Some((
+                                                format!("性能模式: {lbl}（恢复游戏生效）"),
+                                                Instant::now() + Duration::from_millis(1400),
+                                            ));
+                                            trigger_sfx(state, audio, SfxKind::Toggle);
+                                            pause_dirty = 2;
+                                        }
+                                    }
                                     InputAction::Confirm => match pause_idx {
                                         0 => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
@@ -1868,6 +1949,23 @@ pub fn run_ingame_loop_with_prewarm(
                                             pause_dirty = 2;
                                         }
                                         1 => {
+                                            let next = state.cycle_game_perf(&rom_perf_key, 1);
+                                            let lbl = next
+                                                .map(|p| p.label().to_string())
+                                                .unwrap_or_else(|| {
+                                                    state.game_perf_override_label(
+                                                        platform,
+                                                        &rom_perf_key,
+                                                    )
+                                                });
+                                            ingame_toast = Some((
+                                                format!("性能模式: {lbl}（恢复游戏生效）"),
+                                                Instant::now() + Duration::from_millis(1400),
+                                            ));
+                                            trigger_sfx(state, audio, SfxKind::Toggle);
+                                            pause_dirty = 2;
+                                        }
+                                        2 => {
                                             if cheat_set.entries.is_empty() {
                                                 trigger_sfx(state, audio, SfxKind::Back);
                                                 ingame_toast = Some((
@@ -1882,7 +1980,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             }
                                             pause_dirty = 2;
                                         }
-                                        2 => {
+                                        3 => {
                                             if let Some(first_guide) = guide_files.first() {
                                                 match GuideReaderState::open(first_guide) {
                                                     Ok(reader) => {
@@ -1910,19 +2008,19 @@ pub fn run_ingame_loop_with_prewarm(
                                             }
                                             pause_dirty = 2;
                                         }
-                                        3 => {
+                                        4 => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             netplay_rooms = state.netplay.list_rooms(None);
                                             netplay_idx = 0;
                                             pause_subpage = PauseSubpage::Netplay;
                                             pause_dirty = 2;
                                         }
-                                        4 => {
+                                        5 => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             pause_subpage = PauseSubpage::HotkeyOverview;
                                             pause_dirty = 2;
                                         }
-                                        5 => {
+                                        6 => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             if !state.netplay.guardrails().guest_sram_write_blocked
                                             {
@@ -1937,7 +2035,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             close_pause_and_resume = true;
                                             break;
                                         }
-                                        6 => {
+                                        7 => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             if state
                                                 .user_prefs
@@ -1964,6 +2062,8 @@ pub fn run_ingame_loop_with_prewarm(
                 if close_pause_and_resume {
                     paused = false;
                     pause_subpage = PauseSubpage::None;
+                    prev_pause_sub_key = 0;
+                    pause_popup_anim.clear();
                     resume_mask = true;
                     hotkeys.reset_with_held(joy, sys_btns);
                     let resume_ctx = if session.fast_forward {
@@ -1971,15 +2071,40 @@ pub fn run_ingame_loop_with_prewarm(
                     } else {
                         super::hwctrl::PerfContext::InGame
                     };
-                    super::hwctrl::apply_perf_profile_for_platform_with_hint(
+                    super::hwctrl::apply_perf_profile_for_game_with_hint(
                         state.user_prefs.perf_profile,
-                        state.user_prefs.platform_perf.get(&platform.id).copied(),
+                        state.user_prefs.platform_perf_override(&platform.id),
+                        state.user_prefs.game_perf_override(&rom_perf_key),
                         platform_perf_hint,
                         &platform.id,
                         resume_ctx,
                     );
                     next_frame = Instant::now();
                     continue;
+                }
+
+                let cur_pause_sub_key: u8 = if guide_reader.is_some() {
+                    7
+                } else if remap_menu.is_some() {
+                    6
+                } else {
+                    match pause_subpage {
+                        PauseSubpage::None => 1,
+                        PauseSubpage::SaveGallery => 2,
+                        PauseSubpage::Cheats => 3,
+                        PauseSubpage::Netplay => 4,
+                        PauseSubpage::HotkeyOverview => 5,
+                    }
+                };
+                if cur_pause_sub_key != prev_pause_sub_key {
+                    prev_pause_sub_key = cur_pause_sub_key;
+                    pause_popup_anim.trigger(now);
+                    pause_dirty = pause_dirty.max(2);
+                }
+                let (pop_a, pop_dy, pop_anim) =
+                    pause_popup_anim.sample(now, osd_speed, true);
+                if pop_anim {
+                    pause_dirty = pause_dirty.max(1);
                 }
 
                 if paused && pause_dirty > 0 {
@@ -2008,7 +2133,7 @@ pub fn run_ingame_loop_with_prewarm(
                         }
                     }
                     let is_light = theme.variant == ThemeVariant::Light;
-                    let modal_scrim = if guide_reader.is_some() {
+                    let base_modal_scrim = if guide_reader.is_some() {
                         if is_light { 0xD4F0_ECE4 } else { 0xDC07_090E }
                     } else if remap_menu.is_some() {
                         if is_light { 0xB8F0_ECE4 } else { 0xC407_090E }
@@ -2017,6 +2142,13 @@ pub fn run_ingame_loop_with_prewarm(
                     } else {
                         if is_light { 0xB8F0_ECE4 } else { 0xBC07_090E }
                     };
+                    let modal_scrim = with_alpha(
+                        base_modal_scrim,
+                        (((base_modal_scrim >> 24) & 0xFF) as f32 * pop_a).round() as u8,
+                    );
+                    if pop_dy != 0 || pop_a < 0.999 {
+                        canvas.set_draw_transform(pop_dy, pop_a);
+                    }
                     if let Some(ref mut reader) = guide_reader {
                         render_guide_reader(canvas, &theme, reader, accent);
                     } else if let Some(ref rm) = remap_menu {
@@ -2090,12 +2222,15 @@ pub fn run_ingame_loop_with_prewarm(
                             }
                             PauseSubpage::None => {
                                 let np_status = state.netplay.status();
+                                let perf_label =
+                                    state.game_perf_override_label(platform, &rom_perf_key);
                                 render_pause_menu(
                                     canvas,
                                     &theme,
                                     &game.title,
                                     pause_idx,
                                     session.save_slot,
+                                    &perf_label,
                                     cheat_set.entries.len(),
                                     guide_files.len(),
                                     &np_status,
@@ -2104,12 +2239,11 @@ pub fn run_ingame_loop_with_prewarm(
                             }
                         }
                     }
+                    canvas.reset_draw_transform();
                     if let Some((msg, _)) = &ingame_toast {
                         render_ingame_toast(canvas, &theme, msg, accent);
                     }
-                    if let Some((vol, _)) = state.volume_osd {
-                        render_ingame_volume_osd(canvas, &theme, vol, accent);
-                    }
+                    render_ingame_osd_pills(canvas, &theme, state, accent, now);
                     last_flip_start = Instant::now();
                     if let Some(ref presenter) = async_presenter {
                         presenter.present_canvas_sync(
@@ -2157,9 +2291,10 @@ pub fn run_ingame_loop_with_prewarm(
                         paused = true;
                         pause_subpage = PauseSubpage::None;
                         audio.clear_game_stream();
-                        super::hwctrl::apply_perf_profile_for_platform_with_hint(
+                        super::hwctrl::apply_perf_profile_for_game_with_hint(
                             state.user_prefs.perf_profile,
-                            state.user_prefs.platform_perf.get(&platform.id).copied(),
+                            state.user_prefs.platform_perf_override(&platform.id),
+                            state.user_prefs.game_perf_override(&rom_perf_key),
                             platform_perf_hint,
                             &platform.id,
                             super::hwctrl::PerfContext::Paused,
@@ -2316,6 +2451,11 @@ pub fn run_ingame_loop_with_prewarm(
                         shader_panel.open = !shader_panel.open;
                         shader_panel_toggled = true;
                         shader_panel_wait_release = shader_panel.open;
+                        if shader_panel.open {
+                            shader_panel_anim.trigger(now);
+                        } else {
+                            shader_panel_anim.clear();
+                        }
                         overlay_dirty = true;
                         if !shader_panel.open {
                             resume_mask = true;
@@ -2598,9 +2738,10 @@ pub fn run_ingame_loop_with_prewarm(
                 } else {
                     super::hwctrl::PerfContext::InGame
                 };
-                super::hwctrl::apply_perf_profile_for_platform_with_hint(
+                super::hwctrl::apply_perf_profile_for_game_with_hint(
                     state.user_prefs.perf_profile,
-                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    state.user_prefs.platform_perf_override(&platform.id),
+                    state.user_prefs.game_perf_override(&rom_perf_key),
                     platform_perf_hint,
                     &platform.id,
                     perf_ctx,
@@ -2755,6 +2896,8 @@ pub fn run_ingame_loop_with_prewarm(
             });
             let has_overlay = ingame_toast.is_some()
                 || state.volume_osd.is_some()
+                || state.volume_osd_anim.is_visible()
+                || state.brightness_osd_anim.is_visible()
                 || state.user_prefs.show_fps
                 || rewinding
                 || shader_panel.open;
@@ -2802,10 +2945,13 @@ pub fn run_ingame_loop_with_prewarm(
                 if let Some((msg, _)) = &ingame_toast {
                     render_ingame_toast(canvas, &theme, msg, accent);
                 }
-                if let Some((vol, _)) = state.volume_osd {
-                    render_ingame_volume_osd(canvas, &theme, vol, accent);
-                }
+                render_ingame_osd_pills(canvas, &theme, state, accent, now);
                 if shader_panel.open {
+                    let (sp_a, sp_dy, sp_anim) =
+                        shader_panel_anim.sample(now, osd_speed, true);
+                    if sp_dy != 0 || sp_a < 0.999 {
+                        canvas.set_draw_transform(sp_dy, sp_a);
+                    }
                     let view = DisplayPanelView {
                         items: &panel_items,
                         selected_row: shader_panel.row,
@@ -2822,6 +2968,13 @@ pub fn run_ingame_loop_with_prewarm(
                         blue_light: state.user_prefs.display_color.blue_light,
                     };
                     render_shader_panel_overlay(canvas, &theme, accent, &view);
+                    canvas.reset_draw_transform();
+                    if sp_anim {
+                        overlay_dirty = true;
+                    }
+                }
+                if osd_animating {
+                    overlay_dirty = true;
                 }
                 if let Some(ref presenter) = async_presenter {
                     presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
@@ -3358,6 +3511,58 @@ fn render_ingame_volume_osd(canvas: &mut Canvas, theme: &ThemeScheme, vol: u8, a
     render_volume_osd(canvas, theme, vol, card_bg, surface, txt_main, txt_subtle, accent);
 }
 
+fn render_ingame_osd_pills(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &AppState,
+    accent: u32,
+    now: Instant,
+) {
+    let is_light = theme.variant == ThemeVariant::Light;
+    let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
+    let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
+    let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
+    let txt_subtle = if is_light { 0xFF4B_5563 } else { 0xFF9B_A5B7 };
+    let osd_speed = state.effective_anim_speed();
+    let mut stack_y = 0i32;
+    if let Some((alpha, dy, bar_val)) = state.volume_osd_anim.sample(now, osd_speed) {
+        canvas.set_draw_transform(dy + stack_y, alpha);
+        render_osd_bar(
+            canvas,
+            theme,
+            "音量",
+            bar_val,
+            state.volume_osd_anim.target_val,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+        );
+        canvas.reset_draw_transform();
+        stack_y += 54;
+    } else if let Some((vol, _)) = state.volume_osd {
+        render_ingame_volume_osd(canvas, theme, vol, accent);
+        stack_y += 54;
+    }
+    if let Some((alpha, dy, bar_val)) = state.brightness_osd_anim.sample(now, osd_speed) {
+        canvas.set_draw_transform(dy + stack_y, alpha);
+        render_osd_bar(
+            canvas,
+            theme,
+            "亮度",
+            bar_val,
+            state.brightness_osd_anim.target_val,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+        );
+        canvas.reset_draw_transform();
+    }
+}
+
 fn render_ingame_toast(canvas: &mut Canvas, theme: &ThemeScheme, msg: &str, accent: u32) {
     let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
     let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
@@ -3505,7 +3710,7 @@ fn format_hotkey_trigger(trig: &HotkeyTrigger, modifiers: &[HotkeyButton]) -> St
     }
 }
 
-/// linkSlot-aligned 7-item single-page In-Game Pause Menu (`680×636px`, 65% dimmed backdrop).
+/// linkSlot-aligned 8-item single-page In-Game Pause Menu (`680×668px`, 65% dimmed backdrop).
 #[allow(clippy::too_many_arguments)]
 fn render_pause_menu(
     canvas: &mut Canvas,
@@ -3513,6 +3718,7 @@ fn render_pause_menu(
     game_title: &str,
     selected_idx: usize,
     save_slot: u8,
+    perf_label: &str,
     cheat_count: usize,
     guide_count: usize,
     netplay: &NetplayStatus,
@@ -3534,7 +3740,7 @@ fn render_pause_menu(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 680;
-    let mh = 636;
+    let mh = 668;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
 
@@ -3580,6 +3786,7 @@ fn render_pause_menu(
 
     let rows: [(&str, String); PAUSE_MENU_COUNT] = [
         ("即时存档相册", format!("槽位 {save_slot} · A 进入 ▶")),
+        ("性能模式", format!("◀  {perf_label}  ▶")),
         ("金手指", cheat_tag),
         ("查看攻略", guide_tag),
         ("联机", netplay_tag),
@@ -3588,8 +3795,8 @@ fn render_pause_menu(
         ("退出游戏", "保存并返回主界面".to_string()),
     ];
 
-    let row_h = 64;
-    let start_y = my + 106;
+    let row_h = 58;
+    let start_y = my + 102;
     let lbl_sz = theme.scaled_font(23);
     let val_sz = theme.scaled_font(18);
     let danger = 0xFFEF_4444;
@@ -4237,8 +4444,8 @@ mod tests {
     }
 
     #[test]
-    fn pause_menu_has_seven_linkslot_items_and_renders_cleanly() {
-        assert_eq!(PAUSE_MENU_COUNT, 7);
+    fn pause_menu_has_eight_linkslot_items_and_renders_cleanly() {
+        assert_eq!(PAUSE_MENU_COUNT, 8);
         let mut canvas = Canvas::new();
         let theme = ThemeScheme::editorial_dark();
         let np = NetplayStatus::default();
@@ -4248,6 +4455,7 @@ mod tests {
             "釉色最终完美汉化版",
             0,
             2,
+            "跟随平台 (省电)",
             3,
             1,
             &np,

@@ -35,6 +35,7 @@ use flux_mod::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::net::UdpSocket;
@@ -499,6 +500,7 @@ struct HardwarePrefsPatch {
     led_boot_cycle_ms: Option<u32>,
     dpad_debounce: Option<DpadDebounceTier>,
     perf_profile: Option<PerfProfile>,
+    platform_perf: Option<BTreeMap<String, String>>,
     fast_forward_speed: Option<u8>,
     rewind_mode: Option<RewindMode>,
     rewind_buffer_mb: Option<u32>,
@@ -598,6 +600,7 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "led_boot_cycle_max_ms": flux_led::MAX_BOOT_CYCLE_MS,
         "dpad_debounce": prefs.dpad_debounce,
         "perf_profile": prefs.perf_profile,
+        "platform_perf": prefs.platform_perf,
         "fast_forward_speed": prefs.effective_fast_forward_speed(),
         "rewind_mode": prefs.rewind_mode,
         "rewind_buffer_mb": prefs.effective_rewind_buffer_mb(),
@@ -803,7 +806,10 @@ fn sync_associated_files_on_rename(
     let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
     let changed_core = prefs.rename_game_core_key(&old_str, &new_str);
     let changed_ctrl = prefs.rename_game_controls_key(&old_str, &new_str);
-    if (changed_core || changed_ctrl) && save_prefs_atomic(&prefs, &ctx.user_prefs_path).is_ok() {
+    let changed_perf = prefs.rename_game_perf_key(&old_str, &new_str);
+    if (changed_core || changed_ctrl || changed_perf)
+        && save_prefs_atomic(&prefs, &ctx.user_prefs_path).is_ok()
+    {
         sum.updated_game_core = changed_core;
     }
 
@@ -1570,6 +1576,24 @@ fn handle_request(
                     if let Some(pp) = patch.perf_profile {
                         prefs.perf_profile = pp;
                     }
+                    let platform_perf_changed = if let Some(ref map) = patch.platform_perf {
+                        let mut next = BTreeMap::new();
+                        for (k, v) in map {
+                            let pid = k.trim().to_ascii_lowercase();
+                            if pid.is_empty() {
+                                continue;
+                            }
+                            if let Some(prof) = PerfProfile::from_str_opt(v) {
+                                if prof != PerfProfile::Auto {
+                                    next.insert(pid, prof);
+                                }
+                            }
+                        }
+                        prefs.platform_perf = next;
+                        true
+                    } else {
+                        false
+                    };
                     if let Some(ff) = patch.fast_forward_speed {
                         prefs.fast_forward_speed = UserPrefs::clamp_fast_forward_speed(ff);
                     }
@@ -1599,7 +1623,7 @@ fn handle_request(
                         err_response(500, &e)
                     } else {
                         ctx.reload_seq.fetch_add(1, Ordering::Release);
-                        if patch.perf_profile.is_some() {
+                        if patch.perf_profile.is_some() || platform_perf_changed {
                             let active_plat =
                                 ctx.active_platform.lock().ok().and_then(|g| g.clone());
                             let hint = active_platform_perf_hint(ctx, active_plat.as_deref());
@@ -2243,6 +2267,19 @@ fn handle_request(
                         .get(&rom_str)
                         .cloned()
                         .unwrap_or_default();
+                    let perf_override = prefs
+                        .game_perf_override(&rom_str)
+                        .map(|p| p.as_str().to_string());
+                    let effective_perf = prefs
+                        .effective_perf_profile_for_game(
+                            &plat.id,
+                            Some(&rom_str),
+                            plat.perf_profile
+                                .as_deref()
+                                .and_then(PerfProfile::from_str_opt),
+                        )
+                        .as_str()
+                        .to_string();
                     let stem = g
                         .rom_path
                         .file_stem()
@@ -2260,6 +2297,8 @@ fn handle_request(
                         "last_played_unix": meta.map_or(0, |m| m.last_played_unix),
                         "disc_count": g.disc_paths.len(),
                         "core_override": core_override,
+                        "perf_override": perf_override,
+                        "effective_perf": effective_perf,
                     }));
                 }
                 platforms_json.push(json!({
@@ -2307,6 +2346,58 @@ fn handle_request(
                                         "ok": true,
                                         "rom_path": rom_key,
                                         "core_override": effective,
+                                    }),
+                                )
+                            }
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            }
+        }
+        (Method::Post, "/api/library/game-perf") => {
+            #[derive(Deserialize)]
+            struct GamePerfReq {
+                rom_path: String,
+                #[serde(default)]
+                perf_profile: Option<String>,
+            }
+            match read_body_limited(&mut req, 64 * 1024) {
+                Ok(body) => match serde_json::from_slice::<GamePerfReq>(&body) {
+                    Ok(gp) => {
+                        let rom_key = gp.rom_path.trim().to_string();
+                        if rom_key.is_empty() {
+                            err_response(400, "rom_path is required")
+                        } else {
+                            let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                            let raw = gp
+                                .perf_profile
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let effective: Option<&str> =
+                                if raw.is_empty() || raw == "follow" || raw == "auto" {
+                                    prefs.game_perf.remove(&rom_key);
+                                    None
+                                } else if let Some(prof) = PerfProfile::from_str_opt(&raw) {
+                                    prefs.game_perf.insert(rom_key.clone(), prof);
+                                    Some(prof.as_str())
+                                } else {
+                                    let _ = req.respond(err_response(400, "invalid perf_profile"));
+                                    return;
+                                };
+                            if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                                err_response(500, &format!("failed to save prefs: {e}"))
+                            } else {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "rom_path": rom_key,
+                                        "perf_override": effective,
                                     }),
                                 )
                             }
@@ -4411,6 +4502,36 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(code, 200);
         assert!(gc_body.contains("\"core_override\":\"gpsp_plus\""));
 
+        let gp_req = serde_json::to_vec(&json!({
+            "rom_path": rom_path_str,
+            "perf_profile": "max"
+        }))
+        .unwrap();
+        let (code, gp_body) = http_call(
+            port,
+            "POST",
+            "/api/library/game-perf",
+            &[("Content-Type", "application/json")],
+            &gp_req,
+        );
+        assert_eq!(code, 200);
+        assert!(gp_body.contains("\"perf_override\":\"max\""));
+
+        let pp_req = serde_json::to_vec(&json!({
+            "platform_perf": { "dc": "performance", "gba": "auto" }
+        }))
+        .unwrap();
+        let (code, pp_body) = http_call(
+            port,
+            "POST",
+            "/api/system/hardware",
+            &[("Content-Type", "application/json")],
+            &pp_req,
+        );
+        assert_eq!(code, 200);
+        assert!(pp_body.contains("\"dc\":\"performance\""));
+        assert!(!pp_body.contains("\"gba\":\"auto\""));
+
         fs::create_dir_all(root.join("Saves/gba")).unwrap();
         fs::write(root.join("Saves/gba/Metroid Fusion.srm"), b"SRAM").unwrap();
         fs::write(root.join("Saves/gba/Metroid Fusion.state0"), b"STATE0").unwrap();
@@ -4449,6 +4570,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert!(py_body.contains("银河战士 融合"), "pinyin search failed: {py_body}");
         assert!(py_body.contains("\"favorite\":true"));
         assert!(py_body.contains("\"core_override\":\"gpsp_plus\""));
+        assert!(py_body.contains("\"perf_override\":\"max\""));
 
         let new_rom_str = root.join("Games/GBA/银河战士 融合.gba").to_string_lossy().into_owned();
         let gc_clear = serde_json::to_vec(&json!({

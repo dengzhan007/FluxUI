@@ -1010,15 +1010,18 @@ mod tests {
         assert_eq!(snap_psp.effective_source, "platform_override");
         assert_eq!(snap_psp.active_platform.as_deref(), Some("psp"));
 
-        // Max perf profile -> FollowPerf resolves to Turbo (65°C -> 100%)
+        // Menu always stays cool at PowerSave even when global perf_profile is Max;
+        // in-game resolves to Max -> Turbo (65°C -> 100%).
         user.perf_profile = PerfProfile::Max;
-        let snap_max = apply_fan_for_user_in(&user, None, &hwmon, &thermal, None);
+        let snap_menu_max = apply_fan_for_user_in(&user, None, &hwmon, &thermal, None);
+        assert_eq!(snap_menu_max.effective_perf_profile, PerfProfile::PowerSave);
+        let snap_max = apply_fan_for_user_in(&user, Some("ps1"), &hwmon, &thermal, None);
         assert_eq!(snap_max.effective_perf_profile, PerfProfile::Max);
         assert_eq!(snap_max.effective_selector, "turbo");
         assert_eq!(snap_max.target_duty_pct, 100);
 
-        // Mod-added platform hint under Balanced -> FollowPerf resolves to Turbo for "psv"
-        user.perf_profile = PerfProfile::Balanced;
+        // Mod-added platform hint under Auto -> FollowPerf resolves to Turbo for "psv"
+        user.perf_profile = PerfProfile::Auto;
         let snap_mod = apply_fan_for_user_with_hint_in_with_state(
             &user,
             Some("psv"),

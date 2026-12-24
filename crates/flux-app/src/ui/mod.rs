@@ -44,7 +44,7 @@ use launch_fx::{
     render_disc_spin_frame_with_status_from_rect, render_launch_fx, render_launch_fx_from_rect,
     render_load_keepalive_frame_from_rect,
 };
-use menu::{PowerAction, SysMenuItem};
+use menu::{PowerAction, SysCategory, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
 use page_fx::{
     LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_dim_out_duration_ms,
@@ -235,6 +235,45 @@ fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
         return;
     }
     audio.stop_bgm();
+}
+
+fn spawn_emmc_hook_probe(slot: &mut Option<std::sync::mpsc::Receiver<EmmcHookStatus>>) {
+    if slot.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    *slot = Some(rx);
+    std::thread::spawn(move || {
+        let _ = tx.send(probe_emmc_hook_status());
+    });
+}
+
+fn poll_emmc_hook_probe(
+    slot: &mut Option<std::sync::mpsc::Receiver<EmmcHookStatus>>,
+    state: &mut AppState,
+) -> bool {
+    let Some(rx) = slot.as_ref() else {
+        return false;
+    };
+    match rx.try_recv() {
+        Ok(status) => {
+            *slot = None;
+            let mut changed = state.emmc_hook_status != status;
+            state.emmc_hook_status = status;
+            if let Some(m) = state.emmc_hook_modal.as_mut() {
+                if m.status != status {
+                    m.status = status;
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            *slot = None;
+            false
+        }
+    }
 }
 
 /// Zero `/dev/fb0` on Linux KMSDRM handoff so `drm_fb_helper` never flashes stale diagnostics/boot pixels.
@@ -449,6 +488,11 @@ pub fn run_ui(
     let mut bench_render_us: u64 = 0;
     let mut bench_present_us: u64 = 0;
     let mut bench_window_start = Instant::now();
+    let mut emmc_hook_probe_rx: Option<std::sync::mpsc::Receiver<EmmcHookStatus>> = None;
+    let mut menu_open_latency_t0: Option<Instant> = None;
+    let mut menu_open_wait_ms: f32 = 0.0;
+    let mut menu_open_boost_ms: f32 = 0.0;
+    let mut menu_open_render_ms: f32 = 0.0;
 
     // Fast-Resume boot check (no prompt, no delay; automatic crash-loop fuse via fast_resume.attempting).
     let fr_dir = default_fast_resume_dir();
@@ -513,6 +557,8 @@ pub fn run_ui(
         if status == EmmcHookStatus::NotInstalled {
             state.emmc_hook_modal = Some(EmmcHookModalState::first_boot(status));
         }
+    } else {
+        spawn_emmc_hook_probe(&mut emmc_hook_probe_rx);
     }
 
     let mut last_tick = Instant::now();
@@ -625,11 +671,28 @@ pub fn run_ui(
             }
         }
 
-        if let Some((_, until)) = &state.volume_osd {
-            if Instant::now() >= *until {
-                state.volume_osd = None;
-                dirty_frames = dirty_frames.max(2);
+        let osd_now = Instant::now();
+        let osd_speed = state.effective_anim_speed();
+        let mut osd_animating = false;
+        let prev_vol_vis = state.volume_osd_anim.is_visible();
+        let vol_res = state.volume_osd_anim.tick(osd_now, 0.016, osd_speed);
+        if let Some((_, _, _, mv)) = vol_res {
+            if mv {
+                osd_animating = true;
             }
+        } else if prev_vol_vis || state.volume_osd.is_some() {
+            state.volume_osd = None;
+            dirty_frames = dirty_frames.max(2);
+        }
+        let prev_bri_vis = state.brightness_osd_anim.is_visible();
+        let bri_res = state.brightness_osd_anim.tick(osd_now, 0.016, osd_speed);
+        if let Some((_, _, _, mv)) = bri_res {
+            if mv {
+                osd_animating = true;
+            }
+        } else if prev_bri_vis || state.brightness_osd.is_some() {
+            state.brightness_osd = None;
+            dirty_frames = dirty_frames.max(2);
         }
 
         if let Some((_, until)) = &state.jump_osd {
@@ -637,6 +700,10 @@ pub fn run_ui(
                 state.jump_osd = None;
                 dirty_frames = dirty_frames.max(2);
             }
+        }
+
+        if poll_emmc_hook_probe(&mut emmc_hook_probe_rx, &mut state) {
+            dirty_frames = dirty_frames.max(2);
         }
 
         if sys.refresh_if_needed() {
@@ -666,8 +733,70 @@ pub fn run_ui(
             AnimationSpeed::Fast => 0.22,
             AnimationSpeed::Full => 0.14,
         };
-        let mut animating = false;
-        let mut interactive_animating = false;
+        let mut animating = osd_animating;
+        let mut interactive_animating = osd_animating;
+
+        // Auto-trigger unified popup animation whenever any of the 12 main UI overlays opens
+        // or switches sub-page inside `sys_menu` / `network_page`.
+        let next_overlay_key: u16 = if state.power_menu.open {
+            12
+        } else if state.emmc_hook_modal.is_some() {
+            11
+        } else if state.cloud_sync_overlay.is_some() {
+            10
+        } else if state.guide_reader.is_some() {
+            9
+        } else if state.game_detail.is_some() {
+            8
+        } else if state.start_modal.is_some() {
+            7
+        } else if state.disc_select.is_some() {
+            6
+        } else if state.search_modal.is_some() {
+            5
+        } else if state.info_modal.is_some() {
+            4
+        } else if state.network_page != NetworkPage::None {
+            let sub = match state.network_page {
+                NetworkPage::Wifi => 1,
+                NetworkPage::WifiSaved => 2,
+                NetworkPage::WifiOsk => 3,
+                NetworkPage::Bluetooth => 4,
+                NetworkPage::None => 0,
+            };
+            0x0300 | sub
+        } else if state.sys_menu.open {
+            let sub = state
+                .sys_menu
+                .active_category
+                .map(|c| c as u16 + 1)
+                .unwrap_or(0);
+            0x0200 | sub
+        } else if state.show_grid {
+            1
+        } else {
+            0
+        };
+        if next_overlay_key != state.active_overlay_key {
+            state.active_overlay_key = next_overlay_key;
+            if next_overlay_key != 0 {
+                // Power menu slides down from the top; other modals slide up smoothly.
+                state
+                    .popup_anim
+                    .set_slide_px(if next_overlay_key == 12 { -28 } else { 28 });
+                state.popup_anim.trigger(now_tick);
+            } else {
+                state.popup_anim.clear();
+            }
+            dirty_frames = dirty_frames.max(2);
+        }
+        if state
+            .popup_anim
+            .is_active(now_tick, state.effective_anim_speed(), false)
+        {
+            animating = true;
+            interactive_animating = true;
+        }
         let mut cloud_sfx: Option<SfxKind> = None;
         let mut cloud_finished = false;
         if let Some(ov) = state.cloud_sync_overlay.as_mut() {
@@ -771,6 +900,11 @@ pub fn run_ui(
         }
 
         let boost_now = Instant::now();
+        let boost_t0 = if bench_fps && menu_open_latency_t0.is_some() {
+            Some(boost_now)
+        } else {
+            None
+        };
         if interactive_animating {
             if !menu_anim_boosted {
                 hwctrl::apply_perf_profile_for_context(
@@ -792,15 +926,34 @@ pub fn run_ui(
             menu_anim_boosted = false;
             menu_anim_hold_until = None;
         }
+        if let Some(bt0) = boost_t0 {
+            menu_open_boost_ms = bt0.elapsed().as_secs_f32() * 1000.0;
+        }
 
         let mut frame_started: Option<Instant> = None;
         if dirty_frames > 0 || animating {
             let frame_t0 = Instant::now();
+            if let Some(mt0) = menu_open_latency_t0 {
+                menu_open_wait_ms = frame_t0.duration_since(mt0).as_secs_f32() * 1000.0 - menu_open_boost_ms;
+            }
             frame_started = Some(frame_t0);
             let t0 = if bench_fps { Some(frame_t0) } else { None };
             render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
             let t1 = if bench_fps { Some(Instant::now()) } else { None };
+            if let (Some(s0), Some(s1)) = (t0, t1) {
+                menu_open_render_ms = s1.duration_since(s0).as_secs_f32() * 1000.0;
+            }
+            let pres_t0 = Instant::now();
             sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
+            if state.sys_menu.open {
+                if let Some(t0) = menu_open_latency_t0.take() {
+                    let pres_ms = pres_t0.elapsed().as_secs_f32() * 1000.0;
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    eprintln!(
+                        "FluxUI perf: BACK -> sys_menu first frame present={ms:.2}ms (wait={menu_open_wait_ms:.2}ms boost={menu_open_boost_ms:.2}ms render={menu_open_render_ms:.2}ms swap={pres_ms:.2}ms)"
+                    );
+                }
+            }
             if let Some(ref slot) = debug_screenshot {
                 if let Ok(png) = canvas.encode_png() {
                     if let Ok(mut guard) = slot.lock() {
@@ -1339,10 +1492,23 @@ pub fn run_ui(
                                     }
                                 }
                                 1 => {
-                                    state.cycle_cloud_profile(dir);
+                                    state.cycle_platform_perf(&sm.platform.id, dir);
+                                    let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, None);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 2 => {
+                                    if let Some(ref g) = sm.game {
+                                        state.cycle_game_perf(&g.rom_path.to_string_lossy(), dir);
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                3 => {
+                                    state.cycle_cloud_profile(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                4 => {
                                     state.toggle_cloud_sync_states();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
@@ -1366,14 +1532,27 @@ pub fn run_ui(
                                     }
                                 }
                                 1 => {
-                                    state.cycle_cloud_profile(1);
+                                    state.cycle_platform_perf(&sm.platform.id, 1);
+                                    let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, None);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 2 => {
+                                    if let Some(ref g) = sm.game {
+                                        state.cycle_game_perf(&g.rom_path.to_string_lossy(), 1);
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                3 => {
+                                    state.cycle_cloud_profile(1);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                4 => {
                                     state.toggle_cloud_sync_states();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
-                                3 => {
+                                5 => {
                                     state.start_modal = None;
                                     let title = sm.game.as_ref().map(|g| g.title.clone());
                                     match state.start_manual_cloud_sync(
@@ -1873,6 +2052,9 @@ pub fn run_ui(
                             if matches!(action, InputAction::Confirm | InputAction::Right) {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                 state.sys_menu.enter_selected_category();
+                                if state.sys_menu.active_category == Some(SysCategory::System) {
+                                    spawn_emmc_hook_probe(&mut emmc_hook_probe_rx);
+                                }
                             }
                         } else if let Some(item) = state.sys_menu.current_item(bt_available) {
                             let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
@@ -2206,9 +2388,9 @@ pub fn run_ui(
                                 }
                                 SysMenuItem::EmmcRomsHook if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                    let status = probe_emmc_hook_status();
-                                    state.emmc_hook_status = status;
+                                    let status = state.emmc_hook_status;
                                     state.emmc_hook_modal = Some(EmmcHookModalState::new(false, status));
+                                    spawn_emmc_hook_probe(&mut emmc_hook_probe_rx);
                                 }
                                 SysMenuItem::DateTime if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
@@ -2262,11 +2444,12 @@ pub fn run_ui(
                         state.show_grid = false;
                     }
                     InputAction::Menu => {
+                        if bench_fps {
+                            menu_open_latency_t0 = Some(Instant::now());
+                        }
                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                         state.show_grid = false;
-                        state.reload_cloud_config();
                         state.sys_menu.open_menu();
-                    state.emmc_hook_status = probe_emmc_hook_status();
                     }
                     InputAction::ToggleTheme => {
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
@@ -2360,17 +2543,17 @@ pub fn run_ui(
             // SEL = Favorite, START = Core & Cloud Quick Modal
             match action {
                 InputAction::Menu => {
+                    if bench_fps {
+                        menu_open_latency_t0 = Some(Instant::now());
+                    }
                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                    state.reload_cloud_config();
                     state.sys_menu.open_menu();
-                    state.emmc_hook_status = probe_emmc_hook_status();
                 }
                 InputAction::ToggleTheme => {
                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                     state.search_modal = Some(SearchModalState::new());
                 }
                 InputAction::Exit => {
-                    state.reload_cloud_config();
                     if let Some(row) = state.active_selected_row() {
                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                         state.start_modal =
@@ -2999,9 +3182,13 @@ fn launch_game_now_opts(
     } else {
         hwctrl::PerfContext::InGame
     };
-    hwctrl::apply_perf_profile_for_platform_with_hint(
+    let game_perf_ov = state
+        .user_prefs
+        .game_perf_override(&game.rom_path.to_string_lossy());
+    hwctrl::apply_perf_profile_for_game_with_hint(
         state.user_prefs.perf_profile,
-        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        state.user_prefs.platform_perf_override(&platform.id),
+        game_perf_ov,
         platform_perf_hint,
         &platform.id,
         initial_perf_ctx,
@@ -3393,11 +3580,12 @@ fn launch_game_now_opts(
                     (core, None)
                 };
 
-                // Drop from `GameLoad` (2016 MHz) back to the platform's `InGame` profile once
+                // Drop from `GameLoad` (2016 MHz) back to the game/platform's `InGame` profile once
                 // core loading and prewarm (`.resume.state` + first frame) are complete.
-                hwctrl::apply_perf_profile_for_platform_with_hint(
+                hwctrl::apply_perf_profile_for_game_with_hint(
                     state.user_prefs.perf_profile,
-                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    state.user_prefs.platform_perf_override(&platform.id),
+                    state.user_prefs.game_perf_override(&game.rom_path.to_string_lossy()),
                     platform_perf_hint,
                     &platform.id,
                     hwctrl::PerfContext::InGame,
@@ -3447,13 +3635,21 @@ fn launch_game_now_opts(
                     led,
                     dirty_frames,
                 );
+                let bgm_t0 = Instant::now();
                 sync_theme_bgm(state, audio);
+                if std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1") {
+                    eprintln!(
+                        "FluxUI perf: post-exit sync_theme_bgm={:.2}ms",
+                        bgm_t0.elapsed().as_secs_f32() * 1000.0
+                    );
+                }
                 return Ok(());
             }
             Err(err) => {
-                hwctrl::apply_perf_profile_for_platform_with_hint(
+                hwctrl::apply_perf_profile_for_game_with_hint(
                     state.user_prefs.perf_profile,
-                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    state.user_prefs.platform_perf_override(&platform.id),
+                    state.user_prefs.game_perf_override(&game.rom_path.to_string_lossy()),
                     platform_perf_hint,
                     &platform.id,
                     hwctrl::PerfContext::InGame,
@@ -3702,9 +3898,10 @@ fn finish_ingame_return(
     led: &LedClient,
     dirty_frames: &mut u8,
 ) {
+    let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
+    let ret_t0 = Instant::now();
     let _ = sdl.poll_actions(axis_state);
     sdl.set_display_color(state.display_color_uniforms(None));
-    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     state.selected_resume_cache = None;
     state.last_activity = Instant::now();
     led_throttler.reset();
@@ -3713,7 +3910,10 @@ fn finish_ingame_return(
     let lcol = state.active_led_color().to_string();
     led_state.set_color(led, &lcol);
     let platform_category = sess.platform.category;
+    let stats_t0 = Instant::now();
     state.record_play_session(&sess.platform.id, &sess.game, play_secs);
+    let stats_ms = stats_t0.elapsed().as_secs_f32() * 1000.0;
+    let drop_t0 = Instant::now();
     match run_res {
         Ok(InGameExit::Suspended) => {
             state.suspended_game = Some(SuspendedGameBadge {
@@ -3737,6 +3937,12 @@ fn finish_ingame_return(
             state.set_toast(format!("运行异常: {err}"));
         }
     }
+    let drop_ms = drop_t0.elapsed().as_secs_f32() * 1000.0;
+    // Keep full game clocks during core unload & play-stats save; drop to Menu PowerSave afterward.
+    let perf_t0 = Instant::now();
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    let perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
+    let anim_t0 = Instant::now();
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
         render_frame(canvas, state, sys);
@@ -3748,6 +3954,13 @@ fn finish_ingame_return(
             LaunchTransitionDir::ExitGame,
             state.current_display_accent(Instant::now()),
             true,
+        );
+    }
+    if bench_fps {
+        eprintln!(
+            "FluxUI perf: finish_ingame_return total={:.2}ms (stats={stats_ms:.2}ms drop={drop_ms:.2}ms perf_menu={perf_ms:.2}ms exit_anim={:.2}ms)",
+            ret_t0.elapsed().as_secs_f32() * 1000.0,
+            anim_t0.elapsed().as_secs_f32() * 1000.0
         );
     }
     let _ = platform_category;
