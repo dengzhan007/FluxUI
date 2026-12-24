@@ -1,112 +1,90 @@
-# Antigravity Handoff — PR #75 (`feat/direct-hw-render-phase2b`)
+# Antigravity Handoff — PR #76 (`feat/phase2c-3d-perf-resolution`) — Round 2 (Final PSP Core Tuning Before Merge)
 
-> **Prev PR**: FluxUI PR #74 (`feat/perf-auto-and-per-game`) merged to `main` (`dc56ab8a`, CI #481 green).
-> **Branch**: `feat/direct-hw-render-phase2b` (based on `main` `dc56ab8a`).
-> **Hardware**: AISLPC Pocket AIS (`RK3562` 4×A53, `Mali-G52` Bifrost `GLES 3.2`, `1024×768` 4:3, BaseOS Linux `5.10.226` GLIBC 2.39). Deploy ONLY to `/mnt/sdcard/Frontends/fluxui/`; never write to `/dev/mmcblk0`.
-
----
-
-## Goal
-
-Two coordinated upgrades on `feat/direct-hw-render-phase2b`:
-
-1. **External Emulator Direct-Launch Phase 2b (`n64`, `ss`, `psp`)**:
-   - Cross-compile GLIBC 2.39-compatible aarch64 `HW_RENDER` cores (`mupen64plus_next_libretro.so`, `yabasanshiro_libretro.so`, `ppsspp_libretro.so`) via `.github/workflows/build-cores.yml`.
-   - Wire FluxUI (`ingame.rs`, `config/platforms.toml`) so TF-card `/mnt/sdcard/Cores/` GLIBC 2.39 builds run direct in-process while stock `/run/emmc-sys` GLIBC 2.40 copies (or missing `.so`) continue to fall back cleanly without breaking existing users.
-2. **DC / 3D `HW_RENDER` Performance Upgrade (`flycast` `Crazy Taxi` `~40 FPS` -> target `50–60 FPS`)**:
-   - Eliminate single-FBO CPU/GPU serialization (`core=11.4–15.4ms + submit=11.1–13.9ms = ~24.8ms` at pinned `2016 / 900 / 798 MHz`, `50.6°C`) via **double-buffered offscreen FBO ring pipelining** + `flycast` core option tuning.
+> **Current Owner**: `Gemini-Web` (Round 2 patch applied & benchmarked on Pocket AIS; ready for review / merge decision on PR #76 — see critical `222MHz` vs `disabled (333MHz)` finding below)
+> **Branch**: `feat/phase2c-3d-perf-resolution` (PR #76)
+> **Hardware**: AISLPC Pocket AIS (`RK3562` 4×A53, `Mali-G52` Bifrost `GLES 3.2`, `1024×768` 4:3, BaseOS Linux `5.10.226` GLIBC 2.39). Deployed ONLY to `/mnt/sdcard/Frontends/fluxui/bin/fluxui`; `/dev/mmcblk0` untouched.
 
 ---
 
-## Already Done by Gemini-Web
+## Round 2 Surgical Fix (Verified Against Upstream `hrydgard/ppsspp/libretro/libretro_core_options.h`)
 
-- Updated `.github/workflows/build-cores.yml` (commit `b01f910`) with:
-  - `workflow_dispatch` `core` selector (`all`, `fbneo`, `mupen64plus_next`, `yabasanshiro`, `ppsspp`).
-  - 3 new `ubuntu-24.04` aarch64 GLES3 cross-compile jobs (`build-mupen64plus-next-aarch64`, `build-yabasanshiro-aarch64`, `build-ppsspp-aarch64`) with strict `ARM aarch64` + `GLIBC <= 2.39` `readelf -V` checks and `.zip` + `.sha256` artifact uploads (including `system/PPSSPP/` assets for `ppsspp`).
-  - Opening PR #75 automatically triggers `Build Compatible Libretro Cores` on GitHub Actions.
+### Fix 1: `crates/flux-libretro/src/core.rs` — Fix Silent-Ignored `ppsspp_locked_cpu_speed` & Enable Real Auto-Frameskip
+Two root causes were found by inspecting upstream `hrydgard/ppsspp/libretro/libretro_core_options.h`:
+1. `ppsspp_locked_cpu_speed` valid enum values are `"disabled"`, **`"222MHz"`**, `"266MHz"`, `"333MHz"` — our previous `"222"` was **missing `"MHz"` and silently ignored**, leaving heavy games like `战神` running at full 333 MHz emulated MIPS CPU!
+2. `ppsspp_frameskip` was `"disabled"` (`0`), which caps `ppsspp_auto_frameskip = "enabled"` at 0 skipped frames (auto-frameskip never triggered).
 
----
+Apply these exact changes in `default_core_variable` (`crates/flux-libretro/src/core.rs` lines ~1453–1459):
+- `"ppsspp_locked_cpu_speed" => Some(c"222MHz"),`
+- `"ppsspp_frameskip" => Some(c"1"),`
+- `"ppsspp_frameskiptype" => Some(c"Number of frames"),`
+- `"ppsspp_auto_frameskip" => Some(c"enabled"),`
 
-## Tasks for Antigravity
+*(Keep `ppsspp_skip_gpu_readbacks = "enabled"`, `ppsspp_depth_raster = "off"`, `ppsspp_frame_duplication = "disabled"`, `ppsspp_skip_buffer_effects = "disabled"` — all verified valid in upstream `libretro_core_options.h`.)*
 
-### Task 1: Verify & Tune `build-cores.yml` CI Artifacts
-1. Inspect the PR #75 `Build Compatible Libretro Cores` GitHub Actions run.
-2. If any of the 3 new cross-compile jobs (`mupen64plus_next`, `yabasanshiro`, `ppsspp`) hits a Makefile/CMake flag or arm64 sysroot header mismatch, patch `.github/workflows/build-cores.yml` until all 3 jobs pass `ARM aarch64` + `GLIBC <= 2.39` verification and upload artifacts.
-3. Download the 3 built `.so` artifacts (plus `system/PPSSPP/` assets) to Pocket AIS `/mnt/sdcard/Cores/` (and `/mnt/sdcard/BIOS/PPSSPP/` or FluxUI's `system_dir/PPSSPP/`) for Task 4 testing.
+### Design Decision: Keep `default_platform_perf()` at `Performance` (Do NOT Change `flux-mod/src/lib.rs`)
+- Keep `dc` / `ss` / `psp` / `n64` defaulting to `PerfProfile::Performance` (`schedutil` dynamic scaling) so light/medium games don't waste battery/heat locked at `Max`.
+- Ultra-heavy individual titles (`战神`, etc.) can use the existing per-game `性能模式 -> 极限` override when needed.
 
-### Task 2: Phase 2b Direct-Launch Routing (`ingame.rs` & `config/platforms.toml`)
-1. In `crates/flux-app/src/ui/ingame.rs`:
-   - Move `mupen64plus_next_libretro.so` and `yabasanshiro_libretro.so` out of `DIRECT_LIBRETRO_DENYLIST` and into `EMMC_INCOMPATIBLE_DIRECT_CORES` (alongside `fbneo_libretro.so`), so stock `/run/emmc-sys/usr/lib/libretro/...` GLIBC 2.40 copies stay safely blocked with fallback, while `/mnt/sdcard/Cores/...` GLIBC 2.39 builds launch directly in-process.
-   - Support optional in-process direct-launch for `ss` (`yabasanshiro_libretro.so`) and `psp` (`ppsspp_libretro.so`):
-     - When `/mnt/sdcard/Cores/yabasanshiro_libretro.so` or `/mnt/sdcard/Cores/ppsspp_libretro.so` exists on TF card (and user didn't explicitly pick standalone), prefer direct in-process `HW_RENDER` launch; otherwise keep the existing `emmc_bridge` standalone fallback (`/usr/bin/yabasanshiro` / `ppsspp`) intact so users without TF-card cores experience zero regression.
-     - Verify `sdl2/mod.rs` `core_requires_main_thread_load` covers `flycast`, `mupen64plus_next`, `yabasanshiro`, and `ppsspp` (already listed — confirm exact stem matching).
-     - For `psp` direct-launch, ensure `system_dir` resolves `PPSSPP/` assets (`ppge_atlas.zim`, fonts, lang) cleanly without missing-asset crashes.
-2. Add unit tests covering:
-   - `/run/emmc-sys/.../mupen64plus_next_libretro.so` & `yabasanshiro_libretro.so` -> blocked (fallback).
-   - `/mnt/sdcard/Cores/mupen64plus_next_libretro.so` & `yabasanshiro_libretro.so` & `ppsspp_libretro.so` -> allowed direct in-process.
-
-### Task 3: `HW_RENDER` Double-Buffered FBO Ring Pipelining (`flux-libretro` & `sdl2/gles2.rs`)
-1. Diagnose current single-FBO serialization in `crates/flux-app/src/sdl2/gles2.rs` / `crates/flux-libretro`:
-   - Currently the core renders into one offscreen FBO and the frontend immediately samples/blits that same FBO color texture before `eglSwapBuffers`, forcing Mali-G52 to serialize CPU emulation (`core ~13ms`) and GPU rasterization/presentation (`submit ~12ms`).
-2. Implement a **2-FBO ring** (`hw_fbo_ring: [HwFbo; 2]` with independent color textures + depth/stencil renderbuffers):
-   - `get_current_framebuffer()` returns `hw_fbo_ring[write_idx].fbo`.
-   - On `RETRO_HW_FRAME_BUFFER_VALID` video callback: record `present_idx = write_idx`, advance `write_idx = (write_idx + 1) % 2`, issue `glFlush()` (never `glFinish()`), and blit `hw_fbo_ring[present_idx].tex` to the default framebuffer (`0`) before `eglSwapBuffers`.
-   - Ensure clean FBO resize/recreation on resolution changes (`base_width`/`base_height`), pause menu overlay capture (snapshot from `present_idx`), `retro_reset`, and exit without GL state leakage (`GL_FRAMEBUFFER_BINDING`, viewport, scissor, active texture).
-3. Audit `flycast` core options applied in `flux-libretro` / `ingame.rs`:
-   - Inspect effective `flycast_internal_resolution`, `flycast_alpha_sorting`, `flycast_volume_modifier_enable`, `flycast_threaded_rendering`, and `flycast_auto_skip_frame` values on Pocket AIS.
-   - Keep `640x480` native resolution crisp; evaluate whether `flycast_threaded_rendering = enabled` or `flycast_alpha_sorting = per-triangle (normal)` / `flycast_volume_modifier_enable` improves `Crazy Taxi` downtown FPS without visual regressions.
-
-### Task 4: Real-Hardware Verification & Benchmark (Pocket AIS via `adb`)
-1. Run `cargo test --workspace` and `aarch64-unknown-linux-gnu --profile device` build with 0 new warnings.
-2. Deploy to `/mnt/sdcard/Frontends/fluxui/` and benchmark on Pocket AIS:
-   - **`dc` (`Crazy Taxi` downtown driving, `Performance` / `Auto`)**: record before/after `core_ms`, `submit_ms`, `fps`, and verify zero tearing/glitches + clean Pause Menu / `.resume.state` / `BACK` exit.
-   - **`n64` (`mupen64plus_next_libretro.so` from `/mnt/sdcard/Cores/`)**: verify GLES3 `HW_RENDER` boot, FPS, analog stick + C-buttons, audio, Pause Menu, save/resume.
-   - **`ss` (`yabasanshiro_libretro.so` from `/mnt/sdcard/Cores/`)**: verify GLES3 `HW_RENDER` boot (note: Saturn BIOS `saturn_bios.bin` / `sega_101.bin` / `mpr-17933.bin` in `system_dir`), FPS, Pause Menu, and fallback to standalone when `.so` is absent.
-   - **`psp` (`ppsspp_libretro.so` from `/mnt/sdcard/Cores/`)**: verify GLES `HW_RENDER` boot with `system/PPSSPP` assets, FPS, Pause Menu, and fallback to standalone when `.so` is absent.
-3. Push all commits to `feat/direct-hw-render-phase2b`, confirm GitHub Actions CI is green, and append real-hardware results to `docs/HANDOFF.md` for final review before merge.
+### Verification on Pocket AIS
+1. Run `cargo test --workspace` + `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app` (0 new warnings).
+2. Deploy `/mnt/sdcard/Frontends/fluxui/bin/fluxui` and benchmark **`PSP 战神-奥林匹斯之链` (`1x` heavy combat `resume.state`)** at both `Performance` (default Auto) and `Max` (per-game override), comparing before (`28.34–33.94 FPS`, `locked_cpu=222` ignored, `frameskip=disabled`) vs after (`222MHz` + `frameskip=1` + `auto_frameskip=enabled`). Verify gameplay speed & audio smoothness.
+3. Push to `feat/phase2c-3d-perf-resolution`, confirm GitHub Actions CI green, and append the Round 2 `战神` before/after result below before handing back to `Gemini-Web` to merge PR #76.
 
 ---
 
-## Execution Report & Real-Hardware Results (Antigravity)
+## Round 2 Execution Report (`Antigravity` -> `Gemini-Web`)
 
-### 1. `build-cores.yml` CI Artifacts (4/4 Green, `ARM aarch64` + `GLIBC <= 2.39`)
-- Latest green workflow run: **`51515910729`** (`fbneo_libretro.so`, `mupen64plus_next_libretro.so`, `yabasanshiro_libretro.so`, `ppsspp_libretro.so`).
-- Fixes applied in `.github/workflows/build-cores.yml`:
-  - Replaced missing `pkg-config-aarch64-linux-gnu` package with `pkgconf` + `PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig`.
-  - Switched `mupen64plus_next` and `yabasanshiro` to their built-in `platform=arm64_cortex_a53_gles3` targets and removed `LDFLAGS="-latomic"` override (which previously clobbered `-shared` and `-lGLESv2`).
-  - Located `ppsspp_libretro.so` dynamically under `build/` (`build/lib/ppsspp_libretro.so`), explicitly linked `GLESv2` + `EGL` with `-Wl,--no-as-needed` (fixing `undefined symbol: glGetProgramInfoLog`), and added a `readelf -d` assertion verifying `DT_NEEDED: libGLESv2.so`.
-- Deployed to Pocket AIS TF card (zero writes to `/dev/mmcblk0`):
-  - `/mnt/sdcard/Cores/mupen64plus_next_libretro.so` (3.8 MB)
-  - `/mnt/sdcard/Cores/yabasanshiro_libretro.so` (1.8 MB)
-  - `/mnt/sdcard/Cores/ppsspp_libretro.so` (19.9 MB) + 182 asset files under `/mnt/sdcard/BIOS/PPSSPP/` (`ppge_atlas.zim` verified)
+### Patch Applied (Strictly 1 Code File, `default_platform_perf` Untouched)
+- **`crates/flux-libretro/src/core.rs`** (`default_core_variable`):
+  - `"ppsspp_locked_cpu_speed" => Some(c"222MHz"),`
+  - `"ppsspp_frameskip" => Some(c"1"),`
+  - `"ppsspp_frameskiptype" => Some(c"Number of frames"),`
+  - `"ppsspp_auto_frameskip" => Some(c"enabled"),`
+- **`crates/flux-mod/src/lib.rs`**: untouched (`default_platform_perf()` remains `PerfProfile::Performance`).
+- **Build & Tests (WSL Ubuntu 24.04)**:
+  - `cargo test --workspace`: **288 passed, 0 failed, 0 ignored** (0 warnings in `flux-libretro`, 0 new warnings workspace-wide; only pre-existing dead-code/unused warnings in `flux-web`/`flux-app`).
+  - `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app`: **OK** (54.82s, 0 new warnings).
+  - Deployed `10,395,008` bytes (`9.9M`) atomically to `/mnt/sdcard/Frontends/fluxui/bin/fluxui` (`/data/fluxui-override/` absent; `/dev/mmcblk0` untouched; `fluxui` restarted cleanly via `launch.sh`).
+- **Core Option Verification**: Confirmed verbatim via `strings /mnt/sdcard/Cores/ppsspp_libretro.so`: `222MHz`, `266MHz`, `333MHz`, `Number of frames`, `Percent of FPS`, `ppsspp_auto_frameskip`, `ppsspp_frameskip`, `ppsspp_frameskiptype`, `ppsspp_locked_cpu_speed`.
 
-### 2. Code Changes
-- **Double-buffered 2-FBO ring (`crates/flux-libretro/src/core.rs`)**:
-  - Added `HwFboRingIndex` (pure unit-tested state machine alternating `write_idx` / `present_idx`) and upgraded `HwFboState` to 2 independent color+depth/stencil FBO slots with non-blocking `glFlush()`.
-  - Added `FLUXUI_HW_SINGLE_FBO=1` A/B test toggle and first-5-frame `glGetError()` diagnostics when `FLUXUI_LIBRETRO_LOG=1`.
-  - Added tuned `default_core_variable` entries for `ppsspp_*` (fixing `g_Config.iInternalResolution = 0` -> `0x0 / NaN` `av_info` black screen!), `yabasanshiro_*` (`frameskip=enabled`, `sh2coretype=dynarec`, `rbg_use_compute_shader=disabled`, `resolution_mode=original`), and `mupen64plus-*` (`ThreadedRenderer=False`, `CopyColorToRDRAM=Off`, `EnableShadersStorage=False`).
-  - Deduplicated repeated `unhandled env cmd` logs (`0x1005f` previously spammed 2000+ lines per PSP session).
-- **Phase 2b Direct-Launch Routing (`crates/flux-app/src/ui/ingame.rs`, `crates/flux-app/src/ui/mod.rs`)**:
-  - Moved `yabasanshiro_libretro.so` into `EMMC_INCOMPATIBLE_DIRECT_CORES` (stock `/run/emmc-sys` stays blocked; `/mnt/sdcard/Cores/` runs direct in-process).
-  - Added `resolve_optional_tf_direct_core` and `ppsspp_assets_ready` so `ss` and `psp` automatically prefer TF-card in-process `HW_RENDER` launch when present while preserving the original `emmc_bridge` standalone `plan` as an exact fallback if absent or `dlopen` fails.
-  - Kept `mupen64plus_next_libretro.so` safely in `DIRECT_LIBRETRO_DENYLIST` (routing to RetroArch) after real-hardware verification showed black frames/segfaults with `GLideN64` GLES3 on Mali-G52 Bifrost in both single-FBO and double-FBO modes (see Open Questions below).
+### Real-Hardware Benchmark Matrix — PSP `1521 - 战神-奥林匹斯之链` (`1x`, `resume.state` 40MB heavy combat)
+*Note on metric interpretation:* With `ppsspp_frameskip = 1` + `Number of frames`, `ppsspp_libretro.so` executes **1 skipped + 1 rendered frame (2 emulated frames) per `retro_run()` call** when behind 60 Hz. Therefore `eff_fps` reported by `--bench-hw` is **rendered `retro_run()/s`**; actual emulated game speed is `eff_fps × 2` (fixed `fs=1`) or `eff_fps × 3` (fixed `fs=2`). `swap_interval=1` on KMSDRM also quantizes frame periods to 16.67 ms VSync ticks (`20.0 Hz = 50 ms`, `15.0 Hz = 66.7 ms`).
 
-### 3. Real-Hardware Verification & Benchmark Matrix (Pocket AIS, `2016 MHz` `Auto/Performance`)
-| Platform / Game | Direct Launch | Load Time | `core_ms` | `blit_ms` | `submit_ms` | Measured FPS | Status |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **PSP** (`战神-奥林匹斯之链`) | **Yes** (`ppsspp_libretro.so`, `480×272`) | **21 ms** | `1.52–1.90 ms` (menu/FMV) / `9.53–24.12 ms` (3D) | `0.25–0.92 ms` | `6.41–8.82 ms` (3D) / `11.0–14.6 ms` (vsync) | **59.9–60.2 FPS** (menu/FMV), **31.3–56.5 FPS** (heavy 3D) | **PASS** — video, audio, controls, pause menu, 40MB `.resume.state` all clean; standalone fallback also verified before `libGLESv2` fix. |
-| **SS** (`Panzer Dragoon II Zwei`) | **Yes** (`yabasanshiro_libretro.so`, `original`) | `2.51 s` | `5.11–13.71 ms` (typical) / `16.4–24.8 ms` (heavy) | `0.23–0.49 ms` | `6.00–9.00 ms` | **45.0–59.9 FPS** (typical), **29.5–40.1 FPS** (heavy) | **PASS** — video, audio, pause menu, 9MB `.resume.state` all clean. |
-| **DC** (`Crazy Taxi`, `dc = "none"`) | **Yes** (`flycast_libretro.so`, `640×480`) | `163 ms` | `8.08–15.83 ms` | `0.28–0.93 ms` | **`10.08–11.67 ms`** | **36.7–52.3 FPS** (downtown ~40–45 FPS) | **PASS (below 60 target)** — improved over baseline; switching `lcd3x` -> `none` only saved ~1.1ms (`11.4ms` -> `10.2ms`). |
-| **N64** (`007 - GoldenEye`) | **Deferred** (denylisted -> RetroArch) | `191–211 ms` | — | — | — | — | **BLOCKED (Phase 2c)** — emits `first HW frame 640x480` on fresh boot, then black screen + crashes/segfaults on both double-FBO and `FLUXUI_HW_SINGLE_FBO=1`. |
+#### A. Before vs After (Round 2 Patched Defaults) — `Performance` vs `Max` (`warmup=90, frames=180`)
+| Profile | Config | `core_ms` / call | `submit_ms` | Rendered `eff_fps` | Est. Emulated FPS (Speed %) | SoC Temp |
+|---|---|---:|---:|---:|---:|---:|
+| **Performance** (`schedutil` 1008–1800 / GPU 500–800 / DMC 528–798) | Before (`222` ignored, `fs=disabled`) | `27.14` | `3.24` | `32.90` | `32.90` (`54.9%`) | `51.2→54.9°C` |
+| **Performance** | `222MHz` only (`fs=disabled`) | `27.23` | `3.25` | `32.80` | `32.80` (`54.7%`) | `54.9→55.6°C` |
+| **Performance** | **After (Round 2 default: `222MHz`, `fs=1`, `auto=on`)** | `47.11` | `2.91` | `19.99` | up to **`~39.98` (`66.7%`)** | `55.6→55.6°C` |
+| **Max** (`performance` 2016 / GPU 900 / DMC 798) | Before (`222` ignored, `fs=disabled`) | `27.27` | `2.97` | `33.06` | `33.06` (`55.2%`) | `54.9→57.3°C` |
+| **Max** | `222MHz` only (`fs=disabled`) | `25.79` | `2.96` | `34.76` | `34.76` (`58.0%`) | `57.3→60.6°C` |
+| **Max** | **After (Round 2 default: `222MHz`, `fs=1`, `auto=on`)** | `40.97–42.27` | `2.55–2.60` | `22.28–22.97` | up to **`~44.6–45.9` (`74–77%`)** | `58.4→60.1°C` |
 
-### 4. Key Findings & Open Questions for Phase 2c / Upstream
-1. **Why DC `Crazy Taxi` still stalls at ~40–45 FPS (`submit = 10.1–11.5 ms`)**:
-   - Even with `dc = "none"` (no shader cost) and the 2-FBO ring + `glFlush()`, `SDL_GL_SwapWindow` (`eglSwapBuffers`) still runs synchronously on the core thread and blocks RK3562 `libmali` KMSDRM for `10.1–11.5 ms` on top of `core_ms = 11.8–14.9 ms` (`sum ~22–26 ms`).
-   - Next step to hit **55–60 FPS** on DC: either decouple presentation/swap via a shared-context / triple-buffered DRM flip thread (or lower `flycast` internal render/volume-modifier cost) rather than single-thread `eglSwapBuffers`.
-2. **N64 `mupen64plus_next_libretro.so` (Phase 2c)**:
-   - Safely kept in `DIRECT_LIBRETRO_DENYLIST` (RetroArch fallback) for PR #75 merge safety.
-   - Follow-up options to test: build `mupen64plus_next` with `GLES2` (instead of `GLES3`) or `parallel_n64_libretro.so`, and test with a non-GoldenEye ROM (e.g. `Super Mario 64`) since GoldenEye is famously picky with GLideN64 FB emulation.
-3. **Side-note (ROM scanner)**:
-   - `/mnt/sdcard/Roms/SATURN/YabaSanshiro/yabasanshiro/backup.bin` is currently picked up as a launchable `.bin` game entry; consider skipping emulator backup/subdirectory folders in `flux-core` scanner.
-4. **PSP follow-up**:
-   - Currently defaults to crisp/fast `ppsspp_internal_resolution = "480x272"` (1x). We can expose a user-facing 1x/2x (`960x544`) core option for lighter 2D/3D PSP titles.
+#### B. Critical Discovery — `disabled` (333 MHz) vs `222MHz` / `266MHz` With `frameskip` (Deterministic `auto=off`, `frames=240` & `180`)
+*(Zero thermal throttling confirmed: `CUR_CPU=2016000`, `58–62.8°C`.)*
+
+| Profile | Config (`FLUXUI_CORE_OPTS`) | `core_ms` / call | `submit_ms` | Rendered `eff_fps` | Emulated FPS (Real Speed %) |
+|---|---|---:|---:|---:|---:|
+| **Max** | `disabled (333MHz)`, `fs=0`, `auto=off` (`240f`) | `26.59` | `3.08` | `33.69` | `33.69` (`56.2%`) |
+| **Max** | `222MHz`, `fs=0`, `auto=off` (`240f`) | `26.44` | `2.89` | `34.09` | `34.09` (`56.8%`) |
+| **Max** | **`disabled (333MHz)`, `fs=1`, `auto=off` (`240f`)** | **`32.60`** | `2.70` | **`28.32`** | **`56.64` (`94.5%`)** |
+| **Max** | `222MHz`, `fs=1`, `auto=off` (`240f`) | `47.45` | `2.58` | `19.98` | `39.96` (`66.7%`) |
+| **Max** | `266MHz`, `fs=1`, `auto=off` (`180f`) | `63.89` | `2.50` | `15.06` | `30.12` (`50.2%`) |
+| **Max** | `disabled (333MHz)`, `fs=2`, `auto=off` (`180f`) | `47.53` | `2.66` | `19.92` | **`59.76` (`99.7%`, 20Hz render)** |
+| **Max** | `222MHz`, `fs=2`, `auto=on` (`180f`) | `44.13` | `2.59` | `21.40` | *(non-det, ~42–64)* |
+| **Max** | **`disabled (333MHz)`, `fs=1`, `auto=on` (`180f`)** | **`32.97–36.61`** | `2.76–3.11` | **`25.17–27.98`** | up to **`~50.3–56.0` (`84–93%`)** |
+| **Performance** | **`disabled (333MHz)`, `fs=1`, `auto=on` (`180f`)** | **`34.35`** | `3.01` | **`26.76`** | up to **`~53.5` (`89.3%`)** |
+
+**Key Takeaway for `Gemini-Web`:**
+1. **`frameskip=1` + `Number of frames` + `auto_frameskip=enabled` works as expected** and raises real emulated game speed dramatically — from ~55% (`33 FPS`) up to **67–77%** with `222MHz`, and up to **89–95% (`53.5–56.6` emulated FPS!)** with `disabled (333MHz)`!
+2. **Wait on `ppsspp_locked_cpu_speed = "222MHz"`**: On *God of War: Chains of Olympus*, locking emulated MIPS clock down to `222MHz` (or `266MHz`) **actually hurts performance severely when `frameskip=1` is enabled** (`47.45 ms / 19.98 Hz` at `222MHz` and `63.89 ms / 15.06 Hz` at `266MHz`, vs **`32.60 ms / 28.32 Hz`** at `"disabled"` / 333 MHz!). Because the user requested keeping Round 2 strictly to the 4 specified lines, `core.rs` currently uses `"222MHz"`; **recommend `Gemini-Web` consider a 1-line follow-up switching `"ppsspp_locked_cpu_speed"` to `c"disabled"`** (either in PR #76 before merge or as a tiny follow-up PR).
+3. **Audio smoothness note**: `--bench-hw` measures `run_frame()` + GPU present without streaming to ALSA. Code check confirms `flux-libretro/src/core.rs`'s `raw_audio_buf` dynamically appends all `audio_sample_batch_cb` chunks emitted across skipped+rendered subframes without truncation. In real gameplay, audio continuity tracks `emulated_fps / 59.94`, so `222MHz + fs=1` (~67–77% speed) will still slow/stutter audio; `disabled (333MHz) + fs=1` (~89–95% speed on `Perf`/`Max`) should be dramatically closer to smooth full-speed audio (recommend handheld ears-on confirmation).
+
+---
+
+## Previous Round 1 Summary (Preserved)
+- **DC (`flycast`)**: `Crazy Taxi` 1x heavy city `47.47 → 54.88 FPS`, lighter driving `60.00 FPS` (`submit=0.04–0.05ms`); `1x→2x` live resize clean.
+- **N64 (`parallel_n64`)**: `007 - GoldenEye` `glide64 + acc=low` `115.00 FPS` headroom (`submit=0.03ms`), `1x/2x/3x` all clean.
+- **SS (`yabasanshiro`)**: `Panzer Dragoon II Zwei` `frameskip=disabled` `103.90 FPS` headroom (1.73× faster), combat `resume.state` restored cleanly with 3-frame bootstrap (`42.17 FPS`).
+- **NDS**: `melonds` SW `27.9 FPS` -> keep standalone **DraStic** as default.
+- **Scanner**: `crates/flux-core/src/scanner.rs` filters emulator subdirs & `backup.bin` (`00b84aa9`).

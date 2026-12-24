@@ -37,7 +37,7 @@ use guide::GuideReaderState;
 use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended,
     prewarm_direct_core, rom_resume_state_path, run_ingame_loop, run_ingame_loop_with_prewarm,
-    saves_root_dir, try_load_direct_core_with_hw,
+    saves_root_dir, try_load_direct_core_with_hw_and_scale,
 };
 use launch_fx::{
     GALLERY_CENTER_RECT, RIGHT_STAGE_RECT, launch_duration_ms,
@@ -1478,6 +1478,7 @@ pub fn run_ui(
                     InputAction::Left | InputAction::Right => {
                         let dir: i8 = if action == InputAction::Left { -1 } else { 1 };
                         if let Some(sm) = state.start_modal.clone() {
+                            let scale_off = if sm.has_render_scale() { 2 } else { 0 };
                             match sm.selected_idx {
                                 0 => {
                                     let changed = if let Some(ref g) = sm.game {
@@ -1504,11 +1505,26 @@ pub fn run_ui(
                                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                     }
                                 }
-                                3 => {
+                                3 if scale_off == 2 => {
+                                    state.cycle_platform_render_scale(&sm.platform.id, dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                4 if scale_off == 2 => {
+                                    if let Some(ref g) = sm.game {
+                                        state.cycle_game_render_scale(
+                                            &g.rom_path.to_string_lossy(),
+                                            dir,
+                                        );
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                x if x == 3 + scale_off => {
                                     state.cycle_cloud_profile(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
-                                4 => {
+                                x if x == 4 + scale_off => {
                                     state.toggle_cloud_sync_states();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
@@ -1518,6 +1534,7 @@ pub fn run_ui(
                     }
                     InputAction::Confirm => {
                         if let Some(sm) = state.start_modal.clone() {
+                            let scale_off = if sm.has_render_scale() { 2 } else { 0 };
                             match sm.selected_idx {
                                 0 => {
                                     let changed = if let Some(ref g) = sm.game {
@@ -1544,15 +1561,30 @@ pub fn run_ui(
                                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                     }
                                 }
-                                3 => {
+                                3 if scale_off == 2 => {
+                                    state.cycle_platform_render_scale(&sm.platform.id, 1);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                4 if scale_off == 2 => {
+                                    if let Some(ref g) = sm.game {
+                                        state.cycle_game_render_scale(
+                                            &g.rom_path.to_string_lossy(),
+                                            1,
+                                        );
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                x if x == 3 + scale_off => {
                                     state.cycle_cloud_profile(1);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
-                                4 => {
+                                x if x == 4 + scale_off => {
                                     state.toggle_cloud_sync_states();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
-                                5 => {
+                                x if x == 5 + scale_off => {
                                     state.start_modal = None;
                                     let title = sm.game.as_ref().map(|g| g.title.clone());
                                     match state.start_manual_cloud_sync(
@@ -3077,6 +3109,7 @@ fn core_requires_main_thread_load(core_name: &str) -> bool {
     let lower = core_name.to_ascii_lowercase();
     lower.contains("flycast")
         || lower.contains("mupen64plus_next")
+        || lower.contains("parallel_n64")
         || lower.contains("yabasanshiro")
         || lower.contains("ppsspp")
 }
@@ -3171,7 +3204,12 @@ fn launch_game_now_opts(
     }
     let plan = build_launch_plan(&launch_platform, game);
     let mut direct_platform = launch_platform.clone();
-    if core_mod.is_none() && direct_platform.runner == RunnerKind::EmmcBridge {
+    if core_mod.is_none()
+        && matches!(
+            direct_platform.runner,
+            RunnerKind::EmmcBridge | RunnerKind::Retroarch
+        )
+    {
         let mut dirs: Vec<std::path::PathBuf> =
             Vec::with_capacity(flux_libretro::DEFAULT_CORE_SEARCH_DIRS.len() + 1);
         if let Some(custom) = std::env::var_os("FLUXUI_CORES_DIR") {
@@ -3252,6 +3290,10 @@ fn launch_game_now_opts(
     // 60 FPS keep-alive pulse with peak-aligned LED breathing-to-solid and a 450ms status pill.
     let spawn_bg_load =
         try_direct && !core_requires_main_thread_load(&direct_platform.core) && total_ms > 0;
+    let launch_render_scale = state
+        .user_prefs
+        .effective_render_scale(&direct_platform.id, Some(&game.rom_path.to_string_lossy()))
+        .multiplier();
     let load_rx = if spawn_bg_load {
         let lp_bg = direct_platform.clone();
         let game_bg = game.clone();
@@ -3259,7 +3301,13 @@ fn launch_game_now_opts(
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let res = try_load_direct_core_with_hw(&lp_bg, &game_bg, cm_bg.as_ref(), None);
+            let res = try_load_direct_core_with_hw_and_scale(
+                &lp_bg,
+                &game_bg,
+                cm_bg.as_ref(),
+                None,
+                launch_render_scale,
+            );
             let load_ms = t0.elapsed().as_millis() as u64;
             let (gov, mhz) = hwctrl::read_cpu_freq_info();
             let _ = tx.send((res, load_ms, gov, mhz));
@@ -3499,11 +3547,12 @@ fn launch_game_now_opts(
         let (load_res, load_ms, load_gov, load_mhz) = preloaded_direct.unwrap_or_else(|| {
             let t0 = Instant::now();
             let hw_host = sdl_slot.as_ref().map(SdlVideo::hw_render_host);
-            let res = try_load_direct_core_with_hw(
+            let res = try_load_direct_core_with_hw_and_scale(
                 &direct_platform,
                 game,
                 core_mod.as_ref(),
                 hw_host,
+                launch_render_scale,
             );
             let ms = t0.elapsed().as_millis() as u64;
             let (gov, mhz) = hwctrl::read_cpu_freq_info();

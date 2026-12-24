@@ -302,6 +302,87 @@ impl HwFboRingIndex {
     }
 }
 
+/// Map a core option key + resolved render scale (`1` / `2` / `3`) to the exact option value
+/// expected by Pocket AIS libretro cores. Returns `None` if `key` is not a resolution option.
+pub fn render_scale_core_var(key: &str, scale: u8) -> Option<&'static str> {
+    let s = scale.clamp(1, 3);
+    match key {
+        "ppsspp_internal_resolution" => Some(match s {
+            1 => "480x272",
+            2 => "960x544",
+            _ => "1440x816",
+        }),
+        "flycast_internal_resolution" => Some(match s {
+            1 => "640x480",
+            2 => "1280x960",
+            _ => "1920x1440",
+        }),
+        "pcsx_rearmed_neon_enhancement_enable" => Some(if s <= 1 { "disabled" } else { "enabled" }),
+        "pcsx_rearmed_neon_enhancement_no_main" => Some("disabled"),
+        "duckstation_GPU.ResolutionScale" => Some(match s {
+            1 => "1",
+            2 => "2",
+            _ => "3",
+        }),
+        "yabasanshiro_resolution_mode" => Some(match s {
+            1 => "original",
+            2 => "2x",
+            _ => "4x",
+        }),
+        "yabasanshiro_rbg_resolution_mode" => Some(match s {
+            1 => "original",
+            2 => "2x",
+            _ => "720p",
+        }),
+        "mupen64plus-43screensize" | "parallel-n64-screensize" => Some(match s {
+            1 => "320x240",
+            2 => "640x480",
+            _ => "960x720",
+        }),
+        "melonds_opengl_resolution" => Some(match s {
+            1 => "1x native (256 x 192)",
+            2 => "2x native (512 x 384)",
+            _ => "3x native (768 x 576)",
+        }),
+        _ => None,
+    }
+}
+
+/// Return whether changing resolution scale on `core_name` requires restarting the core.
+pub fn core_requires_restart_for_scale(core_name: &str) -> bool {
+    let lower = core_name.to_ascii_lowercase();
+    lower.contains("yabasanshiro") || lower.contains("parallel_n64") || lower.contains("parallel-n64")
+}
+
+/// Minimum offscreen FBO dimensions reserved for a given render scale so mid-game `1x -> 2x/3x`
+/// switches grow the 2-FBO ring proactively without clipping or black frames.
+pub fn min_fbo_dims_for_scale(scale: u8) -> (u32, u32) {
+    match scale.clamp(1, 3) {
+        1 => (640, 480),
+        2 => (1280, 960),
+        _ => (1920, 1440),
+    }
+}
+
+/// Parse semicolon-separated `KEY=VALUE` core option overrides from `FLUXUI_CORE_OPTS`.
+pub fn parse_core_opt_overrides(raw: &str) -> Vec<(String, String)> {
+    raw.split(';')
+        .filter_map(|pair| {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (k, v) = trimmed.split_once('=')?;
+            let key = k.trim();
+            let val = v.trim();
+            if key.is_empty() {
+                return None;
+            }
+            Some((key.to_string(), val.to_string()))
+        })
+        .collect()
+}
+
 /// Return whether a requested libretro HW context type can be served by an active GLES context.
 pub fn hw_context_supported(
     context_type: c_uint,
@@ -531,6 +612,7 @@ mod unix_core {
         bind_buffer: Option<unsafe extern "C" fn(c_uint, c_uint)>,
         bind_vertex_array: Option<unsafe extern "C" fn(c_uint)>,
         flush: Option<unsafe extern "C" fn()>,
+        finish: Option<unsafe extern "C" fn()>,
         get_error: Option<unsafe extern "C" fn() -> c_uint>,
     }
 
@@ -660,6 +742,7 @@ mod unix_core {
                 bind_buffer: opt!(b"glBindBuffer\0", unsafe extern "C" fn(c_uint, c_uint)),
                 bind_vertex_array: opt!(b"glBindVertexArray\0", unsafe extern "C" fn(c_uint)),
                 flush: opt!(b"glFlush\0", unsafe extern "C" fn()),
+                finish: opt!(b"glFinish\0", unsafe extern "C" fn()),
                 get_error: opt!(b"glGetError\0", unsafe extern "C" fn() -> c_uint),
             })
         }
@@ -934,6 +1017,12 @@ mod unix_core {
             if nw == self.fbo_w && nh == self.fbo_h {
                 return;
             }
+            // Wait for any in-flight GPU work referencing the old FBO color/depth attachments
+            // before reallocating both slots during a rare mid-game resolution bump.
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            if let Some(finish) = self.gl.finish {
+                finish();
+            }
             match self.configure_all_slots(nw, nh) {
                 Ok(()) => {
                     self.ring.reset();
@@ -1166,6 +1255,9 @@ mod unix_core {
     raw_audio_buf: Vec<i16>,
     resampled_audio_buf: Vec<i16>,
     logged_unhandled_envs: Vec<c_uint>,
+    render_scale: u8,
+    core_opt_overrides: Vec<(String, CString)>,
+    variables_updated: bool,
 }
 
 impl CallbackContext {
@@ -1175,6 +1267,14 @@ impl CallbackContext {
         core_path: CString,
         hw_host: Option<HwRenderHost>,
     ) -> Self {
+        let mut core_opt_overrides = Vec::new();
+        if let Ok(raw) = std::env::var("FLUXUI_CORE_OPTS") {
+            for (k, v) in parse_core_opt_overrides(&raw) {
+                if let Ok(cv) = CString::new(v.as_bytes()) {
+                    core_opt_overrides.push((k, cv));
+                }
+            }
+        }
         Self {
             system_dir,
             save_dir,
@@ -1209,7 +1309,33 @@ impl CallbackContext {
             raw_audio_buf: Vec::with_capacity(4096),
             resampled_audio_buf: Vec::with_capacity(4096),
             logged_unhandled_envs: Vec::new(),
+            render_scale: 1,
+            core_opt_overrides,
+            variables_updated: false,
         }
+    }
+
+    pub(super) fn set_core_option(&mut self, key: &str, value: &str) {
+        if let Ok(cv) = CString::new(value.as_bytes()) {
+            if let Some((_, existing)) = self.core_opt_overrides.iter_mut().find(|(k, _)| k == key) {
+                *existing = cv;
+            } else {
+                self.core_opt_overrides.push((key.to_string(), cv));
+            }
+            self.variables_updated = true;
+        }
+    }
+
+    pub(super) fn resolve_variable_ptr(&self, key: &str) -> Option<*const c_char> {
+        if let Some((_, val)) = self.core_opt_overrides.iter().find(|(k, _)| k == key) {
+            return Some(val.as_ptr());
+        }
+        if let Some(scaled) = render_scale_core_var(key, self.render_scale) {
+            return CStr::from_bytes_with_nul(static_scale_cstr(scaled))
+                .ok()
+                .map(CStr::as_ptr);
+        }
+        default_core_variable(key).map(CStr::as_ptr)
     }
 
     #[cfg(test)]
@@ -1235,6 +1361,32 @@ unsafe fn with_active_ctx<R>(f: impl FnOnce(&mut CallbackContext) -> R, fallback
     })
 }
 
+fn static_scale_cstr(val: &'static str) -> &'static [u8] {
+    match val {
+        "480x272" => b"480x272\0",
+        "960x544" => b"960x544\0",
+        "1440x816" => b"1440x816\0",
+        "640x480" => b"640x480\0",
+        "1280x960" => b"1280x960\0",
+        "1920x1440" => b"1920x1440\0",
+        "disabled" => b"disabled\0",
+        "enabled" => b"enabled\0",
+        "1" => b"1\0",
+        "2" => b"2\0",
+        "3" => b"3\0",
+        "original" => b"original\0",
+        "2x" => b"2x\0",
+        "4x" => b"4x\0",
+        "720p" => b"720p\0",
+        "320x240" => b"320x240\0",
+        "960x720" => b"960x720\0",
+        "1x native (256 x 192)" => b"1x native (256 x 192)\0",
+        "2x native (512 x 384)" => b"2x native (512 x 384)\0",
+        "3x native (768 x 576)" => b"3x native (768 x 576)\0",
+        _ => b"\0",
+    }
+}
+
 fn default_core_variable(key: &str) -> Option<&'static CStr> {
     match key {
         // Sega CD (genesis_plus_gx): per-bios system BRAM + disabled cart BRAM prevents
@@ -1246,7 +1398,7 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         // (Cortex-A53 + Mali-G52) avoids expensive per-triangle/per-pixel sorting & DSP overhead.
         "flycast_alpha_sorting" => Some(c"per-strip (fast, least accurate)"),
         "flycast_anisotropic_filtering" => Some(c"off"),
-        "flycast_auto_skip_frame" => Some(c"some"),
+        "flycast_auto_skip_frame" => Some(c"disabled"),
         "flycast_delay_frame_swapping" => Some(c"disabled"),
         "flycast_detect_vsync_swap_interval" => Some(c"disabled"),
         "flycast_device_port1_slot1" => Some(c"VMU"),
@@ -1264,13 +1416,19 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "flycast_texture_filtering" => Some(c"0"),
         "flycast_texupscale" => Some(c"1"),
         "flycast_threaded_rendering" => Some(c"enabled"),
-        "flycast_volume_modifier_enable" => Some(c"enabled"),
+        "flycast_volume_modifier_enable" => Some(c"disabled"),
         // Nintendo 64 (mupen64plus_next / GLideN64): disable ThreadedRenderer because the
         // host runs a single non-shared EGL/GLES3 context, and avoid costly RDRAM readbacks.
         "mupen64plus-rdp-plugin" => Some(c"gliden64"),
         "mupen64plus-rsp-plugin" => Some(c"hle"),
         "mupen64plus-cpucore" => Some(c"dynamic_recompiler"),
-        "mupen64plus-43screensize" => Some(c"640x480"),
+        "mupen64plus-43screensize" => Some(c"320x240"),
+        "parallel-n64-screensize" => Some(c"320x240"),
+        "parallel-n64-gfxplugin" => Some(c"glide64"),
+        "parallel-n64-gfxplugin-accuracy" => Some(c"low"),
+        "parallel-n64-rspplugin" => Some(c"hle"),
+        "parallel-n64-cpucore" => Some(c"dynamic_recompiler"),
+        "parallel-n64-filtering" => Some(c"automatic"),
         "mupen64plus-EnableFBEmulation" => Some(c"True"),
         "mupen64plus-EnableCopyColorToRDRAM" => Some(c"Off"),
         "mupen64plus-EnableCopyDepthToRDRAM" => Some(c"Off"),
@@ -1280,7 +1438,7 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "mupen64plus-FrameDuping" => Some(c"False"),
         "mupen64plus-Framerate" => Some(c"Original"),
         // Sega Saturn (yabasanshiro): native resolution + SH2 dynarec + no compute shader stall.
-        "yabasanshiro_frameskip" => Some(c"enabled"),
+        "yabasanshiro_frameskip" => Some(c"disabled"),
         "yabasanshiro_sh2coretype" => Some(c"dynarec"),
         "yabasanshiro_polygon_mode" => Some(c"perspective_correction"),
         "yabasanshiro_resolution_mode" => Some(c"original"),
@@ -1292,11 +1450,13 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "ppsspp_internal_resolution" => Some(c"480x272"),
         "ppsspp_software_rendering" => Some(c"disabled"),
         "ppsspp_cpu_core" => Some(c"JIT"),
+        "ppsspp_locked_cpu_speed" => Some(c"disabled"),
         "ppsspp_fast_memory" => Some(c"enabled"),
         "ppsspp_ignore_bad_memory_access" => Some(c"enabled"),
         "ppsspp_io_timing_method" => Some(c"Fast"),
         "ppsspp_auto_frameskip" => Some(c"enabled"),
-        "ppsspp_frameskip" => Some(c"disabled"),
+        "ppsspp_frameskip" => Some(c"1"),
+        "ppsspp_frameskiptype" => Some(c"Number of frames"),
         "ppsspp_frame_duplication" => Some(c"disabled"),
         "ppsspp_skip_buffer_effects" => Some(c"disabled"),
         "ppsspp_skip_gpu_readbacks" => Some(c"enabled"),
@@ -1452,8 +1612,8 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                     let var = &mut *(data as *mut RetroVariable);
                     if !var.key.is_null() {
                         if let Ok(key) = CStr::from_ptr(var.key).to_str() {
-                            if let Some(val) = default_core_variable(key) {
-                                var.value = val.as_ptr();
+                            if let Some(val_ptr) = ctx.resolve_variable_ptr(key) {
+                                var.value = val_ptr;
                                 return true;
                             }
                         }
@@ -1464,7 +1624,8 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
             }
             RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE => {
                 if !data.is_null() {
-                    *(data as *mut bool) = false;
+                    *(data as *mut bool) = ctx.variables_updated;
+                    ctx.variables_updated = false;
                 }
                 true
             }
@@ -1940,6 +2101,19 @@ impl LibretroCore {
         save_dir: &Path,
         hw_host: Option<HwRenderHost>,
     ) -> Result<Self, LoadError> {
+        Self::load_with_hw_and_scale(core_path, rom_path, system_dir, save_dir, hw_host, 1)
+    }
+
+    /// Load a libretro core shared library with optional host GLES `HW_RENDER` capabilities and
+    /// initial internal render scale (`1` / `2` / `3`).
+    pub fn load_with_hw_and_scale(
+        core_path: &Path,
+        rom_path: &Path,
+        system_dir: &Path,
+        save_dir: &Path,
+        hw_host: Option<HwRenderHost>,
+        render_scale: u8,
+    ) -> Result<Self, LoadError> {
         if CORE_ACTIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -1947,7 +2121,7 @@ impl LibretroCore {
             return Err(LoadError::CoreBusy);
         }
 
-        match Self::load_inner(core_path, rom_path, system_dir, save_dir, hw_host) {
+        match Self::load_inner(core_path, rom_path, system_dir, save_dir, hw_host, render_scale) {
             Ok(core) => Ok(core),
             Err(err) => {
                 ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
@@ -1963,6 +2137,7 @@ impl LibretroCore {
         system_dir: &Path,
         save_dir: &Path,
         hw_host: Option<HwRenderHost>,
+        render_scale: u8,
     ) -> Result<Self, LoadError> {
         let _ = fs::create_dir_all(save_dir);
 
@@ -2060,6 +2235,7 @@ impl LibretroCore {
             };
 
             let mut ctx = Box::new(CallbackContext::new(c_sys, c_save, c_core, hw_host));
+            ctx.render_scale = render_scale.clamp(1, 3);
             ACTIVE_CTX.with(|c| c.set(&mut *ctx as *mut CallbackContext));
 
             fn_set_env(environment_cb);
@@ -2254,8 +2430,17 @@ impl LibretroCore {
             if core.ctx.hw_render_enabled {
                 let cb = core.ctx.hw_callback.ok_or(LoadError::HwRenderUnsupported)?;
                 let host = core.ctx.hw_host.ok_or(LoadError::HwRenderUnsupported)?;
-                let req_w = av_info.geometry.max_width.max(av_info.geometry.base_width);
-                let req_h = av_info.geometry.max_height.max(av_info.geometry.base_height);
+                let (min_w, min_h) = min_fbo_dims_for_scale(core.ctx.render_scale);
+                let req_w = av_info
+                    .geometry
+                    .max_width
+                    .max(av_info.geometry.base_width)
+                    .max(min_w);
+                let req_h = av_info
+                    .geometry
+                    .max_height
+                    .max(av_info.geometry.base_height)
+                    .max(min_h);
                 let fbo = HwFboState::create(
                     host,
                     cb.depth,
@@ -2334,6 +2519,42 @@ impl LibretroCore {
 
     pub fn is_hw_render(&self) -> bool {
         self.ctx.hw_render_enabled
+    }
+
+    pub fn render_scale(&self) -> u8 {
+        self.ctx.render_scale
+    }
+
+    /// Update internal rendering resolution scale (`1` / `2` / `3`) at runtime and flag
+    /// `variables_updated = true` for `RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE`.
+    /// Returns `true` if the core requires a restart to apply the new scale.
+    pub fn set_render_scale(&mut self, scale: u8) -> bool {
+        let clamped = scale.clamp(1, 3);
+        if self.ctx.render_scale != clamped {
+            self.ctx.render_scale = clamped;
+            self.ctx.variables_updated = true;
+            if self.ctx.hw_render_enabled {
+                let (min_w, min_h) = min_fbo_dims_for_scale(clamped);
+                if let Some(ref mut fbo) = self.ctx.hw_fbo {
+                    if min_w > fbo.fbo_w || min_h > fbo.fbo_h {
+                        unsafe {
+                            fbo.ensure_capacity(min_w, min_h);
+                        }
+                    }
+                }
+            }
+        }
+        let name = self
+            .core_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.library_name);
+        core_requires_restart_for_scale(name)
+    }
+
+    /// Set a runtime core option override and mark `variables_updated = true`.
+    pub fn set_core_option(&mut self, key: &str, value: &str) {
+        self.ctx.set_core_option(key, value);
     }
 
     pub fn hw_render_frame(&self) -> Option<HwFrameInfo> {
@@ -2761,6 +2982,19 @@ impl LibretroCore {
         ))
     }
 
+    pub fn load_with_hw_and_scale(
+        _core_path: &Path,
+        _rom_path: &Path,
+        _system_dir: &Path,
+        _save_dir: &Path,
+        _hw_host: Option<HwRenderHost>,
+        _render_scale: u8,
+    ) -> Result<Self, LoadError> {
+        Err(LoadError::Dlopen(
+            "in-process libretro dlopen is only supported on Unix targets".into(),
+        ))
+    }
+
     pub fn library_name(&self) -> &str {
         ""
     }
@@ -2796,6 +3030,16 @@ impl LibretroCore {
     pub fn is_hw_render(&self) -> bool {
         false
     }
+
+    pub fn render_scale(&self) -> u8 {
+        1
+    }
+
+    pub fn set_render_scale(&mut self, _scale: u8) -> bool {
+        false
+    }
+
+    pub fn set_core_option(&mut self, _key: &str, _value: &str) {}
 
     pub fn hw_render_frame(&self) -> Option<HwFrameInfo> {
         None
@@ -3397,5 +3641,39 @@ mod tests {
         ring.reset();
         assert_eq!(ring.write_idx(), 0);
         assert_eq!(ring.present_idx(), None);
+    }
+
+    #[test]
+    fn render_scale_core_var_maps_all_3d_cores_and_parses_overrides() {
+        assert_eq!(render_scale_core_var("ppsspp_internal_resolution", 1), Some("480x272"));
+        assert_eq!(render_scale_core_var("ppsspp_internal_resolution", 2), Some("960x544"));
+        assert_eq!(render_scale_core_var("ppsspp_internal_resolution", 3), Some("1440x816"));
+        assert_eq!(render_scale_core_var("flycast_internal_resolution", 1), Some("640x480"));
+        assert_eq!(render_scale_core_var("flycast_internal_resolution", 2), Some("1280x960"));
+        assert_eq!(render_scale_core_var("flycast_internal_resolution", 3), Some("1920x1440"));
+        assert_eq!(render_scale_core_var("pcsx_rearmed_neon_enhancement_enable", 1), Some("disabled"));
+        assert_eq!(render_scale_core_var("pcsx_rearmed_neon_enhancement_enable", 2), Some("enabled"));
+        assert_eq!(render_scale_core_var("pcsx_rearmed_neon_enhancement_enable", 3), Some("enabled"));
+        assert_eq!(render_scale_core_var("duckstation_GPU.ResolutionScale", 2), Some("2"));
+        assert_eq!(render_scale_core_var("yabasanshiro_resolution_mode", 1), Some("original"));
+        assert_eq!(render_scale_core_var("yabasanshiro_resolution_mode", 2), Some("2x"));
+        assert_eq!(render_scale_core_var("yabasanshiro_resolution_mode", 3), Some("4x"));
+        assert_eq!(render_scale_core_var("mupen64plus-43screensize", 1), Some("320x240"));
+        assert_eq!(render_scale_core_var("mupen64plus-43screensize", 2), Some("640x480"));
+        assert_eq!(render_scale_core_var("parallel-n64-screensize", 3), Some("960x720"));
+        assert_eq!(render_scale_core_var("melonds_opengl_resolution", 2), Some("2x native (512 x 384)"));
+        assert_eq!(render_scale_core_var("unknown_opt", 2), None);
+        assert!(core_requires_restart_for_scale("yabasanshiro_libretro.so"));
+        assert!(!core_requires_restart_for_scale("flycast_libretro.so"));
+        assert_eq!(min_fbo_dims_for_scale(1), (640, 480));
+        assert_eq!(min_fbo_dims_for_scale(2), (1280, 960));
+        assert_eq!(min_fbo_dims_for_scale(3), (1920, 1440));
+        assert_eq!(
+            parse_core_opt_overrides("flycast_alpha_sorting=per-triangle (normal); ppsspp_inflight_frames=Up to 1"),
+            vec![
+                ("flycast_alpha_sorting".to_string(), "per-triangle (normal)".to_string()),
+                ("ppsspp_inflight_frames".to_string(), "Up to 1".to_string()),
+            ]
+        );
     }
 }

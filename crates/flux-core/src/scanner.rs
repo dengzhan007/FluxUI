@@ -89,8 +89,43 @@ fn should_skip_subdir(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
             name.to_ascii_lowercase().as_str(),
-            "images" | "imgs" | "media" | "videos" | "manuals" | "bezels" | "saves" | "bios"
+            "images"
+                | "imgs"
+                | "media"
+                | "videos"
+                | "manuals"
+                | "bezels"
+                | "saves"
+                | "bios"
+                | "yabasanshiro"
+                | "flycast"
+                | "ppsspp"
+                | "drastic"
+                | "states"
+                | "savestates"
+                | "cheats"
+                | "system"
         )
+}
+
+fn should_skip_rom_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "backup.bin"
+            | "bkram.bin"
+            | "nvmem.bin"
+            | "dc_flash.bin"
+            | "dc_boot.bin"
+            | "saturn_bios.bin"
+            | "sega_101.bin"
+            | "mpr-17933.bin"
+    )
 }
 
 fn collect_rom_files_recursive(
@@ -105,9 +140,10 @@ fn collect_rom_files_recursive(
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_file() {
-            if p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| allowed.contains(&e.to_ascii_lowercase()))
+            if !should_skip_rom_file(&p)
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| allowed.contains(&e.to_ascii_lowercase()))
             {
                 out.push(p);
             }
@@ -454,6 +490,42 @@ mod tests {
             .as_ref()
             .unwrap()
             .ends_with("Imgs/zelda_minish.png"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_emulator_internal_subdirs_and_backup_bin_files() {
+        let root = temp_dir("scanner-skip-emu-data");
+        let saturn_dir = root.join("SATURN");
+        let yaba_dir = saturn_dir.join("YabaSanshiro/yabasanshiro");
+        fs::create_dir_all(&yaba_dir).unwrap();
+        fs::write(yaba_dir.join("backup.bin"), b"BKRAM").unwrap();
+        fs::write(saturn_dir.join("backup.bin"), b"BKRAM").unwrap();
+        fs::write(saturn_dir.join("saturn_bios.bin"), b"BIOS").unwrap();
+        fs::write(saturn_dir.join("Panzer Dragoon II Zwei.chd"), b"CHD").unwrap();
+
+        let ss = PlatformDef {
+            id: "ss".into(),
+            name: "Sega Saturn".into(),
+            category: PlatformCategory::DiscConsole,
+            media_type: MediaType::Disc,
+            theme_color: "#2E86DE".into(),
+            led_color: "blue".into(),
+            rom_dir: "SATURN".into(),
+            extensions: vec!["chd".into(), "bin".into(), "cue".into()],
+            runner: RunnerKind::EmmcBridge,
+            core: "/usr/bin/yabasanshiro".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            wayland: true,
+            save_rule: None,
+            perf_profile: None,
+        };
+
+        let games = scan_platform(&ss, &root);
+        let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["Panzer Dragoon II Zwei"]);
 
         let _ = fs::remove_dir_all(&root);
     }

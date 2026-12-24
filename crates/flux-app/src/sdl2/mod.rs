@@ -5,8 +5,10 @@
 
 pub mod evdev;
 mod gles2;
+mod hw_present;
 
 pub use gles2::DisplayColorUniforms;
+pub use hw_present::HwAsyncPresenter;
 
 #[cfg(unix)]
 use evdev::EvdevDevice;
@@ -634,6 +636,46 @@ impl SdlVideo {
         }
     }
 
+    pub fn start_hw_async_presenter(&self, win_w: i32, win_h: i32) -> Option<HwAsyncPresenter> {
+        let target = self.gl_target.as_ref()?;
+        let make_current = target.gl_make_current?;
+        let create_context = unsafe {
+            *self
+                .sdl
+                .get::<unsafe extern "C" fn(*mut c_void) -> *mut c_void>(
+                    b"SDL_GL_CreateContext\0",
+                )
+                .ok()?
+        };
+        let delete_context = unsafe {
+            *self
+                .sdl
+                .get::<unsafe extern "C" fn(*mut c_void)>(b"SDL_GL_DeleteContext\0")
+                .ok()?
+        };
+        let set_attr = unsafe {
+            *self
+                .sdl
+                .get::<unsafe extern "C" fn(c_int, c_int) -> c_int>(b"SDL_GL_SetAttribute\0")
+                .ok()?
+        };
+        HwAsyncPresenter::try_start(
+            hw_present::SdlGlFns {
+                window: target.window,
+                core_ctx: target.gl_ctx,
+                swap_window: target.swap_window,
+                make_current,
+                create_context,
+                delete_context,
+                set_attr,
+                set_swap_interval: self.set_swap_interval,
+            },
+            win_w,
+            win_h,
+            self.active_gles_major,
+        )
+    }
+
     pub fn reset_gl_state(&self) {
         if let Some(ref target) = self.gl_target {
             unsafe {
@@ -653,10 +695,37 @@ impl SdlVideo {
         draw_overlay: bool,
         color: DisplayColorUniforms,
     ) -> Result<(), String> {
+        let _ = self.present_hw_game_frame_timed(
+            hw,
+            aspect_ratio,
+            aspect_mode,
+            filter,
+            draw_bezel,
+            draw_overlay,
+            color,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Draw (and optionally swap) a `HW_RENDER` game frame, returning `(draw_us, swap_us)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_hw_game_frame_timed(
+        &mut self,
+        hw: flux_libretro::HwFrameInfo,
+        aspect_ratio: f32,
+        aspect_mode: flux_libretro::AspectMode,
+        filter: flux_libretro::VideoFilter,
+        draw_bezel: bool,
+        draw_overlay: bool,
+        color: DisplayColorUniforms,
+        do_swap: bool,
+    ) -> Result<(u64, u64), String> {
         let target = self
             .gl_target
             .as_mut()
             .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        let t0 = Instant::now();
         unsafe {
             target.gles.draw_external_game_frame(
                 hw,
@@ -667,9 +736,59 @@ impl SdlVideo {
                 draw_overlay,
                 color,
             )?;
-            (target.swap_window)(target.window);
         }
-        Ok(())
+        let t1 = Instant::now();
+        if do_swap {
+            unsafe {
+                (target.swap_window)(target.window);
+            }
+        }
+        let t2 = Instant::now();
+        Ok((
+            t1.duration_since(t0).as_micros() as u64,
+            t2.duration_since(t1).as_micros() as u64,
+        ))
+    }
+
+    /// Read back a small `32x32` sample from the backbuffer via `glReadPixels` (debug/bench only)
+    /// to verify non-black real output without per-frame overhead.
+    pub fn probe_backbuffer_stats(&self) -> Option<(usize, usize)> {
+        unsafe {
+            type ReadPixelsFn = unsafe extern "C" fn(
+                c_int,
+                c_int,
+                c_int,
+                c_int,
+                libc::c_uint,
+                libc::c_uint,
+                *mut c_void,
+            );
+            let sym = gl_get_proc_address(b"glReadPixels\0".as_ptr() as *const c_char);
+            if sym.is_null() {
+                return None;
+            }
+            let read_pixels: ReadPixelsFn = std::mem::transmute(sym);
+            let mut buf = vec![0u8; 64 * 64 * 4];
+            read_pixels(
+                480,
+                352,
+                64,
+                64,
+                0x1908, // GL_RGBA
+                0x1401, // GL_UNSIGNED_BYTE
+                buf.as_mut_ptr() as *mut c_void,
+            );
+            let mut non_black = 0usize;
+            let mut uniq = std::collections::HashSet::new();
+            for chunk in buf.chunks_exact(4) {
+                let rgb = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+                if rgb != 0 {
+                    non_black += 1;
+                }
+                uniq.insert(rgb);
+            }
+            Some((non_black, uniq.len()))
+        }
     }
 
     pub fn set_display_color(&mut self, color: DisplayColorUniforms) {
@@ -959,7 +1078,7 @@ impl Drop for SdlVideo {
 }
 
 #[cfg(unix)]
-pub use unix_impl::SdlVideo;
+pub use unix_impl::{SdlVideo, gl_get_proc_address};
 
 #[cfg(unix)]
 pub struct AsyncGamePresenter {
@@ -1149,6 +1268,10 @@ impl SdlVideo {
         }
     }
 
+    pub fn start_hw_async_presenter(&self, _win_w: i32, _win_h: i32) -> Option<HwAsyncPresenter> {
+        None
+    }
+
     pub fn reset_gl_state(&self) {}
 
     #[allow(clippy::too_many_arguments)]
@@ -1163,6 +1286,25 @@ impl SdlVideo {
         _color: DisplayColorUniforms,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_hw_game_frame_timed(
+        &mut self,
+        _hw: flux_libretro::HwFrameInfo,
+        _aspect_ratio: f32,
+        _aspect_mode: flux_libretro::AspectMode,
+        _filter: flux_libretro::VideoFilter,
+        _draw_bezel: bool,
+        _draw_overlay: bool,
+        _color: DisplayColorUniforms,
+        _do_swap: bool,
+    ) -> Result<(u64, u64), String> {
+        Ok((0, 0))
+    }
+
+    pub fn probe_backbuffer_stats(&self) -> Option<(usize, usize)> {
+        None
     }
 
     pub fn set_display_color(&mut self, _color: DisplayColorUniforms) {}
