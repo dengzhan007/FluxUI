@@ -12,7 +12,9 @@
 //!   continuous spinning until background core loading completes (no artificial fixed duration).
 
 use super::silhouettes::{is_modern_port_platform, render_framed_cover};
-use crate::canvas::{Canvas, DecodedImage, SCREEN_H, SCREEN_W, parse_hex_color, with_alpha};
+use crate::canvas::{
+    Canvas, DecodedImage, SCREEN_H, SCREEN_W, blend_pixel, parse_hex_color, with_alpha,
+};
 use flux_core::{MediaType, PlatformDef};
 use flux_mod::{AnimationSpeed, CoverPresentation, ThemeScheme, ThemeVariant};
 
@@ -728,6 +730,344 @@ fn render_cart_fx_fast(
     }
 }
 
+const ARCADE_COIN_CATCH_IN: f32 = 0.38;
+const ARCADE_COIN_CATCH_OUT: f32 = 0.54;
+
+/// 街机投币两段阻尼下落曲线：快速入槽 -> 槽口微动开关短暂停顿 -> 干脆落币触发。
+pub(crate) fn arcade_coin_drop_curve(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < ARCADE_COIN_CATCH_IN {
+        let u = t / ARCADE_COIN_CATCH_IN;
+        0.44 * ease_out_cubic(u)
+    } else if t < ARCADE_COIN_CATCH_OUT {
+        let u = (t - ARCADE_COIN_CATCH_IN) / (ARCADE_COIN_CATCH_OUT - ARCADE_COIN_CATCH_IN);
+        0.44 + 0.06 * u
+    } else {
+        let u = (t - ARCADE_COIN_CATCH_OUT) / (1.0 - ARCADE_COIN_CATCH_OUT);
+        0.50 + 0.50 * ease_in_quad(u)
+    }
+}
+
+/// 在 `y < clip_bottom_y` 裁切边界内绘制带金属外圈、内凹纹、浮雕星标与斜向高光的实体街机代币。
+#[allow(clippy::too_many_arguments)]
+fn draw_clipped_arcade_token(
+    canvas: &mut Canvas,
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    clip_bottom_y: i32,
+    glint_phase: f32,
+    alpha: u8,
+) {
+    if rx <= 1 || ry <= 1 || alpha == 0 {
+        return;
+    }
+    let y0 = (cy - ry).max(0);
+    let y1 = (cy + ry).min(clip_bottom_y - 1).min(SCREEN_H as i32 - 1);
+    if y0 > y1 {
+        return;
+    }
+    let x0 = (cx - rx).max(0);
+    let x1 = (cx + rx).min(SCREEN_W as i32 - 1);
+    if x0 > x1 {
+        return;
+    }
+
+    let inv_rx = 1.0 / (rx as f32);
+    let inv_ry = 1.0 / (ry as f32);
+    let glint_center = -1.1 + glint_phase.clamp(0.0, 1.0) * 2.2;
+    let base_a = alpha as f32;
+
+    for y in y0..=y1 {
+        let ny = (y - cy) as f32 * inv_ry;
+        let ny2 = ny * ny;
+        let row = (y as usize) * SCREEN_W;
+        for x in x0..=x1 {
+            let nx = (x - cx) as f32 * inv_rx;
+            let d2 = nx * nx + ny2;
+            if d2 > 1.0 {
+                continue;
+            }
+            let edge_aa = if d2 > 0.86 {
+                ((1.0 - d2) / 0.14).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let pa = (base_a * edge_aa).round() as u8;
+            if pa == 0 {
+                continue;
+            }
+
+            let base_rgb = if d2 > 0.78 {
+                // 外缘压花金边（左上受光、右下压暗）
+                if nx + ny < -0.15 {
+                    0x00FD_E047
+                } else if nx + ny > 0.35 {
+                    0x00A1_6207
+                } else {
+                    0x00D9_9B26
+                }
+            } else if d2 > 0.64 {
+                // 内圈压印凹槽
+                0x0092_5B0E
+            } else {
+                // 币面主体 + 中心十字星浮雕
+                let is_emblem = (nx.abs() < 0.14 && ny.abs() < 0.42)
+                    || (ny.abs() < 0.14 && nx.abs() < 0.42);
+                if is_emblem {
+                    0x00FE_F08A
+                } else if nx + ny < 0.0 {
+                    0x00FB_BF24
+                } else {
+                    0x00E5_A319
+                }
+            };
+
+            // 斜向金属高光扫过
+            let glint = (nx + ny - glint_center).abs();
+            let rgb = if glint < 0.20 && d2 < 0.88 {
+                0x00FF_FBEB
+            } else {
+                base_rgb
+            };
+
+            let idx = row + (x as usize);
+            canvas.pixels[idx] = blend_pixel(canvas.pixels[idx], with_alpha(rgb, pa));
+        }
+    }
+}
+
+/// 绘制实体拉丝金属街机投币门：左侧 25¢ 透光退币灯、中央竖向投币槽、右侧 CREDIT 数码管计数窗。
+#[allow(clippy::too_many_arguments)]
+fn draw_arcade_coin_door(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    cx: i32,
+    door_y: i32,
+    accent: u32,
+    door_alpha: u8,
+    coin_inserted: bool,
+    flash: f32,
+) {
+    if door_alpha == 0 {
+        return;
+    }
+    let door_w = 368;
+    let door_h = 124;
+    let door_x = cx - door_w / 2;
+
+    let a_scale = door_alpha as f32 / 255.0;
+    let scale_a = |v: u8| ((v as f32) * a_scale).round() as u8;
+
+    // 外壳阴影 + 拉丝深钢底板
+    canvas.fill_round_rect(
+        door_x + 4,
+        door_y + 6,
+        door_w,
+        door_h,
+        16,
+        with_alpha(0x0000_0000, scale_a(165)),
+    );
+    canvas.fill_round_rect(
+        door_x,
+        door_y,
+        door_w,
+        door_h,
+        14,
+        with_alpha(0x0015_1922, scale_a(246)),
+    );
+    canvas.stroke_round_rect(
+        door_x,
+        door_y,
+        door_w,
+        door_h,
+        14,
+        with_alpha(0x0047_5569, scale_a(210)),
+    );
+    // 顶部金属高光边线
+    canvas.fill_rect(
+        door_x + 14,
+        door_y + 1,
+        door_w - 28,
+        2,
+        with_alpha(0x0094_A3B8, scale_a(95)),
+    );
+
+    // 四角机箱铆钉
+    for (rx, ry) in [
+        (door_x + 11, door_y + 11),
+        (door_x + door_w - 12, door_y + 11),
+        (door_x + 11, door_y + door_h - 12),
+        (door_x + door_w - 12, door_y + door_h - 12),
+    ] {
+        canvas.fill_circle(rx, ry, 3, with_alpha(0x0064_748B, scale_a(195)));
+    }
+
+    // 左侧：经典透光琥珀红 25¢ 退币灯按钮
+    let btn_x = door_x + 22;
+    let btn_y = door_y + 22;
+    let btn_w = 100;
+    let btn_h = 80;
+    let btn_base = if coin_inserted { 0x00EA_580C } else { 0x0099_1B1B };
+    let btn_core = if coin_inserted { 0x00FB_923C } else { 0x00DC_2626 };
+    canvas.fill_round_rect(
+        btn_x - 3,
+        btn_y - 3,
+        btn_w + 6,
+        btn_h + 6,
+        10,
+        with_alpha(0x0009_0B10, scale_a(235)),
+    );
+    canvas.fill_round_rect(
+        btn_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        8,
+        with_alpha(btn_base, scale_a(235)),
+    );
+    canvas.fill_round_rect(
+        btn_x + 5,
+        btn_y + 5,
+        btn_w - 10,
+        btn_h - 12,
+        6,
+        with_alpha(btn_core, scale_a((185.0 + flash * 65.0).min(250.0) as u8)),
+    );
+    // 亚克力顶缘反光条
+    canvas.fill_rect(
+        btn_x + 10,
+        btn_y + 8,
+        btn_w - 20,
+        4,
+        with_alpha(0x00FF_EDD5, scale_a(115)),
+    );
+    canvas.draw_text_centered(
+        btn_x + btn_w / 2,
+        btn_y + 18,
+        theme.scaled_font(22),
+        with_alpha(0x00FF_F7ED, scale_a(250)),
+        btn_w - 12,
+        "25¢",
+    );
+    canvas.draw_text_centered(
+        btn_x + btn_w / 2,
+        btn_y + 49,
+        theme.scaled_font(11),
+        with_alpha(0x00FE_D7AA, scale_a(220)),
+        btn_w - 12,
+        "INSERT",
+    );
+
+    // 中央：拉丝金属投币口面板 + 竖向深槽
+    let plate_w = 72;
+    let plate_h = 86;
+    let plate_x = cx - plate_w / 2;
+    let plate_y = door_y + 19;
+    canvas.fill_round_rect(
+        plate_x,
+        plate_y,
+        plate_w,
+        plate_h,
+        9,
+        with_alpha(0x0024_2B38, scale_a(245)),
+    );
+    canvas.stroke_round_rect(
+        plate_x,
+        plate_y,
+        plate_w,
+        plate_h,
+        9,
+        with_alpha(
+            if coin_inserted { accent } else { 0x0064_748B },
+            scale_a(if coin_inserted { 230 } else { 170 }),
+        ),
+    );
+    // 竖向投币槽深腔
+    let slot_w = 16;
+    let slot_h = 58;
+    let slot_x = cx - slot_w / 2;
+    let slot_y = plate_y + 14;
+    canvas.fill_round_rect(
+        slot_x - 3,
+        slot_y - 3,
+        slot_w + 6,
+        slot_h + 6,
+        6,
+        with_alpha(0x000B_0E14, scale_a(240)),
+    );
+    canvas.fill_round_rect(
+        slot_x,
+        slot_y,
+        slot_w,
+        slot_h,
+        4,
+        with_alpha(0x0002_0305, scale_a(255)),
+    );
+    // 槽口两侧金属倒角
+    canvas.fill_rect(
+        slot_x - 2,
+        slot_y + 3,
+        2,
+        slot_h - 6,
+        with_alpha(0x0094_A3B8, scale_a(140)),
+    );
+    if flash > 0.02 {
+        canvas.stroke_round_rect(
+            slot_x - 4,
+            slot_y - 4,
+            slot_w + 8,
+            slot_h + 8,
+            7,
+            with_alpha(0x00FB_BF24, scale_a((flash * 240.0) as u8)),
+        );
+    }
+
+    // 右侧：熏黑玻璃 CREDIT LED 计数窗（00 -> 01 翻转）
+    let led_w = 104;
+    let led_h = 80;
+    let led_x = door_x + door_w - 22 - led_w;
+    let led_y = door_y + 22;
+    canvas.fill_round_rect(
+        led_x,
+        led_y,
+        led_w,
+        led_h,
+        8,
+        with_alpha(0x0008_0B10, scale_a(248)),
+    );
+    canvas.stroke_round_rect(
+        led_x,
+        led_y,
+        led_w,
+        led_h,
+        8,
+        with_alpha(
+            if coin_inserted { accent } else { 0x0033_4155 },
+            scale_a(if coin_inserted { 215 } else { 170 }),
+        ),
+    );
+    let led_label_col = if coin_inserted { 0x00FD_E68A } else { 0x0064_748B };
+    let led_num_col = if coin_inserted { 0x00FB_BF24 } else { 0x0047_5569 };
+    canvas.draw_text_centered(
+        led_x + led_w / 2,
+        led_y + 13,
+        theme.scaled_font(11),
+        with_alpha(led_label_col, scale_a(235)),
+        led_w - 10,
+        "CREDIT",
+    );
+    canvas.draw_text_centered(
+        led_x + led_w / 2,
+        led_y + 34,
+        theme.scaled_font(28),
+        with_alpha(led_num_col, scale_a(250)),
+        led_w - 10,
+        if coin_inserted { "01" } else { "00" },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_arcade_fx_fast(
     canvas: &mut Canvas,
@@ -750,14 +1090,14 @@ fn render_arcade_fx_fast(
     let cx = SCREEN_W as i32 / 2;
     let cy = SCREEN_H as i32 / 2;
 
-    // Phase 3 (0.76..1.0): CRT vertical collapse to horizontal bright line then black
-    if p > 0.76 {
-        let t = ((p - 0.76) / 0.24).clamp(0.0, 1.0);
-        let collapse_h = ((1.0 - ease_out_cubic(t)) * 320.0).max(3.0) as i32;
-        let collapse_w = if t < 0.7 {
-            540
+    // Phase 4 (0.80..1.0): 经典 CRT 纵向收束成高亮水平扫描线后收黑
+    if p > 0.80 {
+        let t = ((p - 0.80) / 0.20).clamp(0.0, 1.0);
+        let collapse_h = ((1.0 - ease_out_cubic(t)) * 340.0).max(3.0) as i32;
+        let collapse_w = if t < 0.72 {
+            580
         } else {
-            (540.0 * (1.0 - (t - 0.7) / 0.3)) as i32
+            (580.0 * (1.0 - (t - 0.72) / 0.28)) as i32
         };
         canvas.pixels.fill(0xFF00_0000);
         if collapse_w > 4 {
@@ -774,21 +1114,63 @@ fn render_arcade_fx_fast(
                 cy - 1,
                 collapse_w,
                 2,
-                with_alpha(0x00FF_FFFF, (245.0 * (1.0 - t)) as u8),
+                with_alpha(0x00FF_FFFF, (248.0 * (1.0 - t)) as u8),
             );
         }
         return;
     }
 
-    let intro = if p < 0.30 {
-        ease_out_cubic(p / 0.30)
+    // Phase 1 (0.00..0.24): 封面居中上抬 + 投币门滑入
+    let intro = if p < 0.24 {
+        ease_out_cubic(p / 0.24)
     } else {
         1.0
     };
     canvas.dim_pixels_into(base_pixels, (intro * 228.0) as u8);
 
-    let center_rect = (cx - 224, cy - 196, 448, 362);
+    // Phase 2 (0.20..0.58): 实体金铜街机代币落入竖槽
+    // Phase 3 (0.58..0.80): 微动开关反冲、确认闪光、CREDIT 01 · 1P START 亮灯
+    let coin_inserted = p >= 0.58;
+    let post_t = if coin_inserted {
+        ((p - 0.58) / 0.22).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let flash = if coin_inserted {
+        (1.0 - post_t).powi(2)
+    } else {
+        0.0
+    };
+    // 落币瞬间投币门 4px 机械下沉回弹
+    let recoil_dy = if coin_inserted {
+        ((1.0 - (post_t * 2.8).min(1.0)).powi(2) * 4.5).round() as i32
+    } else {
+        0
+    };
+
+    let center_rect = (cx - 216, cy - 236, 432, 344);
     let (sx, sy, sw, sh) = lerp_rect(origin_rect, center_rect, intro);
+
+    // 落币成功时为封面叠加上框呼吸光环
+    if coin_inserted {
+        let glow_a = (130.0 + 95.0 * flash) as u8;
+        canvas.stroke_round_rect(
+            sx - 4,
+            sy - 4,
+            sw + 8,
+            sh + 8,
+            16,
+            with_alpha(accent, glow_a),
+        );
+        canvas.stroke_round_rect(
+            sx - 9,
+            sy - 9,
+            sw + 18,
+            sh + 18,
+            20,
+            with_alpha(0x00FB_BF24, (85.0 * flash) as u8),
+        );
+    }
 
     if cover_pres == CoverPresentation::Raw {
         if let Some(img) = cover {
@@ -806,29 +1188,82 @@ fn render_arcade_fx_fast(
         );
     }
 
-    // Two gentle geometric COIN · START pulses once centered
-    if intro > 0.55 {
-        let pulse_on = if p < 0.32 {
-            true
+    // 实体投币门定位与滑入
+    let door_slide = ((1.0 - intro) * 28.0).round() as i32;
+    let door_y = 516 + door_slide + recoil_dy;
+    let door_alpha = (intro * 255.0).round() as u8;
+    let slot_lip_y = door_y + 33;
+
+    // 投币触发时的琥珀金/主题色放射闪光（置于投币门后方衬托）
+    if flash > 0.03 {
+        canvas.draw_radial_glow(cx, slot_lip_y + 24, 150, 0x00FB_BF24, 0.36 * flash);
+        canvas.draw_radial_glow(cx, slot_lip_y + 24, 96, accent, 0.28 * flash);
+    }
+
+    draw_arcade_coin_door(
+        canvas,
+        theme,
+        cx,
+        door_y,
+        accent,
+        door_alpha,
+        coin_inserted,
+        flash,
+    );
+
+    // 绘制下落的实体街机代币（精确裁切在槽口顶缘，真实“吞入”投币槽）
+    if (0.18..0.60).contains(&p) {
+        let coin_t = ((p - 0.18) / 0.42).clamp(0.0, 1.0);
+        let drop = arcade_coin_drop_curve(coin_t);
+        let coin_alpha = if coin_t < 0.10 {
+            ((coin_t / 0.10) * 255.0).round() as u8
         } else {
-            let phase = ((p - 0.32) / 0.44) * 4.0;
-            (phase.floor() as i32) % 2 == 0
+            255
         };
-        let pill_col = if pulse_on {
-            with_alpha(accent, 235)
+        let coin_ry = 26;
+        // 随着对齐竖槽，代币透视宽度从 24 收束到 14，模拟立币入槽
+        let coin_rx = (24.0 - 10.0 * ease_out_cubic(coin_t)).round() as i32;
+        let start_cy = slot_lip_y - 96;
+        let end_cy = slot_lip_y + 36;
+        let coin_cy = start_cy + ((end_cy - start_cy) as f32 * drop).round() as i32;
+
+        draw_clipped_arcade_token(
+            canvas,
+            cx,
+            coin_cy,
+            coin_rx,
+            coin_ry,
+            slot_lip_y + 6,
+            coin_t,
+            coin_alpha,
+        );
+        // 重绘槽口顶缘金属高光唇边，让代币像真正滑入钢槽内部
+        canvas.fill_rect(
+            cx - 10,
+            slot_lip_y + 5,
+            20,
+            3,
+            with_alpha(0x0064_748B, 215),
+        );
+    }
+
+    // 底部 1P START 霓虹指示条（落币后亮起并轻闪）
+    if coin_inserted {
+        let blink_on = ((post_t * 3.0).floor() as i32) % 2 == 0;
+        let pill_y = 656 + recoil_dy / 2;
+        let pill_bg = if blink_on {
+            with_alpha(accent, 238)
         } else {
-            with_alpha(txt_muted, 85)
+            with_alpha(0x00FB_BF24, 215)
         };
-        let pill_txt = if pulse_on { 0xFF0A_0D12 } else { txt_muted };
-        let py = center_rect.1 + center_rect.3 + 22;
-        canvas.fill_round_rect(cx - 126, py, 252, 42, 21, pill_col);
+        canvas.fill_round_rect(cx - 134, pill_y, 268, 38, 19, pill_bg);
         canvas.draw_text_centered(
             cx,
-            py + 10,
-            theme.scaled_font(19),
-            pill_txt,
-            230,
-            "COIN  ·  START",
+            pill_y + 9,
+            theme.scaled_font(18),
+            0xFF0A_0D12,
+            246,
+            "CREDIT 01  ·  1P START",
         );
     }
 }
@@ -1233,6 +1668,73 @@ mod tests {
                 canvas_short.pixels, canvas_long.pixels,
                 "{media_type:?} keep-alive frame should display status pill after 450ms"
             );
+        }
+    }
+
+    #[test]
+    fn arcade_coin_drop_curve_is_monotonic_with_slot_catch() {
+        let mut prev = -1.0_f32;
+        for step in 0..=40 {
+            let t = step as f32 / 40.0;
+            let y = arcade_coin_drop_curve(t);
+            assert!(
+                y >= prev - 1e-6 && (0.0..=1.0).contains(&y),
+                "drop curve out of bounds or non-monotonic at t={t}: {y} < {prev}"
+            );
+            prev = y;
+        }
+        assert!((arcade_coin_drop_curve(0.0) - 0.0).abs() < 1e-4);
+        assert!((arcade_coin_drop_curve(ARCADE_COIN_CATCH_IN) - 0.44).abs() < 1e-4);
+        assert!((arcade_coin_drop_curve(ARCADE_COIN_CATCH_OUT) - 0.50).abs() < 1e-4);
+        assert!((arcade_coin_drop_curve(1.0) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn arcade_coin_launch_fx_renders_all_phases_and_themes_cleanly() {
+        let base = vec![0xFF10_141C; SCREEN_W * SCREEN_H];
+        let plat = PlatformDef {
+            id: "fbneo".into(),
+            name: "Arcade".into(),
+            rom_dir: "FBNEO".into(),
+            category: flux_core::PlatformCategory::Arcade,
+            media_type: MediaType::Arcade,
+            theme_color: "#F59E0B".into(),
+            led_color: "amber".into(),
+            runner: flux_core::RunnerKind::Retroarch,
+            core: "fbneo_libretro.so".into(),
+            extensions: vec!["zip".into()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            wayland: false,
+            save_rule: None,
+            perf_profile: None,
+        };
+
+        for theme in [ThemeScheme::editorial_dark(), ThemeScheme::editorial_light()] {
+            for pres in [CoverPresentation::Framed, CoverPresentation::Raw] {
+                let mut prev_pixels = None;
+                for p in [0.05, 0.30, 0.48, 0.65, 0.88, 1.0] {
+                    let mut canvas = Canvas::new();
+                    render_launch_fx_from_rect(
+                        &mut canvas,
+                        &base,
+                        &theme,
+                        &plat,
+                        "合金弹头 3",
+                        None,
+                        pres,
+                        RIGHT_STAGE_RECT,
+                        p,
+                    );
+                    if let Some(prev) = prev_pixels.take() {
+                        assert_ne!(
+                            canvas.pixels, prev,
+                            "arcade launch fx frame should evolve across phase p={p}"
+                        );
+                    }
+                    prev_pixels = Some(canvas.pixels);
+                }
+            }
         }
     }
 }
