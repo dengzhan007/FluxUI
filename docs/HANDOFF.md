@@ -1,12 +1,12 @@
-# Antigravity Handoff — PR #76 (`feat/phase2c-3d-perf-resolution`) — Round 2 (Final PSP & Heavy-3D Polish Before Merge)
+# Antigravity Handoff — PR #76 (`feat/phase2c-3d-perf-resolution`) — Round 2 (Final PSP Core Tuning Before Merge)
 
-> **Current Owner**: `Antigravity` (surgical 2-file patch + Pocket AIS `战神` A/B check, then hand back to `Gemini-Web` to merge PR #76)
+> **Current Owner**: `Antigravity` (surgical 1-file patch + Pocket AIS `战神` A/B check, then hand back to `Gemini-Web` to merge PR #76)
 > **Branch**: `feat/phase2c-3d-perf-resolution` (HEAD `10466311`, CI `51535017134` green)
 > **Hardware**: AISLPC Pocket AIS (`RK3562` 4×A53, `Mali-G52` Bifrost `GLES 3.2`, `1024×768` 4:3, BaseOS Linux `5.10.226` GLIBC 2.39). Deploy ONLY to `/mnt/sdcard/Frontends/fluxui/`; never write to `/dev/mmcblk0`.
 
 ---
 
-## Round 2 Surgical Fixes (Verified Against Upstream `hrydgard/ppsspp/libretro/libretro_core_options.h`)
+## Round 2 Surgical Fix (Verified Against Upstream `hrydgard/ppsspp/libretro/libretro_core_options.h`)
 
 ### Fix 1: `crates/flux-libretro/src/core.rs` — Fix Silent-Ignored `ppsspp_locked_cpu_speed` & Enable Real Auto-Frameskip
 Two root causes were found by inspecting upstream `hrydgard/ppsspp/libretro/libretro_core_options.h`:
@@ -21,16 +21,13 @@ Apply these exact changes in `default_core_variable` (`crates/flux-libretro/src/
 
 *(Keep `ppsspp_skip_gpu_readbacks = "enabled"`, `ppsspp_depth_raster = "off"`, `ppsspp_frame_duplication = "disabled"`, `ppsspp_skip_buffer_effects = "disabled"` — all verified valid in upstream `libretro_core_options.h`.)*
 
-### Fix 2: `crates/flux-mod/src/lib.rs` — Upgrade Heavy 3D Platforms Default Auto Profile to `Max`
-Since back-to-back 4-core 3D stress testing stayed at `55.5°C` and `dc`/`ss`/`psp` gain directly from `2016/900/798 MHz`:
-- In `default_platform_perf(platform_id: &str)` (`crates/flux-mod/src/lib.rs` line ~2451):
-  - Return `PerfProfile::Max` for `"psp" | "dc" | "ss" | "saturn" | "naomi" | "atomiswave" | "ps2" | "3ds" | "gc" | "wii"`.
-  - Keep `"n64"` at `PerfProfile::Performance` (already has `115 FPS` headroom with `parallel_n64`).
-- Update unit test `default_platform_perf_and_override_precedence` (`crates/flux-mod/src/lib.rs` line ~3486) to match (`["psp", "dc", "ss"]` -> `PerfProfile::Max`, `["n64"]` -> `PerfProfile::Performance`).
+### Design Decision: Keep `default_platform_perf()` at `Performance` (Do NOT Change `flux-mod/src/lib.rs`)
+- Keep `dc` / `ss` / `psp` / `n64` defaulting to `PerfProfile::Performance` (`schedutil` dynamic scaling) so light/medium games don't waste battery/heat locked at `Max`.
+- Ultra-heavy individual titles (`战神`, etc.) can use the existing per-game `性能模式 -> 极限` override when needed.
 
 ### Verification on Pocket AIS
 1. Run `cargo test --workspace` + `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app` (0 new warnings).
-2. Deploy `/mnt/sdcard/Frontends/fluxui/bin/fluxui` and run `--bench-hw` (and live gameplay check) on **`PSP 战神-奥林匹斯之链` (`1x` heavy combat `resume.state`, `Auto` perf mode)** comparing before (`28.34–33.94 FPS`, `locked_cpu=222` ignored, `frameskip=disabled`) vs after (`222MHz` + `frameskip=1` + `auto_frameskip=enabled` + `Auto -> Max`).
+2. Deploy `/mnt/sdcard/Frontends/fluxui/bin/fluxui` and benchmark **`PSP 战神-奥林匹斯之链` (`1x` heavy combat `resume.state`)** at both `Performance` (default Auto) and `Max` (per-game override), comparing before (`28.34–33.94 FPS`, `locked_cpu=222` ignored, `frameskip=disabled`) vs after (`222MHz` + `frameskip=1` + `auto_frameskip=enabled`). Verify gameplay speed & audio smoothness.
 3. Push to `feat/phase2c-3d-perf-resolution`, confirm GitHub Actions CI green, and append the Round 2 `战神` before/after result below before handing back to `Gemini-Web` to merge PR #76.
 
 ---
