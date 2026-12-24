@@ -214,9 +214,8 @@ mod tests {
         assert_eq!(ss.core, "/usr/bin/yabasanshiro");
         assert_eq!(ss.args, vec!["-r", "2", "-i", "{chroot_rom}"]);
         let dc = catalog.by_id("dc").expect("dc present");
-        assert_eq!(dc.runner, RunnerKind::EmmcBridge);
-        assert!(dc.wayland);
-        assert_eq!(dc.core, "/usr/bin/flycast");
+        assert_eq!(dc.runner, RunnerKind::Retroarch);
+        assert_eq!(dc.core, "flycast_libretro.so");
         let nds = catalog.by_id("nds").expect("nds present");
         assert_eq!(nds.runner, RunnerKind::EmmcBridge);
         assert!(nds.wayland);

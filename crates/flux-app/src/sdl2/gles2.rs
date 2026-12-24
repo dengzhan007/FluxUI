@@ -208,11 +208,13 @@ uniform vec4 u_bcsh;\n\
 uniform vec4 u_color_tint;\n\
 uniform int u_handheld_mode;\n\
 uniform int u_gb_palette;\n\
+uniform int u_is_rgba;\n\
+uniform vec2 u_uv_max;\n\
 varying vec2 v_uv;\n\
 const float PI = 3.141592654;\n\
 vec3 sample_rgb(vec2 uv) {\n\
-  vec4 raw = texture2D(u_tex, clamp(uv, 0.0, 1.0));\n\
-  return vec3(raw.b, raw.g, raw.r);\n\
+  vec4 raw = texture2D(u_tex, clamp(uv, vec2(0.0), u_uv_max));\n\
+  return (u_is_rgba != 0) ? raw.rgb : vec3(raw.b, raw.g, raw.r);\n\
 }\n\
 vec2 grid_band(vec2 x) {\n\
   return floor(x) / 3.0 + min(fract(x), vec2(1.0 / 3.0));\n\
@@ -477,17 +479,35 @@ pub fn dest_rect_to_ndc(
     win_w: usize,
     win_h: usize,
 ) -> [f32; 16] {
+    dest_rect_to_ndc_uv(rect, win_w, win_h, 1.0, 1.0, false)
+}
+
+/// Convert a pixel destination rectangle into a quad sampling `(0..u_max, 0..v_max)`.
+/// When `bottom_left_origin` is true (standard OpenGL/GLES FBO), vertical UVs are flipped.
+pub fn dest_rect_to_ndc_uv(
+    rect: (usize, usize, usize, usize),
+    win_w: usize,
+    win_h: usize,
+    u_max: f32,
+    v_max: f32,
+    bottom_left_origin: bool,
+) -> [f32; 16] {
     let fw = win_w.max(1) as f32;
     let fh = win_h.max(1) as f32;
     let left = (rect.0 as f32 / fw) * 2.0 - 1.0;
     let right = ((rect.0 + rect.2) as f32 / fw) * 2.0 - 1.0;
     let top = 1.0 - (rect.1 as f32 / fh) * 2.0;
     let bottom = 1.0 - ((rect.1 + rect.3) as f32 / fh) * 2.0;
+    let (v_top, v_bot) = if bottom_left_origin {
+        (v_max, 0.0)
+    } else {
+        (0.0, v_max)
+    };
     [
-        left, top, 0.0, 0.0,
-        left, bottom, 0.0, 1.0,
-        right, top, 1.0, 0.0,
-        right, bottom, 1.0, 1.0,
+        left, top, 0.0, v_top,
+        left, bottom, 0.0, v_bot,
+        right, top, u_max, v_top,
+        right, bottom, u_max, v_bot,
     ]
 }
 
@@ -521,7 +541,16 @@ mod unix_gles2 {
     const GL_CLAMP_TO_EDGE: c_int = 0x812F;
     const GL_VENDOR: c_uint = 0x1F00;
     const GL_RENDERER: c_uint = 0x1F01;
+    const GL_VERSION: c_uint = 0x1F02;
     const GL_BLEND: c_uint = 0x0BE2;
+    const GL_DEPTH_TEST: c_uint = 0x0B71;
+    const GL_STENCIL_TEST: c_uint = 0x0B90;
+    const GL_CULL_FACE: c_uint = 0x0B44;
+    const GL_SCISSOR_TEST: c_uint = 0x0C11;
+    const GL_FUNC_ADD: c_uint = 0x8006;
+    const GL_ARRAY_BUFFER: c_uint = 0x8892;
+    const GL_ELEMENT_ARRAY_BUFFER: c_uint = 0x8893;
+    const GL_UNPACK_ALIGNMENT: c_uint = 0x0CF5;
     const GL_SRC_ALPHA: c_uint = 0x0302;
     const GL_ONE_MINUS_SRC_ALPHA: c_uint = 0x0303;
     const GL_FRAMEBUFFER: c_uint = 0x8D40;
@@ -574,6 +603,11 @@ mod unix_gles2 {
     type GlEnableFn = unsafe extern "C" fn(c_uint);
     type GlDisableFn = unsafe extern "C" fn(c_uint);
     type GlBlendFuncFn = unsafe extern "C" fn(c_uint, c_uint);
+    type GlColorMaskFn = unsafe extern "C" fn(u8, u8, u8, u8);
+    type GlBlendEquationFn = unsafe extern "C" fn(c_uint);
+    type GlBindBufferFn = unsafe extern "C" fn(c_uint, c_uint);
+    type GlPixelStoreiFn = unsafe extern "C" fn(c_uint, c_int);
+    type GlBindVertexArrayFn = unsafe extern "C" fn(c_uint);
     type GlGenTexturesFn = unsafe extern "C" fn(c_int, *mut c_uint);
     type GlDeleteTexturesFn = unsafe extern "C" fn(c_int, *const c_uint);
     type GlGenFramebuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
@@ -607,6 +641,11 @@ mod unix_gles2 {
         enable: GlEnableFn,
         disable: GlDisableFn,
         blend_func: GlBlendFuncFn,
+        color_mask: GlColorMaskFn,
+        blend_equation: Option<GlBlendEquationFn>,
+        bind_buffer: Option<GlBindBufferFn>,
+        pixel_storei: Option<GlPixelStoreiFn>,
+        bind_vertex_array: Option<GlBindVertexArrayFn>,
         gen_textures: GlGenTexturesFn,
         delete_textures: GlDeleteTexturesFn,
         gen_framebuffers: GlGenFramebuffersFn,
@@ -660,6 +699,23 @@ mod unix_gles2 {
                 enable: load_sym!(b"glEnable\0", GlEnableFn),
                 disable: load_sym!(b"glDisable\0", GlDisableFn),
                 blend_func: load_sym!(b"glBlendFunc\0", GlBlendFuncFn),
+                color_mask: load_sym!(b"glColorMask\0", GlColorMaskFn),
+                blend_equation: lib
+                    .get::<GlBlendEquationFn>(b"glBlendEquation\0")
+                    .ok()
+                    .map(|s| *s),
+                bind_buffer: lib
+                    .get::<GlBindBufferFn>(b"glBindBuffer\0")
+                    .ok()
+                    .map(|s| *s),
+                pixel_storei: lib
+                    .get::<GlPixelStoreiFn>(b"glPixelStorei\0")
+                    .ok()
+                    .map(|s| *s),
+                bind_vertex_array: lib
+                    .get::<GlBindVertexArrayFn>(b"glBindVertexArray\0")
+                    .ok()
+                    .map(|s| *s),
                 gen_textures: load_sym!(b"glGenTextures\0", GlGenTexturesFn),
                 delete_textures: load_sym!(b"glDeleteTextures\0", GlDeleteTexturesFn),
                 gen_framebuffers: load_sym!(b"glGenFramebuffers\0", GlGenFramebuffersFn),
@@ -1602,6 +1658,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         game_loc_tint: c_int,
         game_loc_handheld_mode: c_int,
         game_loc_gb_palette: c_int,
+        game_loc_is_rgba: c_int,
+        game_loc_uv_max: c_int,
         game_w: i32,
         game_h: i32,
         // Alpha-blended bezel & overlay pipeline
@@ -1631,6 +1689,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             height: i32,
             win_w: i32,
             win_h: i32,
+            active_gles_major: u32,
+            proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
         ) -> Result<Self, String> {
             let lib = Library::new("libGLESv2.so.2")
                 .or_else(|_| Library::new("libGLESv2.so"))
@@ -1643,16 +1703,39 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             if let Ok(get_str) = lib.get::<GlGetStringFn>(b"glGetString\0") {
                 let v = get_str(GL_VENDOR);
                 let r = get_str(GL_RENDERER);
-                if !v.is_null() && !r.is_null() {
-                    eprintln!(
-                        "FluxUI GPU: {} / {}",
-                        CStr::from_ptr(v).to_string_lossy(),
-                        CStr::from_ptr(r).to_string_lossy()
-                    );
-                }
+                let ver = get_str(GL_VERSION);
+                let vs = if !v.is_null() {
+                    CStr::from_ptr(v).to_string_lossy()
+                } else {
+                    std::borrow::Cow::Borrowed("?")
+                };
+                let rs = if !r.is_null() {
+                    CStr::from_ptr(r).to_string_lossy()
+                } else {
+                    std::borrow::Cow::Borrowed("?")
+                };
+                let vers = if !ver.is_null() {
+                    CStr::from_ptr(ver).to_string_lossy()
+                } else {
+                    std::borrow::Cow::Borrowed("?")
+                };
+                eprintln!(
+                    "FluxUI GPU: {vs} / {rs} | GL_VERSION={vers} (requested ES {active_gles_major}.0)"
+                );
             }
 
-            let gl = GlFns::load(&lib)?;
+            let mut gl = GlFns::load(&lib)?;
+            if active_gles_major >= 3 && gl.bind_vertex_array.is_none() {
+                if let Some(gpa) = proc_addr {
+                    let p = gpa(b"glBindVertexArray\0".as_ptr() as *const c_char);
+                    if !p.is_null() {
+                        gl.bind_vertex_array = Some(std::mem::transmute::<
+                            *const c_void,
+                            GlBindVertexArrayFn,
+                        >(p));
+                    }
+                }
+            }
             (gl.viewport)(0, 0, win_w, win_h);
 
             let get_attrib: Symbol<GlGetAttribLocFn> =
@@ -1683,6 +1766,10 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 get_unif(game_program, b"u_handheld_mode\0".as_ptr() as *const c_char);
             let game_loc_gb_palette =
                 get_unif(game_program, b"u_gb_palette\0".as_ptr() as *const c_char);
+            let game_loc_is_rgba =
+                get_unif(game_program, b"u_is_rgba\0".as_ptr() as *const c_char);
+            let game_loc_uv_max =
+                get_unif(game_program, b"u_uv_max\0".as_ptr() as *const c_char);
 
             let overlay_program =
                 compile_program(&lib, VERTEX_SHADER_SRC, OVERLAY_FRAGMENT_SHADER_SRC)?;
@@ -1810,6 +1897,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 game_loc_tint,
                 game_loc_handheld_mode,
                 game_loc_gb_palette,
+                game_loc_is_rgba,
+                game_loc_uv_max,
                 game_w: 0,
                 game_h: 0,
                 overlay_program,
@@ -1832,6 +1921,32 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             })
         }
 
+        /// Restore a clean GLES baseline after a `HW_RENDER` core's `retro_run()` or
+        /// `context_reset()` so host shaders, textures, and vertex attributes are never poisoned.
+        pub unsafe fn reset_gl_state(&self) {
+            if let Some(f) = self.gl.bind_vertex_array {
+                f(0);
+            }
+            if let Some(f) = self.gl.bind_buffer {
+                f(GL_ARRAY_BUFFER, 0);
+                f(GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.disable)(GL_DEPTH_TEST);
+            (self.gl.disable)(GL_STENCIL_TEST);
+            (self.gl.disable)(GL_CULL_FACE);
+            (self.gl.disable)(GL_SCISSOR_TEST);
+            (self.gl.disable)(GL_BLEND);
+            (self.gl.color_mask)(1, 1, 1, 1);
+            if let Some(f) = self.gl.blend_equation {
+                f(GL_FUNC_ADD);
+            }
+            if let Some(f) = self.gl.pixel_storei {
+                f(GL_UNPACK_ALIGNMENT, 4);
+            }
+            (self.gl.active_texture)(GL_TEXTURE0);
+        }
+
         pub unsafe fn draw_argb(
             &self,
             argb: &[u32],
@@ -1841,8 +1956,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 return Err("framebuffer smaller than texture dimensions".into());
             }
 
+            self.reset_gl_state();
             (self.gl.viewport)(0, 0, self.win_w, self.win_h);
-            (self.gl.disable)(GL_BLEND);
             (self.gl.clear_color)(0.05, 0.07, 0.10, 1.0);
             (self.gl.clear)(GL_COLOR_BUFFER_BIT);
 
@@ -2118,6 +2233,12 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     if self.game_loc_gb_palette >= 0 {
                         (self.gl.uniform_1i)(self.game_loc_gb_palette, color.gb_palette);
                     }
+                    if self.game_loc_is_rgba >= 0 {
+                        (self.gl.uniform_1i)(self.game_loc_is_rgba, 0);
+                    }
+                    if self.game_loc_uv_max >= 0 {
+                        (self.gl.uniform_2f)(self.game_loc_uv_max, 1.0, 1.0);
+                    }
                     draw_quad_raw(&self.gl, self.game_loc_pos, self.game_loc_uv, &verts);
                 }
             }
@@ -2168,6 +2289,136 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             // Stage 6: Optional HUD / live shader-panel overlay.
             let show_overlay = draw_overlay && self.has_overlay;
             if show_overlay {
+                (self.gl.enable)(GL_BLEND);
+                (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                (self.gl.use_program)(self.overlay_program);
+                (self.gl.active_texture)(GL_TEXTURE0);
+                if self.ov_loc_tex >= 0 {
+                    (self.gl.uniform_1i)(self.ov_loc_tex, 0);
+                }
+                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.overlay_tex_id);
+                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                (self.gl.disable)(GL_BLEND);
+            }
+
+            Ok(())
+        }
+
+        /// Draw an external `GL_RGBA` offscreen FBO texture produced by a libretro `HW_RENDER`
+        /// core, applying GL state isolation, optional Y-flip (`bottom_left_origin`), valid
+        /// sub-rect UV scaling (`frame_w/fbo_w`, `frame_h/fbo_h`), aspect ratio, filter shader,
+        /// bezel, and UI/HUD overlay without any `glReadPixels` roundtrip.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn draw_external_game_frame(
+            &mut self,
+            hw: flux_libretro::HwFrameInfo,
+            aspect_ratio: f32,
+            aspect_mode: AspectMode,
+            filter: VideoFilter,
+            draw_bezel: bool,
+            draw_overlay: bool,
+            color: DisplayColorUniforms,
+        ) -> Result<(), String> {
+            self.reset_gl_state();
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            let dst_w = self.win_w.max(1) as usize;
+            let dst_h = self.win_h.max(1) as usize;
+
+            if hw.tex_id != 0 && hw.frame_w > 0 && hw.frame_h > 0 && hw.fbo_w > 0 && hw.fbo_h > 0 {
+                let fw = hw.frame_w as usize;
+                let fh = hw.frame_h as usize;
+                let fbo_w = hw.fbo_w as f32;
+                let fbo_h = hw.fbo_h as f32;
+                let u_max = (hw.frame_w as f32 / fbo_w).clamp(0.0, 1.0);
+                let v_max = (hw.frame_h as f32 / fbo_h).clamp(0.0, 1.0);
+                let u_clamp = ((hw.frame_w as f32 - 0.5).max(0.5) / fbo_w).clamp(0.0, u_max);
+                let v_clamp = ((hw.frame_h as f32 - 0.5).max(0.5) / fbo_h).clamp(0.0, v_max);
+
+                let eff_filter = if filter == VideoFilter::FourPass {
+                    VideoFilter::Lcd3x
+                } else {
+                    filter
+                };
+                let want_linear = matches!(
+                    eff_filter,
+                    VideoFilter::None | VideoFilter::SharpBilinear | VideoFilter::Scanline
+                );
+                let mode = if want_linear { GL_LINEAR } else { GL_NEAREST };
+
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, hw.tex_id);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+                if eff_filter == VideoFilter::Simpletex {
+                    (self.gl.active_texture)(GL_TEXTURE1);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.paper_tex_id);
+                }
+                (self.gl.active_texture)(GL_TEXTURE0);
+
+                let rect = compute_dest_rect(fw, fh, aspect_ratio, dst_w, dst_h, aspect_mode);
+                let verts =
+                    dest_rect_to_ndc_uv(rect, dst_w, dst_h, u_max, v_max, hw.bottom_left_origin);
+
+                (self.gl.use_program)(self.game_program);
+                if self.game_loc_tex >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_tex, 0);
+                }
+                if self.game_loc_paper >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_paper, 1);
+                }
+                if self.game_loc_filter >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_filter, filter_to_uniform(eff_filter));
+                }
+                if self.game_loc_src_size >= 0 {
+                    (self.gl.uniform_2f)(self.game_loc_src_size, fbo_w, fbo_h);
+                }
+                if self.game_loc_dst_size >= 0 {
+                    (self.gl.uniform_2f)(
+                        self.game_loc_dst_size,
+                        rect.2.max(1) as f32,
+                        rect.3.max(1) as f32,
+                    );
+                }
+                set_bcsh_tint_raw(&self.gl, self.game_loc_bcsh, self.game_loc_tint, color);
+                if self.game_loc_handheld_mode >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_handheld_mode, color.handheld_mode);
+                }
+                if self.game_loc_gb_palette >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_gb_palette, color.gb_palette);
+                }
+                if self.game_loc_is_rgba >= 0 {
+                    (self.gl.uniform_1i)(self.game_loc_is_rgba, 1);
+                }
+                if self.game_loc_uv_max >= 0 {
+                    (self.gl.uniform_2f)(self.game_loc_uv_max, u_clamp, v_clamp);
+                }
+                draw_quad_raw(&self.gl, self.game_loc_pos, self.game_loc_uv, &verts);
+            }
+
+            // Optional bezel artwork overlay.
+            if draw_bezel && self.has_bezel && aspect_mode != AspectMode::Full {
+                (self.gl.enable)(GL_BLEND);
+                (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                (self.gl.use_program)(self.overlay_program);
+                (self.gl.active_texture)(GL_TEXTURE0);
+                if self.ov_loc_tex >= 0 {
+                    (self.gl.uniform_1i)(self.ov_loc_tex, 0);
+                }
+                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
+                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                (self.gl.disable)(GL_BLEND);
+            }
+
+            // Optional HUD / live shader panel / pause menu overlay.
+            if draw_overlay && self.has_overlay {
                 (self.gl.enable)(GL_BLEND);
                 (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 (self.gl.use_program)(self.overlay_program);
@@ -2239,6 +2490,18 @@ mod tests {
         assert!((ndc[12] - 1.0).abs() < 1e-5);
         assert!(ndc[1] < 1.0 && ndc[1] > 0.8);
         assert!(ndc[5] > -1.0 && ndc[5] < -0.8);
+
+        // HW_RENDER FBO sub-region (640x480 inside 1024x1024) with bottom_left_origin = true
+        let hw_ndc = dest_rect_to_ndc_uv((0, 0, 1024, 768), 1024, 768, 0.625, 0.46875, true);
+        assert!((hw_ndc[3] - 0.46875).abs() < 1e-5, "top vertex should sample v_max");
+        assert!((hw_ndc[7] - 0.0).abs() < 1e-5, "bottom vertex should sample v=0");
+        assert!((hw_ndc[10] - 0.625).abs() < 1e-5, "right vertex should sample u_max");
+        assert!((hw_ndc[15] - 0.0).abs() < 1e-5);
+
+        let hw_top_origin =
+            dest_rect_to_ndc_uv((0, 0, 1024, 768), 1024, 768, 0.625, 0.46875, false);
+        assert!((hw_top_origin[3] - 0.0).abs() < 1e-5);
+        assert!((hw_top_origin[7] - 0.46875).abs() < 1e-5);
     }
 
     #[test]
@@ -2267,6 +2530,8 @@ mod tests {
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_color_tint"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_handheld_mode"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_gb_palette"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_is_rgba"));
+        assert!(GAME_FRAGMENT_SHADER_SRC.contains("u_uv_max"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("smoothstep"));
         assert!(GAME_FRAGMENT_SHADER_SRC.contains("raw.b, raw.g, raw.r"));
         assert!(GHOST_FRAGMENT_SHADER_SRC.contains("u_prev"));

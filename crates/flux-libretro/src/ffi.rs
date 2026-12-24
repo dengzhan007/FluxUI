@@ -11,6 +11,21 @@ pub const RETRO_PIXEL_FORMAT_0RGB1555: u32 = 0;
 pub const RETRO_PIXEL_FORMAT_XRGB8888: u32 = 1;
 pub const RETRO_PIXEL_FORMAT_RGB565: u32 = 2;
 
+// Hardware rendering sentinel & context types (libretro.h)
+pub const RETRO_HW_FRAME_BUFFER_VALID: *const c_void = (-1isize) as *const c_void;
+
+pub const RETRO_HW_CONTEXT_NONE: c_uint = 0;
+pub const RETRO_HW_CONTEXT_OPENGL: c_uint = 1;
+pub const RETRO_HW_CONTEXT_OPENGLES2: c_uint = 2;
+pub const RETRO_HW_CONTEXT_OPENGL_CORE: c_uint = 3;
+pub const RETRO_HW_CONTEXT_OPENGLES3: c_uint = 4;
+pub const RETRO_HW_CONTEXT_OPENGLES_VERSION: c_uint = 5;
+pub const RETRO_HW_CONTEXT_VULKAN: c_uint = 6;
+pub const RETRO_HW_CONTEXT_D3D11: c_uint = 7;
+pub const RETRO_HW_CONTEXT_D3D10: c_uint = 8;
+pub const RETRO_HW_CONTEXT_D3D12: c_uint = 9;
+pub const RETRO_HW_CONTEXT_D3D9: c_uint = 10;
+
 // Device types
 pub const RETRO_DEVICE_NONE: c_uint = 0;
 pub const RETRO_DEVICE_JOYPAD: c_uint = 1;
@@ -93,8 +108,10 @@ pub const RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE: c_uint = 78;
 pub const RETRO_ENVIRONMENT_SET_MEMORY_MAPS: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 36;
 pub const RETRO_ENVIRONMENT_GET_USERNAME: c_uint = 38;
 pub const RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 42;
+pub const RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 44;
 pub const RETRO_ENVIRONMENT_GET_VFS_INTERFACE: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 45;
 pub const RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 47;
+pub const RETRO_ENVIRONMENT_GET_FASTFORWARDING: c_uint = RETRO_ENVIRONMENT_EXPERIMENTAL | 49;
 
 // Netpacket flags & broadcast sentinel (libretro.h)
 pub const RETRO_NETPACKET_UNRELIABLE: c_uint = 0;
@@ -224,6 +241,47 @@ pub struct RetroMessage {
     pub frames: c_uint,
 }
 
+// Hardware rendering callbacks (`RETRO_ENVIRONMENT_SET_HW_RENDER`)
+pub type RetroHwContextResetFn = unsafe extern "C" fn();
+pub type RetroHwGetCurrentFramebufferFn = unsafe extern "C" fn() -> usize;
+pub type RetroHwGetProcAddressFn = unsafe extern "C" fn(sym: *const c_char) -> *const c_void;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroHwRenderCallback {
+    pub context_type: c_uint,
+    pub context_reset: Option<RetroHwContextResetFn>,
+    pub get_current_framebuffer: Option<RetroHwGetCurrentFramebufferFn>,
+    pub get_proc_address: Option<RetroHwGetProcAddressFn>,
+    pub depth: bool,
+    pub stencil: bool,
+    pub bottom_left_origin: bool,
+    pub version_major: c_uint,
+    pub version_minor: c_uint,
+    pub cache_context: bool,
+    pub context_destroy: Option<RetroHwContextResetFn>,
+    pub debug_context: bool,
+}
+
+impl Default for RetroHwRenderCallback {
+    fn default() -> Self {
+        Self {
+            context_type: RETRO_HW_CONTEXT_NONE,
+            context_reset: None,
+            get_current_framebuffer: None,
+            get_proc_address: None,
+            depth: false,
+            stencil: false,
+            bottom_left_origin: false,
+            version_major: 0,
+            version_minor: 0,
+            cache_context: false,
+            context_destroy: None,
+            debug_context: false,
+        }
+    }
+}
+
 // Host callbacks registered with the core
 pub type RetroEnvironmentFn = unsafe extern "C" fn(cmd: c_uint, data: *mut c_void) -> bool;
 pub type RetroVideoRefreshFn =
@@ -299,5 +357,33 @@ impl Default for RetroNetpacketCallback {
             disconnected: None,
             protocol_version: std::ptr::null(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hw_render_callback_abi_defaults_and_sentinel() {
+        let cb = RetroHwRenderCallback::default();
+        assert_eq!(cb.context_type, RETRO_HW_CONTEXT_NONE);
+        assert!(cb.context_reset.is_none());
+        assert!(cb.get_current_framebuffer.is_none());
+        assert!(cb.get_proc_address.is_none());
+        assert!(!cb.depth);
+        assert!(!cb.stencil);
+        assert!(!cb.bottom_left_origin);
+        assert_eq!(cb.version_major, 0);
+        assert_eq!(cb.version_minor, 0);
+        assert!(!cb.cache_context);
+        assert!(cb.context_destroy.is_none());
+        assert!(!cb.debug_context);
+
+        assert!(!RETRO_HW_FRAME_BUFFER_VALID.is_null());
+        assert_eq!(RETRO_HW_FRAME_BUFFER_VALID as isize, -1);
+        assert_eq!(RETRO_HW_CONTEXT_OPENGLES2, 2);
+        assert_eq!(RETRO_HW_CONTEXT_OPENGLES3, 4);
+        assert_eq!(RETRO_HW_CONTEXT_OPENGLES_VERSION, 5);
     }
 }

@@ -15,8 +15,8 @@ pub use cheats::{
     user_cheat_save_path,
 };
 pub use core::{
-    DEFAULT_CORE_SEARCH_DIRS, JoypadState, LibretroCore, LoadError, TF_CORES_DIR,
-    resolve_core_path, resolve_core_path_in,
+    DEFAULT_CORE_SEARCH_DIRS, HwFrameInfo, HwRenderHost, JoypadState, LibretroCore, LoadError,
+    TF_CORES_DIR, hw_context_supported, resolve_core_path, resolve_core_path_in,
 };
 pub use netplay::{
     BEACON_INTERVAL, BEACON_TIMEOUT, DEFAULT_DISCOVERY_PORT, DEFAULT_GRACE_WINDOW,

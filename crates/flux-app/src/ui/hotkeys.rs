@@ -131,6 +131,7 @@ fn set_joy_button(btn: HotkeyButton, joy: &mut JoypadState, val: bool) {
 
 pub struct HotkeyStateMachine {
     config: HotkeyConfig,
+    triggers_passthrough: bool,
     prev_pressed: [bool; HOTKEY_BUTTON_COUNT],
     press_start: [Option<Instant>; HOTKEY_BUTTON_COUNT],
     last_tap_at: [Option<Instant>; HOTKEY_BUTTON_COUNT],
@@ -145,6 +146,7 @@ impl HotkeyStateMachine {
     pub fn new(config: HotkeyConfig) -> Self {
         Self {
             config,
+            triggers_passthrough: false,
             prev_pressed: [false; HOTKEY_BUTTON_COUNT],
             press_start: [None; HOTKEY_BUTTON_COUNT],
             last_tap_at: [None; HOTKEY_BUTTON_COUNT],
@@ -158,6 +160,18 @@ impl HotkeyStateMachine {
 
     pub fn set_config(&mut self, config: HotkeyConfig) {
         self.config = config;
+    }
+
+    /// When enabled (e.g. Dreamcast / PS1 / Saturn / N64 / PSP), bare `L2`/`R2` triggers pass
+    /// directly through to the core instead of firing single-button Hold/DoubleTap hotkeys
+    /// (such as Rewind on L2 or Fast-Forward on R2).
+    pub fn set_triggers_passthrough(&mut self, enabled: bool) {
+        self.triggers_passthrough = enabled;
+    }
+
+    #[inline]
+    fn is_blocked_trigger(&self, btn: HotkeyButton) -> bool {
+        self.triggers_passthrough && matches!(btn, HotkeyButton::L2 | HotkeyButton::R2)
     }
 
     pub fn reset(&mut self) {
@@ -357,6 +371,9 @@ impl HotkeyStateMachine {
         let mut dt_cmds = Vec::new();
         for (cmd, trig) in self.triggers() {
             if let HotkeyTrigger::DoubleTap { button, window_ms } = trig {
+                if self.is_blocked_trigger(button) {
+                    continue;
+                }
                 let idx = hotkey_button_index(button);
                 if rising[idx] && !self.masked_until_release[idx] {
                     if let Some(prev_tap) = self.last_tap_at[idx] {
@@ -380,6 +397,9 @@ impl HotkeyStateMachine {
         let mut long_cmds = Vec::new();
         for (cmd, trig) in self.triggers() {
             if let HotkeyTrigger::LongPress { button, hold_ms } = trig {
+                if self.is_blocked_trigger(button) {
+                    continue;
+                }
                 let idx = hotkey_button_index(button);
                 if curr[idx] && !self.combo_consumed[idx] && !self.long_fired[idx] {
                     if let Some(t0) = self.press_start[idx] {
@@ -399,6 +419,9 @@ impl HotkeyStateMachine {
         let mut short_cmds = Vec::new();
         for (cmd, trig) in self.triggers() {
             if let HotkeyTrigger::ShortPress { button } = trig {
+                if self.is_blocked_trigger(button) {
+                    continue;
+                }
                 let idx = hotkey_button_index(button);
                 if falling[idx] && !self.combo_consumed[idx] && !self.long_fired[idx] {
                     let within_short = match self.press_start[idx] {
@@ -466,14 +489,23 @@ impl HotkeyStateMachine {
         }
 
         // 6. Continuous hold triggers (Rewind & Fast-Forward Hold)
-        let rewind_held = self.is_trigger_currently_held(&self.config.rewind, &curr);
+        let rewind_blocked = matches!(
+            self.config.rewind,
+            HotkeyTrigger::Hold { button } if self.is_blocked_trigger(button)
+        );
+        let rewind_held =
+            !rewind_blocked && self.is_trigger_currently_held(&self.config.rewind, &curr);
         if rewind_held {
             if let Some(btn) = self.config.rewind.primary_button() {
                 set_joy_button(btn, &mut masked_joy, false);
             }
         }
-        let fast_forward_held =
-            self.is_trigger_currently_held(&self.config.fast_forward_hold, &curr);
+        let ff_blocked = matches!(
+            self.config.fast_forward_hold,
+            HotkeyTrigger::Hold { button } if self.is_blocked_trigger(button)
+        );
+        let fast_forward_held = !ff_blocked
+            && self.is_trigger_currently_held(&self.config.fast_forward_hold, &curr);
         if fast_forward_held {
             if let Some(btn) = self.config.fast_forward_hold.primary_button() {
                 set_joy_button(btn, &mut masked_joy, false);
@@ -492,6 +524,30 @@ impl HotkeyStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triggers_passthrough_forwards_l2_r2_without_firing_rewind_or_fast_forward() {
+        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
+        sm.set_triggers_passthrough(true);
+        let t0 = Instant::now();
+        let gas = JoypadState {
+            r2: true,
+            l2: true,
+            ..JoypadState::default()
+        };
+        let u1 = sm.update(gas, SystemButtons::default(), t0);
+        assert!(u1.masked_joy.r2, "R2 must pass through to core");
+        assert!(u1.masked_joy.l2, "L2 must pass through to core");
+        assert!(!u1.fast_forward_held);
+        assert!(!u1.rewind_held);
+        assert!(u1.commands.is_empty());
+
+        // Double-tap R2 must not toggle Fast-Forward either.
+        let _ = sm.update(JoypadState::default(), SystemButtons::default(), t0 + Duration::from_millis(80));
+        let u3 = sm.update(gas, SystemButtons::default(), t0 + Duration::from_millis(160));
+        assert!(u3.masked_joy.r2);
+        assert!(!u3.commands.contains(&HotkeyCommand::FastForward));
+    }
 
     #[test]
     fn back_short_press_opens_pause_and_long_press_exits_immediately() {
