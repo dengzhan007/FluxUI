@@ -44,7 +44,7 @@ impl SysCategory {
         match self {
             SysCategory::Display => "亮度 · 滤镜 · 校色 · 边框 · 主题与动效",
             SysCategory::MainUi => "字号 · 封面样式 · 列表模式 · 音量与音效",
-            SysCategory::Game => "快进倍率 · FPS 显示 · 自动读档与保存",
+            SysCategory::Game => "快进倍率 · FPS · 自动存档 · BIOS 开机动画",
             SysCategory::Controls => "快捷键一览 · 按键映射 · 十字键防抖",
             SysCategory::Network => "Wi-Fi · 云存档方式 · Web/SMB/FTP/SSH · 蓝牙",
             SysCategory::System => "性能 · 息屏 · 灯效 · Mod · 扫描 · 关于",
@@ -94,6 +94,8 @@ pub enum SysMenuItem {
     FastForwardRate,
     ShowFps,
     AutoSaveLoad,
+    BiosBootAnim,
+    BiosBootFile,
 
     // 4. 按键与快捷键 (Controls)
     HotkeyOverview,
@@ -150,6 +152,8 @@ impl SysMenuItem {
             Self::FastForwardRate => "快进倍率",
             Self::ShowFps => "FPS 显示",
             Self::AutoSaveLoad => "自动读档 / 退出自动保存",
+            Self::BiosBootAnim => "BIOS 开机动画",
+            Self::BiosBootFile => "当前平台 BIOS 文件",
 
             Self::HotkeyOverview => "快捷键一览",
             Self::HotkeyRemap => "按键与快捷键映射",
@@ -220,7 +224,13 @@ impl SysMenuItem {
                 Self::BgmToggle,
                 Self::MainControlsHelp,
             ],
-            SysCategory::Game => vec![Self::FastForwardRate, Self::ShowFps, Self::AutoSaveLoad],
+            SysCategory::Game => vec![
+                Self::FastForwardRate,
+                Self::ShowFps,
+                Self::AutoSaveLoad,
+                Self::BiosBootAnim,
+                Self::BiosBootFile,
+            ],
             SysCategory::Controls => {
                 vec![Self::HotkeyOverview, Self::HotkeyRemap, Self::DpadDebounce]
             }
