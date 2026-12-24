@@ -3109,6 +3109,7 @@ fn core_requires_main_thread_load(core_name: &str) -> bool {
     let lower = core_name.to_ascii_lowercase();
     lower.contains("flycast")
         || lower.contains("mupen64plus_next")
+        || lower.contains("parallel_n64")
         || lower.contains("yabasanshiro")
         || lower.contains("ppsspp")
 }

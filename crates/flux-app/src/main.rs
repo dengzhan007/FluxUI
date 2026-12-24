@@ -354,6 +354,30 @@ fn run_bench_hw(core_name: &str, rom_path: &std::path::Path) -> ExitCode {
         }
     };
     let load_ms = load_t0.elapsed().as_millis();
+    if let Ok(state_path) = env::var("FLUXUI_BENCH_STATE") {
+        if !state_path.trim().is_empty() {
+            match std::fs::read(&state_path) {
+                Ok(bytes) => {
+                    let ok = core.unserialize(&bytes);
+                    eprintln!(
+                        "bench-hw: loaded state '{state_path}' ({} bytes) ok={ok}",
+                        bytes.len()
+                    );
+                }
+                Err(e) => eprintln!("bench-hw: failed to read state '{state_path}': {e}"),
+            }
+        }
+    }
+    let bench_filter = match env::var("FLUXUI_BENCH_FILTER")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "lcd3x" => flux_libretro::VideoFilter::Lcd3x,
+        "scanline" => flux_libretro::VideoFilter::Scanline,
+        "sharp" | "sharp_bilinear" => flux_libretro::VideoFilter::SharpBilinear,
+        _ => flux_libretro::VideoFilter::None,
+    };
     let fps = core.fps();
     let frame_dur = std::time::Duration::from_micros(((1_000_000.0 / fps).round() as u64).max(16_600));
     eprintln!(
@@ -405,7 +429,7 @@ fn run_bench_hw(core_name: &str, rom_path: &std::path::Path) -> ExitCode {
                     hw,
                     core.aspect_ratio(),
                     flux_libretro::AspectMode::AspectFit,
-                    flux_libretro::VideoFilter::None,
+                    bench_filter,
                     false,
                     false,
                     color,
@@ -415,7 +439,7 @@ fn run_bench_hw(core_name: &str, rom_path: &std::path::Path) -> ExitCode {
                 hw,
                 core.aspect_ratio(),
                 flux_libretro::AspectMode::AspectFit,
-                flux_libretro::VideoFilter::None,
+                bench_filter,
                 false,
                 false,
                 color,

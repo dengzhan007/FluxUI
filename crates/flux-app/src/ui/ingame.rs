@@ -575,6 +575,14 @@ const EMMC_INCOMPATIBLE_DIRECT_CORES: &[&str] = &[
     "yabasanshiro_libretro.so",
 ];
 
+/// Return whether a `HW_RENDER` core is verified safe with the shared-context SDL2 async Present
+/// thread on Pocket AIS Mali-G52 KMSDRM (`flycast`, `yabasanshiro`, `parallel_n64`).
+/// `ppsspp` segfaults / drops frames under a surfaceless core context and stays on sync swap.
+pub(crate) fn core_supports_hw_async_present(core_name: &str) -> bool {
+    let lower = core_name.to_ascii_lowercase();
+    lower.contains("flycast") || lower.contains("yabasanshiro") || lower.contains("parallel_n64")
+}
+
 /// Optional TF-card `HW_RENDER` libretro core overrides for platforms whose stock default
 /// uses standalone `emmc_bridge` (`/usr/bin/yabasanshiro`, `ppsspp`) or RetroArch (`n64`).
 pub(crate) fn optional_tf_direct_core_for_platform(platform_id: &str) -> Option<&'static str> {
@@ -1191,10 +1199,22 @@ pub fn run_ingame_loop_with_prewarm(
         }
     }
 
-    // HW_RENDER cores use a dedicated shared-EGLContext async Present thread (with automatic
-    // sync fallback if surfaceless/fence sync is unavailable or FLUXUI_HW_ASYNC_PRESENT=0).
-    // Software cores keep the existing zero-backpressure render thread.
-    let mut hw_presenter = if is_hw_render {
+    // Verified HW_RENDER cores (`flycast`, `yabasanshiro`, `parallel_n64`) use the native SDL2
+    // shared-context async Present thread (`fb=` double-buffer pageflip, `submit_ms < 0.1ms`).
+    // `ppsspp` stays on sync `SDL_GL_SwapWindow` because it requires a non-surfaceless surface.
+    let allow_hw_async = match std::env::var("FLUXUI_HW_ASYNC_PRESENT").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => {
+            let core_file = core
+                .core_path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(core.library_name());
+            core_supports_hw_async_present(core_file)
+        }
+    };
+    let mut hw_presenter = if is_hw_render && allow_hw_async {
         let hp = sdl.start_hw_async_presenter(SCREEN_W as i32, SCREEN_H as i32);
         if let Some(ref p) = hp {
             if let Some(bez) = &bezel_pixels {
@@ -4942,6 +4962,10 @@ mod tests {
             Path::new("/run/emmc-sys/usr/lib/libretro/mgba_libretro.so"),
             Path::new("/mnt/sdcard/Roms/GBA/test.gba"),
         ));
+        assert!(core_supports_hw_async_present("flycast_libretro.so"));
+        assert!(core_supports_hw_async_present("yabasanshiro_libretro.so"));
+        assert!(core_supports_hw_async_present("parallel_n64_libretro.so"));
+        assert!(!core_supports_hw_async_present("ppsspp_libretro.so"));
         assert!(platform_uses_triggers("dc"));
         assert!(platform_uses_triggers("naomi"));
         assert!(platform_uses_triggers("ps1"));

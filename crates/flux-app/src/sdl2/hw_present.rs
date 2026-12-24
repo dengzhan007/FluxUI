@@ -132,8 +132,6 @@ mod unix_hw {
     impl HwAsyncPresenter {
         /// Attempt to initialize a shared-context async Present thread using native SDL2 GL
         /// context APIs so KMSDRM `SDL_GL_SwapWindow` performs real `drmModePageFlip()` calls.
-        /// Defaults to OFF until verified tear-free & crash-free on target; set
-        /// `FLUXUI_HW_ASYNC_PRESENT=1` to enable.
         pub fn try_start(
             sdl: SdlGlFns,
             win_w: i32,
@@ -143,7 +141,7 @@ mod unix_hw {
             if sdl.window.is_null() || sdl.core_ctx.is_null() {
                 return None;
             }
-            if std::env::var("FLUXUI_HW_ASYNC_PRESENT").as_deref() != Ok("1") {
+            if std::env::var("FLUXUI_HW_ASYNC_PRESENT").as_deref() == Ok("0") {
                 return None;
             }
             let swap_interval: c_int = std::env::var("FLUXUI_SWAP_INTERVAL")
