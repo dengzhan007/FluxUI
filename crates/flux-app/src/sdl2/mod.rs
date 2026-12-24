@@ -243,6 +243,7 @@ pub enum InputAction {
     JumpPrev,       // L2 / [
     JumpNext,       // R2 / ]
     Exit,           // Start / Esc
+    Quit,           // System SDL_QUIT (SIGTERM / SIGINT / window close)
     VolumeUp,       // Volume + / =
     VolumeDown,     // Volume - / -
     PowerButton,    // Short-press KEY_POWER (116, < 900ms)
@@ -926,7 +927,7 @@ impl SdlVideo {
             };
             while poll(&mut ev) != 0 {
                 match ev.event_type() {
-                    SDL_QUIT => actions.push(InputAction::Exit),
+                    SDL_QUIT => actions.push(InputAction::Quit),
                     SDL_KEYDOWN => match ev.key_sym() {
                         SDLK_UP => actions.push(InputAction::Up),
                         SDLK_DOWN => actions.push(InputAction::Down),
