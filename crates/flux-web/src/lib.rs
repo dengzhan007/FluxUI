@@ -5259,57 +5259,48 @@ core = "mgba_libretro.so"
         let _ = fs::create_dir_all(&cfg);
         let _ = fs::create_dir_all(&games);
 
+        let base_plat = cfg.join("platforms.toml");
+        fs::write(&base_plat, "").unwrap();
         let reload_seq = Arc::new(AtomicU64::new(0));
         let ctx = WebServerContext {
-            catalog: PlatformCatalog::embedded(),
+            version: "test".into(),
+            reload_seq: Arc::clone(&reload_seq),
             user_prefs_path: cfg.join("user.toml"),
-            wallpapers_dir: root.join("Wallpapers"),
-            themes_dir: root.join("Themes"),
-            fonts_dir: root.join("Fonts"),
-            mods_dir: root.join("Mods"),
-            saves_dir: root.join("Saves"),
+            play_stats_path: cfg.join("play_stats.json"),
+            wallpapers_dir: cfg.join("wallpapers"),
+            fonts_dir: cfg.join("fonts"),
+            platforms_overlay_dir: cfg.join("platforms"),
+            base_platforms_path: base_plat,
+            themes_root: cfg.join("themes"),
+            mods_roots: vec![],
             games_dir: games.clone(),
-            bezels_dir: root.join("Bezels"),
-            cheats_dir: root.join("Cheats"),
-            cores_dir: root.join("Cores"),
-            play_stats_path: cfg.join("stats.toml"),
             cloud_config_path: cfg.join("cloud.toml"),
+            saves_dir: cfg.join("saves"),
+            bezels_dir: cfg.join("bezels"),
+            cheats_dir: cfg.join("cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
             active_platform: Arc::new(Mutex::new(None)),
-            reload_seq: reload_seq.clone(),
-            net_services: Arc::new(NetServicesManager::new(
-                games.clone(),
-                root.join("Saves"),
-                cfg.join("services.toml"),
-            )),
-            netplay: Arc::new(NetplayManager::new()),
-            fan_config_path: cfg.join("fan.toml"),
-            ota_state_path: cfg.join("ota.toml"),
-            ota_download_dir: root.join("ota"),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+            netplay: NetplayManager::new(),
         };
 
-        let handle = spawn_server(
-            WebConfig {
-                bind_addr: "127.0.0.1".into(),
-                port: 0,
-                display_url: None,
-            },
-            ctx,
-        )
-        .expect("spawn_server");
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
         let port = handle.port;
 
-        // 1. Initial GET /api/bios shows ps1 missing required BIOS
+        // 1. Initial GET /api/bios shows segacd missing required BIOS
         let (code, body) = http_call(port, "GET", "/api/bios", &[], &[]);
         assert_eq!(code, 200, "GET /api/bios failed: {body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["bios_boot_anim"], false);
-        let ps1 = v["platforms"]
+        let scd = v["platforms"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|p| p["platform_id"] == "ps1")
+            .find(|p| p["platform_id"] == "segacd")
             .unwrap();
-        assert!(ps1["required_missing"].as_u64().unwrap() >= 1);
+        assert_eq!(scd["status"], "missing");
 
         // 2. Reject path traversal upload
         let (code, _) = http_call(
@@ -5331,7 +5322,7 @@ core = "mgba_libretro.so"
             &dummy_bios,
         );
         assert_eq!(code, 200, "upload failed: {body}");
-        assert!(root.join("BIOS/scph5501.bin").is_file());
+        assert!(root.join("Bios/scph5501.bin").is_file());
 
         // 4. Configure bios_boot_anim + platform_bios_files
         let cfg_body = serde_json::to_vec(&json!({
@@ -5369,7 +5360,7 @@ core = "mgba_libretro.so"
             &[],
         );
         assert_eq!(code, 200, "delete failed: {body}");
-        assert!(!root.join("BIOS/scph5501.bin").exists());
+        assert!(!root.join("Bios/scph5501.bin").exists());
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);
