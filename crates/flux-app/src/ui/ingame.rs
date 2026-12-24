@@ -985,7 +985,7 @@ pub fn run_ingame_loop_with_prewarm(
     let mut shader_panel_wait_release = false;
     let mut prev_shader_panel_key: Option<DisplayPanelRenderKey> = None;
     let mut pause_popup_anim = super::state::PopupAnim::default();
-    let mut power_popup_anim = super::state::PopupAnim::default();
+    let mut power_popup_anim = super::state::PopupAnim::with_slide(-28);
     let mut shader_panel_anim = super::state::PopupAnim::default();
     let mut prev_pause_sub_key: u8 = 0;
     let mut prev_power_open = false;

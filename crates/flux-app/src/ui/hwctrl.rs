@@ -42,6 +42,11 @@ const GPU_BALANCED_MAX_HZ: u64 = 600_000_000;
 const GPU_PERFORMANCE_MIN_HZ: u64 = 500_000_000;
 const GPU_PERFORMANCE_MAX_HZ: u64 = 800_000_000;
 
+// Verified Pocket AIS (RK3562) DMC (DDR memory controller) OPPs:
+// 324 / 528 / 780 / 798 MHz
+const DMC_POWERSAVE_MAX_HZ: u64 = 528_000_000;
+const DMC_PERFORMANCE_MIN_HZ: u64 = 528_000_000;
+
 /// Resolve the effective CPU/GPU performance profile for the current context with strict 3-level
 /// in-game precedence:
 /// 1. Per-game override (`game_override`, ignoring `Auto`)
@@ -590,6 +595,88 @@ pub fn apply_gpu_sleep_profile_in(root: &Path) -> bool {
     fs::write(gpu_dir.join("governor"), format!("{gov}\n")).is_ok()
 }
 
+pub fn discover_dmc_devfreq_in(root: &Path) -> Option<PathBuf> {
+    let candidate = root.join("dmc");
+    if candidate.join("governor").exists() {
+        return Some(candidate);
+    }
+    let entries = fs::read_dir(root).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("dmc"))
+                && p.join("governor").exists()
+        })
+        .collect();
+    dirs.sort();
+    dirs.into_iter().next()
+}
+
+pub fn choose_dmc_governor(profile: PerfProfile, available: &str) -> &'static str {
+    let prefs: &[&'static str] = match profile {
+        PerfProfile::Auto
+        | PerfProfile::PowerSave
+        | PerfProfile::Balanced
+        | PerfProfile::Performance => &["dmc_ondemand", "simple_ondemand", "powersave"],
+        PerfProfile::Max => &["performance", "dmc_ondemand", "simple_ondemand"],
+    };
+    pick_governor(prefs, available)
+}
+
+pub fn apply_dmc_perf_profile_in(root: &Path, profile: PerfProfile) -> bool {
+    let Some(dmc_dir) = discover_dmc_devfreq_in(root) else {
+        return false;
+    };
+    let avail = fs::read_to_string(dmc_dir.join("available_governors")).unwrap_or_default();
+    let gov = choose_dmc_governor(profile, &avail);
+    let opps_raw = fs::read_to_string(dmc_dir.join("available_frequencies")).unwrap_or_default();
+    let opps = parse_opp_frequencies(&opps_raw);
+    if let (Some(&min_opp), Some(&max_opp)) = (opps.first(), opps.last()) {
+        let (target_min, target_max) = match profile {
+            PerfProfile::PowerSave => (
+                min_opp,
+                nearest_opp_at_or_below(&opps, DMC_POWERSAVE_MAX_HZ).unwrap_or(max_opp),
+            ),
+            PerfProfile::Auto | PerfProfile::Balanced => (min_opp, max_opp),
+            PerfProfile::Performance => (
+                nearest_opp_at_or_above(&opps, DMC_PERFORMANCE_MIN_HZ).unwrap_or(min_opp),
+                max_opp,
+            ),
+            PerfProfile::Max => (max_opp, max_opp),
+        };
+        let safe_max = target_max.max(target_min);
+        write_freq_bounds(
+            &dmc_dir.join("min_freq"),
+            &dmc_dir.join("max_freq"),
+            target_min,
+            safe_max,
+        );
+    }
+    fs::write(dmc_dir.join("governor"), format!("{gov}\n")).is_ok()
+}
+
+pub fn apply_dmc_sleep_profile_in(root: &Path) -> bool {
+    let Some(dmc_dir) = discover_dmc_devfreq_in(root) else {
+        return false;
+    };
+    let avail = fs::read_to_string(dmc_dir.join("available_governors")).unwrap_or_default();
+    let gov = pick_governor(&["powersave", "dmc_ondemand", "simple_ondemand"], &avail);
+    let opps_raw = fs::read_to_string(dmc_dir.join("available_frequencies")).unwrap_or_default();
+    let opps = parse_opp_frequencies(&opps_raw);
+    if let Some(&min_opp) = opps.first() {
+        write_freq_bounds(
+            &dmc_dir.join("min_freq"),
+            &dmc_dir.join("max_freq"),
+            min_opp,
+            min_opp,
+        );
+    }
+    fs::write(dmc_dir.join("governor"), format!("{gov}\n")).is_ok()
+}
+
 fn apply_perf_state(profile: PerfProfile, is_sleep: bool) -> usize {
     let mut guard = LAST_APPLIED_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let key = (profile, is_sleep);
@@ -598,11 +685,15 @@ fn apply_perf_state(profile: PerfProfile, is_sleep: bool) -> usize {
     }
     let applied = if is_sleep {
         let n = apply_sleep_profile_in(&cpufreq_root());
-        let _ = apply_gpu_sleep_profile_in(&devfreq_root());
+        let devfreq = devfreq_root();
+        let _ = apply_gpu_sleep_profile_in(&devfreq);
+        let _ = apply_dmc_sleep_profile_in(&devfreq);
         n
     } else {
         let n = apply_perf_profile_in(&cpufreq_root(), profile);
-        let _ = apply_gpu_perf_profile_in(&devfreq_root(), profile);
+        let devfreq = devfreq_root();
+        let _ = apply_gpu_perf_profile_in(&devfreq, profile);
+        let _ = apply_dmc_perf_profile_in(&devfreq, profile);
         n
     };
     *guard = Some(key);
@@ -939,8 +1030,10 @@ mod tests {
         let root = make_tmp_dir("opp_gpu");
         let pol0 = root.join("cpufreq/policy0");
         let gpu = root.join("devfreq/ff320000.gpu");
+        let dmc = root.join("devfreq/dmc");
         fs::create_dir_all(&pol0).unwrap();
         fs::create_dir_all(&gpu).unwrap();
+        fs::create_dir_all(&dmc).unwrap();
 
         fs::write(
             pol0.join("scaling_available_governors"),
@@ -972,6 +1065,20 @@ mod tests {
         fs::write(gpu.join("max_freq"), "900000000\n").unwrap();
         fs::write(gpu.join("cur_freq"), "300000000\n").unwrap();
 
+        fs::write(
+            dmc.join("available_governors"),
+            "dmc_ondemand userspace powersave performance simple_ondemand\n",
+        )
+        .unwrap();
+        fs::write(
+            dmc.join("available_frequencies"),
+            "324000000 528000000 780000000 798000000\n",
+        )
+        .unwrap();
+        fs::write(dmc.join("governor"), "dmc_ondemand\n").unwrap();
+        fs::write(dmc.join("min_freq"), "324000000\n").unwrap();
+        fs::write(dmc.join("max_freq"), "798000000\n").unwrap();
+
         // 1. PowerSave: CPU schedutil 408–1008 MHz, GPU simple_ondemand 300–400 MHz
         assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::PowerSave), 1);
         assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::PowerSave));
@@ -1002,25 +1109,33 @@ mod tests {
         assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "500000000");
         assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "800000000");
 
-        // 4. Max: CPU performance 2016 MHz locked, GPU performance 900 MHz locked
+        // 4. Max: CPU performance 2016 MHz locked, GPU performance 900 MHz locked, DMC performance 798 MHz locked
         assert_eq!(apply_perf_profile_in(&pol0, PerfProfile::Max), 1);
         assert!(apply_gpu_perf_profile_in(&root.join("devfreq"), PerfProfile::Max));
+        assert!(apply_dmc_perf_profile_in(&root.join("devfreq"), PerfProfile::Max));
         assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "performance");
         assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "2016000");
         assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "2016000");
         assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "performance");
         assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "900000000");
         assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "900000000");
+        assert_eq!(fs::read_to_string(dmc.join("governor")).unwrap().trim(), "performance");
+        assert_eq!(fs::read_to_string(dmc.join("min_freq")).unwrap().trim(), "798000000");
+        assert_eq!(fs::read_to_string(dmc.join("max_freq")).unwrap().trim(), "798000000");
 
-        // 5. Dedicated Sleep: CPU powersave 408 MHz locked, GPU powersave 300 MHz locked
+        // 5. Dedicated Sleep: CPU powersave 408 MHz locked, GPU powersave 300 MHz locked, DMC powersave 324 MHz locked
         assert_eq!(apply_sleep_profile_in(&pol0), 1);
         assert!(apply_gpu_sleep_profile_in(&root.join("devfreq")));
+        assert!(apply_dmc_sleep_profile_in(&root.join("devfreq")));
         assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "powersave");
         assert_eq!(fs::read_to_string(pol0.join("scaling_min_freq")).unwrap().trim(), "408000");
         assert_eq!(fs::read_to_string(pol0.join("scaling_max_freq")).unwrap().trim(), "408000");
         assert_eq!(fs::read_to_string(gpu.join("governor")).unwrap().trim(), "powersave");
         assert_eq!(fs::read_to_string(gpu.join("min_freq")).unwrap().trim(), "300000000");
         assert_eq!(fs::read_to_string(gpu.join("max_freq")).unwrap().trim(), "300000000");
+        assert_eq!(fs::read_to_string(dmc.join("governor")).unwrap().trim(), "powersave");
+        assert_eq!(fs::read_to_string(dmc.join("min_freq")).unwrap().trim(), "324000000");
+        assert_eq!(fs::read_to_string(dmc.join("max_freq")).unwrap().trim(), "324000000");
 
         let (gpu_gov, gpu_mhz) = read_gpu_freq_info_in(&root.join("devfreq"));
         assert_eq!(gpu_gov, "powersave");

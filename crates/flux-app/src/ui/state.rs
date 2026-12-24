@@ -261,12 +261,23 @@ impl Default for PopupAnim {
     fn default() -> Self {
         Self {
             started_at: None,
-            max_slide_px: 24,
+            max_slide_px: 28,
         }
     }
 }
 
 impl PopupAnim {
+    pub fn with_slide(max_slide_px: i32) -> Self {
+        Self {
+            started_at: None,
+            max_slide_px,
+        }
+    }
+
+    pub fn set_slide_px(&mut self, max_slide_px: i32) {
+        self.max_slide_px = max_slide_px;
+    }
+
     pub fn trigger(&mut self, now: Instant) {
         self.started_at = Some(now);
     }
@@ -278,10 +289,10 @@ impl PopupAnim {
     pub fn duration_ms(speed: AnimationSpeed, ingame: bool) -> u64 {
         match (speed, ingame) {
             (AnimationSpeed::Off, _) => 0,
-            (AnimationSpeed::Fast, false) => 95,
-            (AnimationSpeed::Fast, true) => 85,
-            (AnimationSpeed::Full, false) => 160,
-            (AnimationSpeed::Full, true) => 140,
+            (AnimationSpeed::Fast, false) => 120,
+            (AnimationSpeed::Fast, true) => 110,
+            (AnimationSpeed::Full, false) => 280,
+            (AnimationSpeed::Full, true) => 250,
         }
     }
 
@@ -349,16 +360,16 @@ impl OsdAnim {
     pub fn enter_ms(speed: AnimationSpeed) -> u64 {
         match speed {
             AnimationSpeed::Off => 0,
-            AnimationSpeed::Fast => 80,
-            AnimationSpeed::Full => 130,
+            AnimationSpeed::Fast => 105,
+            AnimationSpeed::Full => 220,
         }
     }
 
     pub fn exit_ms(speed: AnimationSpeed) -> u64 {
         match speed {
             AnimationSpeed::Off => 0,
-            AnimationSpeed::Fast => 90,
-            AnimationSpeed::Full => 160,
+            AnimationSpeed::Fast => 115,
+            AnimationSpeed::Full => 240,
         }
     }
 
@@ -3425,15 +3436,24 @@ mod tests {
         let (a_off, dy_off, active_off) = pop.sample(t0, AnimationSpeed::Off, false);
         assert_eq!((a_off, dy_off, active_off), (1.0, 0, false));
 
-        // Full starts slid down + transparent, eases smoothly, and settles at 160ms
+        // Full starts slid down + transparent, eases smoothly, and settles at 280ms
         let (a0, dy0, act0) = pop.sample(t0, AnimationSpeed::Full, false);
-        assert!(act0 && a0 < 0.05 && dy0 == 24);
+        assert!(act0 && a0 < 0.05 && dy0 == 28);
         let (a_mid, dy_mid, act_mid) =
-            pop.sample(t0 + Duration::from_millis(80), AnimationSpeed::Full, false);
+            pop.sample(t0 + Duration::from_millis(140), AnimationSpeed::Full, false);
         assert!(act_mid && a_mid > 0.8 && dy_mid < 6);
         let (a_end, dy_end, act_end) =
-            pop.sample(t0 + Duration::from_millis(170), AnimationSpeed::Full, false);
+            pop.sample(t0 + Duration::from_millis(290), AnimationSpeed::Full, false);
         assert_eq!((a_end, dy_end, act_end), (1.0, 0, false));
+
+        // Power menu slides down from top (negative max_slide_px)
+        let mut pwr = PopupAnim::with_slide(-28);
+        pwr.trigger(t0);
+        let (_, pwr_dy0, pwr_act0) = pwr.sample(t0, AnimationSpeed::Full, true);
+        assert!(pwr_act0 && pwr_dy0 == -28);
+        let (_, pwr_dy_end, pwr_act_end) =
+            pwr.sample(t0 + Duration::from_millis(260), AnimationSpeed::Full, true);
+        assert!(!pwr_act_end && pwr_dy_end == 0);
 
         // OSD enter, repeat hold reset (no replay), lerp, and exit fade to None
         let mut osd = OsdAnim::default();
@@ -3441,21 +3461,21 @@ mod tests {
         let s0 = osd.tick(t0, 0.016, AnimationSpeed::Full).unwrap();
         assert!(s0.3 && s0.1 == -18);
         let s_hold = osd
-            .tick(t0 + Duration::from_millis(200), 0.016, AnimationSpeed::Full)
+            .tick(t0 + Duration::from_millis(260), 0.016, AnimationSpeed::Full)
             .unwrap();
         assert!(!s_hold.3 && (s_hold.0 - 1.0).abs() < 0.001 && s_hold.1 == 0);
         // Repeat press updates target smoothly without replaying enter
-        osd.show(60, t0 + Duration::from_millis(300), AnimationSpeed::Full);
+        osd.show(60, t0 + Duration::from_millis(350), AnimationSpeed::Full);
         let s_rep = osd
-            .tick(t0 + Duration::from_millis(316), 0.016, AnimationSpeed::Full)
+            .tick(t0 + Duration::from_millis(366), 0.016, AnimationSpeed::Full)
             .unwrap();
         assert!(s_rep.3 && s_rep.1 == 0 && s_rep.2 > 50.0 && s_rep.2 < 60.0);
         // Expire hold -> exit phase -> hidden (None)
         let s_exit = osd
-            .tick(t0 + Duration::from_millis(2000), 0.016, AnimationSpeed::Full)
+            .tick(t0 + Duration::from_millis(2100), 0.016, AnimationSpeed::Full)
             .unwrap();
         assert!(s_exit.3);
-        let s_done = osd.tick(t0 + Duration::from_millis(2200), 0.016, AnimationSpeed::Full);
+        let s_done = osd.tick(t0 + Duration::from_millis(2400), 0.016, AnimationSpeed::Full);
         assert!(s_done.is_none());
 
         // Off mode clears immediately after hold

@@ -730,6 +730,10 @@ pub fn run_ui(
         if next_overlay_key != state.active_overlay_key {
             state.active_overlay_key = next_overlay_key;
             if next_overlay_key != 0 {
+                // Power menu slides down from the top; other modals slide up smoothly.
+                state
+                    .popup_anim
+                    .set_slide_px(if next_overlay_key == 12 { -28 } else { 28 });
                 state.popup_anim.trigger(now_tick);
             } else {
                 state.popup_anim.clear();
