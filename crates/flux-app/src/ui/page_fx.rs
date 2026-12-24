@@ -320,6 +320,18 @@ pub fn render_launch_transition_frame(
     progress: f32,
     accent: u32,
 ) {
+    render_launch_transition_frame_rotated(canvas, snapshot, style, dir, progress, accent, false);
+}
+
+pub fn render_launch_transition_frame_rotated(
+    canvas: &mut Canvas,
+    snapshot: &[u32],
+    style: LaunchTransitionStyle,
+    dir: LaunchTransitionDir,
+    progress: f32,
+    accent: u32,
+    tate_ccw90: bool,
+) {
     let p = progress.clamp(0.0, 1.0);
     // `collapse` is 0.0 at full frame, 1.0 at pure black.
     // - Crt: EnterGame powers ON (1.0 -> 0.0 开屏展开); ExitGame powers OFF (0.0 -> 1.0 息屏收束).
@@ -345,14 +357,22 @@ pub fn render_launch_transition_frame(
     }
 
     match style {
-        LaunchTransitionStyle::Crt => render_crt_transition_frame(canvas, snapshot, collapse, accent),
+        LaunchTransitionStyle::Crt => {
+            render_crt_transition_frame(canvas, snapshot, collapse, accent, tate_ccw90)
+        }
         LaunchTransitionStyle::HandheldLcd => {
             render_handheld_lcd_transition_frame(canvas, snapshot, collapse)
         }
     }
 }
 
-fn render_crt_transition_frame(canvas: &mut Canvas, snapshot: &[u32], collapse: f32, accent: u32) {
+fn render_crt_transition_frame(
+    canvas: &mut Canvas,
+    snapshot: &[u32],
+    collapse: f32,
+    accent: u32,
+    tate_ccw90: bool,
+) {
     const BLACK: u32 = 0xFF00_0000;
     canvas.pixels.fill(BLACK);
 
@@ -361,15 +381,16 @@ fn render_crt_transition_frame(canvas: &mut Canvas, snapshot: &[u32], collapse: 
     let phosphor_tint = lerp_argb(0xFFFF_FFFF, accent | 0xFF00_0000, 0.28);
 
     if collapse < 0.65 {
-        // Phase 1: Vertical deflection collapse toward center scanline with slight horizontal pinch
-        // and intensifying phosphor bloom as beam energy concentrates into fewer lines.
         let t1 = (collapse / 0.65).clamp(0.0, 1.0);
         let smooth = t1 * t1 * (3.0 - 2.0 * t1);
-        let scale_y = (1.0 - smooth).max(0.006);
-        let scale_x = 1.0 - 0.08 * t1 * t1;
+        let (scale_x, scale_y) = if tate_ccw90 {
+            ((1.0 - smooth).max(0.006), 1.0 - 0.08 * t1 * t1)
+        } else {
+            (1.0 - 0.08 * t1 * t1, (1.0 - smooth).max(0.006))
+        };
 
         let half_h = ((SCREEN_H as f32 * 0.5) * scale_y).round().max(1.0) as i32;
-        let half_w = ((SCREEN_W as f32 * 0.5) * scale_x).round().max(2.0) as i32;
+        let half_w = ((SCREEN_W as f32 * 0.5) * scale_x).round().max(1.0) as i32;
         let y0 = (cy - half_h).max(0);
         let y1 = (cy + half_h).min(SCREEN_H as i32 - 1);
         let x0 = (cx - half_w).max(0);
@@ -377,7 +398,6 @@ fn render_crt_transition_frame(canvas: &mut Canvas, snapshot: &[u32], collapse: 
         let dst_h = (y1 - y0 + 1).max(1) as usize;
         let dst_w = (x1 - x0 + 1).max(1) as usize;
 
-        // Additive brightness boost concentrates near the end of vertical collapse.
         let boost = (t1 * t1 * 150.0).round() as u32;
 
         for dy in 0..dst_h {
@@ -396,19 +416,26 @@ fn render_crt_transition_frame(canvas: &mut Canvas, snapshot: &[u32], collapse: 
             }
         }
 
-        // Subtle 1px phosphor edge highlight on top and bottom edges of the collapsing raster.
         let edge_a = ((t1 * 190.0).round() as u32).clamp(0, 220);
         if edge_a > 0 {
             let edge_col = (edge_a << 24) | (phosphor_tint & 0x00FF_FFFF);
-            for &ey in &[y0, y1] {
-                let row = ey as usize * SCREEN_W;
-                for px in (x0 as usize)..=(x1 as usize) {
-                    canvas.pixels[row + px] = blend_pixel(canvas.pixels[row + px], edge_col);
+            if tate_ccw90 {
+                for py in (y0 as usize)..=(y1 as usize) {
+                    let row = py * SCREEN_W;
+                    for &ex in &[x0 as usize, x1 as usize] {
+                        canvas.pixels[row + ex] = blend_pixel(canvas.pixels[row + ex], edge_col);
+                    }
+                }
+            } else {
+                for &ey in &[y0, y1] {
+                    let row = ey as usize * SCREEN_W;
+                    for px in (x0 as usize)..=(x1 as usize) {
+                        canvas.pixels[row + px] = blend_pixel(canvas.pixels[row + px], edge_col);
+                    }
                 }
             }
         }
     } else {
-        // Phase 2: Bright horizontal scanline collapses into a glowing center phosphor dot & fades out.
         let t2 = ((collapse - 0.65) / 0.35).clamp(0.0, 1.0);
         let env = (1.0 - t2 * t2).clamp(0.0, 1.0);
         if env <= 0.01 {
@@ -416,35 +443,67 @@ fn render_crt_transition_frame(canvas: &mut Canvas, snapshot: &[u32], collapse: 
         }
 
         let inv = 1.0 - t2;
-        let half_w = ((SCREEN_W as f32 * 0.46) * inv * inv).round() as i32;
         let rgb = phosphor_tint & 0x00FF_FFFF;
 
-        // Horizontal glowing line (2px core + soft 2px vertical halo)
-        if half_w > 0 {
-            let lx0 = (cx - half_w).max(0);
-            let lx1 = (cx + half_w).min(SCREEN_W as i32 - 1);
-            let half_f = (half_w as f32).max(1.0);
-            for oy in -2i32..=2 {
-                let py = cy + oy;
-                if py < 0 || py >= SCREEN_H as i32 {
-                    continue;
+        if tate_ccw90 {
+            let half_h = ((SCREEN_H as f32 * 0.46) * inv * inv).round() as i32;
+            if half_h > 0 {
+                let ly0 = (cy - half_h).max(0);
+                let ly1 = (cy + half_h).min(SCREEN_H as i32 - 1);
+                let half_f = (half_h as f32).max(1.0);
+                for py in ly0..=ly1 {
+                    let v_dist = ((py - cy).abs() as f32 / half_f).clamp(0.0, 1.0);
+                    let v_falloff = 1.0 - 0.65 * v_dist * v_dist;
+                    let row = py as usize * SCREEN_W;
+                    for ox in -2i32..=2 {
+                        let px = cx + ox;
+                        if px < 0 || px >= SCREEN_W as i32 {
+                            continue;
+                        }
+                        let h_falloff = match ox.abs() {
+                            0 => 1.0f32,
+                            1 => 0.65,
+                            _ => 0.25,
+                        };
+                        let a = (255.0 * env * h_falloff * v_falloff)
+                            .round()
+                            .clamp(0.0, 255.0) as u32;
+                        if a > 0 {
+                            let src = (a << 24) | rgb;
+                            canvas.pixels[row + px as usize] =
+                                blend_pixel(canvas.pixels[row + px as usize], src);
+                        }
+                    }
                 }
-                let v_falloff = match oy.abs() {
-                    0 => 1.0f32,
-                    1 => 0.65,
-                    _ => 0.25,
-                };
-                let row = py as usize * SCREEN_W;
-                for px in lx0..=lx1 {
-                    let h_dist = ((px - cx).abs() as f32 / half_f).clamp(0.0, 1.0);
-                    let h_falloff = 1.0 - 0.65 * h_dist * h_dist;
-                    let a = (255.0 * env * v_falloff * h_falloff)
-                        .round()
-                        .clamp(0.0, 255.0) as u32;
-                    if a > 0 {
-                        let src = (a << 24) | rgb;
-                        canvas.pixels[row + px as usize] =
-                            blend_pixel(canvas.pixels[row + px as usize], src);
+            }
+        } else {
+            let half_w = ((SCREEN_W as f32 * 0.46) * inv * inv).round() as i32;
+            if half_w > 0 {
+                let lx0 = (cx - half_w).max(0);
+                let lx1 = (cx + half_w).min(SCREEN_W as i32 - 1);
+                let half_f = (half_w as f32).max(1.0);
+                for oy in -2i32..=2 {
+                    let py = cy + oy;
+                    if py < 0 || py >= SCREEN_H as i32 {
+                        continue;
+                    }
+                    let v_falloff = match oy.abs() {
+                        0 => 1.0f32,
+                        1 => 0.65,
+                        _ => 0.25,
+                    };
+                    let row = py as usize * SCREEN_W;
+                    for px in lx0..=lx1 {
+                        let h_dist = ((px - cx).abs() as f32 / half_f).clamp(0.0, 1.0);
+                        let h_falloff = 1.0 - 0.65 * h_dist * h_dist;
+                        let a = (255.0 * env * v_falloff * h_falloff)
+                            .round()
+                            .clamp(0.0, 255.0) as u32;
+                        if a > 0 {
+                            let src = (a << 24) | rgb;
+                            canvas.pixels[row + px as usize] =
+                                blend_pixel(canvas.pixels[row + px as usize], src);
+                        }
                     }
                 }
             }
@@ -809,5 +868,24 @@ mod tests {
             0xFF38_BDF8,
         );
         assert_eq!(canvas.pixels[0], 0xFF80_8080);
+    }
+
+    #[test]
+    fn crt_tate_ccw90_collapses_into_vertical_beam() {
+        let mut canvas = Canvas::new();
+        let snapshot = vec![0xFF40_6080; SCREEN_W * SCREEN_H];
+        render_launch_transition_frame_rotated(
+            &mut canvas,
+            &snapshot,
+            LaunchTransitionStyle::Crt,
+            LaunchTransitionDir::ExitGame,
+            0.75,
+            0xFF38_BDF8,
+            true,
+        );
+        let cx = SCREEN_W / 2;
+        let cy = SCREEN_H / 2;
+        assert_ne!(canvas.pixels[(cy - 80) * SCREEN_W + cx], 0xFF00_0000);
+        assert_eq!(canvas.pixels[cy * SCREEN_W + (cx - 120)], 0xFF00_0000);
     }
 }

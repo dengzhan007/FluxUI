@@ -8,7 +8,9 @@
 //! Reuses FluxUI's existing KMSDRM/GLES2 `SdlVideo`, `Canvas`, `AudioEngine`, and `evdev`
 //! devices with zero display/audio teardown or reconnect flicker.
 
-use super::controls::{CapturePollResult, RemapMenuState, apply_controls, render_remap_submenu};
+use super::controls::{
+    CapturePollResult, RemapMenuState, apply_controls, render_remap_submenu, rotate_joypad_ccw90,
+};
 use super::guide::{GuideReaderState, find_guide_files, render_guide_reader};
 use super::hotkeys::{HotkeyCommand, HotkeyStateMachine};
 use super::menu::{PowerAction, PowerMenuState};
@@ -866,7 +868,7 @@ fn run_ingame_sleep(
         &platform.id,
         wake_ctx,
     );
-    if state.user_prefs.led_enabled {
+    if state.user_prefs.led_enabled && !state.user_prefs.led_off_in_game {
         led.brightness(state.user_prefs.effective_led_brightness());
         let lcol = state.active_led_color().to_string();
         led.mode(&lcol);
@@ -958,6 +960,8 @@ pub fn run_ingame_loop_with_prewarm(
     let saves_root = saves_root_dir();
     let (sram_path, _) = rom_save_paths(&saves_root, &platform.id, &game.rom_path);
     let rom_key = game.rom_path.to_string_lossy().into_owned();
+    let mut tate_mode = state.user_prefs.is_game_tate(&rom_key);
+    core.set_extra_rotation(if tate_mode { 1 } else { 0 });
     let platform_perf_hint = platform
         .perf_profile
         .as_deref()
@@ -1200,7 +1204,7 @@ pub fn run_ingame_loop_with_prewarm(
                     super::page_fx::LaunchTransitionDir::ExitGame
                 }
             };
-            super::play_launch_transition_with_style(
+            super::play_launch_transition_with_style_rotated(
                 sdl,
                 canvas,
                 fx_style,
@@ -1208,6 +1212,7 @@ pub fn run_ingame_loop_with_prewarm(
                 enter_dir,
                 accent,
                 true,
+                tate_mode,
             );
         }
     }
@@ -2025,10 +2030,13 @@ pub fn run_ingame_loop_with_prewarm(
                                     // Physical X button: jump to 16-button remap & hotkey editor
                                     InputAction::ToggleTheme => {
                                         trigger_sfx(state, audio, SfxKind::Confirm);
+                                        let ctrl_key = flux_mod::UserPrefs::control_profile_key(
+                                            &rom_key, tate_mode,
+                                        );
                                         let has_override =
-                                            state.user_prefs.game_controls.contains_key(&rom_key);
+                                            state.user_prefs.game_controls.contains_key(&ctrl_key);
                                         remap_menu = Some(RemapMenuState::new(
-                                            rom_key.clone(),
+                                            ctrl_key,
                                             has_override,
                                         ));
                                         pause_dirty = 2;
@@ -2769,6 +2777,21 @@ pub fn run_ingame_loop_with_prewarm(
                                             );
                                             state.save_user_prefs();
                                         }
+                                        DisplayPanelItem::TateRotate => {
+                                            tate_mode = !tate_mode;
+                                            state.user_prefs.set_game_tate(&rom_key, tate_mode);
+                                            state.save_user_prefs();
+                                            core.set_extra_rotation(if tate_mode { 1 } else { 0 });
+                                            reset_blend = true;
+                                            ingame_toast = Some((
+                                                if tate_mode {
+                                                    "竖屏旋转 (TATE): 逆时针 90°（方向键已同步旋转）".to_string()
+                                                } else {
+                                                    "竖屏旋转 (TATE): 关闭".to_string()
+                                                },
+                                                Instant::now() + Duration::from_millis(1600),
+                                            ));
+                                        }
                                         DisplayPanelItem::Bezel => {
                                             let mut opts: Vec<Option<String>> =
                                                 vec![Some("off".to_string()), None];
@@ -2939,8 +2962,14 @@ pub fn run_ingame_loop_with_prewarm(
                     "FluxUI fast-resume: game ran 180 frames stably; cleared attempting fuse"
                 );
             }
-            let active_ctrl = state.user_prefs.effective_control_profile(&rom_key);
-            core_joy = apply_controls(core_joy, active_ctrl, control_frame_counter, fps);
+            let ctrl_key = flux_mod::UserPrefs::control_profile_key(&rom_key, tate_mode);
+            let active_ctrl = state.user_prefs.effective_control_profile(&ctrl_key);
+            let base_joy = if tate_mode {
+                rotate_joypad_ccw90(core_joy)
+            } else {
+                core_joy
+            };
+            core_joy = apply_controls(base_joy, active_ctrl, control_frame_counter, fps);
 
             if rewind_active && rewind_thread.is_disabled() {
                 rewind_active = false;
@@ -3113,6 +3142,7 @@ pub fn run_ingame_loop_with_prewarm(
                 filter: active_filter,
                 blend: active_blend,
                 aspect: session.aspect_mode,
+                tate_mode,
                 bezel_label: active_bezel_label.clone(),
                 reflective_bezel: state.user_prefs.reflective_bezel,
                 handheld_color: state.user_prefs.display_color.handheld_color,
@@ -3186,6 +3216,7 @@ pub fn run_ingame_loop_with_prewarm(
                         blend: active_blend,
                         lcd_response,
                         aspect: session.aspect_mode,
+                        tate_mode,
                         bezel_label: &active_bezel_label,
                         reflective_bezel: state.user_prefs.reflective_bezel,
                         handheld_color: state.user_prefs.display_color.handheld_color,
@@ -3324,7 +3355,7 @@ pub fn run_ingame_loop_with_prewarm(
                         super::page_fx::LaunchTransitionDir::EnterGame
                     }
                 };
-                super::play_launch_transition_with_style(
+                super::play_launch_transition_with_style_rotated(
                     sdl,
                     canvas,
                     fx_style,
@@ -3332,6 +3363,7 @@ pub fn run_ingame_loop_with_prewarm(
                     exit_dir,
                     accent,
                     false,
+                    tate_mode,
                 );
             }
         }
@@ -3447,6 +3479,7 @@ enum DisplayPanelItem {
     ShaderFilter,
     FrameBlend,
     AspectRatio,
+    TateRotate,
     Bezel,
     DynamicBezel,
     HandheldColor,
@@ -3459,6 +3492,7 @@ fn display_panel_items(platform_id: &str) -> Vec<DisplayPanelItem> {
         DisplayPanelItem::ShaderFilter,
         DisplayPanelItem::FrameBlend,
         DisplayPanelItem::AspectRatio,
+        DisplayPanelItem::TateRotate,
         DisplayPanelItem::Bezel,
         DisplayPanelItem::DynamicBezel,
         DisplayPanelItem::HandheldColor,
@@ -3492,6 +3526,7 @@ struct DisplayPanelRenderKey {
     filter: flux_libretro::VideoFilter,
     blend: flux_libretro::FrameBlend,
     aspect: AspectMode,
+    tate_mode: bool,
     bezel_label: String,
     reflective_bezel: bool,
     handheld_color: flux_mod::HandheldColorMode,
@@ -3533,6 +3568,7 @@ struct DisplayPanelView<'a> {
     blend: flux_libretro::FrameBlend,
     lcd_response: flux_libretro::LcdResponse,
     aspect: AspectMode,
+    tate_mode: bool,
     bezel_label: &'a str,
     reflective_bezel: bool,
     handheld_color: flux_mod::HandheldColorMode,
@@ -3640,6 +3676,10 @@ fn render_shader_panel_overlay(
             DisplayPanelItem::AspectRatio => (
                 "画面比例",
                 format!("◀  {}  ▶", view.aspect.label()),
+            ),
+            DisplayPanelItem::TateRotate => (
+                "竖屏旋转 (TATE)",
+                format!("◀  {}  ▶", if view.tate_mode { "逆时针 90°" } else { "关闭" }),
             ),
             DisplayPanelItem::Bezel => (
                 "遮罩",
@@ -4751,10 +4791,11 @@ mod tests {
     #[test]
     fn live_display_panel_items_and_rendering_work_for_gb_and_non_gb() {
         let gba_items = display_panel_items("gba");
-        assert_eq!(gba_items.len(), 7);
+        assert_eq!(gba_items.len(), 8);
+        assert!(gba_items.contains(&DisplayPanelItem::TateRotate));
         assert!(!gba_items.contains(&DisplayPanelItem::GbPalette));
         let gb_items = display_panel_items("gb");
-        assert_eq!(gb_items.len(), 8);
+        assert_eq!(gb_items.len(), 9);
         assert!(gb_items.contains(&DisplayPanelItem::GbPalette));
 
         assert_eq!(format_panel_bezel_label(false, None), "关闭");
@@ -4773,6 +4814,7 @@ mod tests {
             blend: flux_libretro::FrameBlend::Ghosting,
             lcd_response: flux_libretro::LcdResponse::Dmg,
             aspect: AspectMode::SmartInteger,
+            tate_mode: false,
             bezel_label: "sp_black",
             reflective_bezel: true,
             handheld_color: flux_mod::HandheldColorMode::Auto,
