@@ -1,6 +1,6 @@
 //! In-process libretro game loop, data-driven hotkey state machine, linkSlot-aligned 7-item
 //! native pause menu (`即时存档相册` / `金手指` / `查看攻略` / `联机` / `快捷键一览` /
-//! `重新开始游戏` / `退出游戏`), long-press Power menu (`重启` / `关机` / `休眠`),
+//! `重新开始游戏` / `退出游戏`), long-press Power menu (`重启` / `关机` / `休眠` / `USB 存储模式`),
 //! full 16-button remap/Turbo & game hotkeys with Press-A 5s countdown capture,
 //! in-game TXT/EPUB guide reader, smooth 60 FPS async XOR+LZ4 Rewind / FF coordination,
 //! and `HOME` background suspend / 0ms resume.
@@ -16,7 +16,10 @@ use super::hotkeys::{HotkeyCommand, HotkeyStateMachine};
 use super::menu::{PowerAction, PowerMenuState};
 use super::render::{render_osd_bar, render_power_menu_modal, render_volume_osd};
 use super::state::AppState;
-use super::sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
+use super::sysinfo::{
+    BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command,
+    request_usb_storage_next_boot,
+};
 use crate::canvas::{
     Canvas, DecodedImage, SCREEN_H, SCREEN_W, load_image, parse_hex_color, with_alpha,
 };
@@ -1022,7 +1025,7 @@ pub fn run_ingame_loop_with_prewarm(
     let mut pause_dirty: u8 = 0;
     let mut thumb_cache: [Option<Option<DecodedImage>>; 10] = Default::default();
 
-    // Long-press Power menu (strictly 3 items: 重启 / 关机[default] / 休眠)
+    // Long-press Power menu (4 items: 重启 / 关机[default] / 休眠 / USB 存储模式)
     let mut power_menu = PowerMenuState::default();
     let mut power_battery_pct: Option<u8> = None;
     let mut power_dirty: u8 = 0;
@@ -1340,7 +1343,7 @@ pub fn run_ingame_loop_with_prewarm(
 
             let (joy, actions, sys_btns) = sdl.poll_ingame(&mut axis_state);
 
-            // Long-press Power (>= 900ms) opens the 3-item Power Menu in both gameplay and pause menu.
+            // Long-press Power (>= 900ms) opens the 4-item Power Menu in both gameplay and pause menu.
             if actions.contains(&InputAction::PowerLongPress) && !power_menu.open {
                 audio.clear_game_stream();
                 power_menu.open_default();
@@ -1489,6 +1492,54 @@ pub fn run_ingame_loop_with_prewarm(
                                         pause_dirty = pause_dirty.max(2);
                                     } else {
                                         overlay_dirty = true;
+                                    }
+                                    break;
+                                }
+                                PowerAction::UsbStorage => {
+                                    if state.user_prefs.effective_auto_save_state(&platform.id) {
+                                        auto_save_resume_state_on_exit(
+                                            core,
+                                            state,
+                                            &resume_state_path,
+                                        );
+                                    }
+                                    if !state.netplay.guardrails().guest_sram_write_blocked {
+                                        let _ = core.save_sram(&sram_path);
+                                    }
+                                    if let Err(err) = request_usb_storage_next_boot() {
+                                        power_menu.close();
+                                        ingame_toast = Some((
+                                            format!("无法进入 USB 存储模式: {err}"),
+                                            Instant::now() + Duration::from_millis(2000),
+                                        ));
+                                        if paused {
+                                            pause_dirty = 2;
+                                        } else {
+                                            resume_mask = true;
+                                            hotkeys.reset_with_held(joy, sys_btns);
+                                            next_frame = Instant::now();
+                                        }
+                                        break;
+                                    }
+                                    match exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                        Ok(()) => {
+                                            persist_sram_and_finish(core, audio, state, &sram_path);
+                                            return Ok(InGameExit::Exited);
+                                        }
+                                        Err(err) => {
+                                            power_menu.close();
+                                            ingame_toast = Some((
+                                                err,
+                                                Instant::now() + Duration::from_millis(2000),
+                                            ));
+                                            if paused {
+                                                pause_dirty = 2;
+                                            } else {
+                                                resume_mask = true;
+                                                hotkeys.reset_with_held(joy, sys_btns);
+                                                next_frame = Instant::now();
+                                            }
+                                        }
                                     }
                                     break;
                                 }
