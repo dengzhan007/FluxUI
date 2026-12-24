@@ -22,9 +22,10 @@ use crate::sdl2::{AsyncGamePresenter, GameFrameMeta, InputAction, SdlVideo};
 use flux_audio::{AudioEngine, SfxKind};
 use flux_core::{GameEntry, PlatformDef};
 use flux_libretro::{
-    AspectMode, CheatSet, DiscoveredRoom, HostConfig, JoinConfig, LibretroCore, LoadError,
-    NetplayMode, NetplayState, NetplayStatus, REWIND_SAMPLE_INTERVAL_FRAMES, RewindThread,
-    default_cheats_dir, default_stock_cheats_dir, load_merged_cheats, resolve_core_path,
+    AspectMode, CheatSet, DiscoveredRoom, HostConfig, HwRenderHost, JoinConfig, LibretroCore,
+    LoadError, NetplayMode, NetplayState, NetplayStatus, REWIND_SAMPLE_INTERVAL_FRAMES,
+    RewindThread, default_cheats_dir, default_stock_cheats_dir, load_merged_cheats,
+    resolve_core_path,
 };
 use flux_mod::{
     CoreRunnerPreference, DiscoveredCoreMod, HotkeyButton, HotkeyConfig, HotkeyTrigger,
@@ -549,11 +550,19 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
     )
 }
 
+/// Platforms whose native controllers use `L2`/`R2` as core gameplay inputs (e.g. Dreamcast gas/brake).
+/// Bare single-button Hold/DoubleTap hotkeys on `L2`/`R2` are bypassed so triggers pass through cleanly.
+pub(crate) fn platform_uses_triggers(platform_id: &str) -> bool {
+    matches!(
+        platform_id.to_ascii_lowercase().as_str(),
+        "dc" | "naomi" | "ps1" | "ss" | "n64" | "psp" | "3do"
+    )
+}
+
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
-    // 3D HW_RENDER / GLIBC_2.40 cores defer to RetroArch or standalone emulators.
+    // GLIBC_2.40 HW_RENDER cores stay on RetroArch / standalone until Phase 2b rebuilds them.
     "mupen64plus_next_libretro.so",
     "yabasanshiro_libretro.so",
-    "flycast_libretro.so",
 ];
 
 // Stock eMMC fbneo_libretro.so requires GLIBC_2.40 (libmvec.so.1), which BaseOS 2.39 lacks.
@@ -584,10 +593,20 @@ pub(crate) fn should_skip_direct_core(
     false
 }
 
+#[allow(dead_code)]
 pub fn try_load_direct_core(
     platform: &PlatformDef,
     game: &GameEntry,
     core_mod: Option<&DiscoveredCoreMod>,
+) -> Result<LibretroCore, LoadError> {
+    try_load_direct_core_with_hw(platform, game, core_mod, None)
+}
+
+pub fn try_load_direct_core_with_hw(
+    platform: &PlatformDef,
+    game: &GameEntry,
+    core_mod: Option<&DiscoveredCoreMod>,
+    hw_host: Option<HwRenderHost>,
 ) -> Result<LibretroCore, LoadError> {
     if std::env::var("FLUXUI_DIRECT_LIBRETRO").as_deref() == Ok("0") {
         return Err(LoadError::CoreNotFound(
@@ -618,7 +637,7 @@ pub fn try_load_direct_core(
     let sys_dir = bios_dir();
     let saves_root = saves_root_dir();
     let save_dir = platform_save_dir(&saves_root, &platform.id);
-    let mut core = LibretroCore::load(&core_path, &game.rom_path, &sys_dir, &save_dir)?;
+    let mut core = LibretroCore::load_with_hw(&core_path, &game.rom_path, &sys_dir, &save_dir, hw_host)?;
 
     let sram_load_path = rom_sram_load_path(&saves_root, &platform.id, &game.rom_path);
     match core.load_sram(&sram_load_path) {
@@ -648,12 +667,26 @@ fn save_state_file(core: &LibretroCore, path: &Path) -> Result<usize, String> {
     }
     fs::write(path, &data).map_err(|e| format!("写入即时存档失败: {e}"))?;
 
-    let (fw, fh) = core.frame_size();
-    let thumb_path = rom_save_state_thumb_path(path);
-    if let Err(err) = save_frame_thumbnail_png(core.frame_pixels(), fw, fh, &thumb_path) {
-        eprintln!("FluxUI libretro: save state thumbnail warning: {err}");
+    if !core.is_hw_render() {
+        let (fw, fh) = core.frame_size();
+        let thumb_path = rom_save_state_thumb_path(path);
+        if let Err(err) = save_frame_thumbnail_png(core.frame_pixels(), fw, fh, &thumb_path) {
+            eprintln!("FluxUI libretro: save state thumbnail warning: {err}");
+        }
     }
     Ok(data.len())
+}
+
+/// Convert the opaque pixel produced by `Canvas::fill_rect(0, 0, W, H, scrim)` over a cleared
+/// transparent canvas back into the original translucent `scrim` ARGB value so the GPU `HW_RENDER`
+/// FBO texture shows through the dimmed backdrop without any `glReadPixels` roundtrip.
+fn replace_exact_scrim_with_alpha(pixels: &mut [u32], scrim: u32) {
+    let opaque = crate::canvas::blend_pixel(0, scrim);
+    for px in pixels.iter_mut() {
+        if *px == opaque {
+            *px = scrim;
+        }
+    }
 }
 
 fn load_state_file(core: &mut LibretroCore, path: &Path, slot: u8) -> Result<usize, String> {
@@ -929,8 +962,11 @@ pub fn run_ingame_loop_with_prewarm(
     let mut fps_window_frames: u32 = 0;
     let mut fps_display_val: f32 = fps as f32;
 
-    // Non-blocking background XOR+LZ4 Rewind worker + FF mutual-exclusion state
-    let mut rewind_active = state.user_prefs.effective_rewind_enabled(&platform.id);
+    // Non-blocking background XOR+LZ4 Rewind worker + FF mutual-exclusion state.
+    // Disable rewind automatically on HW_RENDER cores (e.g. Dreamcast ~36MB states) so
+    // `retro_serialize()` never stalls frame delivery or audio on RK3562.
+    let mut rewind_active =
+        !core.is_hw_render() && state.user_prefs.effective_rewind_enabled(&platform.id);
     let rewind_thread = RewindThread::spawn(state.user_prefs.effective_rewind_buffer_mb());
     let mut rewind_frame_counter: u32 = 0;
     let mut rewind_hold_peak_frames: u32 = 1;
@@ -938,6 +974,7 @@ pub fn run_ingame_loop_with_prewarm(
     let mut prev_ff_active = session.fast_forward;
     let mut axis_state = (0i8, 0i8);
     let mut hotkeys = HotkeyStateMachine::new(state.user_prefs.hotkeys.clone());
+    hotkeys.set_triggers_passthrough(platform_uses_triggers(&platform.id));
     let (init_joy, _, init_sys) = sdl.poll_ingame(&mut axis_state);
     hotkeys.reset_with_held(init_joy, init_sys);
     let mut resume_mask = false;
@@ -1026,10 +1063,12 @@ pub fn run_ingame_loop_with_prewarm(
         init_perf_ctx,
     );
 
+    let is_hw_render = core.is_hw_render();
     let anim_speed = state.effective_anim_speed();
     let fx_style = super::page_fx::LaunchTransitionStyle::for_platform_category(platform.category);
     let accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
-    if !session.fast_resume_active
+    if !is_hw_render
+        && !session.fast_resume_active
         && super::page_fx::launch_transition_duration_ms(anim_speed) > 0
     {
         if !prewarm_frame_ready && core.frame_size() == (0, 0) {
@@ -1066,7 +1105,13 @@ pub fn run_ingame_loop_with_prewarm(
         }
     }
 
-    let mut presenter = AsyncGamePresenter::start(sdl)?;
+    // HW_RENDER cores keep the EGL/GLES context strictly on the main thread (never detach to
+    // `AsyncGamePresenter`). Software cores keep the existing zero-backpressure render thread.
+    let mut async_presenter = if is_hw_render {
+        None
+    } else {
+        Some(AsyncGamePresenter::start(sdl)?)
+    };
     let res = (|| -> Result<InGameExit, String> {
         loop {
             let now = Instant::now();
@@ -1257,16 +1302,21 @@ pub fn run_ingame_loop_with_prewarm(
                     let theme = state.effective_theme();
                     let accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
                     let active_filter = state.user_prefs.effective_video_filter(&platform.id);
-                    core.blit_to_canvas_filtered(
-                        &mut canvas.pixels,
-                        SCREEN_W,
-                        SCREEN_H,
-                        session.aspect_mode,
-                        active_filter,
-                    );
-                    if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
-                        if let Some(bez) = &bezel_pixels {
-                            blend_bezel_overlay(&mut canvas.pixels, bez);
+                    if is_hw_render {
+                        canvas.pixels.fill(0);
+                    } else {
+                        core.blit_to_canvas_filtered(
+                            &mut canvas.pixels,
+                            SCREEN_W,
+                            SCREEN_H,
+                            session.aspect_mode,
+                            active_filter,
+                        );
+                        if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full
+                        {
+                            if let Some(bez) = &bezel_pixels {
+                                blend_bezel_overlay(&mut canvas.pixels, bez);
+                            }
                         }
                     }
                     render_power_menu_modal(
@@ -1283,10 +1333,31 @@ pub fn run_ingame_loop_with_prewarm(
                         render_ingame_volume_osd(canvas, &theme, vol, accent);
                     }
                     last_flip_start = Instant::now();
-                    presenter.present_canvas_sync(
-                        &canvas.pixels,
-                        state.display_color_uniforms(None),
-                    )?;
+                    if let Some(ref presenter) = async_presenter {
+                        presenter.present_canvas_sync(
+                            &canvas.pixels,
+                            state.display_color_uniforms(None),
+                        )?;
+                    } else {
+                        let is_light = theme.variant == ThemeVariant::Light;
+                        let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+                        replace_exact_scrim_with_alpha(&mut canvas.pixels, scrim);
+                        sdl.upload_overlay(&canvas.pixels, SCREEN_W as i32, SCREEN_H as i32)?;
+                        if let Some(hw) = core.hw_render_frame() {
+                            sdl.present_hw_game_frame(
+                                hw,
+                                core.aspect_ratio(),
+                                session.aspect_mode,
+                                active_filter,
+                                state.user_prefs.bezel_enabled,
+                                true,
+                                state.display_color_uniforms(Some(&platform.id)),
+                            )?;
+                        } else {
+                            sdl.present(&canvas.pixels)?;
+                        }
+                        overlay_dirty = true;
+                    }
                     power_dirty -= 1;
                 } else if power_menu.open {
                     sdl.delay(16);
@@ -1919,18 +1990,33 @@ pub fn run_ingame_loop_with_prewarm(
                     let theme = state.effective_theme();
                     let accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
                     let active_filter = state.user_prefs.effective_video_filter(&platform.id);
-                    core.blit_to_canvas_filtered(
-                        &mut canvas.pixels,
-                        SCREEN_W,
-                        SCREEN_H,
-                        session.aspect_mode,
-                        active_filter,
-                    );
-                    if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
-                        if let Some(bez) = &bezel_pixels {
-                            blend_bezel_overlay(&mut canvas.pixels, bez);
+                    if is_hw_render {
+                        canvas.pixels.fill(0);
+                    } else {
+                        core.blit_to_canvas_filtered(
+                            &mut canvas.pixels,
+                            SCREEN_W,
+                            SCREEN_H,
+                            session.aspect_mode,
+                            active_filter,
+                        );
+                        if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full
+                        {
+                            if let Some(bez) = &bezel_pixels {
+                                blend_bezel_overlay(&mut canvas.pixels, bez);
+                            }
                         }
                     }
+                    let is_light = theme.variant == ThemeVariant::Light;
+                    let modal_scrim = if guide_reader.is_some() {
+                        if is_light { 0xD4F0_ECE4 } else { 0xDC07_090E }
+                    } else if remap_menu.is_some() {
+                        if is_light { 0xB8F0_ECE4 } else { 0xC407_090E }
+                    } else if pause_subpage == PauseSubpage::None {
+                        if is_light { 0xA6F0_ECE4 } else { 0xA607_090E }
+                    } else {
+                        if is_light { 0xB8F0_ECE4 } else { 0xBC07_090E }
+                    };
                     if let Some(ref mut reader) = guide_reader {
                         render_guide_reader(canvas, &theme, reader, accent);
                     } else if let Some(ref rm) = remap_menu {
@@ -2025,10 +2111,29 @@ pub fn run_ingame_loop_with_prewarm(
                         render_ingame_volume_osd(canvas, &theme, vol, accent);
                     }
                     last_flip_start = Instant::now();
-                    presenter.present_canvas_sync(
-                        &canvas.pixels,
-                        state.display_color_uniforms(None),
-                    )?;
+                    if let Some(ref presenter) = async_presenter {
+                        presenter.present_canvas_sync(
+                            &canvas.pixels,
+                            state.display_color_uniforms(None),
+                        )?;
+                    } else {
+                        replace_exact_scrim_with_alpha(&mut canvas.pixels, modal_scrim);
+                        sdl.upload_overlay(&canvas.pixels, SCREEN_W as i32, SCREEN_H as i32)?;
+                        if let Some(hw) = core.hw_render_frame() {
+                            sdl.present_hw_game_frame(
+                                hw,
+                                core.aspect_ratio(),
+                                session.aspect_mode,
+                                active_filter,
+                                state.user_prefs.bezel_enabled,
+                                true,
+                                state.display_color_uniforms(Some(&platform.id)),
+                            )?;
+                        } else {
+                            sdl.present(&canvas.pixels)?;
+                        }
+                        overlay_dirty = true;
+                    }
                     pause_dirty -= 1;
                 } else if paused {
                     sdl.delay(16);
@@ -2346,7 +2451,11 @@ pub fn run_ingame_loop_with_prewarm(
                                                         "off".to_string(),
                                                     );
                                                     bezel_pixels = None;
-                                                    presenter.clear_bezel();
+                                                    if let Some(ref presenter) = async_presenter {
+                                                        presenter.clear_bezel();
+                                                    } else {
+                                                        sdl.clear_bezel();
+                                                    }
                                                 }
                                                 other => {
                                                     state.user_prefs.bezel_enabled = true;
@@ -2375,13 +2484,26 @@ pub fn run_ingame_loop_with_prewarm(
                                                         new_pref,
                                                     );
                                                     if let Some(bez) = &bezel_pixels {
-                                                        presenter.upload_bezel(
-                                                            bez.clone(),
-                                                            SCREEN_W as i32,
-                                                            SCREEN_H as i32,
-                                                        );
-                                                    } else {
+                                                        if let Some(ref presenter) = async_presenter
+                                                        {
+                                                            presenter.upload_bezel(
+                                                                bez.clone(),
+                                                                SCREEN_W as i32,
+                                                                SCREEN_H as i32,
+                                                            );
+                                                        } else {
+                                                            let _ = sdl.upload_bezel(
+                                                                bez,
+                                                                SCREEN_W as i32,
+                                                                SCREEN_H as i32,
+                                                            );
+                                                        }
+                                                    } else if let Some(ref presenter) =
+                                                        async_presenter
+                                                    {
                                                         presenter.clear_bezel();
+                                                    } else {
+                                                        sdl.clear_bezel();
                                                     }
                                                 }
                                             }
@@ -2701,29 +2823,45 @@ pub fn run_ingame_loop_with_prewarm(
                     };
                     render_shader_panel_overlay(canvas, &theme, accent, &view);
                 }
-                presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
+                if let Some(ref presenter) = async_presenter {
+                    presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
+                } else {
+                    let _ = sdl.upload_overlay(&canvas.pixels, SCREEN_W as i32, SCREEN_H as i32);
+                }
                 overlay_dirty = false;
             }
             let t2 = Instant::now();
 
-            let (src_w, src_h) = core.frame_size();
-            presenter.submit_game_frame(
-                core.frame_pixels(),
-                GameFrameMeta {
-                    src_w,
-                    src_h,
-                    aspect_ratio: core.aspect_ratio(),
-                    aspect_mode: session.aspect_mode,
-                    filter: active_filter,
-                    frame_blend: active_blend,
-                    lcd_response,
-                    reset_blend,
-                    draw_bezel: state.user_prefs.bezel_enabled,
-                    reflective_bezel: state.user_prefs.reflective_bezel,
-                    draw_overlay: has_overlay,
-                    color: state.display_color_uniforms(Some(&platform.id)),
-                },
-            );
+            if let Some(ref mut presenter) = async_presenter {
+                let (src_w, src_h) = core.frame_size();
+                presenter.submit_game_frame(
+                    core.frame_pixels(),
+                    GameFrameMeta {
+                        src_w,
+                        src_h,
+                        aspect_ratio: core.aspect_ratio(),
+                        aspect_mode: session.aspect_mode,
+                        filter: active_filter,
+                        frame_blend: active_blend,
+                        lcd_response,
+                        reset_blend,
+                        draw_bezel: state.user_prefs.bezel_enabled,
+                        reflective_bezel: state.user_prefs.reflective_bezel,
+                        draw_overlay: has_overlay,
+                        color: state.display_color_uniforms(Some(&platform.id)),
+                    },
+                );
+            } else if let Some(hw) = core.hw_render_frame() {
+                sdl.present_hw_game_frame(
+                    hw,
+                    core.aspect_ratio(),
+                    session.aspect_mode,
+                    active_filter,
+                    state.user_prefs.bezel_enabled,
+                    has_overlay,
+                    state.display_color_uniforms(Some(&platform.id)),
+                )?;
+            }
             reset_blend = false;
             let t3 = Instant::now();
 
@@ -2764,8 +2902,12 @@ pub fn run_ingame_loop_with_prewarm(
         Ok(InGameExit::Exited)
     })();
 
-    presenter.finish(sdl);
-    if res.is_ok() {
+    if let Some(presenter) = async_presenter {
+        presenter.finish(sdl);
+    } else {
+        sdl.reset_gl_state();
+    }
+    if res.is_ok() && !is_hw_render {
         let exit_speed = state.effective_anim_speed();
         if super::page_fx::launch_transition_duration_ms(exit_speed) > 0 {
             let (src_w, src_h) = core.frame_size();
@@ -4259,7 +4401,7 @@ mod tests {
             Path::new("/mnt/sdcard/Cores/fbneo_libretro.so"),
             Path::new("/mnt/sdcard/Roms/NEOGEO/mslug3.zip"),
         ));
-        // HW_RENDER cores stay on RetroArch or standalone emulators until Phase 2.
+        // GLIBC_2.40 HW_RENDER cores stay on RetroArch / standalone until Phase 2b rebuilds them.
         assert!(should_skip_direct_core(
             "n64",
             "mupen64plus_next_libretro.so",
@@ -4272,7 +4414,8 @@ mod tests {
             Path::new("/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so"),
             Path::new("/mnt/sdcard/Roms/SATURN/panzer.chd"),
         ));
-        assert!(should_skip_direct_core(
+        // Phase 2a: stock eMMC flycast_libretro.so (GLIBC_2.38) runs direct via HW_RENDER (EGL/GLES 3.0).
+        assert!(!should_skip_direct_core(
             "dc",
             "flycast_libretro.so",
             Path::new("/run/emmc-sys/usr/lib/libretro/flycast_libretro.so"),
@@ -4285,6 +4428,11 @@ mod tests {
             Path::new("/run/emmc-sys/usr/lib/libretro/mgba_libretro.so"),
             Path::new("/mnt/sdcard/Roms/GBA/test.gba"),
         ));
+        assert!(platform_uses_triggers("dc"));
+        assert!(platform_uses_triggers("naomi"));
+        assert!(platform_uses_triggers("ps1"));
+        assert!(!platform_uses_triggers("gba"));
+        assert!(!platform_uses_triggers("sfc"));
         assert!(!should_skip_direct_core(
             "sfc",
             "snes9x2010_libretro.so",

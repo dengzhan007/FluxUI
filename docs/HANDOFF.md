@@ -1,7 +1,7 @@
 # Antigravity Handoff — Phase 2a：libretro `HW_RENDER`（EGL/GLES 3/2）底座与 `flycast` 直通
 
 > **Branch**: `feat/direct-hw-render-phase2` → `main`  
-> **Active Owner**: `Antigravity`  
+> **Active Owner**: `Gemini-Web`  
 > **前置已完成**: PR #71（Phase 1 FBNeo 5 大街机直通，`1d0da3f`）与 PR #72（加载提速 + 暗场并行预热，`4f8178a`）均已合并至 `main`。  
 > **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui` 与 `/mnt/sdcard/Cores`；**不要自行合并 PR**。
 
@@ -88,3 +88,61 @@
    - **借鉴上游 `pvaibhav/BaseOS` v1.7.2 优化项**：静态 C 语言 `baseos-init` 替代 Shell `rcS`；按启动访问顺序重排 `usr-lib.sqfs`（`mksquashfs -sort`）+ 预读；FAT/exFAT 严格按文件系统分流挂载（防误挂丢文件）+ exFAT 分配表预读 + 跳过无效 loop 调用；只读根分区预建挂载点 + TF 卡损坏/格式异常分级屏幕提示；评估 RK817 PMIC `PWRON_KEY` 寄存器短按电源键直接开机。
    - **UMS 存储模式评估与入口改造**：评估 UMS 是否影响开机耗时；若不影响，合包后去掉开机按住 HOME 插线进存储模式，改为电源菜单「USB 存储模式」入口，保留关机按住 HOME 插线进存储模式。
    - 霍尔扳机、开机提速（<1.5s）、S3 功耗、VRR、PanVK。
+
+---
+
+## 6. Execution Report（Antigravity → Gemini-Web）
+
+### 6.1 改动摘要
+1. **`SdlVideo` GLES 3.0 优先 / GLES 2.0 回退 & `get_proc_address`（`crates/flux-app/src/sdl2/mod.rs`）**
+   - `SdlVideo::open()` 优先请求 `SDL_GL_CONTEXT_PROFILE_ES 3.0`，失败时销毁窗口并自动回退至 `2.0`。
+   - 缓存 `SDL_GL_GetProcAddress` 并导出 `gl_get_proc_address`、`active_gles_major()` 与 `hw_render_host()`。
+   - 在 `Gles2Pipeline::new` 打印实际 `GL_VENDOR` / `GL_RENDERER` / `GL_VERSION` 与请求版本。
+2. **`flux-libretro` `HW_RENDER` 回调与 offscreen FBO 生命周期（`crates/flux-libretro/src/core.rs`、`lib.rs`、`ffi.rs`）**
+   - 新增 `HwRenderHost`、`HwFrameInfo`、`hw_context_supported()` 与 `LibretroCore::load_with_hw()`（保留 `load()` 无 GL 宿主路径供 `--smoke-core` 与软件核心使用）。
+   - 处理 `GET_PREFERRED_HW_RENDER (56)`、`SET_HW_RENDER (14)`、`SET_HW_SHARED_CONTEXT`（显式返回 `false`）、`GET_FASTFORWARDING (0x10031)`（消除每帧未处理 env 刷屏），并在 `GET_INPUT_DEVICE_CAPABILITIES` 宣告 `RETRO_DEVICE_ANALOG`。
+   - 主线程分配并按需扩容 `GL_RGBA` + `GL_DEPTH24_STENCIL8`（ES3 优先）/ 分离 RBO 的 offscreen FBO；`retro_load_game` 成功后调用 `context_reset()`，卸载/`Drop` 前调用 `context_destroy()` 并销毁 FBO/纹理/RBO。
+   - `video_refresh_cb` 识别 `RETRO_HW_FRAME_BUFFER_VALID` 记录 `(frame_w, frame_h)`，不做 CPU 像素拷贝。
+   - 补齐 RK3562 调优版 `flycast_*` 默认核心选项（对齐固件 `/run/emmc-sys/usr/config/retroarch/Flycast.opt`：`alpha_sorting = "per-strip (fast, least accurate)"`、`threaded_rendering = "enabled"`、`anisotropic_filtering = "off"`、`auto_skip_frame = "some"`、`digital_triggers = "enabled"`、`enable_dsp = "disabled"`、`enable_rttb = "disabled"`、`delay_frame_swapping = "disabled"`、`gdrom_fast_loading = "enabled"`、`internal_resolution = "640x480"`、`device_port1_slot1 = "VMU"`、`device_port1_slot2 = "Vibration Pack"`、`per_content_vmus = "VMU A1"`）。
+3. **`Gles2Pipeline` 外部 FBO 纹理直出与 GL 状态隔离（`crates/flux-app/src/sdl2/gles2.rs`）**
+   - `GAME_FRAGMENT_SHADER_SRC` 新增 `u_is_rgba`（HW FBO 直出 RGBA，CPU 帧维持 BGRA swizzle）与 `u_uv_max`（采样有效子区域防止 FBO 边缘露边）。
+   - 新增 `dest_rect_to_ndc_uv()` 支持 `bottom_left_origin` Y 轴翻转与子区域 UV 缩放（已加单元测试）。
+   - 新增 `reset_gl_state()`，在 `HW_RENDER` 核心渲染后与宿主 UI 绘制前重置 VAO、VBO/EBO、FBO、深度/模板/剔除/裁剪/混合、`colorMask`、`blendEquation`、`pixelStorei(GL_UNPACK_ALIGNMENT, 4)` 与 `GL_TEXTURE0`。
+   - 新增 `draw_external_game_frame()` 在主线程直接合成外部 FBO 纹理 + 边框 + UI/暂停菜单覆盖层。
+4. **`flycast_libretro.so` 主线程直通接入 & 热键肩键透传（`config/platforms.toml`、`crates/flux-core/src/platform.rs`、`crates/flux-app/src/ui/mod.rs`、`ingame.rs`、`hotkeys.rs`）**
+   - `dc` 平台切至 `runner = "retroarch"` / `core = "flycast_libretro.so"`；从 `DIRECT_LIBRETRO_DENYLIST` 移除 `flycast_libretro.so`。
+   - `core_requires_main_thread_load()` 对 `flycast` / `mupen64plus_next` / `yabasanshiro` / `ppsspp` 返回 `true`，避开后台加载与后台预热线程。
+   - `HW_RENDER` 模式跳过 `AsyncGamePresenter`，全程主线程同步呈像；暂停菜单/电源菜单通过 `replace_exact_scrim_with_alpha()` 保留半透明 scrim 直接叠在实时 3D FBO 纹理上（零 `glReadPixels`）。
+   - `HW_RENDER` 模式自动禁用 Rewind（避免 ~35.9–69.5 MB 的 DC `retro_serialize()` 卡死主线程）与空 CPU 缩略图写入。
+   - 新增 `HotkeyStateMachine::set_triggers_passthrough()`：对 `dc` / `naomi` / `ps1` / `ss` / `n64` / `psp` / `3do` 放行单键 `L2`/`R2` 给核心（解决 `R2` 油门 / `L2` 刹车被默认快进/回溯拦截的问题），不影响 GBA/SFC 等 2D 平台。
+
+### 6.2 验证命令与结果
+- **WSL `cargo test --workspace`**：全部通过（新增 `hw_context_negotiation_matches_active_gles_major`、`environment_cb_handles_hw_render_negotiation_with_and_without_host`、`triggers_passthrough_forwards_l2_r2_without_firing_rewind_or_fast_forward`、`dest_rect_to_ndc_uv` 断言）。
+- **WSL `cargo test -p flux-libretro`**（VMU 默认项补充后）：`34 passed; 0 failed`。
+- **交叉编译 `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app`**：成功（52.64s），`flux-app` 保持基线 19 条既有警告（**0 新增警告**）。
+- **部署路径**：仅部署至 `/mnt/sdcard/Frontends/fluxui/`（原二进制备份在 `/tmp/fluxui_backup/`，**零写入 `/dev/mmcblk0`**）。
+
+### 6.3 Pocket AIS 实机验收结果
+- **启动日志确认**：
+  - `FluxUI GPU: ARM / Mali-G52 | GL_VERSION=OpenGL ES 3.2 v1.g29p1-12eac0.d6e9c0f8499d70cc285f3f0ca2ede780 (requested ES 3.0)`
+  - `FluxUI GLES3 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`
+- **无 GL `--smoke-core` 验证**：`flycast_libretro.so` 在 BaseOS GLIBC 2.39 下可正常 `dlopen`，无 GL 宿主时安全拒绝（`retro_load_game returned false`）。
+- **Dreamcast 实机直通（`/mnt/sdcard/Roms/DC/Crazy Taxi (USA).chd`，BIOS：`/mnt/sdcard/BIOS/dc/dc_boot.bin`）**：
+  - 加载耗时 **`96–258 ms`**，`HW_RENDER FBO ready: id=6 tex=13 853x853 (depth=true stencil=true packed_ds=true bottom_left=true ES3.0)`，`first HW frame 640x480`。
+  - 画面方向/比例/色彩正常；`BACK` 暂停菜单正常透出实时 3D 画面；退出回主界面、再次进入 DC 以及切到 FC/GBA/NEOGEO 均无黑屏/错位/崩溃。
+  - `R2` 油门 / `L2` 刹车在启用 `set_triggers_passthrough(true)` + `flycast_digital_triggers = "enabled"` 后**实机确认正常**。
+- **2D 核心回归实机验证**：
+  - `GBA`（`重装骑士.gba`）：**`59.3–59.8 FPS`**（`submit=0.14ms`），画面/音频正常。
+  - `NEOGEO`（`mslug3.zip`）：**`58.8–59.4 FPS`**（`submit=0.27ms`），画面/音频正常。
+  - `FC`（`星际战士.nes`）：正常启动无回归。
+- **DC `FLUXUI_BENCH_FPS=1` 分挡位实测（`640×480`）**：
+  - `power_save`（`1008 MHz / 400 MHz`）：`core=11.4–23.1ms`, `submit=20.6–27.5ms` → **`20.7–29.6 FPS`**
+  - `performance`（`1800 MHz / 700 MHz`）：`core=7.4–11.0ms`, `submit=9.3–10.7ms` → **`46.1–54.8 FPS`**
+  - `max`（`2016 MHz / 900 MHz`）：`core=6.3–9.3ms`, `submit=9.5–10.7ms` → **`50.4–57.5 FPS`**
+  - 注：`blit` 仅 **`0.3 ms`**，GLES3 外部 FBO 直出无瓶颈；菜单/开场均稳定 `58.9–60.2 FPS`。
+
+### 6.4 遗留项与后续建议（供上游拍板 / Phase 2b 跟进）
+1. **`Crazy Taxi` 仍提示 `no vmu found`**：`/mnt/sdcard/BIOS/dc/vmu_save_A1.bin` 已格式化且 `dc_nvmem.bin` 可正常写入 `/mnt/sdcard/BIOS/dc/`，但 `/mnt/sdcard/Saves/dc/` 下未生成 per-content VMU；建议后续排查 `flycast_libretro.so` 在 `GET_CORE_OPTIONS_VERSION = 0` 下是否忽略 `flycast_per_content_vmus` / `flycast_device_port1_slot1`（或在 `flux-libretro` 中接入核心选项 V2 / 确认 `vmu_save_A1.bin` 挂载路径）。
+2. **重负载 3D 帧率体验**：用户侧全局 `user.toml` 曾为 `power_save`（现为 `balanced`），重负载 DC 场景在 `performance`/`max` 下可达 46–57.5 FPS；后续可在核心设置页开放 `flycast` 内部分辨率（`640x480` / `320x240`）与跳帧挡位供按需切换。
+3. **DC 即时存档体积**：`Crazy Taxi (USA).resume.state` 体积为 `35.9–69.5 MB`（`auto_load` 实测 `181ms`），后续可评估是否对 `HW_RENDER` 核心提供独立自动存档开关或提示。
+4. **未合并 PR**：按协作红线保持 `feat/direct-hw-render-phase2` 分支待上游验收。

@@ -18,6 +18,7 @@ use libc::{c_char, c_int, c_void};
 use libloading::{Library, Symbol};
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -367,9 +368,32 @@ impl GlRenderTarget {
     }
 }
 
+static SDL_GL_GET_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Runtime `SDL_GL_GetProcAddress` trampoline passed to libretro `HW_RENDER` cores.
+#[cfg(unix)]
+pub unsafe extern "C" fn gl_get_proc_address(sym: *const libc::c_char) -> *const libc::c_void {
+    if sym.is_null() {
+        return std::ptr::null();
+    }
+    let ptr = SDL_GL_GET_PROC_ADDR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return std::ptr::null();
+    }
+    let f: unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void =
+        std::mem::transmute(ptr);
+    f(sym) as *const libc::c_void
+}
+
+#[cfg(not(unix))]
+pub unsafe extern "C" fn gl_get_proc_address(_sym: *const libc::c_char) -> *const libc::c_void {
+    std::ptr::null()
+}
+
 pub struct SdlVideo {
     sdl: Library,
     gl_target: Option<GlRenderTarget>,
+    active_gles_major: u32,
     ui_color: DisplayColorUniforms,
     set_swap_interval: Option<unsafe extern "C" fn(c_int) -> c_int>,
     poll_event: Option<unsafe extern "C" fn(*mut SdlEventRaw) -> c_int>,
@@ -421,49 +445,77 @@ impl SdlVideo {
                 show_cursor(0);
             }
 
-            if let Ok(set_attr) = sdl.get::<GlSetAttrFn>(b"SDL_GL_SetAttribute\0") {
-                set_attr(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-                set_attr(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-                set_attr(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-                set_attr(SDL_GL_DOUBLEBUFFER, 1);
-            }
-
-            let c_title = CString::new(title).unwrap();
             let create_win: Symbol<CreateWindowFn> = sdl
                 .get(b"SDL_CreateWindow\0")
                 .map_err(|e| format!("SDL_CreateWindow missing: {e}"))?;
-
-            let mut window = create_win(
-                c_title.as_ptr(),
-                0,
-                0,
-                width,
-                height,
-                SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP,
-            );
-            if window.is_null() {
-                window = create_win(
-                    c_title.as_ptr(),
-                    SDL_WINDOWPOS_CENTERED,
-                    SDL_WINDOWPOS_CENTERED,
-                    width,
-                    height,
-                    SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN,
-                );
-            }
-            if window.is_null() {
-                return Err(format!("SDL_CreateWindow failed: {}", Self::get_error(&sdl)));
-            }
-
             let create_ctx: Symbol<GlCreateCtxFn> = sdl
                 .get(b"SDL_GL_CreateContext\0")
                 .map_err(|e| format!("SDL_GL_CreateContext missing: {e}"))?;
-            let gl_ctx = create_ctx(window);
-            if gl_ctx.is_null() {
+            type DestroyFn = unsafe extern "C" fn(*mut c_void);
+            let destroy_win = sdl.get::<DestroyFn>(b"SDL_DestroyWindow\0").ok();
+            let set_attr = sdl.get::<GlSetAttrFn>(b"SDL_GL_SetAttribute\0").ok();
+
+            let c_title = CString::new(title).unwrap();
+            let mut window: *mut c_void = std::ptr::null_mut();
+            let mut gl_ctx: *mut c_void = std::ptr::null_mut();
+            let mut active_gles_major: u32 = 2;
+
+            for try_major in [3i32, 2i32] {
+                if let Some(ref sa) = set_attr {
+                    sa(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+                    sa(SDL_GL_CONTEXT_MAJOR_VERSION, try_major);
+                    sa(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+                    sa(SDL_GL_DOUBLEBUFFER, 1);
+                }
+                let mut w = create_win(
+                    c_title.as_ptr(),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP,
+                );
+                if w.is_null() {
+                    w = create_win(
+                        c_title.as_ptr(),
+                        SDL_WINDOWPOS_CENTERED,
+                        SDL_WINDOWPOS_CENTERED,
+                        width,
+                        height,
+                        SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN,
+                    );
+                }
+                if w.is_null() {
+                    continue;
+                }
+                let ctx = create_ctx(w);
+                if !ctx.is_null() {
+                    window = w;
+                    gl_ctx = ctx;
+                    active_gles_major = try_major as u32;
+                    break;
+                }
+                eprintln!(
+                    "FluxUI GLES {try_major}.0 context creation failed ({}), falling back...",
+                    Self::get_error(&sdl)
+                );
+                if let Some(ref dw) = destroy_win {
+                    dw(w);
+                }
+            }
+
+            if window.is_null() || gl_ctx.is_null() {
                 return Err(format!(
                     "SDL_GL_CreateContext failed: {}",
                     Self::get_error(&sdl)
                 ));
+            }
+
+            type GlGetProcAddrFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+            if let Ok(gpa) = sdl.get::<GlGetProcAddrFn>(b"SDL_GL_GetProcAddress\0") {
+                SDL_GL_GET_PROC_ADDR.store(*gpa as *mut c_void, Ordering::Release);
+            } else {
+                SDL_GL_GET_PROC_ADDR.store(std::ptr::null_mut(), Ordering::Release);
             }
 
             let set_swap_interval = sdl
@@ -480,7 +532,14 @@ impl SdlVideo {
                 get_size(window, &mut win_w, &mut win_h);
             }
 
-            let gles = Gles2Pipeline::new(width, height, win_w, win_h)?;
+            let gles = Gles2Pipeline::new(
+                width,
+                height,
+                win_w,
+                win_h,
+                active_gles_major,
+                Some(gl_get_proc_address),
+            )?;
 
             let evdevs = EvdevDevice::open_all();
             let mut joysticks = Vec::new();
@@ -515,7 +574,7 @@ impl SdlVideo {
             let sdl_delay = sdl.get::<DelayFn>(b"SDL_Delay\0").ok().map(|s| *s);
 
             eprintln!(
-                "FluxUI GLES2 ready: {}x{} (canvas {}x{}), evdev={}, sdl_joy={}",
+                "FluxUI GLES{active_gles_major} ready: {}x{} (canvas {}x{}), evdev={}, sdl_joy={}",
                 win_w,
                 win_h,
                 width,
@@ -533,6 +592,7 @@ impl SdlVideo {
                     swap_window,
                     gl_make_current,
                 }),
+                active_gles_major,
                 ui_color: DisplayColorUniforms::default(),
                 set_swap_interval,
                 poll_event,
@@ -560,6 +620,56 @@ impl SdlVideo {
                 f(interval);
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn active_gles_major(&self) -> u32 {
+        self.active_gles_major
+    }
+
+    pub fn hw_render_host(&self) -> flux_libretro::HwRenderHost {
+        flux_libretro::HwRenderHost {
+            active_gles_major: self.active_gles_major,
+            get_proc_address: gl_get_proc_address,
+        }
+    }
+
+    pub fn reset_gl_state(&self) {
+        if let Some(ref target) = self.gl_target {
+            unsafe {
+                target.gles.reset_gl_state();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_hw_game_frame(
+        &mut self,
+        hw: flux_libretro::HwFrameInfo,
+        aspect_ratio: f32,
+        aspect_mode: flux_libretro::AspectMode,
+        filter: flux_libretro::VideoFilter,
+        draw_bezel: bool,
+        draw_overlay: bool,
+        color: DisplayColorUniforms,
+    ) -> Result<(), String> {
+        let target = self
+            .gl_target
+            .as_mut()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        unsafe {
+            target.gles.draw_external_game_frame(
+                hw,
+                aspect_ratio,
+                aspect_mode,
+                filter,
+                draw_bezel,
+                draw_overlay,
+                color,
+            )?;
+            (target.swap_window)(target.window);
+        }
+        Ok(())
     }
 
     pub fn set_display_color(&mut self, color: DisplayColorUniforms) {
@@ -840,6 +950,7 @@ impl Drop for SdlVideo {
                 }
             }
             if let Ok(quit) = self.sdl.get::<QuitFn>(b"SDL_Quit\0") {
+                SDL_GL_GET_PROC_ADDR.store(std::ptr::null_mut(), Ordering::Release);
                 quit();
             }
         }
@@ -1026,6 +1137,33 @@ impl SdlVideo {
     }
 
     pub fn set_swap_interval(&self, _interval: i32) {}
+
+    pub fn active_gles_major(&self) -> u32 {
+        0
+    }
+
+    pub fn hw_render_host(&self) -> flux_libretro::HwRenderHost {
+        flux_libretro::HwRenderHost {
+            active_gles_major: 0,
+            get_proc_address: gl_get_proc_address,
+        }
+    }
+
+    pub fn reset_gl_state(&self) {}
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_hw_game_frame(
+        &mut self,
+        _hw: flux_libretro::HwFrameInfo,
+        _aspect_ratio: f32,
+        _aspect_mode: flux_libretro::AspectMode,
+        _filter: flux_libretro::VideoFilter,
+        _draw_bezel: bool,
+        _draw_overlay: bool,
+        _color: DisplayColorUniforms,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     pub fn set_display_color(&mut self, _color: DisplayColorUniforms) {}
 

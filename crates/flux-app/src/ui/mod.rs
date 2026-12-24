@@ -37,7 +37,7 @@ use guide::GuideReaderState;
 use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended,
     prewarm_direct_core, rom_resume_state_path, run_ingame_loop, run_ingame_loop_with_prewarm,
-    saves_root_dir, try_load_direct_core,
+    saves_root_dir, try_load_direct_core_with_hw,
 };
 use launch_fx::{
     GALLERY_CENTER_RECT, RIGHT_STAGE_RECT, launch_duration_ms,
@@ -2889,9 +2889,13 @@ fn launch_game_now(
 }
 
 /// Phase 2 `HW_RENDER` hook: cores requiring main-thread EGL/GLES3 context creation during
-/// `retro_load_game` will return `true` here so loading runs synchronously on the UI thread.
-fn core_requires_main_thread_load(_core_name: &str) -> bool {
-    false
+/// `retro_load_game` return `true` here so loading runs synchronously on the UI thread.
+fn core_requires_main_thread_load(core_name: &str) -> bool {
+    let lower = core_name.to_ascii_lowercase();
+    lower.contains("flycast")
+        || lower.contains("mupen64plus_next")
+        || lower.contains("yabasanshiro")
+        || lower.contains("ppsspp")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3048,7 +3052,7 @@ fn launch_game_now_opts(
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let res = try_load_direct_core(&lp_bg, &game_bg, cm_bg.as_ref());
+            let res = try_load_direct_core_with_hw(&lp_bg, &game_bg, cm_bg.as_ref(), None);
             let load_ms = t0.elapsed().as_millis() as u64;
             let (gov, mhz) = hwctrl::read_cpu_freq_info();
             let _ = tx.send((res, load_ms, gov, mhz));
@@ -3287,7 +3291,13 @@ fn launch_game_now_opts(
     if try_direct {
         let (load_res, load_ms, load_gov, load_mhz) = preloaded_direct.unwrap_or_else(|| {
             let t0 = Instant::now();
-            let res = try_load_direct_core(&launch_platform, game, core_mod.as_ref());
+            let hw_host = sdl_slot.as_ref().map(SdlVideo::hw_render_host);
+            let res = try_load_direct_core_with_hw(
+                &launch_platform,
+                game,
+                core_mod.as_ref(),
+                hw_host,
+            );
             let ms = t0.elapsed().as_millis() as u64;
             let (gov, mhz) = hwctrl::read_cpu_freq_info();
             (res, ms, gov, mhz)

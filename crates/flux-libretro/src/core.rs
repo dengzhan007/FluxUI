@@ -15,7 +15,7 @@ use crate::video::{AspectMode, VideoFilter};
 use crate::video::{PixelFormat, blit_to_canvas_filtered, convert_raw_frame_to_argb8888, rotate_argb8888};
 use libc::c_uint;
 #[cfg(unix)]
-use libc::{c_char, c_void};
+use libc::{c_char, c_int, c_void};
 #[cfg(unix)]
 use libloading::Library;
 #[cfg(unix)]
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::ptr;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const TF_CORES_DIR: &str = "/mnt/sdcard/Cores";
 pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
@@ -243,6 +243,41 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Host OpenGL ES capability passed to `LibretroCore::load_with_hw` when a live EGL/GLES
+/// context is current on the calling thread.
+#[derive(Debug, Clone, Copy)]
+pub struct HwRenderHost {
+    pub active_gles_major: u32,
+    pub get_proc_address: RetroHwGetProcAddressFn,
+}
+
+/// Snapshot of the offscreen color texture rendered by a `HW_RENDER` core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwFrameInfo {
+    pub tex_id: u32,
+    pub fbo_w: u32,
+    pub fbo_h: u32,
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub bottom_left_origin: bool,
+}
+
+/// Return whether a requested libretro HW context type can be served by an active GLES context.
+pub fn hw_context_supported(
+    context_type: c_uint,
+    version_major: c_uint,
+    active_gles_major: u32,
+) -> bool {
+    match context_type {
+        RETRO_HW_CONTEXT_OPENGLES2 => active_gles_major >= 2,
+        RETRO_HW_CONTEXT_OPENGLES3 => active_gles_major >= 3,
+        RETRO_HW_CONTEXT_OPENGLES_VERSION => {
+            version_major >= 2 && version_major <= active_gles_major
+        }
+        _ => false,
+    }
+}
+
 /// Continuous Joypad + optional analog stick state polled by libretro cores.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JoypadState {
@@ -382,6 +417,522 @@ mod unix_core {
     use super::*;
 
     static CORE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_HW_FBO: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn hw_get_current_framebuffer() -> usize {
+        ACTIVE_HW_FBO.load(Ordering::Acquire)
+    }
+
+    const GL_FRAMEBUFFER: c_uint = 0x8D40;
+    const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8CD5;
+    const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
+    const GL_DEPTH_ATTACHMENT: c_uint = 0x8D00;
+    const GL_STENCIL_ATTACHMENT: c_uint = 0x8D20;
+    const GL_DEPTH_STENCIL_ATTACHMENT: c_uint = 0x821A;
+    const GL_RENDERBUFFER: c_uint = 0x8D41;
+    const GL_DEPTH24_STENCIL8: c_uint = 0x88F0;
+    const GL_DEPTH_COMPONENT24: c_uint = 0x81A6;
+    const GL_DEPTH_COMPONENT16: c_uint = 0x81A5;
+    const GL_STENCIL_INDEX8: c_uint = 0x8D48;
+    const GL_TEXTURE_2D: c_uint = 0x0DE1;
+    const GL_TEXTURE0: c_uint = 0x84C0;
+    const GL_RGBA: c_uint = 0x1908;
+    const GL_UNSIGNED_BYTE: c_uint = 0x1401;
+    const GL_TEXTURE_MIN_FILTER: c_uint = 0x2801;
+    const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
+    const GL_TEXTURE_WRAP_S: c_uint = 0x2802;
+    const GL_TEXTURE_WRAP_T: c_uint = 0x2803;
+    const GL_LINEAR: c_int = 0x2601;
+    const GL_CLAMP_TO_EDGE: c_int = 0x812F;
+    const GL_MAX_TEXTURE_SIZE: c_uint = 0x0D33;
+    const GL_COLOR_BUFFER_BIT: c_uint = 0x4000;
+    const GL_DEPTH_BUFFER_BIT: c_uint = 0x0100;
+    const GL_STENCIL_BUFFER_BIT: c_uint = 0x0400;
+    const GL_DEPTH_TEST: c_uint = 0x0B71;
+    const GL_STENCIL_TEST: c_uint = 0x0B90;
+    const GL_CULL_FACE: c_uint = 0x0B44;
+    const GL_SCISSOR_TEST: c_uint = 0x0C11;
+    const GL_ARRAY_BUFFER: c_uint = 0x8892;
+    const GL_ELEMENT_ARRAY_BUFFER: c_uint = 0x8893;
+
+    #[derive(Clone, Copy)]
+    struct HwGlFns {
+        gen_framebuffers: unsafe extern "C" fn(c_int, *mut c_uint),
+        delete_framebuffers: unsafe extern "C" fn(c_int, *const c_uint),
+        bind_framebuffer: unsafe extern "C" fn(c_uint, c_uint),
+        framebuffer_texture_2d: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint, c_int),
+        framebuffer_renderbuffer: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint),
+        check_framebuffer_status: unsafe extern "C" fn(c_uint) -> c_uint,
+        gen_textures: unsafe extern "C" fn(c_int, *mut c_uint),
+        delete_textures: unsafe extern "C" fn(c_int, *const c_uint),
+        bind_texture: unsafe extern "C" fn(c_uint, c_uint),
+        tex_image_2d: unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            *const c_void,
+        ),
+        tex_parameteri: unsafe extern "C" fn(c_uint, c_uint, c_int),
+        gen_renderbuffers: unsafe extern "C" fn(c_int, *mut c_uint),
+        delete_renderbuffers: unsafe extern "C" fn(c_int, *const c_uint),
+        bind_renderbuffer: unsafe extern "C" fn(c_uint, c_uint),
+        renderbuffer_storage: unsafe extern "C" fn(c_uint, c_uint, c_int, c_int),
+        get_integerv: unsafe extern "C" fn(c_uint, *mut c_int),
+        clear_color: Option<unsafe extern "C" fn(f32, f32, f32, f32)>,
+        clear: Option<unsafe extern "C" fn(c_uint)>,
+        disable: Option<unsafe extern "C" fn(c_uint)>,
+        color_mask: Option<unsafe extern "C" fn(u8, u8, u8, u8)>,
+        active_texture: Option<unsafe extern "C" fn(c_uint)>,
+        bind_buffer: Option<unsafe extern "C" fn(c_uint, c_uint)>,
+        bind_vertex_array: Option<unsafe extern "C" fn(c_uint)>,
+    }
+
+    impl HwGlFns {
+        unsafe fn load(gpa: RetroHwGetProcAddressFn) -> Result<Self, LoadError> {
+            macro_rules! req {
+                ($name:literal, $label:literal, $ty:ty) => {{
+                    let p = gpa($name.as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return Err(LoadError::Dlopen(format!(
+                            "HW_RENDER missing GL symbol: {}",
+                            $label
+                        )));
+                    }
+                    std::mem::transmute::<*const c_void, $ty>(p)
+                }};
+            }
+            macro_rules! opt {
+                ($name:literal, $ty:ty) => {{
+                    let p = gpa($name.as_ptr() as *const c_char);
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*const c_void, $ty>(p))
+                    }
+                }};
+            }
+            Ok(Self {
+                gen_framebuffers: req!(
+                    b"glGenFramebuffers\0",
+                    "glGenFramebuffers",
+                    unsafe extern "C" fn(c_int, *mut c_uint)
+                ),
+                delete_framebuffers: req!(
+                    b"glDeleteFramebuffers\0",
+                    "glDeleteFramebuffers",
+                    unsafe extern "C" fn(c_int, *const c_uint)
+                ),
+                bind_framebuffer: req!(
+                    b"glBindFramebuffer\0",
+                    "glBindFramebuffer",
+                    unsafe extern "C" fn(c_uint, c_uint)
+                ),
+                framebuffer_texture_2d: req!(
+                    b"glFramebufferTexture2D\0",
+                    "glFramebufferTexture2D",
+                    unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint, c_int)
+                ),
+                framebuffer_renderbuffer: req!(
+                    b"glFramebufferRenderbuffer\0",
+                    "glFramebufferRenderbuffer",
+                    unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint)
+                ),
+                check_framebuffer_status: req!(
+                    b"glCheckFramebufferStatus\0",
+                    "glCheckFramebufferStatus",
+                    unsafe extern "C" fn(c_uint) -> c_uint
+                ),
+                gen_textures: req!(
+                    b"glGenTextures\0",
+                    "glGenTextures",
+                    unsafe extern "C" fn(c_int, *mut c_uint)
+                ),
+                delete_textures: req!(
+                    b"glDeleteTextures\0",
+                    "glDeleteTextures",
+                    unsafe extern "C" fn(c_int, *const c_uint)
+                ),
+                bind_texture: req!(
+                    b"glBindTexture\0",
+                    "glBindTexture",
+                    unsafe extern "C" fn(c_uint, c_uint)
+                ),
+                tex_image_2d: req!(
+                    b"glTexImage2D\0",
+                    "glTexImage2D",
+                    unsafe extern "C" fn(
+                        c_uint,
+                        c_int,
+                        c_int,
+                        c_int,
+                        c_int,
+                        c_int,
+                        c_uint,
+                        c_uint,
+                        *const c_void,
+                    )
+                ),
+                tex_parameteri: req!(
+                    b"glTexParameteri\0",
+                    "glTexParameteri",
+                    unsafe extern "C" fn(c_uint, c_uint, c_int)
+                ),
+                gen_renderbuffers: req!(
+                    b"glGenRenderbuffers\0",
+                    "glGenRenderbuffers",
+                    unsafe extern "C" fn(c_int, *mut c_uint)
+                ),
+                delete_renderbuffers: req!(
+                    b"glDeleteRenderbuffers\0",
+                    "glDeleteRenderbuffers",
+                    unsafe extern "C" fn(c_int, *const c_uint)
+                ),
+                bind_renderbuffer: req!(
+                    b"glBindRenderbuffer\0",
+                    "glBindRenderbuffer",
+                    unsafe extern "C" fn(c_uint, c_uint)
+                ),
+                renderbuffer_storage: req!(
+                    b"glRenderbufferStorage\0",
+                    "glRenderbufferStorage",
+                    unsafe extern "C" fn(c_uint, c_uint, c_int, c_int)
+                ),
+                get_integerv: req!(
+                    b"glGetIntegerv\0",
+                    "glGetIntegerv",
+                    unsafe extern "C" fn(c_uint, *mut c_int)
+                ),
+                clear_color: opt!(
+                    b"glClearColor\0",
+                    unsafe extern "C" fn(f32, f32, f32, f32)
+                ),
+                clear: opt!(b"glClear\0", unsafe extern "C" fn(c_uint)),
+                disable: opt!(b"glDisable\0", unsafe extern "C" fn(c_uint)),
+                color_mask: opt!(b"glColorMask\0", unsafe extern "C" fn(u8, u8, u8, u8)),
+                active_texture: opt!(b"glActiveTexture\0", unsafe extern "C" fn(c_uint)),
+                bind_buffer: opt!(b"glBindBuffer\0", unsafe extern "C" fn(c_uint, c_uint)),
+                bind_vertex_array: opt!(b"glBindVertexArray\0", unsafe extern "C" fn(c_uint)),
+            })
+        }
+    }
+
+    pub(super) struct HwFboState {
+        gl: HwGlFns,
+        fbo_id: c_uint,
+        color_tex_id: c_uint,
+        depth_rbo_id: c_uint,
+        stencil_rbo_id: c_uint,
+        packed_ds: bool,
+        fbo_w: u32,
+        fbo_h: u32,
+        max_tex_size: u32,
+        depth: bool,
+        stencil: bool,
+        active_gles_major: u32,
+        bottom_left_origin: bool,
+        frame_w: u32,
+        frame_h: u32,
+        frame_ready: bool,
+        logged_first_frame: bool,
+    }
+
+    impl HwFboState {
+        unsafe fn clamp_dims(max_tex_size: u32, w: u32, h: u32) -> (u32, u32) {
+            let cap = max_tex_size.clamp(640, 4096);
+            (w.clamp(640, cap), h.clamp(480, cap))
+        }
+
+        unsafe fn configure_attachments(&mut self, w: u32, h: u32) -> Result<(), LoadError> {
+            let iw = w as c_int;
+            let ih = h as c_int;
+
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo_id);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.color_tex_id);
+            (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (self.gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                iw,
+                ih,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                ptr::null(),
+            );
+            (self.gl.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.color_tex_id,
+                0,
+            );
+
+            if self.depth_rbo_id != 0 {
+                let d = self.depth_rbo_id;
+                (self.gl.delete_renderbuffers)(1, &d);
+                self.depth_rbo_id = 0;
+            }
+            if self.stencil_rbo_id != 0 {
+                let s = self.stencil_rbo_id;
+                (self.gl.delete_renderbuffers)(1, &s);
+                self.stencil_rbo_id = 0;
+            }
+            self.packed_ds = false;
+
+            if self.depth && self.stencil && self.active_gles_major >= 3 {
+                let mut rbo: c_uint = 0;
+                (self.gl.gen_renderbuffers)(1, &mut rbo);
+                (self.gl.bind_renderbuffer)(GL_RENDERBUFFER, rbo);
+                (self.gl.renderbuffer_storage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, iw, ih);
+                (self.gl.framebuffer_renderbuffer)(
+                    GL_FRAMEBUFFER,
+                    GL_DEPTH_STENCIL_ATTACHMENT,
+                    GL_RENDERBUFFER,
+                    rbo,
+                );
+                if (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE {
+                    self.depth_rbo_id = rbo;
+                    self.packed_ds = true;
+                } else {
+                    (self.gl.framebuffer_renderbuffer)(
+                        GL_FRAMEBUFFER,
+                        GL_DEPTH_STENCIL_ATTACHMENT,
+                        GL_RENDERBUFFER,
+                        0,
+                    );
+                    (self.gl.delete_renderbuffers)(1, &rbo);
+                }
+            }
+
+            if !self.packed_ds && self.depth {
+                let mut rbo: c_uint = 0;
+                (self.gl.gen_renderbuffers)(1, &mut rbo);
+                (self.gl.bind_renderbuffer)(GL_RENDERBUFFER, rbo);
+                let fmt = if self.active_gles_major >= 3 {
+                    GL_DEPTH_COMPONENT24
+                } else {
+                    GL_DEPTH_COMPONENT16
+                };
+                (self.gl.renderbuffer_storage)(GL_RENDERBUFFER, fmt, iw, ih);
+                (self.gl.framebuffer_renderbuffer)(
+                    GL_FRAMEBUFFER,
+                    GL_DEPTH_ATTACHMENT,
+                    GL_RENDERBUFFER,
+                    rbo,
+                );
+                if self.active_gles_major >= 3
+                    && (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE
+                {
+                    (self.gl.renderbuffer_storage)(
+                        GL_RENDERBUFFER,
+                        GL_DEPTH_COMPONENT16,
+                        iw,
+                        ih,
+                    );
+                }
+                self.depth_rbo_id = rbo;
+            }
+
+            if !self.packed_ds && self.stencil {
+                let mut rbo: c_uint = 0;
+                (self.gl.gen_renderbuffers)(1, &mut rbo);
+                (self.gl.bind_renderbuffer)(GL_RENDERBUFFER, rbo);
+                (self.gl.renderbuffer_storage)(GL_RENDERBUFFER, GL_STENCIL_INDEX8, iw, ih);
+                (self.gl.framebuffer_renderbuffer)(
+                    GL_FRAMEBUFFER,
+                    GL_STENCIL_ATTACHMENT,
+                    GL_RENDERBUFFER,
+                    rbo,
+                );
+                self.stencil_rbo_id = rbo;
+            }
+
+            let status = (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                return Err(LoadError::Dlopen(format!(
+                    "HW_RENDER FBO incomplete (status=0x{status:x}, {w}x{h})"
+                )));
+            }
+
+            let mut clear_mask = GL_COLOR_BUFFER_BIT;
+            if self.depth {
+                clear_mask |= GL_DEPTH_BUFFER_BIT;
+            }
+            if self.stencil {
+                clear_mask |= GL_STENCIL_BUFFER_BIT;
+            }
+            if let Some(cc) = self.gl.clear_color {
+                cc(0.0, 0.0, 0.0, 1.0);
+            }
+            if let Some(cl) = self.gl.clear {
+                cl(clear_mask);
+            }
+            (self.gl.bind_renderbuffer)(GL_RENDERBUFFER, 0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            self.fbo_w = w;
+            self.fbo_h = h;
+            Ok(())
+        }
+
+        unsafe fn create(
+            host: HwRenderHost,
+            depth: bool,
+            stencil: bool,
+            bottom_left_origin: bool,
+            req_w: u32,
+            req_h: u32,
+        ) -> Result<Self, LoadError> {
+            let gl = HwGlFns::load(host.get_proc_address)?;
+            let mut max_tex: c_int = 2048;
+            (gl.get_integerv)(GL_MAX_TEXTURE_SIZE, &mut max_tex);
+            let max_tex_size = max_tex.max(640) as u32;
+            let (w, h) = Self::clamp_dims(max_tex_size, req_w, req_h);
+
+            let mut fbo_id: c_uint = 0;
+            let mut color_tex_id: c_uint = 0;
+            (gl.gen_framebuffers)(1, &mut fbo_id);
+            (gl.gen_textures)(1, &mut color_tex_id);
+
+            let mut st = Self {
+                gl,
+                fbo_id,
+                color_tex_id,
+                depth_rbo_id: 0,
+                stencil_rbo_id: 0,
+                packed_ds: false,
+                fbo_w: 0,
+                fbo_h: 0,
+                max_tex_size,
+                depth,
+                stencil,
+                active_gles_major: host.active_gles_major,
+                bottom_left_origin,
+                frame_w: 0,
+                frame_h: 0,
+                frame_ready: false,
+                logged_first_frame: false,
+            };
+            if let Err(err) = st.configure_attachments(w, h) {
+                st.destroy();
+                return Err(err);
+            }
+            ACTIVE_HW_FBO.store(st.fbo_id as usize, Ordering::Release);
+            eprintln!(
+                "FluxUI HW_RENDER FBO ready: id={} tex={} {}x{} (depth={} stencil={} packed_ds={} bottom_left={} ES{}.0 max_tex={})",
+                st.fbo_id,
+                st.color_tex_id,
+                st.fbo_w,
+                st.fbo_h,
+                st.depth,
+                st.stencil,
+                st.packed_ds,
+                st.bottom_left_origin,
+                st.active_gles_major,
+                st.max_tex_size
+            );
+            Ok(st)
+        }
+
+        unsafe fn ensure_capacity(&mut self, req_w: u32, req_h: u32) {
+            if req_w <= self.fbo_w && req_h <= self.fbo_h {
+                return;
+            }
+            let target_w = req_w.max(self.fbo_w);
+            let target_h = req_h.max(self.fbo_h);
+            let (nw, nh) = Self::clamp_dims(self.max_tex_size, target_w, target_h);
+            if nw == self.fbo_w && nh == self.fbo_h {
+                return;
+            }
+            match self.configure_attachments(nw, nh) {
+                Ok(()) => {
+                    eprintln!(
+                        "FluxUI HW_RENDER FBO resized: id={} -> {}x{}",
+                        self.fbo_id, self.fbo_w, self.fbo_h
+                    );
+                }
+                Err(err) => {
+                    eprintln!("FluxUI HW_RENDER FBO resize failed: {err}");
+                }
+            }
+        }
+
+        unsafe fn reset_gl_baseline(&self) {
+            if let Some(f) = self.gl.bind_vertex_array {
+                f(0);
+            }
+            if let Some(f) = self.gl.bind_buffer {
+                f(GL_ARRAY_BUFFER, 0);
+                f(GL_ELEMENT_ARRAY_BUFFER, 0);
+            }
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            if let Some(d) = self.gl.disable {
+                d(GL_DEPTH_TEST);
+                d(GL_STENCIL_TEST);
+                d(GL_CULL_FACE);
+                d(GL_SCISSOR_TEST);
+            }
+            if let Some(cm) = self.gl.color_mask {
+                cm(1, 1, 1, 1);
+            }
+            if let Some(at) = self.gl.active_texture {
+                at(GL_TEXTURE0);
+            }
+        }
+
+        fn frame_info(&self) -> Option<HwFrameInfo> {
+            if !self.frame_ready || self.frame_w == 0 || self.frame_h == 0 || self.color_tex_id == 0
+            {
+                return None;
+            }
+            Some(HwFrameInfo {
+                tex_id: self.color_tex_id,
+                fbo_w: self.fbo_w,
+                fbo_h: self.fbo_h,
+                frame_w: self.frame_w.min(self.fbo_w),
+                frame_h: self.frame_h.min(self.fbo_h),
+                bottom_left_origin: self.bottom_left_origin,
+            })
+        }
+
+        unsafe fn destroy(&mut self) {
+            if ACTIVE_HW_FBO.load(Ordering::Acquire) == self.fbo_id as usize {
+                ACTIVE_HW_FBO.store(0, Ordering::Release);
+            }
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            if self.depth_rbo_id != 0 {
+                let d = self.depth_rbo_id;
+                (self.gl.delete_renderbuffers)(1, &d);
+                self.depth_rbo_id = 0;
+            }
+            if self.stencil_rbo_id != 0 {
+                let s = self.stencil_rbo_id;
+                (self.gl.delete_renderbuffers)(1, &s);
+                self.stencil_rbo_id = 0;
+            }
+            if self.color_tex_id != 0 {
+                let t = self.color_tex_id;
+                (self.gl.delete_textures)(1, &t);
+                self.color_tex_id = 0;
+            }
+            if self.fbo_id != 0 {
+                let f = self.fbo_id;
+                (self.gl.delete_framebuffers)(1, &f);
+                self.fbo_id = 0;
+            }
+            self.frame_ready = false;
+        }
+    }
 
     thread_local! {
         pub(super) static ACTIVE_CTX: Cell<*mut CallbackContext> = const { Cell::new(ptr::null_mut()) };
@@ -455,7 +1006,12 @@ mod unix_core {
     content_overrides: Vec<(Vec<String>, bool, bool)>,
     game_info_ext: Option<Box<GameInfoExtStorage>>,
     pixel_format: PixelFormat,
+    hw_host: Option<HwRenderHost>,
+    hw_callback: Option<RetroHwRenderCallback>,
     hw_render_requested: bool,
+    hw_render_enabled: bool,
+    hw_fbo: Option<HwFboState>,
+    hw_resize_pending: bool,
     shutdown_requested: bool,
     av_info: RetroSystemAvInfo,
     av_info_dirty: bool,
@@ -479,7 +1035,12 @@ mod unix_core {
 }
 
 impl CallbackContext {
-    pub(super) fn new(system_dir: CString, save_dir: CString, core_path: CString) -> Self {
+    pub(super) fn new(
+        system_dir: CString,
+        save_dir: CString,
+        core_path: CString,
+        hw_host: Option<HwRenderHost>,
+    ) -> Self {
         Self {
             system_dir,
             save_dir,
@@ -487,7 +1048,12 @@ impl CallbackContext {
             content_overrides: Vec::new(),
             game_info_ext: None,
             pixel_format: PixelFormat::Xrgb1555,
+            hw_host,
+            hw_callback: None,
             hw_render_requested: false,
+            hw_render_enabled: false,
+            hw_fbo: None,
+            hw_resize_pending: false,
             shutdown_requested: false,
             av_info: RetroSystemAvInfo::default(),
             av_info_dirty: false,
@@ -541,6 +1107,29 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "genesis_plus_gx_system_bram" => Some(c"per bios"),
         "genesis_plus_gx_cart_size" => Some(c"disabled"),
         "genesis_plus_gx_cart_bram" => Some(c"per cart"),
+        // Dreamcast / NAOMI (flycast): match Pocket AIS tuned Flycast.opt defaults so RK3562
+        // (Cortex-A53 + Mali-G52) avoids expensive per-triangle/per-pixel sorting & DSP overhead.
+        "flycast_alpha_sorting" => Some(c"per-strip (fast, least accurate)"),
+        "flycast_anisotropic_filtering" => Some(c"off"),
+        "flycast_auto_skip_frame" => Some(c"some"),
+        "flycast_delay_frame_swapping" => Some(c"disabled"),
+        "flycast_detect_vsync_swap_interval" => Some(c"disabled"),
+        "flycast_device_port1_slot1" => Some(c"VMU"),
+        "flycast_device_port1_slot2" => Some(c"Vibration Pack"),
+        "flycast_digital_triggers" => Some(c"enabled"),
+        "flycast_enable_dsp" => Some(c"disabled"),
+        "flycast_enable_rttb" => Some(c"disabled"),
+        "flycast_frame_skipping" => Some(c"disabled"),
+        "flycast_gdrom_fast_loading" => Some(c"enabled"),
+        "flycast_internal_resolution" => Some(c"640x480"),
+        "flycast_mipmapping" => Some(c"enabled"),
+        "flycast_native_depth_interpolation" => Some(c"disabled"),
+        "flycast_per_content_vmus" => Some(c"VMU A1"),
+        "flycast_pvr2_filtering" => Some(c"disabled"),
+        "flycast_texture_filtering" => Some(c"0"),
+        "flycast_texupscale" => Some(c"1"),
+        "flycast_threaded_rendering" => Some(c"enabled"),
+        "flycast_volume_modifier_enable" => Some(c"enabled"),
         _ => None,
     }
 }
@@ -610,11 +1199,71 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 true
             }
+            RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER => {
+                if data.is_null() {
+                    return false;
+                }
+                let Some(host) = ctx.hw_host else {
+                    return false;
+                };
+                let preferred = if host.active_gles_major >= 3 {
+                    RETRO_HW_CONTEXT_OPENGLES3
+                } else if host.active_gles_major >= 2 {
+                    RETRO_HW_CONTEXT_OPENGLES2
+                } else {
+                    return false;
+                };
+                *(data as *mut c_uint) = preferred;
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    eprintln!("FluxUI libretro: GET_PREFERRED_HW_RENDER -> {preferred}");
+                }
+                true
+            }
             RETRO_ENVIRONMENT_SET_HW_RENDER => {
                 ctx.hw_render_requested = true;
+                if data.is_null() {
+                    return false;
+                }
+                let Some(host) = ctx.hw_host else {
+                    return false;
+                };
+                let cb = &mut *(data as *mut RetroHwRenderCallback);
+                if !hw_context_supported(
+                    cb.context_type,
+                    cb.version_major,
+                    host.active_gles_major,
+                ) {
+                    eprintln!(
+                        "FluxUI libretro: SET_HW_RENDER rejected (type={} ver={}.{} host=ES{}.0)",
+                        cb.context_type,
+                        cb.version_major,
+                        cb.version_minor,
+                        host.active_gles_major
+                    );
+                    return false;
+                }
+                cb.get_current_framebuffer = Some(hw_get_current_framebuffer);
+                cb.get_proc_address = Some(host.get_proc_address);
+                ctx.hw_callback = Some(*cb);
+                ctx.hw_render_enabled = true;
+                eprintln!(
+                    "FluxUI libretro: SET_HW_RENDER accepted (type={} ver={}.{} depth={} stencil={} bottom_left={} host=ES{}.0)",
+                    cb.context_type,
+                    cb.version_major,
+                    cb.version_minor,
+                    cb.depth,
+                    cb.stencil,
+                    cb.bottom_left_origin,
+                    host.active_gles_major
+                );
+                true
+            }
+            RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT => {
+                if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
+                    eprintln!("FluxUI libretro: SET_HW_SHARED_CONTEXT -> false (non-shared)");
+                }
                 false
             }
-            RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER => false,
             RETRO_ENVIRONMENT_GET_VARIABLE => {
                 if !data.is_null() {
                     let var = &mut *(data as *mut RetroVariable);
@@ -658,12 +1307,19 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 true
             }
+            RETRO_ENVIRONMENT_GET_FASTFORWARDING => {
+                if !data.is_null() {
+                    *(data as *mut bool) = false;
+                }
+                true
+            }
             RETRO_ENVIRONMENT_GET_INPUT_BITMASKS
             | RETRO_ENVIRONMENT_GET_VFS_INTERFACE
             | RETRO_ENVIRONMENT_GET_USERNAME => false,
             RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES => {
                 if !data.is_null() {
-                    *(data as *mut u64) = 1u64 << RETRO_DEVICE_JOYPAD;
+                    *(data as *mut u64) =
+                        (1u64 << RETRO_DEVICE_JOYPAD) | (1u64 << RETRO_DEVICE_ANALOG);
                 }
                 true
             }
@@ -679,6 +1335,18 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 ctx.av_info = *(data as *const RetroSystemAvInfo);
                 ctx.av_info_dirty = true;
+                if ctx.hw_render_enabled {
+                    let g = ctx.av_info.geometry;
+                    if let Some(ref fbo) = ctx.hw_fbo {
+                        if g.max_width > fbo.fbo_w
+                            || g.max_height > fbo.fbo_h
+                            || g.base_width > fbo.fbo_w
+                            || g.base_height > fbo.fbo_h
+                        {
+                            ctx.hw_resize_pending = true;
+                        }
+                    }
+                }
                 if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
                     let g = ctx.av_info.geometry;
                     let t = ctx.av_info.timing;
@@ -694,6 +1362,18 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                     return false;
                 }
                 ctx.av_info.geometry = *(data as *const RetroGameGeometry);
+                if ctx.hw_render_enabled {
+                    let g = ctx.av_info.geometry;
+                    if let Some(ref fbo) = ctx.hw_fbo {
+                        if g.max_width > fbo.fbo_w
+                            || g.max_height > fbo.fbo_h
+                            || g.base_width > fbo.fbo_w
+                            || g.base_height > fbo.fbo_h
+                        {
+                            ctx.hw_resize_pending = true;
+                        }
+                    }
+                }
                 if std::env::var("FLUXUI_LIBRETRO_LOG").is_ok_and(|v| v == "1") {
                     let g = ctx.av_info.geometry;
                     eprintln!(
@@ -824,8 +1504,38 @@ unsafe extern "C" fn video_refresh_cb(
     pitch: usize,
 ) {
     // NULL means duplicate previous frame (`GET_CAN_DUPE = true`).
-    // `(void*)-1` (`usize::MAX`) means hardware frame buffer sentinel.
-    if data.is_null() || data as usize == usize::MAX || width == 0 || height == 0 {
+    if data.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    // `RETRO_HW_FRAME_BUFFER_VALID` (`(void*)-1`) means core rendered directly into our FBO.
+    if data == RETRO_HW_FRAME_BUFFER_VALID {
+        with_active_ctx(
+            |ctx| {
+                if !ctx.hw_render_enabled {
+                    return;
+                }
+                let w = width;
+                let h = height;
+                ctx.frame_width = w as usize;
+                ctx.frame_height = h as usize;
+                if let Some(ref mut fbo) = ctx.hw_fbo {
+                    fbo.frame_w = w;
+                    fbo.frame_h = h;
+                    fbo.frame_ready = true;
+                    if w > fbo.fbo_w || h > fbo.fbo_h {
+                        ctx.hw_resize_pending = true;
+                    }
+                    if !fbo.logged_first_frame {
+                        fbo.logged_first_frame = true;
+                        eprintln!(
+                            "FluxUI libretro: first HW frame {w}x{h} tex={} fbo={}x{} bottom_left={}",
+                            fbo.color_tex_id, fbo.fbo_w, fbo.fbo_h, fbo.bottom_left_origin
+                        );
+                    }
+                }
+            },
+            (),
+        );
         return;
     }
     with_active_ctx(
@@ -1024,12 +1734,24 @@ pub struct LibretroCore {
 unsafe impl Send for LibretroCore {}
 
 impl LibretroCore {
-    /// Load a libretro core shared library and mount `rom_path` in-process.
+    /// Load a software-rendered libretro core shared library and mount `rom_path` in-process.
     pub fn load(
         core_path: &Path,
         rom_path: &Path,
         system_dir: &Path,
         save_dir: &Path,
+    ) -> Result<Self, LoadError> {
+        Self::load_with_hw(core_path, rom_path, system_dir, save_dir, None)
+    }
+
+    /// Load a libretro core shared library with optional host GLES `HW_RENDER` capabilities.
+    /// Must be called on the thread where the EGL/GLES context is current when `hw_host` is `Some`.
+    pub fn load_with_hw(
+        core_path: &Path,
+        rom_path: &Path,
+        system_dir: &Path,
+        save_dir: &Path,
+        hw_host: Option<HwRenderHost>,
     ) -> Result<Self, LoadError> {
         if CORE_ACTIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1038,7 +1760,7 @@ impl LibretroCore {
             return Err(LoadError::CoreBusy);
         }
 
-        match Self::load_inner(core_path, rom_path, system_dir, save_dir) {
+        match Self::load_inner(core_path, rom_path, system_dir, save_dir, hw_host) {
             Ok(core) => Ok(core),
             Err(err) => {
                 ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
@@ -1053,6 +1775,7 @@ impl LibretroCore {
         rom_path: &Path,
         system_dir: &Path,
         save_dir: &Path,
+        hw_host: Option<HwRenderHost>,
     ) -> Result<Self, LoadError> {
         let _ = fs::create_dir_all(save_dir);
 
@@ -1149,7 +1872,7 @@ impl LibretroCore {
                 None
             };
 
-            let mut ctx = Box::new(CallbackContext::new(c_sys, c_save, c_core));
+            let mut ctx = Box::new(CallbackContext::new(c_sys, c_save, c_core, hw_host));
             ACTIVE_CTX.with(|c| c.set(&mut *ctx as *mut CallbackContext));
 
             fn_set_env(environment_cb);
@@ -1319,7 +2042,7 @@ impl LibretroCore {
             }
             core.game_loaded = true;
 
-            if core.ctx.hw_render_requested {
+            if core.ctx.hw_render_requested && !core.ctx.hw_render_enabled {
                 return Err(LoadError::HwRenderUnsupported);
             }
 
@@ -1339,6 +2062,29 @@ impl LibretroCore {
 
             if let Some(set_dev) = fn_set_port_device {
                 set_dev(0, RETRO_DEVICE_JOYPAD);
+            }
+
+            if core.ctx.hw_render_enabled {
+                let cb = core.ctx.hw_callback.ok_or(LoadError::HwRenderUnsupported)?;
+                let host = core.ctx.hw_host.ok_or(LoadError::HwRenderUnsupported)?;
+                let req_w = av_info.geometry.max_width.max(av_info.geometry.base_width);
+                let req_h = av_info.geometry.max_height.max(av_info.geometry.base_height);
+                let fbo = HwFboState::create(
+                    host,
+                    cb.depth,
+                    cb.stencil,
+                    cb.bottom_left_origin,
+                    req_w,
+                    req_h,
+                )?;
+                core.ctx.hw_fbo = Some(fbo);
+                if let Some(reset_fn) = cb.context_reset {
+                    eprintln!("FluxUI libretro: invoking HW context_reset()");
+                    reset_fn();
+                }
+                if let Some(ref fbo) = core.ctx.hw_fbo {
+                    fbo.reset_gl_baseline();
+                }
             }
 
             ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
@@ -1399,6 +2145,14 @@ impl LibretroCore {
         &self.ctx.frame_pixels
     }
 
+    pub fn is_hw_render(&self) -> bool {
+        self.ctx.hw_render_enabled
+    }
+
+    pub fn hw_render_frame(&self) -> Option<HwFrameInfo> {
+        self.ctx.hw_fbo.as_ref().and_then(HwFboState::frame_info)
+    }
+
     /// Resampled 44.1 kHz stereo interleaved `i16` samples generated by the last `run_frame()`.
     pub fn audio_samples_44100(&self) -> &[i16] {
         &self.ctx.resampled_audio_buf
@@ -1426,10 +2180,63 @@ impl LibretroCore {
         self.ctx.raw_audio_buf.clear();
         self.ctx.resampled_audio_buf.clear();
 
+        if self.ctx.hw_resize_pending {
+            self.ctx.hw_resize_pending = false;
+            let req_w = self
+                .ctx
+                .av_info
+                .geometry
+                .max_width
+                .max(self.ctx.av_info.geometry.base_width)
+                .max(self.ctx.frame_width as u32);
+            let req_h = self
+                .ctx
+                .av_info
+                .geometry
+                .max_height
+                .max(self.ctx.av_info.geometry.base_height)
+                .max(self.ctx.frame_height as u32);
+            if let Some(ref mut fbo) = self.ctx.hw_fbo {
+                unsafe {
+                    fbo.ensure_capacity(req_w, req_h);
+                }
+            }
+        }
+
         let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
         ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         unsafe {
             (self.fn_run)();
+        }
+
+        if self.ctx.hw_render_enabled {
+            if self.ctx.hw_resize_pending {
+                self.ctx.hw_resize_pending = false;
+                let req_w = self
+                    .ctx
+                    .av_info
+                    .geometry
+                    .max_width
+                    .max(self.ctx.av_info.geometry.base_width)
+                    .max(self.ctx.frame_width as u32);
+                let req_h = self
+                    .ctx
+                    .av_info
+                    .geometry
+                    .max_height
+                    .max(self.ctx.av_info.geometry.base_height)
+                    .max(self.ctx.frame_height as u32);
+                if let Some(ref mut fbo) = self.ctx.hw_fbo {
+                    unsafe {
+                        fbo.ensure_capacity(req_w, req_h);
+                    }
+                }
+            }
+            if let Some(ref fbo) = self.ctx.hw_fbo {
+                unsafe {
+                    fbo.reset_gl_baseline();
+                }
+            }
         }
 
         if self.ctx.av_info_dirty {
@@ -1709,6 +2516,18 @@ impl Drop for LibretroCore {
         let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
         ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         unsafe {
+            if self.ctx.hw_render_enabled {
+                if let Some(cb) = self.ctx.hw_callback {
+                    if let Some(destroy_fn) = cb.context_destroy {
+                        eprintln!("FluxUI libretro: invoking HW context_destroy()");
+                        destroy_fn();
+                    }
+                }
+                if let Some(mut fbo) = self.ctx.hw_fbo.take() {
+                    fbo.reset_gl_baseline();
+                    fbo.destroy();
+                }
+            }
             if self.game_loaded {
                 (self.fn_unload_game)();
                 self.game_loaded = false;
@@ -1737,6 +2556,18 @@ impl LibretroCore {
         _rom_path: &Path,
         _system_dir: &Path,
         _save_dir: &Path,
+    ) -> Result<Self, LoadError> {
+        Err(LoadError::Dlopen(
+            "in-process libretro dlopen is only supported on Unix targets".into(),
+        ))
+    }
+
+    pub fn load_with_hw(
+        _core_path: &Path,
+        _rom_path: &Path,
+        _system_dir: &Path,
+        _save_dir: &Path,
+        _hw_host: Option<HwRenderHost>,
     ) -> Result<Self, LoadError> {
         Err(LoadError::Dlopen(
             "in-process libretro dlopen is only supported on Unix targets".into(),
@@ -1773,6 +2604,14 @@ impl LibretroCore {
 
     pub fn frame_pixels(&self) -> &[u32] {
         &[]
+    }
+
+    pub fn is_hw_render(&self) -> bool {
+        false
+    }
+
+    pub fn hw_render_frame(&self) -> Option<HwFrameInfo> {
+        None
     }
 
     pub fn audio_samples_44100(&self) -> &[i16] {
@@ -1944,6 +2783,7 @@ mod tests {
             CString::new("/tmp").unwrap(),
             CString::new("/tmp").unwrap(),
             CString::new("/tmp/core.so").unwrap(),
+            None,
         );
         unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
         unsafe {
@@ -2014,6 +2854,7 @@ mod tests {
             CString::new("/bios").unwrap(),
             CString::new("/saves").unwrap(),
             CString::new("/cores/beetle_pce_fast_libretro.so").unwrap(),
+            None,
         );
         unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
 
@@ -2128,6 +2969,7 @@ mod tests {
             CString::new("/tmp").unwrap(),
             CString::new("/tmp").unwrap(),
             CString::new("/tmp/core.so").unwrap(),
+            None,
         );
         unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx as *mut unix_core::CallbackContext));
         unsafe {
@@ -2142,6 +2984,7 @@ mod tests {
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ptr::null_mut()));
             assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, ptr::null_mut()));
             assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, ptr::null_mut()));
+            assert!(!unix_core::environment_cb(RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT, ptr::null_mut()));
             let mut log_cb = RetroLogCallback { log: None };
             assert!(unix_core::environment_cb(
                 RETRO_ENVIRONMENT_GET_LOG_INTERFACE,
@@ -2162,6 +3005,91 @@ mod tests {
                 RETRO_ENVIRONMENT_SET_ROTATION,
                 &mut rot as *mut c_uint as *mut c_void
             ));
+        }
+        unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
+    }
+
+    #[test]
+    fn hw_context_negotiation_matches_active_gles_major() {
+        assert!(hw_context_supported(RETRO_HW_CONTEXT_OPENGLES3, 0, 3));
+        assert!(hw_context_supported(RETRO_HW_CONTEXT_OPENGLES2, 0, 3));
+        assert!(hw_context_supported(RETRO_HW_CONTEXT_OPENGLES_VERSION, 3, 3));
+        assert!(hw_context_supported(RETRO_HW_CONTEXT_OPENGLES_VERSION, 2, 3));
+        assert!(!hw_context_supported(RETRO_HW_CONTEXT_OPENGLES_VERSION, 4, 3));
+        assert!(!hw_context_supported(RETRO_HW_CONTEXT_OPENGLES3, 0, 2));
+        assert!(hw_context_supported(RETRO_HW_CONTEXT_OPENGLES2, 0, 2));
+        assert!(!hw_context_supported(RETRO_HW_CONTEXT_VULKAN, 0, 3));
+        assert!(!hw_context_supported(RETRO_HW_CONTEXT_OPENGL_CORE, 3, 3));
+        assert!(!hw_context_supported(RETRO_HW_CONTEXT_OPENGLES2, 0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_cb_handles_hw_render_negotiation_with_and_without_host() {
+        use std::ffi::CString;
+        use std::ptr;
+
+        unsafe extern "C" fn dummy_gpa(_sym: *const c_char) -> *const c_void {
+            ptr::null()
+        }
+
+        let mut ctx_no_gl = unix_core::CallbackContext::new(
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp/core.so").unwrap(),
+            None,
+        );
+        unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx_no_gl as *mut unix_core::CallbackContext));
+        unsafe {
+            let mut pref: c_uint = 0;
+            assert!(!unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER,
+                &mut pref as *mut c_uint as *mut c_void
+            ));
+            let mut cb = RetroHwRenderCallback {
+                context_type: RETRO_HW_CONTEXT_OPENGLES3,
+                ..RetroHwRenderCallback::default()
+            };
+            assert!(!unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_HW_RENDER,
+                &mut cb as *mut RetroHwRenderCallback as *mut c_void
+            ));
+        }
+
+        let mut ctx_es3 = unix_core::CallbackContext::new(
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp").unwrap(),
+            CString::new("/tmp/flycast_libretro.so").unwrap(),
+            Some(HwRenderHost {
+                active_gles_major: 3,
+                get_proc_address: dummy_gpa,
+            }),
+        );
+        unix_core::ACTIVE_CTX.with(|c| c.set(&mut ctx_es3 as *mut unix_core::CallbackContext));
+        unsafe {
+            let mut pref: c_uint = 0;
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER,
+                &mut pref as *mut c_uint as *mut c_void
+            ));
+            assert_eq!(pref, RETRO_HW_CONTEXT_OPENGLES3);
+            assert!(!unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT,
+                ptr::null_mut()
+            ));
+            let mut cb = RetroHwRenderCallback {
+                context_type: RETRO_HW_CONTEXT_OPENGLES3,
+                depth: true,
+                stencil: true,
+                bottom_left_origin: true,
+                ..RetroHwRenderCallback::default()
+            };
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_HW_RENDER,
+                &mut cb as *mut RetroHwRenderCallback as *mut c_void
+            ));
+            assert!(cb.get_current_framebuffer.is_some());
+            assert!(cb.get_proc_address.is_some());
         }
         unix_core::ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
     }

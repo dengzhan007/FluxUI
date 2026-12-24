@@ -198,10 +198,9 @@ theme_color = "#E67E22"
 led_color = "yellow"
 rom_dir = "DC"
 extensions = ["chd", "cdi", "gdi", "m3u"]
-runner = "emmc_bridge"
-wayland = true
-core = "/usr/bin/flycast"
-args = ["{chroot_rom}"]
+runner = "retroarch"
+# Phase 2a: stock eMMC flycast_libretro.so (GLIBC_2.38) runs direct in-process via HW_RENDER (EGL/GLES 3.0).
+core = "flycast_libretro.so"
 
 [[platforms]]
 id = "pcecd"
