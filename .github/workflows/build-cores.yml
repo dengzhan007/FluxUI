@@ -12,6 +12,8 @@ on:
           - all
           - fbneo
           - mupen64plus_next
+          - mupen64plus_next_gles2
+          - parallel_n64
           - yabasanshiro
           - ppsspp
   pull_request:
@@ -156,6 +158,158 @@ jobs:
         with:
           name: mupen64plus-next-libretro-aarch64
           path: /tmp/cores-out/mupen64plus-next-libretro-aarch64.zip
+          retention-days: 14
+
+  build-mupen64plus-next-gles2-aarch64:
+    name: Build mupen64plus_next_libretro.so (aarch64 GLES2 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'mupen64plus_next_gles2'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enable arm64 multiarch & install aarch64 GLES2 cross toolchain
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          cat << 'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            pkgconf \
+            libgles-dev:arm64 \
+            libegl-dev:arm64 \
+            zlib1g-dev:arm64 \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/mupen64plus-libretro-nx
+        run: |
+          git clone --depth 1 https://github.com/libretro/mupen64plus-libretro-nx.git /tmp/mupen64plus-nx-gles2
+
+      - name: Cross-compile mupen64plus_next_libretro.so for RK3562 Cortex-A53 (aarch64 GLES2)
+        working-directory: /tmp/mupen64plus-nx-gles2
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=arm64_cortex_a53_gles2 \
+            HAVE_THR_AL=0 \
+            CC=aarch64-linux-gnu-gcc \
+            CXX=aarch64-linux-gnu-g++ \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded mupen64plus_next_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/mupen64plus-nx-gles2
+        run: |
+          set -euo pipefail
+          ls -lh mupen64plus_next_libretro.so
+          file mupen64plus_next_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d mupen64plus_next_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V mupen64plus_next_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V mupen64plus_next_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: mupen64plus_next_libretro.so (GLES2) requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp mupen64plus_next_libretro.so /tmp/cores-out/mupen64plus_next_libretro.so
+          (cd /tmp/cores-out && sha256sum mupen64plus_next_libretro.so > mupen64plus_next_libretro.so.sha256 && zip -9 mupen64plus-next-gles2-libretro-aarch64.zip mupen64plus_next_libretro.so mupen64plus_next_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mupen64plus-next-gles2-libretro-aarch64
+          path: /tmp/cores-out/mupen64plus-next-gles2-libretro-aarch64.zip
+          retention-days: 14
+
+  build-parallel-n64-aarch64:
+    name: Build parallel_n64_libretro.so (aarch64 GLES2/3 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'parallel_n64'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enable arm64 multiarch & install aarch64 GLES cross toolchain
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          cat << 'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            pkgconf \
+            libgles-dev:arm64 \
+            libegl-dev:arm64 \
+            zlib1g-dev:arm64 \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/parallel-n64
+        run: |
+          git clone --depth 1 https://github.com/libretro/parallel-n64.git /tmp/parallel-n64
+
+      - name: Cross-compile parallel_n64_libretro.so for RK3562 Cortex-A53 (aarch64 GLES2)
+        working-directory: /tmp/parallel-n64
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=unix \
+            ARCH=aarch64 \
+            WITH_DYNAREC=aarch64 \
+            FORCE_GLES=1 \
+            HAVE_NEON=0 \
+            HAVE_PARALLEL=0 \
+            HAVE_PARALLEL_RSP=0 \
+            CC=aarch64-linux-gnu-gcc \
+            CXX=aarch64-linux-gnu-g++ \
+            AR=aarch64-linux-gnu-ar \
+            CPUFLAGS="-mcpu=cortex-a53"
+          aarch64-linux-gnu-strip --strip-unneeded parallel_n64_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/parallel-n64
+        run: |
+          set -euo pipefail
+          ls -lh parallel_n64_libretro.so
+          file parallel_n64_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d parallel_n64_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V parallel_n64_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V parallel_n64_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: parallel_n64_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp parallel_n64_libretro.so /tmp/cores-out/parallel_n64_libretro.so
+          (cd /tmp/cores-out && sha256sum parallel_n64_libretro.so > parallel_n64_libretro.so.sha256 && zip -9 parallel-n64-libretro-aarch64.zip parallel_n64_libretro.so parallel_n64_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parallel-n64-libretro-aarch64
+          path: /tmp/cores-out/parallel-n64-libretro-aarch64.zip
           retention-days: 14
 
   build-yabasanshiro-aarch64:
