@@ -282,6 +282,9 @@ jobs:
           set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
           set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
           EOF
+          cat << 'EOF' >> libretro/CMakeLists.txt
+          target_link_libraries(ppsspp_libretro GLESv2 EGL)
+          EOF
           cmake -G Ninja -B build \
             -DCMAKE_TOOLCHAIN_FILE=/tmp/aarch64-toolchain.cmake \
             -DCMAKE_BUILD_TYPE=Release \
@@ -317,6 +320,10 @@ jobs:
           file "$SO_PATH" | grep -q "ARM aarch64"
           echo "=== Needed shared libraries ==="
           aarch64-linux-gnu-readelf -d "$SO_PATH" | grep NEEDED || true
+          if ! aarch64-linux-gnu-readelf -d "$SO_PATH" | grep -q 'libGLESv2\.so'; then
+            echo "ERROR: ppsspp_libretro.so is missing DT_NEEDED libGLESv2.so!" >&2
+            exit 1
+          fi
           echo "=== GLIBC symbol versions ==="
           aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
           if aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -qE 'GLIBC_2\.4[0-9]'; then
