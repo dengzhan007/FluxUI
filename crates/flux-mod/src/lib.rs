@@ -2371,6 +2371,8 @@ pub struct UserPrefs {
     pub platform_render_scale: BTreeMap<String, RenderScale>,
     #[serde(default)]
     pub game_render_scale: BTreeMap<String, RenderScale>,
+    #[serde(default)]
+    pub game_tate_mode: BTreeMap<String, bool>,
     #[serde(default = "default_fast_forward_speed")]
     pub fast_forward_speed: u8,
     #[serde(default)]
@@ -2461,6 +2463,7 @@ impl Default for UserPrefs {
             game_perf: BTreeMap::new(),
             platform_render_scale: BTreeMap::new(),
             game_render_scale: BTreeMap::new(),
+            game_tate_mode: BTreeMap::new(),
             fast_forward_speed: default_fast_forward_speed(),
             bgm_enabled: false,
             bgm_volume: default_bgm_volume(),
@@ -2705,6 +2708,27 @@ impl UserPrefs {
             .get(rom_path)
             .copied()
             .filter(|&s| s != RenderScale::Auto)
+    }
+
+    pub fn is_game_tate(&self, rom_path: &str) -> bool {
+        self.game_tate_mode.get(rom_path).copied().unwrap_or(false)
+    }
+
+    pub fn set_game_tate(&mut self, rom_path: &str, enabled: bool) {
+        if enabled {
+            self.game_tate_mode.insert(rom_path.to_string(), true);
+        } else {
+            self.game_tate_mode.remove(rom_path);
+        }
+    }
+
+    /// Control profile storage key isolating TATE (vertical) remaps from horizontal mode.
+    pub fn control_profile_key(rom_path: &str, tate_mode: bool) -> String {
+        if tate_mode {
+            format!("{rom_path}#tate")
+        } else {
+            rom_path.to_string()
+        }
     }
 
     /// Resolve effective internal render scale (`X1` / `X2` / `X3`):
