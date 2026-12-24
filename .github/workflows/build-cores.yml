@@ -303,24 +303,28 @@ jobs:
             -DUSE_SYSTEM_ZSTD=OFF \
             -DUSE_SYSTEM_MINIUPNPC=OFF
           cmake --build build --target ppsspp_libretro -j"$(nproc)"
-          aarch64-linux-gnu-strip --strip-unneeded build/ppsspp_libretro.so
+          SO_PATH="$(find build -name 'ppsspp_libretro.so' | head -n 1)"
+          test -n "$SO_PATH" && test -f "$SO_PATH"
+          aarch64-linux-gnu-strip --strip-unneeded "$SO_PATH"
 
       - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
         working-directory: /tmp/ppsspp
         run: |
           set -euo pipefail
-          ls -lh build/ppsspp_libretro.so
-          file build/ppsspp_libretro.so | grep -q "ARM aarch64"
+          SO_PATH="$(find build -name 'ppsspp_libretro.so' | head -n 1)"
+          test -n "$SO_PATH" && test -f "$SO_PATH"
+          ls -lh "$SO_PATH"
+          file "$SO_PATH" | grep -q "ARM aarch64"
           echo "=== Needed shared libraries ==="
-          aarch64-linux-gnu-readelf -d build/ppsspp_libretro.so | grep NEEDED || true
+          aarch64-linux-gnu-readelf -d "$SO_PATH" | grep NEEDED || true
           echo "=== GLIBC symbol versions ==="
-          aarch64-linux-gnu-readelf -V build/ppsspp_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
-          if aarch64-linux-gnu-readelf -V build/ppsspp_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+          aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -qE 'GLIBC_2\.4[0-9]'; then
             echo "ERROR: ppsspp_libretro.so requires GLIBC >= 2.40!" >&2
             exit 1
           fi
           mkdir -p /tmp/cores-out/system/PPSSPP
-          cp build/ppsspp_libretro.so /tmp/cores-out/ppsspp_libretro.so
+          cp "$SO_PATH" /tmp/cores-out/ppsspp_libretro.so
           cp -r assets/* /tmp/cores-out/system/PPSSPP/
           (cd /tmp/cores-out && sha256sum ppsspp_libretro.so > ppsspp_libretro.so.sha256 && zip -9 -r ppsspp-libretro-aarch64.zip ppsspp_libretro.so ppsspp_libretro.so.sha256 system)
 
