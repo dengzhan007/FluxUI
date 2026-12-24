@@ -4795,7 +4795,7 @@ fn render_bios_alert_modal(
     let btn_sz = theme.scaled_font(21);
     let hint_sz = theme.scaled_font(17);
 
-    let title = if modal.report.required_missing > 0 {
+    let title = if modal.report.status == "missing" {
         "缺少必需 BIOS 文件"
     } else {
         "BIOS 文件校验异常"
@@ -4808,7 +4808,7 @@ fn render_bios_alert_modal(
         modal.platform.id.to_uppercase()
     );
     let sw = (canvas.measure_text(hint_sz, &badge_lbl) + 24).max(110);
-    let warn_col = if modal.report.required_missing > 0 {
+    let warn_col = if modal.report.status == "missing" {
         0xFFEF_4444
     } else {
         0xFFF5_9E0B
