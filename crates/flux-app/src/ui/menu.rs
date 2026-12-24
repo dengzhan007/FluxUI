@@ -1,11 +1,11 @@
-//! linkSlot-aligned UI Settings Menu (6 top-level categories) and Long-Press Power Menu (3 items).
+//! linkSlot-aligned UI Settings Menu (6 top-level categories) and Long-Press Power Menu (4 items).
 //!
 //! Design contract:
 //! - Main UI settings menu is summoned/closed by physical `BACK` (`InputAction::Menu`).
 //! - Inside the settings menu, `B` (`InputAction::Back`) navigates up one level (sub-items ->
 //!   top-level categories -> close), while `HOME` (`InputAction::Home`) exits all open menus
 //!   directly back to the pre-menu UI position.
-//! - Long-press Power (`>= 900ms`, `InputAction::PowerLongPress`) opens the 3-item Power Menu
+//! - Long-press Power (`>= 900ms`, `InputAction::PowerLongPress`) opens the 4-item Power Menu
 //!   with default selection on `关机` (index `1`).
 
 /// The 6 top-level categories of the main UI settings menu (linkSlot-aligned, 1 page, zero scroll).
@@ -375,19 +375,21 @@ impl SysMenuState {
     }
 }
 
-/// The 3 actions in the long-press Power Menu (strictly 3 items, default on `PowerOff`).
+/// The 4 actions in the long-press Power Menu (default on `PowerOff`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
     Reboot,
     PowerOff,
     Sleep,
+    UsbStorage,
 }
 
 impl PowerAction {
-    pub const ALL: [PowerAction; 3] = [
+    pub const ALL: [PowerAction; 4] = [
         PowerAction::Reboot,
         PowerAction::PowerOff,
         PowerAction::Sleep,
+        PowerAction::UsbStorage,
     ];
 
     pub const DEFAULT_INDEX: usize = 1; // 关机
@@ -397,6 +399,7 @@ impl PowerAction {
             PowerAction::Reboot => "重启",
             PowerAction::PowerOff => "关机",
             PowerAction::Sleep => "休眠",
+            PowerAction::UsbStorage => "USB 存储模式",
         }
     }
 
@@ -405,6 +408,7 @@ impl PowerAction {
             PowerAction::Reboot => "保存数据并重新启动设备",
             PowerAction::PowerOff => "安全保存并关闭电源",
             PowerAction::Sleep => "进入低功耗深度休眠，短按电源唤醒",
+            PowerAction::UsbStorage => "重启进入 U 盘模式读写 TF 卡",
         }
     }
 
@@ -520,8 +524,8 @@ mod tests {
     }
 
     #[test]
-    fn power_menu_defaults_to_poweroff_and_has_three_items() {
-        assert_eq!(PowerAction::ALL.len(), 3);
+    fn power_menu_defaults_to_poweroff_and_has_four_items() {
+        assert_eq!(PowerAction::ALL.len(), 4);
         let mut p = PowerMenuState::default();
         p.open_default();
         assert!(p.open);
@@ -534,6 +538,9 @@ mod tests {
         p.move_down();
         p.move_down();
         assert_eq!(p.selected_action(), PowerAction::Sleep);
+        p.move_down();
+        assert_eq!(p.selected_action(), PowerAction::UsbStorage);
+        assert_eq!(p.selected_action().label(), "USB 存储模式");
         p.move_down();
         assert_eq!(p.selected_action(), PowerAction::Reboot);
     }
