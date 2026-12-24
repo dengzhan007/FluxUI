@@ -1450,7 +1450,7 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "ppsspp_internal_resolution" => Some(c"480x272"),
         "ppsspp_software_rendering" => Some(c"disabled"),
         "ppsspp_cpu_core" => Some(c"JIT"),
-        "ppsspp_locked_cpu_speed" => Some(c"222MHz"),
+        "ppsspp_locked_cpu_speed" => Some(c"disabled"),
         "ppsspp_fast_memory" => Some(c"enabled"),
         "ppsspp_ignore_bad_memory_access" => Some(c"enabled"),
         "ppsspp_io_timing_method" => Some(c"Fast"),
