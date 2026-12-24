@@ -63,7 +63,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command};
+use sysinfo::{
+    BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command,
+    request_usb_storage_next_boot,
+};
 
 /// Cloud save sync is strictly manual (triggered by long-press Y, START modal, or Web UI),
 /// never auto-run on game launch/exit.
@@ -1107,7 +1110,7 @@ pub fn run_ui(
                 continue;
             }
 
-            // Topmost interactive modal: Long-Press Power Menu (重启 / 关机[default] / 休眠)
+            // Topmost interactive modal: Long-Press Power Menu (重启 / 关机[default] / 休眠 / USB 存储模式)
             if state.power_menu.open {
                 match action {
                     InputAction::Back | InputAction::Menu => {
@@ -1176,6 +1179,25 @@ pub fn run_ui(
                                     last_sleep_power_poll = Instant::now();
                                 }
                                 break;
+                            }
+                            PowerAction::UsbStorage => {
+                                if let Err(err) = request_usb_storage_next_boot() {
+                                    state.set_toast(format!("无法进入 USB 存储模式: {err}"));
+                                    continue;
+                                }
+                                state.remember_nav_state();
+                                clear_fast_resume(&default_fast_resume_dir());
+                                if let Some(old) = suspended_session.take() {
+                                    persist_sram_for_suspended(&old);
+                                    drop(old);
+                                    state.suspended_game = None;
+                                }
+                                audio.pause_and_release();
+                                drop(sdl_slot.take());
+                                if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                    eprintln!("FluxUI usb-storage reboot error: {err}");
+                                }
+                                return Ok(());
                             }
                         }
                     }
@@ -2348,7 +2370,7 @@ pub fn run_ui(
                                             "组合键 + 左 / 右：切换存档槽位 (0~9)".to_string(),
                                             "组合键 + L2 / R2：按住回溯 / 按住快进".to_string(),
                                             "组合键 + X / Y：切换画面比例 / 锁定快进".to_string(),
-                                            "长按电源键 (0.9秒)：唤出电源菜单（重启/关机/休眠）".to_string(),
+                                            "长按电源键 (0.9秒)：唤出电源菜单（重启/关机/休眠/USB 存储）".to_string(),
                                         ],
                                     ));
                                 }
