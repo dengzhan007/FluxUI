@@ -1710,7 +1710,7 @@ mod tests {
             perf_profile: None,
         };
 
-        for theme in [ThemeScheme::editorial_dark(), ThemeScheme::editorial_light()] {
+        for theme in [ThemeScheme::editorial_dark(), ThemeScheme::editorial_paper()] {
             for pres in [CoverPresentation::Framed, CoverPresentation::Raw] {
                 let mut prev_pixels = None;
                 for p in [0.05, 0.30, 0.48, 0.65, 0.88, 1.0] {
