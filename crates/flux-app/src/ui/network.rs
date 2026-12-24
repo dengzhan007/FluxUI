@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const BASEOS_WIFI_LOAD_BIN: &str = "/usr/sbin/baseos-wifi-load";
+const BASEOS_WIFI_DISABLED_FLAG_PATH: &str = "/data/wifi-disabled";
 const BASEOS_WPA_DATA_CONF_PATH: &str = "/data/wpa_supplicant.conf";
 const BASEOS_WPA_RUN_CONF_PATH: &str = "/run/wpa_supplicant.conf";
 const BASEOS_WPA_CTRL_DIR: &str = "/run/wpa_supplicant";
@@ -182,6 +183,7 @@ impl NetworkManager {
                             ),
                             None,
                         ));
+                        persist_wifi_disabled_state(!on);
                         let msg = toggle_wifi_radio(on);
                         let upd = query_wifi_state();
                         let _ = ev_tx.send(WorkerEvent::WifiState(upd));
@@ -192,6 +194,7 @@ impl NetworkManager {
                             Some(format!("正在连接 {ssid}...")),
                             None,
                         ));
+                        persist_wifi_disabled_state(false);
                         let msg = connect_wifi(&ssid, password.as_deref());
                         let upd = query_wifi_state();
                         let _ = ev_tx.send(WorkerEvent::WifiState(upd));
@@ -370,9 +373,32 @@ fn set_wlan_rfkill_blocked(blocked: bool) {
     }
 }
 
+/// Persist user's explicit Wi-Fi OFF state in `/data/wifi-disabled` so BaseOS boot scripts
+/// (`baseos-wifi-load` / `baseos-wifi-connect`) keep Wi-Fi off across reboots.
+pub fn set_wifi_disabled_flag_at(path: &Path, disabled: bool) -> bool {
+    if disabled {
+        if let Some(parent) = path.parent() {
+            if !parent.is_dir() {
+                return false;
+            }
+        }
+        fs::write(path, "1\n").is_ok()
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+}
+
+fn persist_wifi_disabled_state(disabled: bool) {
+    let _ = set_wifi_disabled_flag_at(Path::new(BASEOS_WIFI_DISABLED_FLAG_PATH), disabled);
+}
+
 fn ensure_wlan_interface_loaded() {
     if !Path::new("/sys/class/net/wlan0").exists() && Path::new(BASEOS_WIFI_LOAD_BIN).exists() {
-        let _ = run_cmd(BASEOS_WIFI_LOAD_BIN, &[]);
+        let _ = run_cmd(BASEOS_WIFI_LOAD_BIN, &["--driver-only"]);
         thread::sleep(Duration::from_millis(300));
     }
 }
@@ -2209,6 +2235,28 @@ network={
         assert!(synced.contains("ssid=\"Home5G\""));
         assert!(!synced.contains("disabled=1"));
         assert!(synced.contains("update_config=1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wifi_disabled_flag_persists_and_clears() {
+        let dir = std::env::temp_dir().join(format!("fluxui_wifi_flag_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let flag = dir.join("wifi-disabled");
+
+        assert!(set_wifi_disabled_flag_at(&flag, false));
+        assert!(!flag.exists());
+
+        assert!(set_wifi_disabled_flag_at(&flag, true));
+        assert!(flag.is_file());
+
+        assert!(set_wifi_disabled_flag_at(&flag, false));
+        assert!(!flag.exists());
+
+        let missing_parent = dir.join("no_such_dir").join("wifi-disabled");
+        assert!(!set_wifi_disabled_flag_at(&missing_parent, true));
 
         let _ = fs::remove_dir_all(&dir);
     }
