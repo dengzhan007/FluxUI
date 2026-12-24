@@ -86,9 +86,21 @@
 - **Neo Geo BIOS 查找路径结论**：
   - `/mnt/sdcard/Bios/neogeo.zip`（1.4 MB）位于 **Bios 根目录**；`/mnt/sdcard/Bios/fbneo/` 下**无** `neogeo.zip`。
   - `FLUXUI_BIOS_DIR=/mnt/sdcard/Bios` 下 FBNeo 可**直接从根目录自动加载 `neogeo.zip`**，无需复制或软链到 `/mnt/sdcard/Bios/fbneo/neogeo.zip`。
-- **待用户实机手感确认项（Open Questions）**：
-  - 当前设备刚重启停在 FluxUI 主界面（未启用无头输入注入 hook），请在掌机上直接点开 `NEOGEO / mslug3.zip` 确认真机 UI 启动直通、声音、按键与帧率；若需验证移除 `/mnt/sdcard/Cores/fbneo_libretro.so` 回退 RetroArch，可临时改名后再测（代码中 `/run/emmc-sys/` 判定已由单测覆盖，原厂 `.so` 的 `GLIBC_2.40` 报错已实测确认）。
-  - 如需实测 `CPS3 / sfiii3.zip`，请在 TF 卡补齐完整版 FBNeo `sfiii3` ROMset。
+  - **用户真机实测确认（补充）**：
+    - `FBNEO/sfiii3.zip`（补齐为 **67.3 MB** 完整 ROMset 后）：**直通运行正常**（`/tmp/fluxui.log` 确认：`core='FinalBurn Neo' (/mnt/sdcard/Cores/fbneo_libretro.so)`, `384×224`, `Rgb565`, `fps=59.5900Hz`, `audio=48029.5Hz`，退出自动保存 `sfiii3.resume.state` 10,295,404 bytes）。
+    - `NEOGEO/mslug3.zip`（76.7 MB）：**真机 UI 直通运行正常**（`304×224`, `Rgb565`, `fps=59.1800Hz`, `audio=47995.0Hz`，退出自动保存 `mslug3.resume.state` 415,883 bytes）。
+    - **实机加载耗时拆解（供下文优化参考）**：
+      - `mslug3.zip` `retro_load_game`：**6–7 秒**（`schedutil / 1.0 GHz`，含读 76.7 MB zip + 解压 + CROM/PCM 解密 + 读 1.4 MB `neogeo.zip`）；之后 Neo Geo 主板自身还有约 **6–10 秒**开机自检（黑屏 → 绿屏 FIX 字模 → 标题），冷启动合计体感约 **12–17 秒**。
+      - `sfiii3.zip` `retro_load_game`：**~4 秒**（`schedutil / 1.0 GHz`），冷启动体感约 **6–8 秒**。
+      - 二次打开会自动加载 `.resume.state`，无需重走硬件开机自检。
+- **待上游拍板 / 下一轮规划建议（重点：提高游戏加载速度与降低体感等待时间）**：
+  - 用户反馈 **Neo Geo 启动等待体感偏长**，希望在后续迭代中重点优化**实际加载速度**与**体感等待时间**。当前代码瓶颈与优化方向如下，请 `Gemini-Web` 评估拆入独立 PR 或并入 Phase 2 规划：
+    1. **扩展后台异步加载 + 动态过渡画面（最显著降低体感黑屏等待）**：目前 [crates/flux-app/src/ui/mod.rs](crates/flux-app/src/ui/mod.rs) 中仅 `MediaType::Disc` 在播放光盘旋转动画时使用后台线程预加载 `try_load_direct_core()`；`MediaType::Arcade`（`fbneo`/`neogeo`/`cps1-3`/`mame`）及大体积卡带/掌机 ROM 均在动画结束后才**主线程同步加载**，导致长时间纯黑屏等待。建议将 `Arcade`（甚至所有 `try_direct` 大包 ROM）统一接入后台线程加载 + 媒体化动画/投币/进度提示（或持续微动 + 渐隐衔接），消除“黑屏以为卡死”的体感。
+    2. **加载期临时拉高 CPU OPP 频率（直接缩短 `retro_load_game` 实际耗时）**：目前 `neogeo`/`fbneo` 走 `default_platform_perf` 的 `Balanced`（非 `Performance`），从菜单低频 `powersave/408 MHz` 切入加载时 `schedutil` 爬频慢。建议在 `try_load_direct_core()` 期间临时申请 `PerfProfile::Performance`/`Max`（2.016 GHz），核心加载完成后再恢复平台默认档位，直接加快 zip 解压、CRC 校验与 CROM 解密。
+    3. **排查/优化解压与 `block_extract` 缓存策略（视需要）**：实测 `fbneo_libretro.so` 直接读 zip，76.7 MB 读包与解压受 TF 卡顺序读 + CPU 单核解压速度影响；可评估是否在启动时先显示已加载 ROM 名称/封面与简短状态文案（例如“正在读取并解密街机 ROM…”），以及是否对 Neo Geo 首次开机自检给出温和提示（或说明二次启动走 `.resume.state` 秒进）。
+    4. **可选快进跳过开机自检 / `resume.state` 体验打磨**：若核心支持且用户无手动存档冲突，可确保 `.resume.state` 恢复丝滑且在 UI 卡片明确标识“续玩”；首次冷启动时也可考虑是否需要为街机提供更快的 BIOS/无自检选项（例如 UniBIOS / FBNeo core options）。
+- **其他待办**：
+  - 如需补充验证移除 `/mnt/sdcard/Cores/fbneo_libretro.so` 回退 RetroArch 的 UI 流程（代码中 `/run/emmc-sys/` 判定已由单测覆盖，原厂 `.so` 的 `GLIBC_2.40` 报错已实测确认），可在验收阶段按需抽测。
 
 ### 4.3 任务 3：Phase 2 实机只读前置探测
 > 说明：BaseOS 未预装 `readelf` / `ldd`，以下 GLIBC 符号版本通过实机 `strings` 提取（已与 WSL `aarch64-linux-gnu-readelf -V` 在 `fbneo_libretro.so` 上交叉印证一致）。
@@ -110,6 +122,7 @@
 
 ### 4.4 CI Run 与 PR 链接
 - PR #71：`https://github.com/dengzhan007/FluxUI/pull/71`（未自行合并）
-- `Build Compatible Libretro Cores` (初次绿灯，产物来源)：`https://github.com/dengzhan007/FluxUI/actions/runs/51376650741`（`success`）
-- `CI` (commit `caf33cf`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51472924212`（`success`）
-- `Build Compatible Libretro Cores` (commit `caf33cf`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51472924220`（推送时仍在编译，workflow 文件未改动）
+- `CI` (commit `61b2c9c`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51473996803`（`success`）
+- `Build Compatible Libretro Cores` (commit `61b2c9c`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51473996867`（`success`）
+- `Build Compatible Libretro Cores` (初次绿灯，产物部署来源)：`https://github.com/dengzhan007/FluxUI/actions/runs/51376650741`（`success`）
+- `CI` (commit `caf33cf`，`fluxui` 部署来源)：`https://github.com/dengzhan007/FluxUI/actions/runs/51472924212`（`success`）
