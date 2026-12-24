@@ -48,6 +48,7 @@ const FAST_FORWARD_GUARD_US: u64 = 15_500;
 pub enum InGameExit {
     Exited,
     Suspended,
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1343,6 +1344,19 @@ pub fn run_ingame_loop_with_prewarm(
 
             let (joy, actions, sys_btns) = sdl.poll_ingame(&mut axis_state);
 
+            // System termination signal (SIGTERM -> SDL_QUIT): persist saves and exit cleanly
+            // without returning to the main UI loop.
+            if actions.contains(&InputAction::Quit) {
+                if state.user_prefs.effective_auto_save_state(&platform.id) {
+                    auto_save_resume_state_on_exit(core, state, &resume_state_path);
+                }
+                if !state.netplay.guardrails().guest_sram_write_blocked {
+                    let _ = core.save_sram(&sram_path);
+                }
+                audio.end_game_stream();
+                return Ok(InGameExit::Shutdown);
+            }
+
             // Long-press Power (>= 900ms) opens the 4-item Power Menu in both gameplay and pause menu.
             if actions.contains(&InputAction::PowerLongPress) && !power_menu.open {
                 audio.clear_game_stream();
@@ -1452,7 +1466,7 @@ pub fn run_ingame_loop_with_prewarm(
                                     match exec_power_command(primary, fallback) {
                                         Ok(()) => {
                                             persist_sram_and_finish(core, audio, state, &sram_path);
-                                            return Ok(InGameExit::Exited);
+                                            return Ok(InGameExit::Shutdown);
                                         }
                                         Err(err) => {
                                             power_menu.close();
@@ -1526,7 +1540,7 @@ pub fn run_ingame_loop_with_prewarm(
                                     match exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
                                         Ok(()) => {
                                             persist_sram_and_finish(core, audio, state, &sram_path);
-                                            return Ok(InGameExit::Exited);
+                                            return Ok(InGameExit::Shutdown);
                                         }
                                         Err(err) => {
                                             power_menu.close();
@@ -3444,7 +3458,7 @@ pub fn run_ingame_loop_with_prewarm(
     } else {
         sdl.reset_gl_state();
     }
-    if res.is_ok() && !is_hw_render {
+    if matches!(res, Ok(InGameExit::Exited | InGameExit::Suspended)) && !is_hw_render {
         let exit_speed = state.effective_anim_speed();
         if super::page_fx::launch_transition_duration_ms(exit_speed) > 0 {
             let (src_w, src_h) = core.frame_size();
