@@ -40,7 +40,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PAUSE_MENU_COUNT: usize = 8;
+const PAUSE_MENU_COUNT: usize = 9;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
 
@@ -1317,9 +1317,9 @@ pub fn run_ingame_loop_with_prewarm(
             if osd_animating {
                 overlay_dirty = true;
                 if power_menu.open {
-                    power_dirty = power_dirty.max(1);
+                    power_dirty = power_dirty.max(2);
                 } else if paused {
-                    pause_dirty = pause_dirty.max(1);
+                    pause_dirty = pause_dirty.max(2);
                 }
             } else if prev_osd_anim_active {
                 overlay_dirty = true;
@@ -1347,6 +1347,8 @@ pub fn run_ingame_loop_with_prewarm(
             if actions.contains(&InputAction::PowerLongPress) && !power_menu.open {
                 audio.clear_game_stream();
                 power_menu.open_default();
+                power_popup_anim.trigger(now);
+                prev_power_open = true;
                 power_battery_pct = SystemStatus::new().battery_pct;
                 power_dirty = 2;
                 trigger_sfx(state, audio, SfxKind::Toggle);
@@ -1577,7 +1579,7 @@ pub fn run_ingame_loop_with_prewarm(
                     let (pwr_a, pwr_dy, pwr_anim) =
                         power_popup_anim.sample(now, osd_speed, true);
                     if pwr_anim {
-                        power_dirty = power_dirty.max(1);
+                        power_dirty = power_dirty.max(2);
                     }
                     if pwr_dy != 0 || pwr_a < 0.999 {
                         canvas.set_draw_transform(pwr_dy, pwr_a);
@@ -2188,6 +2190,21 @@ pub fn run_ingame_loop_with_prewarm(
                                             ));
                                             trigger_sfx(state, audio, SfxKind::Toggle);
                                             pause_dirty = 2;
+                                        } else if pause_idx == 2 + if has_render_scale { 1 } else { 0 } {
+                                            tate_mode = !tate_mode;
+                                            state.user_prefs.set_game_tate(&rom_key, tate_mode);
+                                            state.save_user_prefs();
+                                            core.set_extra_rotation(if tate_mode { 1 } else { 0 });
+                                            ingame_toast = Some((
+                                                if tate_mode {
+                                                    "竖屏旋转 (TATE): 逆时针 90°（右摇杆/方向键/ABXY 已同步旋转）".to_string()
+                                                } else {
+                                                    "竖屏旋转 (TATE): 关闭".to_string()
+                                                },
+                                                Instant::now() + Duration::from_millis(1800),
+                                            ));
+                                            trigger_sfx(state, audio, SfxKind::Toggle);
+                                            pause_dirty = 2;
                                         }
                                     }
                                     InputAction::Confirm => {
@@ -2238,6 +2255,22 @@ pub fn run_ingame_loop_with_prewarm(
                                             pause_dirty = 2;
                                         }
                                         x if x == 2 + scale_off => {
+                                            tate_mode = !tate_mode;
+                                            state.user_prefs.set_game_tate(&rom_key, tate_mode);
+                                            state.save_user_prefs();
+                                            core.set_extra_rotation(if tate_mode { 1 } else { 0 });
+                                            ingame_toast = Some((
+                                                if tate_mode {
+                                                    "竖屏旋转 (TATE): 逆时针 90°（右摇杆/方向键/ABXY 已同步旋转）".to_string()
+                                                } else {
+                                                    "竖屏旋转 (TATE): 关闭".to_string()
+                                                },
+                                                Instant::now() + Duration::from_millis(1800),
+                                            ));
+                                            trigger_sfx(state, audio, SfxKind::Toggle);
+                                            pause_dirty = 2;
+                                        }
+                                        x if x == 3 + scale_off => {
                                             if cheat_set.entries.is_empty() {
                                                 trigger_sfx(state, audio, SfxKind::Back);
                                                 ingame_toast = Some((
@@ -2252,7 +2285,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             }
                                             pause_dirty = 2;
                                         }
-                                        x if x == 3 + scale_off => {
+                                        x if x == 4 + scale_off => {
                                             if let Some(first_guide) = guide_files.first() {
                                                 match GuideReaderState::open(first_guide) {
                                                     Ok(reader) => {
@@ -2280,19 +2313,19 @@ pub fn run_ingame_loop_with_prewarm(
                                             }
                                             pause_dirty = 2;
                                         }
-                                        x if x == 4 + scale_off => {
+                                        x if x == 5 + scale_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             netplay_rooms = state.netplay.list_rooms(None);
                                             netplay_idx = 0;
                                             pause_subpage = PauseSubpage::Netplay;
                                             pause_dirty = 2;
                                         }
-                                        x if x == 5 + scale_off => {
+                                        x if x == 6 + scale_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             pause_subpage = PauseSubpage::HotkeyOverview;
                                             pause_dirty = 2;
                                         }
-                                        x if x == 6 + scale_off => {
+                                        x if x == 7 + scale_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             if !state.netplay.guardrails().guest_sram_write_blocked
                                             {
@@ -2307,7 +2340,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             close_pause_and_resume = true;
                                             break;
                                         }
-                                        x if x == 7 + scale_off => {
+                                        x if x == 8 + scale_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             if state
                                                 .user_prefs
@@ -2376,7 +2409,7 @@ pub fn run_ingame_loop_with_prewarm(
                 let (pop_a, pop_dy, pop_anim) =
                     pause_popup_anim.sample(now, osd_speed, true);
                 if pop_anim {
-                    pause_dirty = pause_dirty.max(1);
+                    pause_dirty = pause_dirty.max(2);
                 }
 
                 if paused && pause_dirty > 0 {
@@ -2512,6 +2545,7 @@ pub fn run_ingame_loop_with_prewarm(
                                     session.save_slot,
                                     &perf_label,
                                     scale_label.as_deref(),
+                                    tate_mode,
                                     cheat_set.entries.len(),
                                     guide_files.len(),
                                     &np_status,
@@ -2862,7 +2896,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             reset_blend = true;
                                             ingame_toast = Some((
                                                 if tate_mode {
-                                                    "竖屏旋转 (TATE): 逆时针 90°（方向键已同步旋转）".to_string()
+                                                    "竖屏旋转 (TATE): 逆时针 90°（右摇杆/方向键/ABXY 已同步旋转）".to_string()
                                                 } else {
                                                     "竖屏旋转 (TATE): 关闭".to_string()
                                                 },
@@ -4069,7 +4103,7 @@ fn format_hotkey_trigger(trig: &HotkeyTrigger, modifiers: &[HotkeyButton]) -> St
     }
 }
 
-/// linkSlot-aligned 8-item (or 9-item on 3D scalable platforms) single-page In-Game Pause Menu.
+/// linkSlot-aligned 9-item (or 10-item on 3D scalable platforms) single-page In-Game Pause Menu.
 #[allow(clippy::too_many_arguments)]
 fn render_pause_menu(
     canvas: &mut Canvas,
@@ -4079,6 +4113,7 @@ fn render_pause_menu(
     save_slot: u8,
     perf_label: &str,
     render_scale_label: Option<&str>,
+    tate_mode: bool,
     cheat_count: usize,
     guide_count: usize,
     netplay: &NetplayStatus,
@@ -4101,8 +4136,8 @@ fn render_pause_menu(
 
     let has_scale = render_scale_label.is_some();
     let mw = 680;
-    let row_h = if has_scale { 56 } else { 58 };
-    let mh = if has_scale { 694 } else { 668 };
+    let row_h = if has_scale { 51 } else { 56 };
+    let mh = if has_scale { 700 } else { 694 };
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
 
@@ -4153,6 +4188,10 @@ fn render_pause_menu(
     if let Some(s_lbl) = render_scale_label {
         rows.push(("渲染分辨率", format!("◀  {s_lbl}  ▶")));
     }
+    rows.push((
+        "竖屏旋转 (TATE)",
+        format!("◀  {}  ▶", if tate_mode { "逆时针 90°" } else { "关闭" }),
+    ));
     rows.push(("金手指", cheat_tag));
     rows.push(("查看攻略", guide_tag));
     rows.push(("联机", netplay_tag));
@@ -4810,7 +4849,7 @@ mod tests {
 
     #[test]
     fn pause_menu_has_eight_linkslot_items_and_renders_cleanly() {
-        assert_eq!(PAUSE_MENU_COUNT, 8);
+        assert_eq!(PAUSE_MENU_COUNT, 9);
         let mut canvas = Canvas::new();
         let theme = ThemeScheme::editorial_dark();
         let np = NetplayStatus::default();
