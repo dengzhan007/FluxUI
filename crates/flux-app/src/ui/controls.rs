@@ -64,15 +64,25 @@ pub fn write_joy_button(joy: &mut JoypadState, btn: GameButton, pressed: bool) {
     }
 }
 
-/// Rotate directional controls (D-pad + both analog sticks) for TATE mode where the game image
-/// is rotated 90° counter-clockwise and the user holds Pocket AIS rotated 90° clockwise:
-/// physical Left -> logical Up, Right -> Down, Up -> Right, Down -> Left.
+const TATE_RSTICK_DEADZONE: i16 = 12_000;
+
+/// Rotate controls for TATE mode where the game image is rotated 90° counter-clockwise
+/// and the user holds Pocket AIS rotated 90° clockwise:
+/// - D-pad + right analog stick (digital) -> rotated 90° CCW into logical D-pad:
+///   physical Left -> logical Up, Right -> Down, Up -> Right, Down -> Left.
+/// - Face buttons ABXY (Nintendo layout: Top=X, Right=A, Bottom=B, Left=Y) rotated 90° CCW:
+///   physical Y -> logical X, X -> A, A -> B, B -> Y.
+/// - Both analog sticks' axes also rotate 90° CCW.
 pub fn rotate_joypad_ccw90(joy: JoypadState) -> JoypadState {
     JoypadState {
-        up: joy.left,
-        down: joy.right,
-        left: joy.down,
-        right: joy.up,
+        up: joy.left || joy.rx < -TATE_RSTICK_DEADZONE,
+        down: joy.right || joy.rx > TATE_RSTICK_DEADZONE,
+        left: joy.down || joy.ry > TATE_RSTICK_DEADZONE,
+        right: joy.up || joy.ry < -TATE_RSTICK_DEADZONE,
+        x: joy.y,
+        a: joy.x,
+        b: joy.a,
+        y: joy.b,
         lx: joy.ly.saturating_neg(),
         ly: joy.lx,
         rx: joy.ry.saturating_neg(),
@@ -1295,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn rotate_joypad_ccw90_maps_dpad_and_analog_axes_safely() {
+    fn rotate_joypad_ccw90_maps_dpad_rstick_abxy_and_analog_axes_safely() {
         let raw = JoypadState {
             left: true,
             a: true,
@@ -1308,10 +1318,24 @@ mod tests {
         let rot = rotate_joypad_ccw90(raw);
         assert!(rot.up);
         assert!(!rot.left && !rot.right && !rot.down);
-        assert!(rot.a);
+        // Physical A (bottom when held 90° CW) -> logical B
+        assert!(rot.b && !rot.a && !rot.x && !rot.y);
         assert_eq!(rot.lx, i16::MAX);
         assert_eq!(rot.ly, -20000);
         assert_eq!(rot.rx, 8000);
         assert_eq!(rot.ry, 12000);
+
+        // Right stick digital mapping + remaining ABXY rotation
+        let rstick_raw = JoypadState {
+            rx: -18000, // physical left -> logical up
+            ry: 18000,  // physical down -> logical left
+            x: true,    // physical X -> logical A
+            y: true,    // physical Y -> logical X
+            b: true,    // physical B -> logical Y
+            ..JoypadState::default()
+        };
+        let rrot = rotate_joypad_ccw90(rstick_raw);
+        assert!(rrot.up && rrot.left && !rrot.down && !rrot.right);
+        assert!(rrot.a && rrot.x && rrot.y && !rrot.b);
     }
 }
