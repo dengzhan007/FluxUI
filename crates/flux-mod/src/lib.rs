@@ -2143,6 +2143,97 @@ pub fn cycle_perf_override(current: Option<PerfProfile>, dir: i8) -> Option<Perf
     all[next]
 }
 
+/// Internal rendering resolution scale for 3D-capable cores.
+/// Hierarchy: `game_render_scale > platform_render_scale > X1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderScale {
+    #[default]
+    Auto,
+    X1,
+    X2,
+    X3,
+}
+
+impl RenderScale {
+    pub const FIXED_TIERS: [RenderScale; 3] = [Self::X1, Self::X2, Self::X3];
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "1" | "1x" | "x1" | "native" => Some(Self::X1),
+            "2" | "2x" | "x2" => Some(Self::X2),
+            "3" | "3x" | "x3" => Some(Self::X3),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::X1 => "x1",
+            Self::X2 => "x2",
+            Self::X3 => "x3",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::X1 => "1x 原生",
+            Self::X2 => "2x 高清",
+            Self::X3 => "3x 超清",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::X1 => "1x",
+            Self::X2 => "2x",
+            Self::X3 => "3x",
+        }
+    }
+
+    pub fn multiplier(self) -> u8 {
+        match self {
+            Self::Auto | Self::X1 => 1,
+            Self::X2 => 2,
+            Self::X3 => 3,
+        }
+    }
+}
+
+/// Cycle an optional per-platform or per-game render scale override:
+/// `None <-> X1 <-> X2 <-> X3`. `Some(RenderScale::Auto)` is treated as `None` (follow parent).
+pub fn cycle_render_scale_override(current: Option<RenderScale>, dir: i8) -> Option<RenderScale> {
+    let cur = match current {
+        Some(RenderScale::Auto) => None,
+        other => other,
+    };
+    let all: [Option<RenderScale>; 4] = [
+        None,
+        Some(RenderScale::X1),
+        Some(RenderScale::X2),
+        Some(RenderScale::X3),
+    ];
+    let idx = all.iter().position(|&p| p == cur).unwrap_or(0);
+    let next = if dir < 0 {
+        if idx == 0 { all.len() - 1 } else { idx - 1 }
+    } else {
+        (idx + 1) % all.len()
+    };
+    all[next]
+}
+
+/// Return whether `platform_id` supports internal 3D rendering resolution scaling (`1x/2x/3x`).
+pub fn platform_supports_render_scale(platform_id: &str) -> bool {
+    matches!(
+        platform_id.trim().to_ascii_lowercase().as_str(),
+        "ps1" | "n64" | "ss" | "dc" | "naomi" | "psp" | "nds"
+    )
+}
+
 fn default_fast_forward_speed() -> u8 {
     4
 }
@@ -2242,6 +2333,10 @@ pub struct UserPrefs {
     pub platform_perf: BTreeMap<String, PerfProfile>,
     #[serde(default)]
     pub game_perf: BTreeMap<String, PerfProfile>,
+    #[serde(default)]
+    pub platform_render_scale: BTreeMap<String, RenderScale>,
+    #[serde(default)]
+    pub game_render_scale: BTreeMap<String, RenderScale>,
     #[serde(default = "default_fast_forward_speed")]
     pub fast_forward_speed: u8,
     #[serde(default)]
@@ -2329,6 +2424,8 @@ impl Default for UserPrefs {
             perf_profile: PerfProfile::Auto,
             platform_perf: BTreeMap::new(),
             game_perf: BTreeMap::new(),
+            platform_render_scale: BTreeMap::new(),
+            game_render_scale: BTreeMap::new(),
             fast_forward_speed: default_fast_forward_speed(),
             bgm_enabled: false,
             bgm_volume: default_bgm_volume(),
@@ -2547,6 +2644,50 @@ impl UserPrefs {
 
     pub fn effective_perf_profile(&self, platform_id: &str) -> PerfProfile {
         self.effective_perf_profile_with_hint(platform_id, None)
+    }
+
+    /// Look up a non-`Auto` per-platform render scale override (case-insensitive).
+    pub fn platform_render_scale_override(&self, platform_id: &str) -> Option<RenderScale> {
+        if let Some(&ov) = self.platform_render_scale.get(platform_id) {
+            if ov != RenderScale::Auto {
+                return Some(ov);
+            }
+        }
+        let lower = platform_id.trim().to_ascii_lowercase();
+        if lower != platform_id {
+            if let Some(&ov) = self.platform_render_scale.get(&lower) {
+                if ov != RenderScale::Auto {
+                    return Some(ov);
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up a non-`Auto` per-game render scale override.
+    pub fn game_render_scale_override(&self, rom_path: &str) -> Option<RenderScale> {
+        self.game_render_scale
+            .get(rom_path)
+            .copied()
+            .filter(|&s| s != RenderScale::Auto)
+    }
+
+    /// Resolve effective internal render scale (`X1` / `X2` / `X3`):
+    /// `game_render_scale > platform_render_scale > X1`.
+    pub fn effective_render_scale(
+        &self,
+        platform_id: &str,
+        rom_path: Option<&str>,
+    ) -> RenderScale {
+        if let Some(rp) = rom_path {
+            if let Some(ov) = self.game_render_scale_override(rp) {
+                return ov;
+            }
+        }
+        if let Some(ov) = self.platform_render_scale_override(platform_id) {
+            return ov;
+        }
+        RenderScale::X1
     }
 
     /// Resolve and evaluate target PWM fan duty (`0..=100`) with stop-spin hysteresis and optional
@@ -3442,6 +3583,61 @@ priority = 200
         let legacy: UserPrefs = toml::from_str("perf_profile = \"balanced\"\n").unwrap();
         assert_eq!(legacy.perf_profile, PerfProfile::Balanced);
         assert!(legacy.game_perf.is_empty());
+        assert!(legacy.platform_render_scale.is_empty());
+        assert!(legacy.game_render_scale.is_empty());
+    }
+
+    #[test]
+    fn render_scale_supports_3d_platforms_and_3_level_precedence() {
+        for id in ["ps1", "n64", "ss", "dc", "naomi", "psp", "nds", "DC", "PSP"] {
+            assert!(platform_supports_render_scale(id), "{id}");
+        }
+        for id in ["gb", "gbc", "gba", "fc", "sfc", "md", "pce", "fbneo", "mame"] {
+            assert!(!platform_supports_render_scale(id), "{id}");
+        }
+        assert_eq!(RenderScale::from_str_opt("1x"), Some(RenderScale::X1));
+        assert_eq!(RenderScale::from_str_opt("x2"), Some(RenderScale::X2));
+        assert_eq!(RenderScale::from_str_opt("3"), Some(RenderScale::X3));
+        assert_eq!(RenderScale::from_str_opt("auto"), Some(RenderScale::Auto));
+        assert_eq!(RenderScale::from_str_opt("bad"), None);
+
+        assert_eq!(cycle_render_scale_override(None, 1), Some(RenderScale::X1));
+        assert_eq!(
+            cycle_render_scale_override(Some(RenderScale::X1), 1),
+            Some(RenderScale::X2)
+        );
+        assert_eq!(
+            cycle_render_scale_override(Some(RenderScale::X3), 1),
+            None
+        );
+        assert_eq!(
+            cycle_render_scale_override(None, -1),
+            Some(RenderScale::X3)
+        );
+
+        let mut prefs = UserPrefs::default();
+        assert_eq!(
+            prefs.effective_render_scale("dc", Some("/roms/dc/ct.chd")),
+            RenderScale::X1
+        );
+        prefs
+            .platform_render_scale
+            .insert("dc".into(), RenderScale::X2);
+        assert_eq!(
+            prefs.effective_render_scale("dc", Some("/roms/dc/ct.chd")),
+            RenderScale::X2
+        );
+        prefs
+            .game_render_scale
+            .insert("/roms/dc/ct.chd".into(), RenderScale::X3);
+        assert_eq!(
+            prefs.effective_render_scale("dc", Some("/roms/dc/ct.chd")),
+            RenderScale::X3
+        );
+        assert_eq!(
+            prefs.effective_render_scale("dc", Some("/roms/dc/other.chd")),
+            RenderScale::X2
+        );
     }
 
     #[test]

@@ -3215,8 +3215,11 @@ fn render_start_quick_modal(
     let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
+    let has_scale = sm.has_render_scale();
     let mw = 700;
-    let mh = 548;
+    let row_h = if has_scale { 58 } else { 66 };
+    let row_count = sm.item_count() as i32;
+    let mh = 80 + row_count * row_h + 72;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
@@ -3262,16 +3265,31 @@ fn render_start_quick_modal(
     };
     let cloud_profile_val = format!("◀  {}  ▶", state.cloud_profile_label());
     let cloud_content_val = format!("◀  {}  ▶", state.cloud_sync_content_label());
-    let rows: [(&str, String); 6] = [
+    let mut rows: Vec<(&str, String)> = vec![
         ("当前核心", core_val),
         ("平台性能模式", plat_perf_val),
         ("当前游戏性能", game_perf_val),
-        ("云存档方式", cloud_profile_val),
-        ("云同步内容", cloud_content_val),
-        ("立即手动云同步", "A / Y 立即同步 ›".to_string()),
     ];
+    if has_scale {
+        let plat_scale_val = format!(
+            "◀  {}  ▶",
+            state.platform_render_scale_override_label(&sm.platform)
+        );
+        let game_scale_val = if let Some(g) = sm.game.as_ref() {
+            format!(
+                "◀  {}  ▶",
+                state.game_render_scale_override_label(&sm.platform, &g.rom_path.to_string_lossy())
+            )
+        } else {
+            "未选中游戏".to_string()
+        };
+        rows.push(("平台渲染分辨率", plat_scale_val));
+        rows.push(("游戏渲染分辨率", game_scale_val));
+    }
+    rows.push(("云存档方式", cloud_profile_val));
+    rows.push(("云同步内容", cloud_content_val));
+    rows.push(("立即手动云同步", "A / Y 立即同步 ›".to_string()));
 
-    let row_h = 66;
     let start_y = my + 80;
     let lbl_sz = theme.scaled_font(23);
     let val_sz = theme.scaled_font(20);

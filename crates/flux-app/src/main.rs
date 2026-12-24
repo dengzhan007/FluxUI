@@ -24,6 +24,7 @@ fn main() -> ExitCode {
     let mut no_audio = false;
     let mut dump_frame_dir: Option<PathBuf> = None;
     let mut smoke_core: Option<(String, PathBuf)> = None;
+    let mut bench_hw: Option<(String, PathBuf)> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -63,6 +64,15 @@ fn main() -> ExitCode {
                     i += 2;
                 } else {
                     eprintln!("--smoke-core requires <core> <rom>");
+                    return ExitCode::from(2);
+                }
+            }
+            "--bench-hw" => {
+                if let (Some(c), Some(r)) = (args.get(i + 1), args.get(i + 2)) {
+                    bench_hw = Some((c.clone(), PathBuf::from(r)));
+                    i += 2;
+                } else {
+                    eprintln!("--bench-hw requires <core> <rom>");
                     return ExitCode::from(2);
                 }
             }
@@ -200,6 +210,10 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Some((core_name, rom_path)) = bench_hw {
+        return run_bench_hw(&core_name, &rom_path);
+    }
+
     if list_platforms {
         for p in &catalog.platforms {
             println!(
@@ -271,6 +285,200 @@ fn main() -> ExitCode {
         eprintln!("FluxUI UI error: {err}");
         return ExitCode::from(1);
     }
+    ExitCode::SUCCESS
+}
+
+fn run_bench_hw(core_name: &str, rom_path: &std::path::Path) -> ExitCode {
+    let Some(core_path) = flux_libretro::resolve_core_path(core_name) else {
+        eprintln!("bench-hw: core not found: {core_name}");
+        return ExitCode::from(1);
+    };
+    let sys_dir = PathBuf::from(
+        env::var("FLUXUI_BIOS_DIR").unwrap_or_else(|_| "/mnt/sdcard/Bios".into()),
+    );
+    let save_dir = PathBuf::from("/tmp/fluxui-bench-saves");
+    let scale: u8 = env::var("FLUXUI_RENDER_SCALE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 3);
+    let swap_interval: i32 = env::var("FLUXUI_SWAP_INTERVAL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let do_swap = env::var("FLUXUI_BENCH_SKIP_SWAP").as_deref() != Ok("1");
+    let warmup: usize = env::var("FLUXUI_BENCH_WARMUP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(90);
+    let measure: usize = env::var("FLUXUI_BENCH_FRAMES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(180);
+    let switch_scale_at: Option<(usize, u8)> = env::var("FLUXUI_BENCH_SWITCH_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .map(|target| (warmup + measure / 2, target.clamp(1, 3)));
+    let pace_fps = env::var("FLUXUI_BENCH_PACE").as_deref() == Ok("1");
+
+    let mut sdl = match sdl2::SdlVideo::open("FluxUI Bench", 1024, 768) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("bench-hw: SdlVideo::open failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    sdl.set_swap_interval(swap_interval);
+    let active_gles = sdl.active_gles_major();
+    let hw_host = sdl.hw_render_host();
+    let use_async_hw = env::var("FLUXUI_HW_ASYNC_PRESENT").as_deref() == Ok("1");
+
+    eprintln!(
+        "bench-hw: core={} rom={} scale={scale}x swap_interval={swap_interval} async_hw={use_async_hw} do_swap={do_swap} warmup={warmup} measure={measure} pace={pace_fps} opts='{}'",
+        core_path.display(),
+        rom_path.display(),
+        env::var("FLUXUI_CORE_OPTS").unwrap_or_default()
+    );
+    let load_t0 = std::time::Instant::now();
+    let mut core = match flux_libretro::LibretroCore::load_with_hw_and_scale(
+        &core_path,
+        rom_path,
+        &sys_dir,
+        &save_dir,
+        Some(hw_host),
+        scale,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("bench-hw: load error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let load_ms = load_t0.elapsed().as_millis();
+    let fps = core.fps();
+    let frame_dur = std::time::Duration::from_micros(((1_000_000.0 / fps).round() as u64).max(16_600));
+    eprintln!(
+        "bench-hw: loaded '{}' hw={} fps={:.2} load_ms={load_ms}ms",
+        core.library_name(),
+        core.is_hw_render(),
+        fps
+    );
+    let mut hw_presenter = if core.is_hw_render() && use_async_hw {
+        sdl2::HwAsyncPresenter::try_start(1024, 768, active_gles)
+    } else {
+        None
+    };
+
+    let joy = flux_libretro::JoypadState::default();
+    let color = sdl2::DisplayColorUniforms::default();
+    let mut core_us_sum: u64 = 0;
+    let mut draw_us_sum: u64 = 0;
+    let mut swap_us_sum: u64 = 0;
+    let mut measured: u64 = 0;
+    let mut last_hw_info: Option<flux_libretro::HwFrameInfo> = None;
+    let mut measure_start = std::time::Instant::now();
+    let mut next_frame = std::time::Instant::now();
+    let total = warmup + measure;
+    let mut probe_after_warmup: Option<(usize, usize)> = None;
+    let mut probe_after_switch: Option<(usize, usize)> = None;
+
+    for f in 0..total {
+        if let Some((at_f, new_scale)) = switch_scale_at {
+            if f == at_f {
+                let needs_restart = core.set_render_scale(new_scale);
+                eprintln!(
+                    "bench-hw: mid-game switch_scale -> {new_scale}x at frame {f} (needs_restart={needs_restart})"
+                );
+            }
+        }
+        if f == warmup {
+            measure_start = std::time::Instant::now();
+            next_frame = measure_start;
+        }
+        let t0 = std::time::Instant::now();
+        core.run_frame(&joy);
+        let t1 = std::time::Instant::now();
+        let (mut draw_us, mut swap_us) = (0u64, 0u64);
+        if let Some(hw) = core.hw_render_frame() {
+            last_hw_info = Some(hw);
+            if let Some(ref mut hp) = hw_presenter {
+                draw_us = hp.submit_frame(
+                    hw,
+                    core.aspect_ratio(),
+                    flux_libretro::AspectMode::AspectFit,
+                    flux_libretro::VideoFilter::None,
+                    false,
+                    false,
+                    color,
+                );
+                swap_us = 0;
+            } else if let Ok((d, s)) = sdl.present_hw_game_frame_timed(
+                hw,
+                core.aspect_ratio(),
+                flux_libretro::AspectMode::AspectFit,
+                flux_libretro::VideoFilter::None,
+                false,
+                false,
+                color,
+                do_swap,
+            ) {
+                draw_us = d;
+                swap_us = s;
+            }
+            if hw_presenter.is_none() && f == warmup {
+                probe_after_warmup = sdl.probe_backbuffer_stats();
+            }
+            if hw_presenter.is_none() {
+                if let Some((at_f, _)) = switch_scale_at {
+                    if f == at_f + 20 {
+                        probe_after_switch = sdl.probe_backbuffer_stats();
+                    }
+                }
+            }
+        }
+        if f >= warmup {
+            core_us_sum += t1.duration_since(t0).as_micros() as u64;
+            draw_us_sum += draw_us;
+            swap_us_sum += swap_us;
+            measured += 1;
+        }
+        if pace_fps {
+            let proposed = next_frame + frame_dur;
+            let now = std::time::Instant::now();
+            if proposed > now {
+                std::thread::sleep(proposed - now);
+                next_frame = proposed;
+            } else {
+                next_frame = now;
+            }
+        }
+    }
+    let wall_s = measure_start.elapsed().as_secs_f64().max(0.001);
+    let m = measured.max(1) as f64;
+    let core_ms = core_us_sum as f64 / m / 1000.0;
+    let draw_ms = draw_us_sum as f64 / m / 1000.0;
+    let swap_ms = swap_us_sum as f64 / m / 1000.0;
+    let submit_ms = draw_ms + swap_ms;
+    let eff_fps = measured as f64 / wall_s;
+    let mut hp_stats = (0u64, 0u64, 0u64);
+    if let Some(hp) = hw_presenter.take() {
+        hp_stats = hp.stats();
+        hp.finish();
+    }
+    let probe_end = if core.is_hw_render() {
+        sdl.probe_backbuffer_stats()
+    } else {
+        None
+    };
+    let (sw_w, sw_h) = core.frame_size();
+    eprintln!(
+        "bench-hw RESULT: core={core_name} scale={scale}x swap={swap_interval} async={} hw={} frames={measured} core_ms={core_ms:.2} draw_ms={draw_ms:.2} swap_ms={swap_ms:.2} submit_ms={submit_ms:.2} eff_fps={eff_fps:.2} present_swapped={} p_draw_us={} p_swap_us={} hw_info={last_hw_info:?} sw_size={sw_w}x{sw_h} probe_warmup={probe_after_warmup:?} probe_switch={probe_after_switch:?} probe_end={probe_end:?}",
+        use_async_hw,
+        core.is_hw_render(),
+        hp_stats.0,
+        hp_stats.1,
+        hp_stats.2
+    );
     ExitCode::SUCCESS
 }
 

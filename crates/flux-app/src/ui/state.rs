@@ -554,17 +554,18 @@ impl OsdAnim {
 }
 
 /// linkSlot-aligned `START` quick modal on the main screen:
-/// switches core, platform/game perf mode, cloud sync profile/method, sync scope, or triggers manual sync (`A` / `Y`).
+/// switches core, platform/game perf mode, (for 3D platforms) platform/game render scale,
+/// cloud sync profile/method, sync scope, or triggers manual sync (`A` / `Y`).
 #[derive(Debug, Clone)]
 pub struct StartQuickModalState {
     pub platform: PlatformDef,
     pub game: Option<GameEntry>,
-    /// 0 = 当前核心, 1 = 平台性能模式, 2 = 当前游戏性能, 3 = 云存档方式, 4 = 云同步内容, 5 = 立即手动云同步
+    /// Row index within the dynamic list (6 items on 2D platforms, 8 items on 3D scalable platforms).
     pub selected_idx: usize,
 }
 
 impl StartQuickModalState {
-    pub const ITEM_COUNT: usize = 6;
+    pub const BASE_ITEM_COUNT: usize = 6;
 
     pub fn new(platform: PlatformDef, game: Option<GameEntry>) -> Self {
         Self {
@@ -574,16 +575,29 @@ impl StartQuickModalState {
         }
     }
 
+    pub fn has_render_scale(&self) -> bool {
+        flux_mod::platform_supports_render_scale(&self.platform.id)
+    }
+
+    pub fn item_count(&self) -> usize {
+        if self.has_render_scale() {
+            Self::BASE_ITEM_COUNT + 2
+        } else {
+            Self::BASE_ITEM_COUNT
+        }
+    }
+
     pub fn move_up(&mut self) {
+        let count = self.item_count();
         self.selected_idx = if self.selected_idx == 0 {
-            Self::ITEM_COUNT - 1
+            count - 1
         } else {
             self.selected_idx - 1
         };
     }
 
     pub fn move_down(&mut self) {
-        self.selected_idx = (self.selected_idx + 1) % Self::ITEM_COUNT;
+        self.selected_idx = (self.selected_idx + 1) % self.item_count();
     }
 }
 
@@ -2211,6 +2225,65 @@ impl AppState {
         }
     }
 
+    pub fn cycle_platform_render_scale(
+        &mut self,
+        platform_id: &str,
+        dir: i8,
+    ) -> Option<flux_mod::RenderScale> {
+        let key = platform_id.trim().to_ascii_lowercase();
+        let cur = self.user_prefs.platform_render_scale_override(&key);
+        let next = flux_mod::cycle_render_scale_override(cur, dir);
+        match next {
+            Some(s) => {
+                self.user_prefs.platform_render_scale.insert(key, s);
+            }
+            None => {
+                self.user_prefs.platform_render_scale.remove(&key);
+                self.user_prefs.platform_render_scale.remove(platform_id);
+            }
+        }
+        self.save_user_prefs();
+        next
+    }
+
+    pub fn cycle_game_render_scale(
+        &mut self,
+        rom_path: &str,
+        dir: i8,
+    ) -> Option<flux_mod::RenderScale> {
+        let cur = self.user_prefs.game_render_scale_override(rom_path);
+        let next = flux_mod::cycle_render_scale_override(cur, dir);
+        match next {
+            Some(s) => {
+                self.user_prefs
+                    .game_render_scale
+                    .insert(rom_path.to_string(), s);
+            }
+            None => {
+                self.user_prefs.game_render_scale.remove(rom_path);
+            }
+        }
+        self.save_user_prefs();
+        next
+    }
+
+    pub fn platform_render_scale_override_label(&self, platform: &PlatformDef) -> String {
+        if let Some(ov) = self.user_prefs.platform_render_scale_override(&platform.id) {
+            ov.label().to_string()
+        } else {
+            "默认 (1x 原生)".to_string()
+        }
+    }
+
+    pub fn game_render_scale_override_label(&self, platform: &PlatformDef, rom_path: &str) -> String {
+        if let Some(ov) = self.user_prefs.game_render_scale_override(rom_path) {
+            ov.label().to_string()
+        } else {
+            let eff = self.user_prefs.effective_render_scale(&platform.id, None);
+            format!("跟随平台 ({})", eff.short_label())
+        }
+    }
+
     pub fn cycle_fast_forward_speed(&mut self, dir: i8) {
         self.user_prefs.cycle_fast_forward_speed(dir as i32);
         self.save_user_prefs();
@@ -3421,9 +3494,17 @@ mod tests {
         let mut m = StartQuickModalState::new(gba, None);
         assert_eq!(m.selected_idx, 0);
         m.move_up();
-        assert_eq!(m.selected_idx, StartQuickModalState::ITEM_COUNT - 1);
+        assert_eq!(m.selected_idx, StartQuickModalState::BASE_ITEM_COUNT - 1);
         m.move_down();
         assert_eq!(m.selected_idx, 0);
+
+        let mut dc = state.catalog.platforms[0].clone();
+        dc.id = "dc".to_string();
+        let mut mdc = StartQuickModalState::new(dc, None);
+        assert!(mdc.has_render_scale());
+        assert_eq!(mdc.item_count(), StartQuickModalState::BASE_ITEM_COUNT + 2);
+        mdc.move_up();
+        assert_eq!(mdc.selected_idx, StartQuickModalState::BASE_ITEM_COUNT + 1);
     }
 
     #[test]

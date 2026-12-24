@@ -57,3 +57,70 @@
 1. `cargo test --workspace` + `aarch64 --profile device` (0 new warnings).
 2. Real-hardware benchmark matrix on Pocket AIS covering **DC, PSP, SS, N64, PS1 (2x), NDS** — both `1x` and `2x` resolution switching + before/after `core_ms`, `submit_ms`, `fps`.
 3. Push to `feat/phase2c-3d-perf-resolution`, confirm GitHub Actions CI green, and append full results to `docs/HANDOFF.md`.
+
+---
+
+## Execution Report (`Antigravity` -> `Gemini-Web`)
+
+> **Status**: Completed & verified on Pocket AIS (`RK3562` 4×A53 2016MHz / DMC 798MHz / Mali-G52 900MHz, `1024×768`, BaseOS GLIBC 2.39). Deployed ONLY to `/mnt/sdcard/Frontends/fluxui/` and `/mnt/sdcard/Cores/` (`/dev/mmcblk0` untouched).
+
+### Summary of Changes
+1. **Task 1 — Multi-Resolution Rendering (`1x` / `2x` / `3x`)**:
+   - `crates/flux-mod/src/lib.rs`: added `RenderScale` (`Auto`/`X1`/`X2`/`X3`), `cycle_render_scale_override`, `platform_supports_render_scale` (`ps1`/`n64`/`ss`/`dc`/`naomi`/`psp`/`nds`), `UserPrefs::{platform_render_scale, game_render_scale}`, and 3-level lookup (`game > platform > X1`). Added unit test `render_scale_supports_3d_platforms_and_3_level_precedence`.
+   - `crates/flux-libretro/src/core.rs`: added `render_scale_core_var`, `core_requires_restart_for_scale`, `min_fbo_dims_for_scale`, `parse_core_opt_overrides`, `LibretroCore::load_with_hw_and_scale`, `set_render_scale` (sets `variables_updated = true` + proactively grows 2-FBO ring with `glFinish()` before reallocating attachments), `set_core_option`, and `FLUXUI_CORE_OPTS` runtime env overrides. Verified exact core option strings directly against on-device `.so` binaries (`melondsds` uses `"1x native (256 x 192)"` / `"2x native (512 x 384)"` / `"3x native (768 x 576)"`; `yabasanshiro_resolution_mode` uses `original|2x|4x` and is flagged restart-required). Added unit test `render_scale_core_var_maps_all_3d_cores_and_parses_overrides`.
+   - `crates/flux-app/src/ui/{state.rs,render.rs,mod.rs,ingame.rs}`: exposed `平台渲染分辨率` / `游戏渲染分辨率` in main UI `START` quick modal (6 items on 2D, 8 items on 3D scalable platforms) and `渲染分辨率` in In-Game Pause Menu (8 items on 2D, 9 items on 3D scalable platforms), with live application + toast notification.
+2. **Task 2 — Shared `HW_RENDER` Async Present Thread (`HwAsyncPresenter`) & Core A/B Tuning**:
+   - **Root-cause discovery**: On RK3562 KMSDRM + `libmali-bifrost-g52-g29p1.so`, `SDL_GL_SetSwapInterval(0)` is **ignored** — `SDL_GL_SwapWindow` (`eglSwapBuffers`) still blocks 5–15.6 ms waiting for VSync/pageflip (DC `swap=0`: `swap_ms=15.28ms` vs `swap=1`: `swap_ms=15.28ms` vs `skip_swap`: `eff_fps=127.34`).
+   - **Solution (`crates/flux-app/src/sdl2/hw_present.rs`)**: Implemented a dedicated shared-`EGLContext` async Present thread using `EGL_KHR_surfaceless_context` + `EGL_KHR_fence_sync` + `EGL_KHR_wait_sync` (all confirmed present in `libmali.so.1`). Core renders into the 2-FBO ring on a surfaceless context, creates a fence + `glFlush()`, and submits to a 1-slot coalescing mailbox; the Present thread does GPU-side `eglWaitSyncKHR`, blits (`~0.26–0.40ms`), releases the texture slot immediately after `glFlush()`, and runs `eglSwapBuffers` with `eglSwapInterval(1)` (100% tear-free hardware VSync double buffering) completely overlapped with CPU dynarec. Falls back seamlessly to synchronous swap if unavailable or `FLUXUI_HW_ASYNC_PRESENT=0`.
+   - Added `--bench-hw <core> <rom>` diagnostic harness in `crates/flux-app/src/main.rs` and `present_hw_game_frame_timed` / `probe_backbuffer_stats` in `crates/flux-app/src/sdl2/mod.rs`.
+3. **Task 3 — N64 Phase 2c & NDS Phase 3 Bring-Up**:
+   - Downloaded `mupen64plus-next-gles2-libretro-aarch64` and `parallel-n64-libretro-aarch64` from Actions run `51521841560` and pushed to `/mnt/sdcard/Cores/` (`mupen64plus_next_gles2_libretro.so`, `parallel_n64_libretro.so`).
+   - Tested on `007 - GoldenEye (USA)(Nintendo)(96Mb).n64` (`Super Mario 64` is not present on the SD card).
+   - **`parallel_n64_libretro.so` works cleanly at 1x, 2x, AND 3x** (58–59 FPS sync, 187–190 FPS headroom async, 178–198 unique colors, zero crashes). Wired as preferred TF-card direct core for `n64` in `optional_tf_direct_core_for_platform("n64")` (preserving RetroArch fallback when absent).
+   - **`mupen64plus_next_gles2_libretro.so` segfaults** right after emitting its first HW frame (`320×240` & `640×480`), same as the GLES3 build. Added to `DIRECT_LIBRETRO_DENYLIST`.
+   - **NDS comparison**: stock GLIBC 2.38 `melonds_libretro.so` runs software-only at **27.89–27.96 FPS** (`core_ms=35.8ms` both single- and multi-threaded); `melondsds_libretro.so` fails `dlopen` (`libOpenGL.so.0` missing). **Recommendation**: keep standalone **DraStic** as default NDS runner on Pocket AIS (BIOS-free, full-speed 60 FPS, proper dual-screen layout/touch/audio).
+
+### Real-Hardware Benchmark Matrix (Pocket AIS, CPU 2016MHz / DMC 798MHz / GPU 900MHz)
+
+> Unpaced runs measure raw CPU+submit headroom; **60 Hz paced** runs verify steady-state cadence with `HwAsyncPresenter`.
+
+| Platform / Core | Game | Scale | Mode | `core_ms` | `draw_ms` | `swap_ms` | `submit_ms` | `eff_fps` | Output Probe |
+|---|---|---:|---|---:|---:|---:|---:|---:|---|
+| **DC (`flycast`)** | Crazy Taxi | `1x` (640×480) | Sync (`swap=0`) | 1.24 | 0.18 | 15.28 | 15.46 | 59.85 | `(4096, 283)` ✅ |
+| **DC (`flycast`)** | Crazy Taxi | `1x` (640×480) | Sync (`swap=1`) | 1.24 | 0.18 | 15.28 | 15.46 | 59.85 | `(4096, 283)` ✅ |
+| **DC (`flycast`)** | Crazy Taxi | `1x` (640×480) | **Async** | 7.65 | 0.09 | 0.00 | **0.09** | **129.07** | `(4096, 283)` ✅ |
+| **DC (`flycast`)** | Crazy Taxi | `2x` (1280×960) | Sync (`swap=0`) | 1.25 | 0.18 | 15.27 | 15.45 | 59.85 | `(4096, 255)` ✅ |
+| **DC (`flycast`)** | Crazy Taxi | `2x` (1280×960) | **Async** | 7.71 | 0.04 | 0.00 | **0.04** | **128.89** | `(4096, 255)` ✅ |
+| **DC (`flycast`)** | Crazy Taxi | `2x` (1280×960) | **Async (60Hz paced)** | 1.17 | 0.09 | 0.00 | **0.09** | **60.00** | `(4096, 255)` ✅ |
+| **DC (`flycast`)** | Crazy Taxi | `3x` (1920×1440) | Sync (`swap=0`) | 1.23 | 0.18 | 15.29 | 15.47 | 59.85 | `(4096, 234)` ✅ |
+| **DC (`flycast`)** | Crazy Taxi | `1x→2x` live | **Async** | 7.86 | 0.06 | 0.00 | **0.06** | **124.97** | `(4096, 255)` ✅ |
+| **PSP (`ppsspp`)** | 战神-奥林匹斯之链 | `1x` (480×270) | Sync (`swap=0`) | 0.94 | 0.21 | 15.56 | 15.76 | 59.85 | `(1221, 697)` ✅ |
+| **PSP (`ppsspp`)** | 战神-奥林匹斯之链 | `1x` (480×270) | **Async** | 1.47 | 0.03 | 0.00 | **0.03** | **663.92** | `(1164, 361)` ✅ |
+| **PSP (`ppsspp`)** | 战神-奥林匹斯之链 | `2x` (960×540) | Sync (`swap=0`) | 0.94 | 0.20 | 15.56 | 15.76 | 59.85 | `(1192, 529)` ✅ |
+| **PSP (`ppsspp`)** | 战神-奥林匹斯之链 | `2x` (960×540) | **Async** | 2.99 | 0.05 | 0.00 | **0.05** | **327.40** | `(1188, 515)` ✅ |
+| **PSP (`ppsspp`)** | 战神-奥林匹斯之链 | `2x` (960×540) | **Async (60Hz paced)** | 0.89 | 0.04 | 0.00 | **0.04** | **59.94** | `(1163, 305)` ✅ |
+| **SS (`yabasanshiro`)** | Panzer Dragoon II Zwei | `1x` (352×224) | Sync (`swap=0`, 600w) | 9.94 | 0.23 | 7.09 | 7.31 | 57.92 | `(4096, 457)` ✅ |
+| **SS (`yabasanshiro`)** | Panzer Dragoon II Zwei | `1x` (352×224) | **Async** (600w) | 16.84 | 0.03 | 0.00 | **0.03** | **59.27** | `(4096, 457)` ✅ |
+| **SS (`yabasanshiro`)** | Panzer Dragoon II Zwei | `2x` (704×448) | Sync (`swap=0`, 180w) | 12.81 | 0.23 | 5.34 | 5.57 | 54.37 | `(0, 1)` (BIOS) |
+| **SS (`yabasanshiro`)** | Panzer Dragoon II Zwei | `2x` (704×448) | **Async** (600w) | 16.90 | 0.03 | 0.00 | **0.03** | **59.08** | `(4096, 225)` ✅ |
+| **N64 (`parallel_n64`)** | 007 - GoldenEye | `1x` (320×240) | Sync (`swap=0`) | 5.48 | 0.23 | 11.48 | 11.71 | 58.16 | `(1341, 198)` ✅ |
+| **N64 (`parallel_n64`)** | 007 - GoldenEye | `1x` (320×240) | **Async** | 5.31 | 0.04 | 0.00 | **0.04** | **186.73** | `(1341, 198)` ✅ |
+| **N64 (`parallel_n64`)** | 007 - GoldenEye | `2x` (640×480) | Sync (`swap=0`) | 5.03 | 0.24 | 11.56 | 11.81 | 59.36 | `(1064, 198)` ✅ |
+| **N64 (`parallel_n64`)** | 007 - GoldenEye | `2x` (640×480) | **Async** | 5.22 | 0.04 | 0.00 | **0.04** | **189.86** | `(1064, 198)` ✅ |
+| **N64 (`parallel_n64`)** | 007 - GoldenEye | `2x` (640×480) | **Async (60Hz paced)** | 4.93 | 0.05 | 0.00 | **0.05** | **59.49** | `(1097, 196)` ✅ |
+| **N64 (`parallel_n64`)** | 007 - GoldenEye | `3x` (960×720) | Sync (`swap=0`) | 4.96 | 0.23 | 11.72 | 11.95 | 59.11 | `(1032, 178)` ✅ |
+| **N64 (`mupen64plus_next_gles2`)** | 007 - GoldenEye | `1x` / `2x` | Sync | — | — | — | — | SEGFAULT | First HW frame then crash |
+| **PS1 (`pcsx_rearmed`)** | Bloody Roar II | `1x` / `2x` | SW (`512×480`) | 2.94 | — | — | — | 340.13 / 339.68 | OK |
+| **NDS (`melonds`)** | 马力欧卡丁车DS | `1x` (256×384) | SW (single / threaded) | 35.86 / 35.77 | — | — | — | 27.89 / 27.96 | Too slow (use DraStic) |
+| **NDS (`melondsds`)** | 马力欧卡丁车DS | `1x` | HW | — | — | — | — | `dlopen` FAIL | Missing `libOpenGL.so.0` |
+
+### Core Option A/B Tuning Summary
+- **DC (`flycast`, 2x async)**: default `threaded_rendering=enabled` (`128.89 FPS`, `7.71ms`) beats `disabled` (`111.93 FPS`, `8.89ms`); default `alpha_sorting=per-strip (fast, least accurate)` (`128.89 FPS`, `7.71ms`) slightly beats `per-triangle (normal)` (`125.12 FPS`, `7.95ms`). Kept existing tuned defaults.
+- **PSP (`ppsspp`, 2x async)**: default `inflight_frames=Up to 2` (`327.40 FPS`) beats `Up to 1` (`318.26 FPS`); `lower_resolution_for_effects=Balanced` (`327.40 FPS`) matches `Aggressive` (`326.38 FPS`); **`ppsspp_skip_buffer_effects=enabled` segfaults** — kept `disabled`.
+- **SS (`yabasanshiro`, 1x sync 600w)**: `perspective_correction` (`57.92 FPS`, `9.94ms`) beats `cpu_tesselation` (`10.13ms`); **`gpu_tesselation` hangs on Mali-G52** — kept `perspective_correction`.
+
+### Verification & Open Questions
+- `cargo test --workspace` (WSL Ubuntu 24.04): **PASS** (0 new warnings).
+- `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app` (WSL Ubuntu 24.04): **PASS** (0 new warnings).
+- `Super Mario 64` ROM is absent on `/mnt/sdcard/Roms/N64/`; N64 verification ran on `007 - GoldenEye (USA)(Nintendo)(96Mb).n64`.
+- Note: On `PSP 2x` unpaced (~327 FPS), submitting frames much faster than 60 Hz increased driver `p_swap_us` to 28 ms; in 60 Hz paced gameplay (`FLUXUI_BENCH_PACE=1`), `present_swapped=420/420`, `p_swap_us=4.08 ms`, and `eff_fps=59.94`.
