@@ -560,14 +560,47 @@ pub(crate) fn platform_uses_triggers(platform_id: &str) -> bool {
 }
 
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
-    // GLIBC_2.40 HW_RENDER cores stay on RetroArch / standalone until Phase 2b rebuilds them.
+    // Real-hardware Pocket AIS test (PR #75): mupen64plus_next (GLES3 GLideN64) shows black
+    // frames and segfaults/crashes on Mali-G52 Bifrost in both single-FBO and double-FBO modes.
+    // Keep safely routed to RetroArch until Phase 2c investigates GLES2 / ParaLLEl N64.
     "mupen64plus_next_libretro.so",
+];
+
+// Stock eMMC builds of these cores require GLIBC_2.40 (BaseOS is 2.39).
+// TF-card / $FLUXUI_CORES_DIR GLIBC_2.39 overrides are allowed to run in-process.
+const EMMC_INCOMPATIBLE_DIRECT_CORES: &[&str] = &[
+    "fbneo_libretro.so",
     "yabasanshiro_libretro.so",
 ];
 
-// Stock eMMC fbneo_libretro.so requires GLIBC_2.40 (libmvec.so.1), which BaseOS 2.39 lacks.
-// A TF-card / $FLUXUI_CORES_DIR GLIBC_2.39 override is allowed to run in-process.
-const EMMC_INCOMPATIBLE_DIRECT_CORES: &[&str] = &["fbneo_libretro.so"];
+/// Optional TF-card `HW_RENDER` libretro core overrides for platforms whose stock default
+/// uses standalone `emmc_bridge` (`/usr/bin/yabasanshiro`, `ppsspp`).
+pub(crate) fn optional_tf_direct_core_for_platform(platform_id: &str) -> Option<&'static str> {
+    match platform_id.to_ascii_lowercase().as_str() {
+        "ss" => Some("yabasanshiro_libretro.so"),
+        "psp" => Some("ppsspp_libretro.so"),
+        _ => None,
+    }
+}
+
+/// Return a TF-card / `$FLUXUI_CORES_DIR` direct libretro core override for `ss` / `psp`,
+/// ignoring stock `/run/emmc-sys` copies so standalone fallback stays untouched when absent.
+pub(crate) fn resolve_optional_tf_direct_core(
+    platform_id: &str,
+    core_search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let core_name = optional_tf_direct_core_for_platform(platform_id)?;
+    let path = flux_libretro::resolve_core_path_in(core_name, core_search_dirs)?;
+    if path.starts_with("/run/emmc-sys") {
+        return None;
+    }
+    Some(path)
+}
+
+/// Return whether `sys_dir/PPSSPP/` contains the runtime assets required by `ppsspp_libretro.so`.
+pub(crate) fn ppsspp_assets_ready(sys_dir: &Path) -> bool {
+    sys_dir.join("PPSSPP").join("ppge_atlas.zim").is_file()
+}
 
 pub(crate) fn should_skip_direct_core(
     _platform_id: &str,
@@ -634,7 +667,24 @@ pub fn try_load_direct_core_with_hw(
             core_path.display()
         )));
     }
-    let sys_dir = bios_dir();
+    let mut sys_dir = bios_dir();
+    let core_file = core_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if core_file.eq_ignore_ascii_case("ppsspp_libretro.so") && !ppsspp_assets_ready(&sys_dir) {
+        if let Some(alt_sys) = core_path.parent().map(|d| d.join("system")) {
+            if ppsspp_assets_ready(&alt_sys) {
+                sys_dir = alt_sys;
+            }
+        }
+        if !ppsspp_assets_ready(&sys_dir) {
+            return Err(LoadError::CoreNotFound(format!(
+                "PPSSPP assets missing (expected {}/PPSSPP/ppge_atlas.zim)",
+                sys_dir.display()
+            )));
+        }
+    }
     let saves_root = saves_root_dir();
     let save_dir = platform_save_dir(&saves_root, &platform.id);
     let mut core = LibretroCore::load_with_hw(&core_path, &game.rom_path, &sys_dir, &save_dir, hw_host)?;
@@ -4609,7 +4659,7 @@ mod tests {
             Path::new("/mnt/sdcard/Cores/fbneo_libretro.so"),
             Path::new("/mnt/sdcard/Roms/NEOGEO/mslug3.zip"),
         ));
-        // GLIBC_2.40 HW_RENDER cores stay on RetroArch / standalone until Phase 2b rebuilds them.
+        // mupen64plus_next_libretro.so remains on RetroArch pending Phase 2c GLideN64/Mali-G52 fix.
         assert!(should_skip_direct_core(
             "n64",
             "mupen64plus_next_libretro.so",
@@ -4617,11 +4667,66 @@ mod tests {
             Path::new("/mnt/sdcard/Roms/N64/sm64.z64"),
         ));
         assert!(should_skip_direct_core(
+            "n64",
+            "mupen64plus_next_libretro.so",
+            Path::new("/mnt/sdcard/Cores/mupen64plus_next_libretro.so"),
+            Path::new("/mnt/sdcard/Roms/N64/sm64.z64"),
+        ));
+        // Stock eMMC GLIBC_2.40 yabasanshiro_libretro.so stays blocked (fallback),
+        // while TF-card GLIBC_2.39 overrides for ss and psp run direct in-process.
+        assert!(should_skip_direct_core(
             "ss",
             "yabasanshiro_libretro.so",
             Path::new("/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so"),
             Path::new("/mnt/sdcard/Roms/SATURN/panzer.chd"),
         ));
+        assert!(!should_skip_direct_core(
+            "ss",
+            "yabasanshiro_libretro.so",
+            Path::new("/mnt/sdcard/Cores/yabasanshiro_libretro.so"),
+            Path::new("/mnt/sdcard/Roms/SATURN/panzer.chd"),
+        ));
+        assert!(!should_skip_direct_core(
+            "psp",
+            "ppsspp_libretro.so",
+            Path::new("/mnt/sdcard/Cores/ppsspp_libretro.so"),
+            Path::new("/mnt/sdcard/Roms/PSP/gow.iso"),
+        ));
+
+        // Optional TF-card direct-launch discovery for `ss` and `psp`.
+        let tf_tmp = std::env::temp_dir().join("fluxui-phase2b-cores-test");
+        let _ = fs::remove_dir_all(&tf_tmp);
+        fs::create_dir_all(&tf_tmp).unwrap();
+        assert_eq!(
+            resolve_optional_tf_direct_core("ss", std::slice::from_ref(&tf_tmp)),
+            None
+        );
+        assert_eq!(
+            resolve_optional_tf_direct_core("psp", std::slice::from_ref(&tf_tmp)),
+            None
+        );
+        let yaba_so = tf_tmp.join("yabasanshiro_libretro.so");
+        let ppsspp_so = tf_tmp.join("ppsspp_libretro.so");
+        fs::write(&yaba_so, b"").unwrap();
+        fs::write(&ppsspp_so, b"").unwrap();
+        assert_eq!(
+            resolve_optional_tf_direct_core("ss", std::slice::from_ref(&tf_tmp)),
+            Some(yaba_so)
+        );
+        assert_eq!(
+            resolve_optional_tf_direct_core("psp", std::slice::from_ref(&tf_tmp)),
+            Some(ppsspp_so)
+        );
+        assert_eq!(
+            resolve_optional_tf_direct_core("dc", std::slice::from_ref(&tf_tmp)),
+            None
+        );
+        assert!(!ppsspp_assets_ready(&tf_tmp));
+        let atlas = tf_tmp.join("PPSSPP").join("ppge_atlas.zim");
+        fs::create_dir_all(atlas.parent().unwrap()).unwrap();
+        fs::write(&atlas, b"zim").unwrap();
+        assert!(ppsspp_assets_ready(&tf_tmp));
+        let _ = fs::remove_dir_all(&tf_tmp);
         // Phase 2a: stock eMMC flycast_libretro.so (GLIBC_2.38) runs direct via HW_RENDER (EGL/GLES 3.0).
         assert!(!should_skip_direct_core(
             "dc",

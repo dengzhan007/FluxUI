@@ -1,122 +1,112 @@
-# FluxUI Dual-AI Handoff — Global `Auto` Perf Mode, Per-Platform/Per-Game Live Perf & Unified Menu/OSD Popup Animations
+# Antigravity Handoff — PR #75 (`feat/direct-hw-render-phase2b`)
 
-- **Active Owner**: `Gemini-Web`
-- **Branch**: `feat/perf-auto-and-per-game` (branched from `main` @ `9635443` after PR #73 merge)
-- **PR**: FluxUI PR #74 (Tasks 1–6 implemented & verified on Pocket AIS; ready for review, **not merged**)
-- **Previous Milestone**: PR #73 (`feat(libretro): Phase 2a HW_RENDER (EGL/GLES3/2) & flycast direct-launch`) merged to `main` (`9635443`).
-
----
-
-## 1. Objective & Design Decisions
-
-Users previously had no UI entry for per-platform (`platform_perf`) or per-game (`game_perf`) performance profiles, no in-game live toggle, global `Balanced` was overloaded to mean both "auto per-platform tiering" and the `1.4 GHz / 600 MHz` OPP tier, and menus/modals/OSD bars popped in abruptly without transition animations.
-
-This PR delivers two cohesive UX & performance upgrades:
-
-1. **Global `Auto` Mode (`PerfProfile::Auto`, new default) + Cool 60 FPS UI**:
-   - Replaces the old implicit auto-tiering behavior of `Balanced`.
-   - `Balanced` becomes a **pure fixed tier** (`600–1416 MHz` CPU / `300–600 MHz` GPU), matching `PowerSave`, `Performance`, and `Max`.
-   - **UI Menu & Pause Menu always stay cool & 60 FPS at `PowerSave`** (`408–1008 MHz` CPU / `300–400 MHz` GPU) regardless of whether global is `Auto` / `Balanced` / `Performance` / `Max` (`MenuAnim` brief boost & `GameLoad`/`FastForward` `Max` boost remain intact).
-2. **Strict 3-Level In-Game Resolution Hierarchy**:
-   1. **Per-Game Override** (`user_prefs.game_perf[rom_path]`) — highest priority
-   2. **Per-Platform Override** (`user_prefs.platform_perf[platform_id]`)
-   3. **Global Mode**:
-      - If `global == PerfProfile::Auto`: Mod/custom `PlatformDef.perf_profile` → built-in `flux_mod::default_platform_perf(platform_id)` (`dc/psp/ss/n64/... -> Performance`, `gb/gbc/gba/fc/md/... -> PowerSave`, others -> `Balanced`)
-      - Else (`PowerSave` / `Balanced` / `Performance` / `Max`): locked to that fixed tier
-3. **Three High-Frequency Perf UI Entries**:
-   - **In-Game `BACK` Pause Menu**: live per-game perf row (`跟随平台 (<生效档位>) / 省电 / 均衡 / 性能 / 满血`), immediately writes `game_perf` and applies CPU/GPU OPP + fan perf context upon resuming (zero restart).
-   - **Main UI `START` Quick Modal**: adds `平台性能模式` (`platform_perf`) and `当前游戏性能` (`game_perf`) right below existing core / cloud-sync rows.
-   - **Web Management UI (`:8080`)**:
-     - Global perf selectors (`概览` quick buttons + `硬件与显示 → 性能与游戏体验`) add `自动 (按平台)` as first option.
-     - `硬件与显示 → 性能与游戏体验` adds **按平台自定义性能模式** rule table (mirroring `按平台自定义风扇模式`).
-     - `游戏库` game cards add a per-game performance `<select>` right next to the per-game core `<select>`.
-4. **Unified Popup Animations for All Menus, Modals & Volume/Brightness OSD Bars**:
-   - Every main UI overlay/modal (12 overlays), every in-game pause menu & sub-modal, and both main-UI & in-game **Volume / Brightness OSD bars** get smooth, lightweight 60 FPS entrance transitions (plus smooth auto-hide exit & bar-fill interpolation for Volume/Brightness OSD), respecting `AnimationSpeed` (`Full` / `Fast` / `Off`) with zero idle CPU wakeups.
+> **Prev PR**: FluxUI PR #74 (`feat/perf-auto-and-per-game`) merged to `main` (`dc56ab8a`, CI #481 green).
+> **Branch**: `feat/direct-hw-render-phase2b` (based on `main` `dc56ab8a`).
+> **Hardware**: AISLPC Pocket AIS (`RK3562` 4×A53, `Mali-G52` Bifrost `GLES 3.2`, `1024×768` 4:3, BaseOS Linux `5.10.226` GLIBC 2.39). Deploy ONLY to `/mnt/sdcard/Frontends/fluxui/`; never write to `/dev/mmcblk0`.
 
 ---
 
-## 2. Hard Constraints (Pocket AIS Safety)
+## Goal
 
-- **NEVER** write to internal eMMC `/dev/mmcblk0`. Deploy only to `/mnt/sdcard/Frontends/fluxui/`.
-- **NEVER** push directly to `main`. Commit and push to `feat/perf-auto-and-per-game`.
-- Backward compatibility: existing `user.toml` files without `game_perf` or with `perf_profile = "balanced"` must deserialize cleanly without error.
-- Frame budget on RK3562 software canvas (`1024×768`): popup/OSD animations must NOT perform full-screen offscreen scaling/copies per frame; use lightweight scrim alpha + Y-offset slide + card alpha so every frame stays `< 4 ms` at 60 FPS.
+Two coordinated upgrades on `feat/direct-hw-render-phase2b`:
 
----
-
-## 3. Implementation Plan for Antigravity
-
-*(Tasks 1–5 completed in commits `57d42ff`..`45c07ac`; see Section 5 for execution report. **New Task 6 below** addresses real-hardware feedback.)*
-
-### Task 6 (NEW): Eliminate Post-Exit `BACK` Settings Menu Popup Delay (Most Severe on DC)
-Files: `crates/flux-app/src/ui/mod.rs`, `crates/flux-app/src/ui/state.rs` (and check `sysinfo.rs` / `ingame.rs` if timing probe reveals secondary stalls)
-
-#### Problem Statement (Real-Hardware Report)
-After exiting a game and returning to the Main UI, pressing `BACK` (`InputAction::Menu`) suffers a very noticeable delay before the settings menu pops up. Several platforms exhibit varying degrees of delay, with **Dreamcast (`dc`) being the most severe**.
-
-#### Root Cause Analysis (Code-Verified)
-1. **Synchronous Blocking Calls on `InputAction::Menu` in `crates/flux-app/src/ui/mod.rs`**:
-   Both the Main UI `InputAction::Menu` handler (line ~1139) and the `show_grid` `InputAction::Menu` handler (line ~993) execute two synchronous blocking calls on the UI main thread before the next frame can render:
-   ```rust
-   state.reload_cloud_config();                        // synchronous /mnt/sdcard file read
-   state.sys_menu.open_menu();
-   state.emmc_hook_status = probe_emmc_hook_status();  // synchronous fork+exec of /usr/sbin/baseos-emmc-roms-hook status!
-   ```
-   Similarly, `InputAction::Exit` (`START` quick modal, line ~1146) synchronously calls `state.reload_cloud_config()`.
-2. **Why Delay Scales with Platform & Is Worst on DC**:
-   On game exit, `auto_save_resume_state_on_exit` writes `.resume.state` (plus `.srm` + `play_stats.toml`) to `/mnt/sdcard` (`mmcblk1`). The dirty page-cache flush size scales directly with core state size:
-   - `gb` / `fc` / `gba`: `< 1 MB` (negligible writeback)
-   - `ps1` / `fbneo` / `neogeo`: `2–8 MB` (moderate writeback)
-   - **`dc` (`flycast`)**: **`~36 MB`** (saturates TF card `mmcblk1` writeback queue for ~2–4 seconds!)
-   When the user presses `BACK` right after exiting, `reload_cloud_config()` (reading `/mnt/sdcard`) and `probe_emmc_hook_status()` (forking a shell script that touches `/mnt/sdcard` & mounts, while CPU is already dropped to `PowerSave` `408–1008 MHz`) stall in kernel MMC I/O wait behind the 36 MB writeback — freezing the UI thread until I/O drains!
-3. **Secondary Contributing Factor in `finish_ingame_return` (`mod.rs`)**:
-   `hwctrl::apply_perf_profile_for_context(..., PerfContext::Menu)` is currently called *before* `state.record_play_session(...)` and `drop(sess)` (which unloads `flycast` and tears down GL resources), throttling teardown to `PowerSave` (`408–1008 MHz` / `324 MHz` DMC).
-
-#### Required Fixes
-1. **Zero Blocking `fork+exec` or SD Card I/O on `BACK` (`InputAction::Menu`) and `START` (`InputAction::Exit`)**:
-   - Remove synchronous `probe_emmc_hook_status()` from both `InputAction::Menu` handlers in `mod.rs`.
-   - Instead, probe `emmc_hook_status` **asynchronously** in a background thread (e.g., once at startup and/or on demand via non-blocking channel when entering `SysCategory::System`, plus after `install`/`uninstall`), updating `state.emmc_hook_status` and bumping `dirty_frames = 2` when the result arrives.
-   - Remove synchronous `state.reload_cloud_config()` from `InputAction::Menu` and `InputAction::Exit` in `mod.rs` — `cloud_config` is already loaded at startup, refreshed automatically whenever Web UI bumps `reload_seq` (`apply_hot_reload`), and refreshed inside `start_manual_cloud_sync`.
-2. **Keep Full Clock During Core Teardown in `finish_ingame_return` (`mod.rs`)**:
-   - Move `hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu)` to **after** `drop(sess)` (and `state.record_play_session(...)`) so core unload runs at full speed before dropping to `PowerSave`.
-3. **Empirically Audit Any Remaining Post-Exit Stall on Pocket AIS**:
-   - On real Pocket AIS hardware, exit `Crazy Taxi (USA)` (DC, ~36 MB `.resume.state`), `PS1`, and `GBA`, and immediately press `BACK` within 0.5s of returning to Main UI.
-   - Measure and log the latency from `InputAction::Menu` receipt to `sdl.present()` of the first `sys_menu` popup frame (target: **`< 25 ms`** / 1 frame).
-   - Check if any other post-exit call in the Main UI loop (such as `sys.refresh_if_needed()`, `sync_theme_bgm`, `record_play_session`, or `selected_has_resume_state` touching `/mnt/sdcard`) also stalls during DC's 36 MB dirty writeback — if `record_play_session` / `sync_theme_bgm` / `selected_has_resume_state` stalls on `/mnt/sdcard`, offload or cache it too so Main UI stays 100% responsive immediately after exiting DC!
+1. **External Emulator Direct-Launch Phase 2b (`n64`, `ss`, `psp`)**:
+   - Cross-compile GLIBC 2.39-compatible aarch64 `HW_RENDER` cores (`mupen64plus_next_libretro.so`, `yabasanshiro_libretro.so`, `ppsspp_libretro.so`) via `.github/workflows/build-cores.yml`.
+   - Wire FluxUI (`ingame.rs`, `config/platforms.toml`) so TF-card `/mnt/sdcard/Cores/` GLIBC 2.39 builds run direct in-process while stock `/run/emmc-sys` GLIBC 2.40 copies (or missing `.so`) continue to fall back cleanly without breaking existing users.
+2. **DC / 3D `HW_RENDER` Performance Upgrade (`flycast` `Crazy Taxi` `~40 FPS` -> target `50–60 FPS`)**:
+   - Eliminate single-FBO CPU/GPU serialization (`core=11.4–15.4ms + submit=11.1–13.9ms = ~24.8ms` at pinned `2016 / 900 / 798 MHz`, `50.6°C`) via **double-buffered offscreen FBO ring pipelining** + `flycast` core option tuning.
 
 ---
 
-## 4. Verification & Acceptance Criteria
+## Already Done by Gemini-Web
 
-1. `cargo test --workspace` in WSL passes 100%.
-2. `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app` passes with 0 new warnings.
-3. Real Pocket AIS hardware verification (deployed to `/mnt/sdcard/Frontends/fluxui/`):
-   - Tasks 1–5 criteria (already verified in Section 5).
-   - **Task 6**: Exiting `Crazy Taxi (DC)` (with `auto_save_state` enabled, writing ~36 MB `.resume.state`) and immediately pressing `BACK` pops up the System Settings menu smoothly within **`< 25 ms`** (zero multi-second freeze), matching GBA/FC responsiveness. Report exact measured latency (before/after or post-fix across DC / PS1 / GBA) in Section 5.
+- Updated `.github/workflows/build-cores.yml` (commit `b01f910`) with:
+  - `workflow_dispatch` `core` selector (`all`, `fbneo`, `mupen64plus_next`, `yabasanshiro`, `ppsspp`).
+  - 3 new `ubuntu-24.04` aarch64 GLES3 cross-compile jobs (`build-mupen64plus-next-aarch64`, `build-yabasanshiro-aarch64`, `build-ppsspp-aarch64`) with strict `ARM aarch64` + `GLIBC <= 2.39` `readelf -V` checks and `.zip` + `.sha256` artifact uploads (including `system/PPSSPP/` assets for `ppsspp`).
+  - Opening PR #75 automatically triggers `Build Compatible Libretro Cores` on GitHub Actions.
 
 ---
 
-## 5. Execution Report (Completed by Antigravity for Tasks 1–5; Task 6 Pending)
+## Tasks for Antigravity
 
-- **Branch**: `feat/perf-auto-and-per-game` (PR #74 — **not merged**)
-- **Tasks 1–5 Summary** (commits `57d42ff`..`45c07ac`, CI #475–#478 passed):
-  - `flux-mod` (`27 passed`), `flux-app` (`124 passed`), `flux-web` (`35 passed`); `aarch64 --profile device` build succeeded with 19 baseline warnings (0 new).
-  - Real Pocket AIS verification completed for `PowerSave` Menu/Paused (`408–1008 / 300–400 / 324–528 MHz`), `dmc` devfreq pinning (`66f3134`), `Auto` vs `Balanced` vs per-platform/per-game overrides, Web `:8080`, and unified popup/OSD animations (`Full` `280/250/220-240ms`, top-down Power Menu `-28px -> 0px`).
-  - Noted follow-up opportunity for a future PR: `Crazy Taxi` `HW_RENDER` single-FBO serial bottleneck (`core ~13ms + submit ~11ms = ~40 FPS` in heavy traffic) → double-buffered FBO pipelining / `flycast` tuning.
-- **Task 6 Execution Report (Completed by Antigravity)**:
-  - **Root Cause Confirmed on Hardware**: `dmesg` confirmed the previous synchronous `probe_emmc_hook_status()` on every `BACK` press was mounting `EXT4-fs (mmcblk0p4)` on the UI main thread behind a **3.50 s** TF card (`mmcblk1`) dirty writeback after exiting DC (`35.9 MB` `.resume.state`).
-  - **Changes (`crates/flux-app/src/ui/mod.rs`)**:
-    - Removed synchronous `probe_emmc_hook_status()` and `state.reload_cloud_config()` from both `InputAction::Menu` (`BACK`) handlers (`show_grid` & Main UI), and removed synchronous `state.reload_cloud_config()` from `InputAction::Exit` (`START` quick modal).
-    - Replaced synchronous eMMC hook status probing with non-blocking background thread helpers (`spawn_emmc_hook_probe` / `poll_emmc_hook_probe`), triggered at startup, upon entering `SysCategory::System`, and when opening `SysMenuItem::EmmcRomsHook` (which opens immediately with cached status).
-    - Moved `hwctrl::apply_perf_profile_for_context(..., PerfContext::Menu)` in `finish_ingame_return` to **after** `state.record_play_session(...)` and `drop(sess)` so core unload runs at full game clock.
-    - Added lightweight `FLUXUI_BENCH_FPS=1` timing breakdown logs for `finish_ingame_return`, `post-exit sync_theme_bgm`, and `BACK -> sys_menu` first-frame present (`wait`/`boost`/`render`/`swap`).
-    - Verified via live A/B test that keeping `MenuAnim` boost **before** frame 1 is ~22 ms faster than deferring it (`49.3–59.7 ms` vs `71.3–76.5 ms`, because `PowerSave` doubles `render` from `32–34 ms` to `56–61 ms` and `swap` from `6.5–7.9 ms` to `12.4–20.9 ms`), so pre-frame `MenuAnim` boost was preserved.
-  - **WSL `cargo test --workspace`**: 284 passed / 0 failed (`flux-app`: `124 passed`, `flux-mod`: `27 passed`, `flux-web`: `35 passed`, plus remaining workspace crates), zero new warnings.
-  - **Device Build (`aarch64 --profile device`)**: succeeded in `29.62s` with exact baseline **19 warnings (0 new warnings)**.
-  - **Pocket AIS Post-Exit `BACK` Latency (deployed to `/mnt/sdcard/Frontends/fluxui/bin/fluxui`, backup `/tmp/fluxui_backup/fluxui.pre_task6`, `/dev/mmcblk0p3` `ro`, `FLUXUI_BENCH_FPS=1`)**:
-    - **DC (`Crazy Taxi (USA)`, `35.9 MB` `.resume.state`)**: `finish_ingame_return = 473.88 ms` (`stats=1.51 ms`, `drop=113.00 ms`, `perf_menu=5.00 ms`, `exit_anim=354.29 ms`), `sync_theme_bgm = 0.02 ms`, **`BACK -> sys_menu = 63.22 ms`** (`wait=0.03 ms`, `boost=14.83 ms`, `render=42.53 ms`, `swap=5.82 ms`).
-    - **PS1 (`Bloody Roar II`, `4.5 MB` `.resume.state`)**: `finish_ingame_return = 384.78 ms` (`stats=2.40 ms`, `drop=13.17 ms`, `perf_menu=14.24 ms`, `exit_anim=354.89 ms`), `sync_theme_bgm = 0.02 ms`, **`BACK -> sys_menu = 51.15 ms`** (`wait=0.10 ms`, `boost=9.06 ms`, `render=36.13 ms`, `swap=5.86 ms`).
-    - **GBA (`宝可梦水银FC`, `0.53 MB` `.resume.state`)**: `finish_ingame_return = 373.31 ms` (`stats=2.57 ms`, `drop=25.56 ms`, `perf_menu=0.00 ms`, `exit_anim=345.09 ms`), `sync_theme_bgm = 0.02 ms`, **`BACK -> sys_menu = 46.22 ms`** (`wait=0.15 ms`, `boost=5.70 ms`, `render=34.32 ms`, `swap=6.05 ms`).
-    - **User hands-on confirmation**: `"很丝滑"` (multi-second post-exit freeze completely eliminated; `stats`, `sync_theme_bgm`, `wait`, and `swap` show zero SD stall even after DC's 35.9 MB write).
-    - **Follow-up note for `Gemini-Web`**: Remaining `46–63 ms` on `BACK -> sys_menu` is purely CPU `MenuAnim` clock transition (`5.7–14.8 ms`) + software `render_system_menu` blending full background UI + scrim + `952×676` alpha card (`34.3–42.5 ms`); a future PR can cache the base UI frame snapshot behind modals if sub-25 ms first-frame is desired.
-  - **Next Active Owner**: `Gemini-Web` (ready for review; **not merged**).
+### Task 1: Verify & Tune `build-cores.yml` CI Artifacts
+1. Inspect the PR #75 `Build Compatible Libretro Cores` GitHub Actions run.
+2. If any of the 3 new cross-compile jobs (`mupen64plus_next`, `yabasanshiro`, `ppsspp`) hits a Makefile/CMake flag or arm64 sysroot header mismatch, patch `.github/workflows/build-cores.yml` until all 3 jobs pass `ARM aarch64` + `GLIBC <= 2.39` verification and upload artifacts.
+3. Download the 3 built `.so` artifacts (plus `system/PPSSPP/` assets) to Pocket AIS `/mnt/sdcard/Cores/` (and `/mnt/sdcard/BIOS/PPSSPP/` or FluxUI's `system_dir/PPSSPP/`) for Task 4 testing.
+
+### Task 2: Phase 2b Direct-Launch Routing (`ingame.rs` & `config/platforms.toml`)
+1. In `crates/flux-app/src/ui/ingame.rs`:
+   - Move `mupen64plus_next_libretro.so` and `yabasanshiro_libretro.so` out of `DIRECT_LIBRETRO_DENYLIST` and into `EMMC_INCOMPATIBLE_DIRECT_CORES` (alongside `fbneo_libretro.so`), so stock `/run/emmc-sys/usr/lib/libretro/...` GLIBC 2.40 copies stay safely blocked with fallback, while `/mnt/sdcard/Cores/...` GLIBC 2.39 builds launch directly in-process.
+   - Support optional in-process direct-launch for `ss` (`yabasanshiro_libretro.so`) and `psp` (`ppsspp_libretro.so`):
+     - When `/mnt/sdcard/Cores/yabasanshiro_libretro.so` or `/mnt/sdcard/Cores/ppsspp_libretro.so` exists on TF card (and user didn't explicitly pick standalone), prefer direct in-process `HW_RENDER` launch; otherwise keep the existing `emmc_bridge` standalone fallback (`/usr/bin/yabasanshiro` / `ppsspp`) intact so users without TF-card cores experience zero regression.
+     - Verify `sdl2/mod.rs` `core_requires_main_thread_load` covers `flycast`, `mupen64plus_next`, `yabasanshiro`, and `ppsspp` (already listed — confirm exact stem matching).
+     - For `psp` direct-launch, ensure `system_dir` resolves `PPSSPP/` assets (`ppge_atlas.zim`, fonts, lang) cleanly without missing-asset crashes.
+2. Add unit tests covering:
+   - `/run/emmc-sys/.../mupen64plus_next_libretro.so` & `yabasanshiro_libretro.so` -> blocked (fallback).
+   - `/mnt/sdcard/Cores/mupen64plus_next_libretro.so` & `yabasanshiro_libretro.so` & `ppsspp_libretro.so` -> allowed direct in-process.
+
+### Task 3: `HW_RENDER` Double-Buffered FBO Ring Pipelining (`flux-libretro` & `sdl2/gles2.rs`)
+1. Diagnose current single-FBO serialization in `crates/flux-app/src/sdl2/gles2.rs` / `crates/flux-libretro`:
+   - Currently the core renders into one offscreen FBO and the frontend immediately samples/blits that same FBO color texture before `eglSwapBuffers`, forcing Mali-G52 to serialize CPU emulation (`core ~13ms`) and GPU rasterization/presentation (`submit ~12ms`).
+2. Implement a **2-FBO ring** (`hw_fbo_ring: [HwFbo; 2]` with independent color textures + depth/stencil renderbuffers):
+   - `get_current_framebuffer()` returns `hw_fbo_ring[write_idx].fbo`.
+   - On `RETRO_HW_FRAME_BUFFER_VALID` video callback: record `present_idx = write_idx`, advance `write_idx = (write_idx + 1) % 2`, issue `glFlush()` (never `glFinish()`), and blit `hw_fbo_ring[present_idx].tex` to the default framebuffer (`0`) before `eglSwapBuffers`.
+   - Ensure clean FBO resize/recreation on resolution changes (`base_width`/`base_height`), pause menu overlay capture (snapshot from `present_idx`), `retro_reset`, and exit without GL state leakage (`GL_FRAMEBUFFER_BINDING`, viewport, scissor, active texture).
+3. Audit `flycast` core options applied in `flux-libretro` / `ingame.rs`:
+   - Inspect effective `flycast_internal_resolution`, `flycast_alpha_sorting`, `flycast_volume_modifier_enable`, `flycast_threaded_rendering`, and `flycast_auto_skip_frame` values on Pocket AIS.
+   - Keep `640x480` native resolution crisp; evaluate whether `flycast_threaded_rendering = enabled` or `flycast_alpha_sorting = per-triangle (normal)` / `flycast_volume_modifier_enable` improves `Crazy Taxi` downtown FPS without visual regressions.
+
+### Task 4: Real-Hardware Verification & Benchmark (Pocket AIS via `adb`)
+1. Run `cargo test --workspace` and `aarch64-unknown-linux-gnu --profile device` build with 0 new warnings.
+2. Deploy to `/mnt/sdcard/Frontends/fluxui/` and benchmark on Pocket AIS:
+   - **`dc` (`Crazy Taxi` downtown driving, `Performance` / `Auto`)**: record before/after `core_ms`, `submit_ms`, `fps`, and verify zero tearing/glitches + clean Pause Menu / `.resume.state` / `BACK` exit.
+   - **`n64` (`mupen64plus_next_libretro.so` from `/mnt/sdcard/Cores/`)**: verify GLES3 `HW_RENDER` boot, FPS, analog stick + C-buttons, audio, Pause Menu, save/resume.
+   - **`ss` (`yabasanshiro_libretro.so` from `/mnt/sdcard/Cores/`)**: verify GLES3 `HW_RENDER` boot (note: Saturn BIOS `saturn_bios.bin` / `sega_101.bin` / `mpr-17933.bin` in `system_dir`), FPS, Pause Menu, and fallback to standalone when `.so` is absent.
+   - **`psp` (`ppsspp_libretro.so` from `/mnt/sdcard/Cores/`)**: verify GLES `HW_RENDER` boot with `system/PPSSPP` assets, FPS, Pause Menu, and fallback to standalone when `.so` is absent.
+3. Push all commits to `feat/direct-hw-render-phase2b`, confirm GitHub Actions CI is green, and append real-hardware results to `docs/HANDOFF.md` for final review before merge.
+
+---
+
+## Execution Report & Real-Hardware Results (Antigravity)
+
+### 1. `build-cores.yml` CI Artifacts (4/4 Green, `ARM aarch64` + `GLIBC <= 2.39`)
+- Latest green workflow run: **`51515910729`** (`fbneo_libretro.so`, `mupen64plus_next_libretro.so`, `yabasanshiro_libretro.so`, `ppsspp_libretro.so`).
+- Fixes applied in `.github/workflows/build-cores.yml`:
+  - Replaced missing `pkg-config-aarch64-linux-gnu` package with `pkgconf` + `PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig`.
+  - Switched `mupen64plus_next` and `yabasanshiro` to their built-in `platform=arm64_cortex_a53_gles3` targets and removed `LDFLAGS="-latomic"` override (which previously clobbered `-shared` and `-lGLESv2`).
+  - Located `ppsspp_libretro.so` dynamically under `build/` (`build/lib/ppsspp_libretro.so`), explicitly linked `GLESv2` + `EGL` with `-Wl,--no-as-needed` (fixing `undefined symbol: glGetProgramInfoLog`), and added a `readelf -d` assertion verifying `DT_NEEDED: libGLESv2.so`.
+- Deployed to Pocket AIS TF card (zero writes to `/dev/mmcblk0`):
+  - `/mnt/sdcard/Cores/mupen64plus_next_libretro.so` (3.8 MB)
+  - `/mnt/sdcard/Cores/yabasanshiro_libretro.so` (1.8 MB)
+  - `/mnt/sdcard/Cores/ppsspp_libretro.so` (19.9 MB) + 182 asset files under `/mnt/sdcard/BIOS/PPSSPP/` (`ppge_atlas.zim` verified)
+
+### 2. Code Changes
+- **Double-buffered 2-FBO ring (`crates/flux-libretro/src/core.rs`)**:
+  - Added `HwFboRingIndex` (pure unit-tested state machine alternating `write_idx` / `present_idx`) and upgraded `HwFboState` to 2 independent color+depth/stencil FBO slots with non-blocking `glFlush()`.
+  - Added `FLUXUI_HW_SINGLE_FBO=1` A/B test toggle and first-5-frame `glGetError()` diagnostics when `FLUXUI_LIBRETRO_LOG=1`.
+  - Added tuned `default_core_variable` entries for `ppsspp_*` (fixing `g_Config.iInternalResolution = 0` -> `0x0 / NaN` `av_info` black screen!), `yabasanshiro_*` (`frameskip=enabled`, `sh2coretype=dynarec`, `rbg_use_compute_shader=disabled`, `resolution_mode=original`), and `mupen64plus-*` (`ThreadedRenderer=False`, `CopyColorToRDRAM=Off`, `EnableShadersStorage=False`).
+  - Deduplicated repeated `unhandled env cmd` logs (`0x1005f` previously spammed 2000+ lines per PSP session).
+- **Phase 2b Direct-Launch Routing (`crates/flux-app/src/ui/ingame.rs`, `crates/flux-app/src/ui/mod.rs`)**:
+  - Moved `yabasanshiro_libretro.so` into `EMMC_INCOMPATIBLE_DIRECT_CORES` (stock `/run/emmc-sys` stays blocked; `/mnt/sdcard/Cores/` runs direct in-process).
+  - Added `resolve_optional_tf_direct_core` and `ppsspp_assets_ready` so `ss` and `psp` automatically prefer TF-card in-process `HW_RENDER` launch when present while preserving the original `emmc_bridge` standalone `plan` as an exact fallback if absent or `dlopen` fails.
+  - Kept `mupen64plus_next_libretro.so` safely in `DIRECT_LIBRETRO_DENYLIST` (routing to RetroArch) after real-hardware verification showed black frames/segfaults with `GLideN64` GLES3 on Mali-G52 Bifrost in both single-FBO and double-FBO modes (see Open Questions below).
+
+### 3. Real-Hardware Verification & Benchmark Matrix (Pocket AIS, `2016 MHz` `Auto/Performance`)
+| Platform / Game | Direct Launch | Load Time | `core_ms` | `blit_ms` | `submit_ms` | Measured FPS | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **PSP** (`战神-奥林匹斯之链`) | **Yes** (`ppsspp_libretro.so`, `480×272`) | **21 ms** | `1.52–1.90 ms` (menu/FMV) / `9.53–24.12 ms` (3D) | `0.25–0.92 ms` | `6.41–8.82 ms` (3D) / `11.0–14.6 ms` (vsync) | **59.9–60.2 FPS** (menu/FMV), **31.3–56.5 FPS** (heavy 3D) | **PASS** — video, audio, controls, pause menu, 40MB `.resume.state` all clean; standalone fallback also verified before `libGLESv2` fix. |
+| **SS** (`Panzer Dragoon II Zwei`) | **Yes** (`yabasanshiro_libretro.so`, `original`) | `2.51 s` | `5.11–13.71 ms` (typical) / `16.4–24.8 ms` (heavy) | `0.23–0.49 ms` | `6.00–9.00 ms` | **45.0–59.9 FPS** (typical), **29.5–40.1 FPS** (heavy) | **PASS** — video, audio, pause menu, 9MB `.resume.state` all clean. |
+| **DC** (`Crazy Taxi`, `dc = "none"`) | **Yes** (`flycast_libretro.so`, `640×480`) | `163 ms` | `8.08–15.83 ms` | `0.28–0.93 ms` | **`10.08–11.67 ms`** | **36.7–52.3 FPS** (downtown ~40–45 FPS) | **PASS (below 60 target)** — improved over baseline; switching `lcd3x` -> `none` only saved ~1.1ms (`11.4ms` -> `10.2ms`). |
+| **N64** (`007 - GoldenEye`) | **Deferred** (denylisted -> RetroArch) | `191–211 ms` | — | — | — | — | **BLOCKED (Phase 2c)** — emits `first HW frame 640x480` on fresh boot, then black screen + crashes/segfaults on both double-FBO and `FLUXUI_HW_SINGLE_FBO=1`. |
+
+### 4. Key Findings & Open Questions for Phase 2c / Upstream
+1. **Why DC `Crazy Taxi` still stalls at ~40–45 FPS (`submit = 10.1–11.5 ms`)**:
+   - Even with `dc = "none"` (no shader cost) and the 2-FBO ring + `glFlush()`, `SDL_GL_SwapWindow` (`eglSwapBuffers`) still runs synchronously on the core thread and blocks RK3562 `libmali` KMSDRM for `10.1–11.5 ms` on top of `core_ms = 11.8–14.9 ms` (`sum ~22–26 ms`).
+   - Next step to hit **55–60 FPS** on DC: either decouple presentation/swap via a shared-context / triple-buffered DRM flip thread (or lower `flycast` internal render/volume-modifier cost) rather than single-thread `eglSwapBuffers`.
+2. **N64 `mupen64plus_next_libretro.so` (Phase 2c)**:
+   - Safely kept in `DIRECT_LIBRETRO_DENYLIST` (RetroArch fallback) for PR #75 merge safety.
+   - Follow-up options to test: build `mupen64plus_next` with `GLES2` (instead of `GLES3`) or `parallel_n64_libretro.so`, and test with a non-GoldenEye ROM (e.g. `Super Mario 64`) since GoldenEye is famously picky with GLideN64 FB emulation.
+3. **Side-note (ROM scanner)**:
+   - `/mnt/sdcard/Roms/SATURN/YabaSanshiro/yabasanshiro/backup.bin` is currently picked up as a launchable `.bin` game entry; consider skipping emulator backup/subdirectory folders in `flux-core` scanner.
+4. **PSP follow-up**:
+   - Currently defaults to crisp/fast `ppsspp_internal_resolution = "480x272"` (1x). We can expose a user-facing 1x/2x (`960x544`) core option for lighter 2D/3D PSP titles.

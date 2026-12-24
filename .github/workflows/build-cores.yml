@@ -2,6 +2,18 @@ name: Build Compatible Libretro Cores (Pocket AIS aarch64 / GLIBC 2.39)
 
 on:
   workflow_dispatch:
+    inputs:
+      core:
+        description: "Which core(s) to build"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - fbneo
+          - mupen64plus_next
+          - yabasanshiro
+          - ppsspp
   pull_request:
     paths:
       - ".github/workflows/build-cores.yml"
@@ -14,6 +26,7 @@ concurrency:
 jobs:
   build-fbneo-aarch64:
     name: Build fbneo_libretro.so (aarch64 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'fbneo'
     # Pinned to ubuntu-24.04 so linked libc/libmvec stay <= GLIBC_2.39 (matching Pocket AIS BaseOS).
     runs-on: ubuntu-24.04
     steps:
@@ -70,4 +83,263 @@ jobs:
         with:
           name: fbneo-libretro-aarch64
           path: /tmp/cores-out/fbneo-libretro-aarch64.zip
+          retention-days: 14
+
+  build-mupen64plus-next-aarch64:
+    name: Build mupen64plus_next_libretro.so (aarch64 GLES3 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'mupen64plus_next'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enable arm64 multiarch & install aarch64 GLES3 cross toolchain
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          cat << 'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            pkgconf \
+            libgles-dev:arm64 \
+            libegl-dev:arm64 \
+            zlib1g-dev:arm64 \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/mupen64plus-libretro-nx
+        run: |
+          git clone --depth 1 https://github.com/libretro/mupen64plus-libretro-nx.git /tmp/mupen64plus-nx
+
+      - name: Cross-compile mupen64plus_next_libretro.so for RK3562 Cortex-A53 (aarch64 GLES3)
+        working-directory: /tmp/mupen64plus-nx
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=arm64_cortex_a53_gles3 \
+            HAVE_THR_AL=0 \
+            CC=aarch64-linux-gnu-gcc \
+            CXX=aarch64-linux-gnu-g++ \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded mupen64plus_next_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/mupen64plus-nx
+        run: |
+          set -euo pipefail
+          ls -lh mupen64plus_next_libretro.so
+          file mupen64plus_next_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d mupen64plus_next_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V mupen64plus_next_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V mupen64plus_next_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: mupen64plus_next_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp mupen64plus_next_libretro.so /tmp/cores-out/mupen64plus_next_libretro.so
+          (cd /tmp/cores-out && sha256sum mupen64plus_next_libretro.so > mupen64plus_next_libretro.so.sha256 && zip -9 mupen64plus-next-libretro-aarch64.zip mupen64plus_next_libretro.so mupen64plus_next_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mupen64plus-next-libretro-aarch64
+          path: /tmp/cores-out/mupen64plus-next-libretro-aarch64.zip
+          retention-days: 14
+
+  build-yabasanshiro-aarch64:
+    name: Build yabasanshiro_libretro.so (aarch64 GLES3 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'yabasanshiro'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enable arm64 multiarch & install aarch64 GLES3 cross toolchain
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          cat << 'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            libgles-dev:arm64 \
+            libegl-dev:arm64 \
+            zlib1g-dev:arm64 \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/yabause (yabasanshiro branch)
+        run: |
+          git clone --depth 1 -b yabasanshiro https://github.com/libretro/yabause.git /tmp/yabause
+
+      - name: Cross-compile yabasanshiro_libretro.so for RK3562 Cortex-A53 (aarch64 GLES3)
+        working-directory: /tmp/yabause/yabause/src/libretro
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=arm64_cortex_a53_gles3 \
+            CC=aarch64-linux-gnu-gcc \
+            CXX=aarch64-linux-gnu-g++ \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded yabasanshiro_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/yabause/yabause/src/libretro
+        run: |
+          set -euo pipefail
+          ls -lh yabasanshiro_libretro.so
+          file yabasanshiro_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d yabasanshiro_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V yabasanshiro_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V yabasanshiro_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: yabasanshiro_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp yabasanshiro_libretro.so /tmp/cores-out/yabasanshiro_libretro.so
+          (cd /tmp/cores-out && sha256sum yabasanshiro_libretro.so > yabasanshiro_libretro.so.sha256 && zip -9 yabasanshiro-libretro-aarch64.zip yabasanshiro_libretro.so yabasanshiro_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yabasanshiro-libretro-aarch64
+          path: /tmp/cores-out/yabasanshiro-libretro-aarch64.zip
+          retention-days: 14
+
+  build-ppsspp-aarch64:
+    name: Build ppsspp_libretro.so (aarch64 GLES2/3 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'ppsspp'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enable arm64 multiarch & install aarch64 CMake/GLES cross toolchain
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          cat << 'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            pkgconf \
+            libgles-dev:arm64 \
+            libegl-dev:arm64 \
+            zlib1g-dev:arm64 \
+            cmake \
+            ninja-build \
+            git \
+            zip
+
+      - name: Clone upstream hrydgard/ppsspp (with shallow submodules)
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/hrydgard/ppsspp.git /tmp/ppsspp
+
+      - name: Cross-compile ppsspp_libretro.so for RK3562 Cortex-A53 (aarch64 GLES)
+        working-directory: /tmp/ppsspp
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        run: |
+          set -euo pipefail
+          cat << 'EOF' > /tmp/aarch64-toolchain.cmake
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR aarch64)
+          set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+          set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+          set(CMAKE_AR aarch64-linux-gnu-ar)
+          set(CMAKE_RANLIB aarch64-linux-gnu-ranlib)
+          set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          EOF
+          cat << 'EOF' >> libretro/CMakeLists.txt
+
+          target_link_libraries(ppsspp_libretro "-Wl,--no-as-needed" GLESv2 EGL "-Wl,--as-needed")
+          EOF
+          tail -n 5 libretro/CMakeLists.txt
+          cmake -G Ninja -B build \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/aarch64-toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-mcpu=cortex-a53" \
+            -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--no-as-needed -lGLESv2 -lEGL -Wl,--as-needed" \
+            -DLIBRETRO=ON \
+            -DUSING_GLES2=ON \
+            -DUSING_EGL=ON \
+            -DUSING_FBDEV=OFF \
+            -DUSING_X11_VULKAN=OFF \
+            -DUSE_WAYLAND_WSI=OFF \
+            -DUSING_QT_UI=OFF \
+            -DHEADLESS=OFF \
+            -DUNITTEST=OFF \
+            -DUSE_SYSTEM_ZLIB=OFF \
+            -DUSE_SYSTEM_LIBPNG=OFF \
+            -DUSE_SYSTEM_SNAPPY=OFF \
+            -DUSE_SYSTEM_LIBZIP=OFF \
+            -DUSE_SYSTEM_ZSTD=OFF \
+            -DUSE_SYSTEM_MINIUPNPC=OFF
+          cmake --build build --target ppsspp_libretro -j"$(nproc)"
+          SO_PATH="$(find build -name 'ppsspp_libretro.so' | head -n 1)"
+          test -n "$SO_PATH" && test -f "$SO_PATH"
+          aarch64-linux-gnu-strip --strip-unneeded "$SO_PATH"
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/ppsspp
+        run: |
+          set -euo pipefail
+          SO_PATH="$(find build -name 'ppsspp_libretro.so' | head -n 1)"
+          test -n "$SO_PATH" && test -f "$SO_PATH"
+          ls -lh "$SO_PATH"
+          file "$SO_PATH" | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d "$SO_PATH" | grep NEEDED || true
+          if ! aarch64-linux-gnu-readelf -d "$SO_PATH" | grep -q 'libGLESv2\.so'; then
+            echo "ERROR: ppsspp_libretro.so is missing DT_NEEDED libGLESv2.so!" >&2
+            exit 1
+          fi
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: ppsspp_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out/system/PPSSPP
+          cp "$SO_PATH" /tmp/cores-out/ppsspp_libretro.so
+          cp -r assets/* /tmp/cores-out/system/PPSSPP/
+          (cd /tmp/cores-out && sha256sum ppsspp_libretro.so > ppsspp_libretro.so.sha256 && zip -9 -r ppsspp-libretro-aarch64.zip ppsspp_libretro.so ppsspp_libretro.so.sha256 system)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppsspp-libretro-aarch64
+          path: /tmp/cores-out/ppsspp-libretro-aarch64.zip
           retention-days: 14
