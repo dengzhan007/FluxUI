@@ -1341,7 +1341,14 @@ const BUILTIN_CORE_SEARCH_DIRS: &[&str] = &[
     "/usr/lib/aarch64-linux-gnu/libretro",
 ];
 
-pub fn discover_builtin_alt_cores_in(search_dirs: &[PathBuf]) -> Vec<DiscoveredCoreMod> {
+pub const BUILTIN_PSP_STANDALONE_CORE_ID: &str = "builtin-psp-standalone";
+
+const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
+
+pub fn discover_builtin_alt_cores_in_with_bridge(
+    search_dirs: &[PathBuf],
+    has_emmc_bridge: bool,
+) -> Vec<DiscoveredCoreMod> {
     let mut out = Vec::new();
     for spec in BUILTIN_ALT_CORES {
         let found = search_dirs
@@ -1372,7 +1379,32 @@ pub fn discover_builtin_alt_cores_in(search_dirs: &[PathBuf]) -> Vec<DiscoveredC
             so_path,
         });
     }
+    // Optional per-game fallback for heavy 3D PSP titles (e.g. God of War):
+    // keeps `ppsspp_libretro.so` direct-launch as default (`priority = 0`) while letting
+    // users switch individual games to stock eMMC standalone PPSSPP via `emmc_bridge`.
+    if has_emmc_bridge {
+        out.push(DiscoveredCoreMod {
+            mod_id: BUILTIN_ALT_CORE_MOD_ID.to_string(),
+            mod_root: PathBuf::from("/usr/sbin"),
+            entry: CoreModEntry {
+                id: BUILTIN_PSP_STANDALONE_CORE_ID.to_string(),
+                name: "PPSSPP 独立版 · 重度 3D".to_string(),
+                platforms: vec!["psp".to_string()],
+                core_so: "ppsspp".to_string(),
+                runner: CoreRunnerPreference::EmmcBridge,
+                priority: 0,
+                args: vec!["--pause-menu-exit".to_string(), "{chroot_rom}".to_string()],
+                env: BTreeMap::new(),
+                wayland: true,
+            },
+            so_path: PathBuf::from("ppsspp"),
+        });
+    }
     out
+}
+
+pub fn discover_builtin_alt_cores_in(search_dirs: &[PathBuf]) -> Vec<DiscoveredCoreMod> {
+    discover_builtin_alt_cores_in_with_bridge(search_dirs, false)
 }
 
 pub fn discover_builtin_alt_cores() -> Vec<DiscoveredCoreMod> {
@@ -1380,7 +1412,7 @@ pub fn discover_builtin_alt_cores() -> Vec<DiscoveredCoreMod> {
         .iter()
         .map(PathBuf::from)
         .collect();
-    discover_builtin_alt_cores_in(&dirs)
+    discover_builtin_alt_cores_in_with_bridge(&dirs, Path::new(EMMC_BRIDGE_BIN).exists())
 }
 
 /// Discover user core Mods plus verified built-in alternate eMMC cores (without overriding user IDs).
@@ -3688,5 +3720,31 @@ priority = 200
         assert_eq!(qnes.entry.runner, CoreRunnerPreference::Direct);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_psp_standalone_fallback_only_when_emmc_bridge_exists() {
+        let none = discover_builtin_alt_cores_in_with_bridge(&[], false);
+        assert!(
+            !none
+                .iter()
+                .any(|m| m.entry.id == BUILTIN_PSP_STANDALONE_CORE_ID)
+        );
+
+        let with_bridge = discover_builtin_alt_cores_in_with_bridge(&[], true);
+        let psp = with_bridge
+            .iter()
+            .find(|m| m.entry.id == BUILTIN_PSP_STANDALONE_CORE_ID)
+            .expect("expected builtin-psp-standalone entry");
+        assert_eq!(psp.mod_id, BUILTIN_ALT_CORE_MOD_ID);
+        assert_eq!(psp.entry.platforms, vec!["psp".to_string()]);
+        assert_eq!(psp.entry.runner, CoreRunnerPreference::EmmcBridge);
+        assert_eq!(psp.entry.priority, 0);
+        assert!(psp.entry.wayland);
+        assert_eq!(psp.so_path, PathBuf::from("ppsspp"));
+        assert_eq!(
+            psp.entry.args,
+            vec!["--pause-menu-exit".to_string(), "{chroot_rom}".to_string()]
+        );
     }
 }
