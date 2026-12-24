@@ -18,7 +18,7 @@ use super::sysinfo::{BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_
 use crate::canvas::{
     Canvas, DecodedImage, SCREEN_H, SCREEN_W, load_image, parse_hex_color, with_alpha,
 };
-use crate::sdl2::{AsyncGamePresenter, GameFrameMeta, HwAsyncPresenter, InputAction, SdlVideo};
+use crate::sdl2::{AsyncGamePresenter, GameFrameMeta, InputAction, SdlVideo};
 use flux_audio::{AudioEngine, SfxKind};
 use flux_core::{GameEntry, PlatformDef};
 use flux_libretro::{
@@ -1195,11 +1195,7 @@ pub fn run_ingame_loop_with_prewarm(
     // sync fallback if surfaceless/fence sync is unavailable or FLUXUI_HW_ASYNC_PRESENT=0).
     // Software cores keep the existing zero-backpressure render thread.
     let mut hw_presenter = if is_hw_render {
-        let hp = HwAsyncPresenter::try_start(
-            SCREEN_W as i32,
-            SCREEN_H as i32,
-            sdl.active_gles_major(),
-        );
+        let hp = sdl.start_hw_async_presenter(SCREEN_W as i32, SCREEN_H as i32);
         if let Some(ref p) = hp {
             if let Some(bez) = &bezel_pixels {
                 p.upload_bezel(bez.clone(), SCREEN_W as i32, SCREEN_H as i32);

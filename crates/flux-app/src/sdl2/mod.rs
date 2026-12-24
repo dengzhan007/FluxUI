@@ -636,6 +636,46 @@ impl SdlVideo {
         }
     }
 
+    pub fn start_hw_async_presenter(&self, win_w: i32, win_h: i32) -> Option<HwAsyncPresenter> {
+        let target = self.gl_target.as_ref()?;
+        let make_current = target.gl_make_current?;
+        let create_context = unsafe {
+            *self
+                .sdl
+                .get::<unsafe extern "C" fn(*mut c_void) -> *mut c_void>(
+                    b"SDL_GL_CreateContext\0",
+                )
+                .ok()?
+        };
+        let delete_context = unsafe {
+            *self
+                .sdl
+                .get::<unsafe extern "C" fn(*mut c_void)>(b"SDL_GL_DeleteContext\0")
+                .ok()?
+        };
+        let set_attr = unsafe {
+            *self
+                .sdl
+                .get::<unsafe extern "C" fn(c_int, c_int) -> c_int>(b"SDL_GL_SetAttribute\0")
+                .ok()?
+        };
+        HwAsyncPresenter::try_start(
+            hw_present::SdlGlFns {
+                window: target.window,
+                core_ctx: target.gl_ctx,
+                swap_window: target.swap_window,
+                make_current,
+                create_context,
+                delete_context,
+                set_attr,
+                set_swap_interval: self.set_swap_interval,
+            },
+            win_w,
+            win_h,
+            self.active_gles_major,
+        )
+    }
+
     pub fn reset_gl_state(&self) {
         if let Some(ref target) = self.gl_target {
             unsafe {
@@ -1226,6 +1266,10 @@ impl SdlVideo {
             active_gles_major: 0,
             get_proc_address: gl_get_proc_address,
         }
+    }
+
+    pub fn start_hw_async_presenter(&self, _win_w: i32, _win_h: i32) -> Option<HwAsyncPresenter> {
+        None
     }
 
     pub fn reset_gl_state(&self) {}

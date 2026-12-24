@@ -329,7 +329,6 @@ fn run_bench_hw(core_name: &str, rom_path: &std::path::Path) -> ExitCode {
         }
     };
     sdl.set_swap_interval(swap_interval);
-    let active_gles = sdl.active_gles_major();
     let hw_host = sdl.hw_render_host();
     let use_async_hw = env::var("FLUXUI_HW_ASYNC_PRESENT").as_deref() == Ok("1");
 
@@ -364,7 +363,7 @@ fn run_bench_hw(core_name: &str, rom_path: &std::path::Path) -> ExitCode {
         fps
     );
     let mut hw_presenter = if core.is_hw_render() && use_async_hw {
-        sdl2::HwAsyncPresenter::try_start(1024, 768, active_gles)
+        sdl.start_hw_async_presenter(1024, 768)
     } else {
         None
     };

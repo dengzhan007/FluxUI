@@ -23,16 +23,12 @@ mod unix_hw {
     type EglDisplay = *mut c_void;
     type EglSurface = *mut c_void;
     type EglContext = *mut c_void;
-    type EglConfig = *mut c_void;
     type EglSyncKhr = *mut c_void;
     type EglBool = c_uint;
 
     const EGL_TRUE: EglBool = 1;
     const EGL_DRAW: c_int = 0x3059;
     const EGL_READ: c_int = 0x305A;
-    const EGL_CONFIG_ID: c_int = 0x3028;
-    const EGL_NONE: c_int = 0x3038;
-    const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
     const EGL_SYNC_FENCE_KHR: c_uint = 0x30F9;
     const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: c_int = 0x0001;
     const EGL_FOREVER_KHR: u64 = 50_000_000; // 50 ms bounded wait fallback
@@ -40,17 +36,9 @@ mod unix_hw {
     type EglGetCurrentDisplayFn = unsafe extern "C" fn() -> EglDisplay;
     type EglGetCurrentSurfaceFn = unsafe extern "C" fn(c_int) -> EglSurface;
     type EglGetCurrentContextFn = unsafe extern "C" fn() -> EglContext;
-    type EglQueryContextFn =
-        unsafe extern "C" fn(EglDisplay, EglContext, c_int, *mut c_int) -> EglBool;
-    type EglChooseConfigFn =
-        unsafe extern "C" fn(EglDisplay, *const c_int, *mut EglConfig, c_int, *mut c_int) -> EglBool;
-    type EglCreateContextFn =
-        unsafe extern "C" fn(EglDisplay, EglConfig, EglContext, *const c_int) -> EglContext;
-    type EglDestroyContextFn = unsafe extern "C" fn(EglDisplay, EglContext) -> EglBool;
     type EglMakeCurrentFn =
         unsafe extern "C" fn(EglDisplay, EglSurface, EglSurface, EglContext) -> EglBool;
-    type EglSwapBuffersFn = unsafe extern "C" fn(EglDisplay, EglSurface) -> EglBool;
-    type EglSwapIntervalFn = unsafe extern "C" fn(EglDisplay, c_int) -> EglBool;
+    type SdlSwapWindowFn = unsafe extern "C" fn(*mut c_void);
     type EglGetProcAddressFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
     type EglCreateSyncKhrFn =
         unsafe extern "C" fn(EglDisplay, c_uint, *const c_int) -> EglSyncKhr;
@@ -59,24 +47,39 @@ mod unix_hw {
     type EglClientWaitSyncKhrFn =
         unsafe extern "C" fn(EglDisplay, EglSyncKhr, c_int, u64) -> c_int;
     type GlFlushFn = unsafe extern "C" fn();
+    type GlFinishFn = unsafe extern "C" fn();
+    type SdlGlMakeCurrentFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type SdlGlCreateContextFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type SdlGlDeleteContextFn = unsafe extern "C" fn(*mut c_void);
+    type SdlGlSetAttrFn = unsafe extern "C" fn(c_int, c_int) -> c_int;
+    type SdlGlSetSwapIntervalFn = unsafe extern "C" fn(c_int) -> c_int;
+
+    const SDL_GL_SHARE_WITH_CURRENT_CONTEXT: c_int = 22;
+
+    #[derive(Clone, Copy)]
+    pub struct SdlGlFns {
+        pub window: *mut c_void,
+        pub core_ctx: *mut c_void,
+        pub swap_window: SdlSwapWindowFn,
+        pub make_current: SdlGlMakeCurrentFn,
+        pub create_context: SdlGlCreateContextFn,
+        pub delete_context: SdlGlDeleteContextFn,
+        pub set_attr: SdlGlSetAttrFn,
+        pub set_swap_interval: Option<SdlGlSetSwapIntervalFn>,
+    }
 
     #[derive(Clone, Copy)]
     struct EglFns {
         get_current_display: EglGetCurrentDisplayFn,
         get_current_surface: EglGetCurrentSurfaceFn,
         get_current_context: EglGetCurrentContextFn,
-        query_context: EglQueryContextFn,
-        choose_config: EglChooseConfigFn,
-        create_context: EglCreateContextFn,
-        destroy_context: EglDestroyContextFn,
         make_current: EglMakeCurrentFn,
-        swap_buffers: EglSwapBuffersFn,
-        swap_interval: Option<EglSwapIntervalFn>,
         create_sync: EglCreateSyncKhrFn,
         destroy_sync: EglDestroySyncKhrFn,
         wait_sync: Option<EglWaitSyncKhrFn>,
         client_wait_sync: Option<EglClientWaitSyncKhrFn>,
         gl_flush: Option<GlFlushFn>,
+        gl_finish: Option<GlFinishFn>,
     }
 
     unsafe impl Send for EglFns {}
@@ -115,25 +118,32 @@ mod unix_hw {
         _egl_lib: Library,
         egl: EglFns,
         display: SendPtr,
-        draw_surf: SendPtr,
-        read_surf: SendPtr,
         core_ctx: SendPtr,
         present_ctx: SendPtr,
+        sdl_window: SendPtr,
+        sdl_make_current: SdlGlMakeCurrentFn,
+        sdl_delete_context: SdlGlDeleteContextFn,
+        sdl_set_attr: SdlGlSetAttrFn,
         mailbox: Arc<(Mutex<MailboxState>, Condvar, Condvar)>,
         handle: Option<JoinHandle<()>>,
         submitted_frames: u64,
     }
 
     impl HwAsyncPresenter {
-        /// Attempt to initialize a shared EGLContext async Present thread.
-        /// Returns `None` cleanly (leaving the main EGL context intact) if disabled via
-        /// `FLUXUI_HW_ASYNC_PRESENT=0` or if the platform EGL driver lacks surfaceless/sync support.
+        /// Attempt to initialize a shared-context async Present thread using native SDL2 GL
+        /// context APIs so KMSDRM `SDL_GL_SwapWindow` performs real `drmModePageFlip()` calls.
+        /// Defaults to OFF until verified tear-free & crash-free on target; set
+        /// `FLUXUI_HW_ASYNC_PRESENT=1` to enable.
         pub fn try_start(
+            sdl: SdlGlFns,
             win_w: i32,
             win_h: i32,
             active_gles_major: u32,
         ) -> Option<Self> {
-            if std::env::var("FLUXUI_HW_ASYNC_PRESENT").as_deref() == Ok("0") {
+            if sdl.window.is_null() || sdl.core_ctx.is_null() {
+                return None;
+            }
+            if std::env::var("FLUXUI_HW_ASYNC_PRESENT").as_deref() != Ok("1") {
                 return None;
             }
             let swap_interval: c_int = std::env::var("FLUXUI_SWAP_INTERVAL")
@@ -177,96 +187,82 @@ mod unix_hw {
                 } else {
                     Some(std::mem::transmute::<*const c_void, GlFlushFn>(flush_p))
                 };
+                let finish_p = gl_get_proc_address(b"glFinish\0".as_ptr() as *const c_char);
+                let gl_finish = if finish_p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, GlFinishFn>(finish_p))
+                };
                 EglFns {
                     get_current_display: req!(b"eglGetCurrentDisplay\0", EglGetCurrentDisplayFn),
                     get_current_surface: req!(b"eglGetCurrentSurface\0", EglGetCurrentSurfaceFn),
                     get_current_context: req!(b"eglGetCurrentContext\0", EglGetCurrentContextFn),
-                    query_context: req!(b"eglQueryContext\0", EglQueryContextFn),
-                    choose_config: req!(b"eglChooseConfig\0", EglChooseConfigFn),
-                    create_context: req!(b"eglCreateContext\0", EglCreateContextFn),
-                    destroy_context: req!(b"eglDestroyContext\0", EglDestroyContextFn),
                     make_current: req!(b"eglMakeCurrent\0", EglMakeCurrentFn),
-                    swap_buffers: req!(b"eglSwapBuffers\0", EglSwapBuffersFn),
-                    swap_interval: egl_lib
-                        .get::<EglSwapIntervalFn>(b"eglSwapInterval\0")
-                        .ok()
-                        .map(|s| *s),
                     create_sync,
                     destroy_sync,
                     wait_sync,
                     client_wait_sync,
                     gl_flush,
+                    gl_finish,
                 }
             };
 
-            let (display, draw_surf, read_surf, core_ctx, present_ctx) = unsafe {
+            let (display, present_ctx) = unsafe {
                 let dpy = (egl.get_current_display)();
                 let draw = (egl.get_current_surface)(EGL_DRAW);
                 let read = (egl.get_current_surface)(EGL_READ);
-                let ctx = (egl.get_current_context)();
-                if dpy.is_null() || draw.is_null() || ctx.is_null() {
+                let egl_ctx = (egl.get_current_context)();
+                if dpy.is_null() || draw.is_null() || egl_ctx.is_null() {
                     eprintln!("FluxUI hw-present: missing active EGL display/surface/context");
                     return None;
                 }
-                let mut cfg_id: c_int = 0;
-                if (egl.query_context)(dpy, ctx, EGL_CONFIG_ID, &mut cfg_id) != EGL_TRUE {
-                    eprintln!("FluxUI hw-present: eglQueryContext(EGL_CONFIG_ID) failed");
-                    return None;
-                }
-                let cfg_attrs = [EGL_CONFIG_ID, cfg_id, EGL_NONE];
-                let mut cfg: EglConfig = ptr::null_mut();
-                let mut num_cfg: c_int = 0;
-                if (egl.choose_config)(dpy, cfg_attrs.as_ptr(), &mut cfg, 1, &mut num_cfg)
-                    != EGL_TRUE
-                    || num_cfg < 1
-                {
-                    eprintln!("FluxUI hw-present: eglChooseConfig failed for cfg_id={cfg_id}");
-                    return None;
-                }
-                let ctx_attrs = [
-                    EGL_CONTEXT_CLIENT_VERSION,
-                    active_gles_major.max(2) as c_int,
-                    EGL_NONE,
-                ];
-                let pctx = (egl.create_context)(dpy, cfg, ctx, ctx_attrs.as_ptr());
+                // Create a shared SDL2 GL context so SDL_GL_SwapWindow tracks it in TLS and
+                // executes KMSDRM gbm_surface_lock_front_buffer + drmModePageFlip!
+                (sdl.set_attr)(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+                let pctx = (sdl.create_context)(sdl.window);
+                (sdl.set_attr)(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
                 if pctx.is_null() {
-                    eprintln!("FluxUI hw-present: shared eglCreateContext failed");
+                    eprintln!("FluxUI hw-present: shared SDL_GL_CreateContext failed");
+                    let _ = (sdl.make_current)(sdl.window, sdl.core_ctx);
                     return None;
                 }
-                // Release the window surface from the core context via EGL_KHR_surfaceless_context.
-                if (egl.make_current)(dpy, ptr::null_mut(), ptr::null_mut(), ctx) != EGL_TRUE {
+                // Detach window surface from main thread in SDL2 before making core_ctx surfaceless.
+                let _ = (sdl.make_current)(sdl.window, ptr::null_mut());
+                if (egl.make_current)(dpy, ptr::null_mut(), ptr::null_mut(), egl_ctx) != EGL_TRUE {
                     eprintln!("FluxUI hw-present: surfaceless eglMakeCurrent failed, using sync swap");
-                    (egl.destroy_context)(dpy, pctx);
-                    let _ = (egl.make_current)(dpy, draw, read, ctx);
+                    (sdl.delete_context)(pctx);
+                    let _ = (sdl.make_current)(sdl.window, sdl.core_ctx);
+                    let _ = (egl.make_current)(dpy, draw, read, egl_ctx);
                     return None;
                 }
-                (dpy, draw, read, ctx, pctx)
+                (dpy, pctx)
             };
 
             let mailbox = Arc::new((Mutex::new(MailboxState::default()), Condvar::new(), Condvar::new()));
             let thread_mb = mailbox.clone();
             let dpy_s = SendPtr(display);
-            let draw_s = SendPtr(draw_surf);
-            let read_s = SendPtr(read_surf);
             let pctx_s = SendPtr(present_ctx);
+            let win_s = SendPtr(sdl.window);
+            let sdl_make_current = sdl.make_current;
+            let sdl_swap_window = sdl.swap_window;
+            let sdl_set_swap = sdl.set_swap_interval;
 
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
             let handle = std::thread::Builder::new()
                 .name("flux-hw-present".into())
                 .spawn(move || {
-                    let (dpy_s, draw_s, read_s, pctx_s) = (dpy_s, draw_s, read_s, pctx_s);
+                    let (dpy_s, pctx_s, win_s) = (dpy_s, pctx_s, win_s);
                     let dpy = dpy_s.0;
-                    let draw = draw_s.0;
-                    let read = read_s.0;
                     let pctx = pctx_s.0;
-                    let ok = unsafe { (egl.make_current)(dpy, draw, read, pctx) == EGL_TRUE };
+                    let win = win_s.0;
+                    let ok = unsafe { sdl_make_current(win, pctx) == 0 };
                     if !ok {
-                        let _ = ready_tx.send(Err("present thread eglMakeCurrent failed".into()));
+                        let _ = ready_tx.send(Err("present thread SDL_GL_MakeCurrent failed".into()));
                         return;
                     }
-                    if let Some(si) = egl.swap_interval {
+                    if let Some(si) = sdl_set_swap {
                         unsafe {
-                            let _ = si(dpy, swap_interval);
+                            let _ = si(swap_interval);
                         }
                     }
                     let gles_res = unsafe {
@@ -365,8 +361,10 @@ mod unix_hw {
                                 st.last_draw_us = t1.duration_since(t0).as_micros() as u64;
                                 done_cv.notify_all();
                             }
+                            // CRITICAL for SDL2 KMSDRM: call SDL_GL_SwapWindow (not raw eglSwapBuffers!)
+                            // so SDL2 locks the GBM front buffer and queues drmModePageFlip()!
                             unsafe {
-                                let _ = (egl.swap_buffers)(dpy, draw);
+                                sdl_swap_window(win);
                             }
                             let t2 = Instant::now();
                             {
@@ -377,14 +375,12 @@ mod unix_hw {
                         }
                     }
 
+                    if let Some(finish) = egl.gl_finish {
+                        unsafe { finish() };
+                    }
                     drop(gles);
                     unsafe {
-                        let _ = (egl.make_current)(
-                            dpy,
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                        );
+                        let _ = sdl_make_current(win, ptr::null_mut());
                     }
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.drawing_tex_id = None;
@@ -396,16 +392,18 @@ mod unix_hw {
             match ready_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(Ok(())) => {
                     eprintln!(
-                        "FluxUI hw-present: shared EGLContext async thread active (ES{active_gles_major}.0 swap_interval={swap_interval})"
+                        "FluxUI hw-present: shared SDL2 GL context async thread active (ES{active_gles_major}.0 swap_interval={swap_interval})"
                     );
                     Some(Self {
                         _egl_lib: egl_lib,
                         egl,
                         display: SendPtr(display),
-                        draw_surf: SendPtr(draw_surf),
-                        read_surf: SendPtr(read_surf),
-                        core_ctx: SendPtr(core_ctx),
+                        core_ctx: SendPtr(sdl.core_ctx),
                         present_ctx: SendPtr(present_ctx),
+                        sdl_window: SendPtr(sdl.window),
+                        sdl_make_current: sdl.make_current,
+                        sdl_delete_context: sdl.delete_context,
+                        sdl_set_attr: sdl.set_attr,
                         mailbox,
                         handle: Some(handle),
                         submitted_frames: 0,
@@ -415,8 +413,8 @@ mod unix_hw {
                     eprintln!("FluxUI hw-present init failed ({err}), falling back to sync swap");
                     let _ = handle.join();
                     unsafe {
-                        (egl.destroy_context)(display, present_ctx);
-                        let _ = (egl.make_current)(display, draw_surf, read_surf, core_ctx);
+                        (sdl.delete_context)(present_ctx);
+                        let _ = (sdl.make_current)(sdl.window, sdl.core_ctx);
                     }
                     None
                 }
@@ -424,8 +422,8 @@ mod unix_hw {
                     eprintln!("FluxUI hw-present init timed out, falling back to sync swap");
                     let _ = handle.join();
                     unsafe {
-                        (egl.destroy_context)(display, present_ctx);
-                        let _ = (egl.make_current)(display, draw_surf, read_surf, core_ctx);
+                        (sdl.delete_context)(present_ctx);
+                        let _ = (sdl.make_current)(sdl.window, sdl.core_ctx);
                     }
                     None
                 }
@@ -529,13 +527,13 @@ mod unix_hw {
                 }
                 let _ = handle.join();
                 unsafe {
-                    (self.egl.destroy_context)(self.display.0, self.present_ctx.0);
-                    let _ = (self.egl.make_current)(
-                        self.display.0,
-                        self.draw_surf.0,
-                        self.read_surf.0,
-                        self.core_ctx.0,
-                    );
+                    if let Some(finish) = self.egl.gl_finish {
+                        finish();
+                    }
+                    let _ = (self.sdl_make_current)(self.sdl_window.0, ptr::null_mut());
+                    (self.sdl_delete_context)(self.present_ctx.0);
+                    (self.sdl_set_attr)(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+                    let _ = (self.sdl_make_current)(self.sdl_window.0, self.core_ctx.0);
                 }
             }
         }
@@ -549,14 +547,20 @@ mod unix_hw {
 }
 
 #[cfg(unix)]
-pub use unix_hw::HwAsyncPresenter;
+pub use unix_hw::{HwAsyncPresenter, SdlGlFns};
 
 #[cfg(not(unix))]
 pub struct HwAsyncPresenter;
 
 #[cfg(not(unix))]
 impl HwAsyncPresenter {
-    pub fn try_start(_win_w: i32, _win_h: i32, _active_gles_major: u32) -> Option<Self> {
+    pub fn try_start(
+        _sdl_window: *mut std::ffi::c_void,
+        _sdl_swap_window: unsafe extern "C" fn(*mut std::ffi::c_void),
+        _win_w: i32,
+        _win_h: i32,
+        _active_gles_major: u32,
+    ) -> Option<Self> {
         None
     }
     pub fn upload_overlay(&self, _pixels: Vec<u32>, _width: i32, _height: i32) {}

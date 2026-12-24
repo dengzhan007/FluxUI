@@ -3203,7 +3203,12 @@ fn launch_game_now_opts(
     }
     let plan = build_launch_plan(&launch_platform, game);
     let mut direct_platform = launch_platform.clone();
-    if core_mod.is_none() && direct_platform.runner == RunnerKind::EmmcBridge {
+    if core_mod.is_none()
+        && matches!(
+            direct_platform.runner,
+            RunnerKind::EmmcBridge | RunnerKind::Retroarch
+        )
+    {
         let mut dirs: Vec<std::path::PathBuf> =
             Vec::with_capacity(flux_libretro::DEFAULT_CORE_SEARCH_DIRS.len() + 1);
         if let Some(custom) = std::env::var_os("FLUXUI_CORES_DIR") {
