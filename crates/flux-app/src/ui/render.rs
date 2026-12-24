@@ -1,7 +1,7 @@
 //! Editorial Dark / Paper magazine renderer, declarative free-layout theme engine (`layout.toml`),
 //! persistent status cluster, keycap bar, bottom-right suspended game pill, 6-category linkSlot
 //! settings menu with left-side vector icons, START quick modal (core + cloud sync), manual cloud
-//! sync overlay, 3-item power modal, platform grid with CC0 console icons, folder browse view,
+//! sync overlay, 4-item power modal, platform grid with CC0 console icons, folder browse view,
 //! and search / Wi-Fi OSK overlays.
 
 use super::menu::{PowerAction, SysCategory, SysMenuItem};
@@ -4900,8 +4900,8 @@ fn render_bios_alert_modal(
     );
 }
 
-/// Shared 3-item Long-Press Power Menu modal (used by both main UI and in-game).
-/// Strictly 3 items: `重启`, `关机` (default index 1, red bar), `休眠`.
+/// Shared 4-item Long-Press Power Menu modal (used by both main UI and in-game).
+/// 4 items: `重启`, `关机` (default index 1, red bar), `休眠`, `USB 存储模式`.
 pub(crate) fn render_power_menu_modal(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
@@ -4923,7 +4923,8 @@ pub(crate) fn render_power_menu_modal(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 480;
-    let mh = 368;
+    let row_h = 78;
+    let mh = 76 + PowerAction::ALL.len() as i32 * row_h + 58;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
@@ -4941,7 +4942,6 @@ pub(crate) fn render_power_menu_modal(
     canvas.draw_text(mx + mw - 28 - bw, my + 25, bat_sz, txt_subtle, bw + 8, &bat_label);
     canvas.fill_rect(mx + 24, my + 62, mw - 48, 1, with_alpha(divider, 160));
 
-    let row_h = 78;
     let start_y = my + 76;
     let lbl_sz = theme.scaled_font(26);
     let sub_sz = theme.scaled_font(18);
