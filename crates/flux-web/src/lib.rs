@@ -495,6 +495,7 @@ struct HardwarePrefsPatch {
     brightness_pct: Option<u8>,
     sleep_timeout_secs: Option<u32>,
     led_enabled: Option<bool>,
+    led_off_in_game: Option<bool>,
     led_brightness: Option<u8>,
     led_effect: Option<flux_mod::LedEffect>,
     led_boot_cycle_ms: Option<u32>,
@@ -592,6 +593,7 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "brightness_pct": prefs.effective_brightness_pct(),
         "sleep_timeout_secs": prefs.sleep_timeout_secs,
         "led_enabled": prefs.led_enabled,
+        "led_off_in_game": prefs.led_off_in_game,
         "led_brightness": prefs.effective_led_brightness(),
         "led_effect": prefs.led_effect.as_str(),
         "led_boot_cycle_ms": flux_led::read_boot_cycle_ms(&flux_led::led_conf_path()),
@@ -1555,6 +1557,9 @@ fn handle_request(
                     }
                     if let Some(on) = patch.led_enabled {
                         prefs.led_enabled = on;
+                    }
+                    if let Some(off_in_game) = patch.led_off_in_game {
+                        prefs.led_off_in_game = off_in_game;
                     }
                     if let Some(lb) = patch.led_brightness {
                         prefs.led_brightness = lb.clamp(1, 4);
@@ -4332,6 +4337,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         let hw_patch = serde_json::to_vec(&json!({
             "brightness_pct": 65,
             "led_enabled": false,
+            "led_off_in_game": true,
             "led_brightness": 2,
             "dpad_debounce": "medium",
             "perf_profile": "performance",
@@ -4351,6 +4357,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         let hw_post_v: serde_json::Value = serde_json::from_str(&hw_post).unwrap();
         assert_eq!(hw_post_v["brightness_pct"], 65);
         assert_eq!(hw_post_v["led_enabled"], false);
+        assert_eq!(hw_post_v["led_off_in_game"], true);
         assert_eq!(hw_post_v["led_brightness"], 2);
         assert_eq!(hw_post_v["dpad_debounce"], "medium");
         assert_eq!(hw_post_v["perf_profile"], "performance");

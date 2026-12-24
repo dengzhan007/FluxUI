@@ -2353,6 +2353,8 @@ pub struct UserPrefs {
     pub sleep_timeout_secs: u32,
     #[serde(default = "default_enabled")]
     pub led_enabled: bool,
+    #[serde(default)]
+    pub led_off_in_game: bool,
     #[serde(default = "default_led_brightness")]
     pub led_brightness: u8,
     #[serde(default)]
@@ -2450,6 +2452,7 @@ impl Default for UserPrefs {
             brightness_pct: None,
             sleep_timeout_secs: 180,
             led_enabled: true,
+            led_off_in_game: false,
             led_brightness: 3,
             led_effect: LedEffect::Solid,
             dpad_debounce: DpadDebounceTier::Off,
