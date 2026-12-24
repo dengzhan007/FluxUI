@@ -356,6 +356,11 @@ fn run_bench_hw(core_name: &str, rom_path: &std::path::Path) -> ExitCode {
     let load_ms = load_t0.elapsed().as_millis();
     if let Ok(state_path) = env::var("FLUXUI_BENCH_STATE") {
         if !state_path.trim().is_empty() {
+            if core_name.to_ascii_lowercase().contains("yabasanshiro") {
+                for _ in 0..3 {
+                    core.run_frame(&flux_libretro::JoypadState::default());
+                }
+            }
             match std::fs::read(&state_path) {
                 Ok(bytes) => {
                     let ok = core.unserialize(&bytes);

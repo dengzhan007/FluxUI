@@ -1105,6 +1105,19 @@ pub fn run_ingame_loop_with_prewarm(
         && state.user_prefs.effective_auto_load_state(&platform.id)
         && resume_state_path.is_file()
     {
+        // YabaSanshiro needs a couple of run frames to initialize SH2/CD state before
+        // `retro_unserialize` reliably restores instead of reverting to a fresh boot.
+        let is_yaba = core
+            .core_path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("yabasanshiro"));
+        if is_yaba && !prewarm_frame_ready {
+            for _ in 0..3 {
+                core.run_frame(&flux_libretro::JoypadState::default());
+            }
+            core.clear_audio_buffers();
+        }
         let load_t0 = Instant::now();
         match load_state_file(core, &resume_state_path, 0) {
             Ok(bytes) => {

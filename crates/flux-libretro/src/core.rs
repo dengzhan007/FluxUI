@@ -1398,7 +1398,7 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         // (Cortex-A53 + Mali-G52) avoids expensive per-triangle/per-pixel sorting & DSP overhead.
         "flycast_alpha_sorting" => Some(c"per-strip (fast, least accurate)"),
         "flycast_anisotropic_filtering" => Some(c"off"),
-        "flycast_auto_skip_frame" => Some(c"some"),
+        "flycast_auto_skip_frame" => Some(c"disabled"),
         "flycast_delay_frame_swapping" => Some(c"disabled"),
         "flycast_detect_vsync_swap_interval" => Some(c"disabled"),
         "flycast_device_port1_slot1" => Some(c"VMU"),
@@ -1416,7 +1416,7 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "flycast_texture_filtering" => Some(c"0"),
         "flycast_texupscale" => Some(c"1"),
         "flycast_threaded_rendering" => Some(c"enabled"),
-        "flycast_volume_modifier_enable" => Some(c"enabled"),
+        "flycast_volume_modifier_enable" => Some(c"disabled"),
         // Nintendo 64 (mupen64plus_next / GLideN64): disable ThreadedRenderer because the
         // host runs a single non-shared EGL/GLES3 context, and avoid costly RDRAM readbacks.
         "mupen64plus-rdp-plugin" => Some(c"gliden64"),
@@ -1424,7 +1424,8 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "mupen64plus-cpucore" => Some(c"dynamic_recompiler"),
         "mupen64plus-43screensize" => Some(c"320x240"),
         "parallel-n64-screensize" => Some(c"320x240"),
-        "parallel-n64-gfxplugin" => Some(c"gln64"),
+        "parallel-n64-gfxplugin" => Some(c"glide64"),
+        "parallel-n64-gfxplugin-accuracy" => Some(c"low"),
         "parallel-n64-rspplugin" => Some(c"hle"),
         "parallel-n64-cpucore" => Some(c"dynamic_recompiler"),
         "parallel-n64-filtering" => Some(c"automatic"),
@@ -1437,7 +1438,7 @@ fn default_core_variable(key: &str) -> Option<&'static CStr> {
         "mupen64plus-FrameDuping" => Some(c"False"),
         "mupen64plus-Framerate" => Some(c"Original"),
         // Sega Saturn (yabasanshiro): native resolution + SH2 dynarec + no compute shader stall.
-        "yabasanshiro_frameskip" => Some(c"enabled"),
+        "yabasanshiro_frameskip" => Some(c"disabled"),
         "yabasanshiro_sh2coretype" => Some(c"dynarec"),
         "yabasanshiro_polygon_mode" => Some(c"perspective_correction"),
         "yabasanshiro_resolution_mode" => Some(c"original"),
