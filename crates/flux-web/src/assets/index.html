@@ -229,6 +229,7 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <button class="subtab active" data-sub="sub-lib-list" onclick="switchSubtab('library','sub-lib-list')">游戏列表与上传</button>
 <button class="subtab" data-sub="sub-lib-col" onclick="switchSubtab('library','sub-lib-col')">合集导入导出</button>
 <button class="subtab" data-sub="sub-lib-extra" onclick="switchSubtab('library','sub-lib-extra')">边框与金手指</button>
+<button class="subtab" data-sub="sub-lib-bios" onclick="switchSubtab('library','sub-lib-bios');loadBiosStatus()">BIOS 与开机动画</button>
 </div>
 <div class="subpane active" id="sub-lib-list">
 <div class="card"><h2>拖拽上传 ROM（流式直写 TF 卡，支持大镜像）</h2>
@@ -275,6 +276,29 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <div><label>上传平台 PNG 边框 (/mnt/sdcard/Bezels)</label><div class="row" style="gap:8px;margin-top:6px"><select id="bez-plat" style="width:150px"><option value="default">default (全局)</option></select><input type="file" id="bez-file" accept=".png" style="flex:1;min-width:160px"><button onclick="uploadBezel()">上传边框</button></div></div>
 <div><label>上传金手指 .cht (/mnt/sdcard/Cheats)</label><div class="row" style="gap:8px;margin-top:6px"><select id="cht-plat" style="width:150px"></select><input type="file" id="cht-file" accept=".cht" style="flex:1;min-width:160px"><button onclick="uploadCheat()">上传 .cht</button></div></div>
 </div>
+</div>
+</div>
+<div class="subpane" id="sub-lib-bios">
+<div class="card"><h2>BIOS 开机动画与全局开关</h2>
+<div class="card-sub" style="margin-bottom:12px">开启后，支持原机开机动画的平台（PS1 / GBA / GB / GBC / Sega CD / Saturn / Dreamcast 等）将在进入游戏前播放真实主机的 BIOS 开机画面。缺少必需 BIOS 或文件损坏时，掌机启动前会自动弹窗提醒。</div>
+<div class="row" style="gap:14px;flex-wrap:wrap;align-items:center">
+<label style="display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13.5px;cursor:pointer"><input type="checkbox" id="bios-boot-anim-toggle" onchange="saveBiosBootAnimToggle(this.checked)"> 开始游戏前播放原机 BIOS 开机动画</label>
+<span id="bios-dir-badge" class="badge">BIOS 目录: 检测中...</span>
+<button class="btn-sm" onclick="loadBiosStatus()">刷新校验</button>
+</div>
+</div>
+<div class="card"><h2>上传 BIOS 文件（支持多选，自动原子写入 TF 卡 BIOS 目录）</h2>
+<div class="form-grid">
+<div><label>目标子目录（大多数平台选根目录，Dreamcast 选 dc/）</label><select id="bios-upload-subdir"><option value="">根目录 (/BIOS)</option><option value="dc">dc/ (Dreamcast / NAOMI)</option><option value="neogeo">neogeo/</option><option value="fbneo">fbneo/</option><option value="mame">mame/</option></select></div>
+<div><label>选择或拖拽 BIOS 文件（.bin / .rom / .zip / .img）</label><div class="row" style="gap:8px;margin-top:6px"><input type="file" id="bios-upload-files" multiple style="flex:1;min-width:160px"><button class="btn-primary" onclick="uploadBiosFiles()">上传 BIOS</button></div></div>
+</div>
+<div id="bios-upload-status" style="font-size:12.5px;color:var(--text-muted);margin-top:8px"></div>
+</div>
+<div class="card"><h2>各平台 BIOS 完整性与开机 BIOS 文件选择</h2>
+<div id="bios-platforms-box" style="font-size:13px;color:var(--text-muted)">加载中...</div>
+</div>
+<div class="card"><h2>已安装 BIOS 文件列表 <span class="badge overlay" id="bios-file-count">0</span></h2>
+<div id="bios-installed-box" style="font-size:12.5px;color:var(--text-muted)">加载中...</div>
 </div>
 </div>
 </section>
@@ -622,7 +646,7 @@ let gPrefs={},gCores={core_mods:[],emmc_cores:[]},gPlatforms=[],gCloudConfig=nul
 function setUiTheme(theme){const t=theme==='paper'?'paper':'dark';document.documentElement.setAttribute('data-theme',t);document.getElementById('theme-btn-dark').classList.toggle('active',t==='dark');document.getElementById('theme-btn-paper').classList.toggle('active',t==='paper');try{localStorage.setItem('fluxui_web_theme',t);}catch(_){}}
 (function initUiTheme(){try{const s=localStorage.getItem('fluxui_web_theme');if(s==='paper'||s==='dark')setUiTheme(s);}catch(_){}})();
 function applyWebAccentHex(hex){if(!hex||!/^#[0-9a-fA-F]{6}$/.test(hex))return;const r=parseInt(hex.slice(1,3),16),g=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);document.documentElement.style.setProperty('--accent',hex);document.documentElement.style.setProperty('--accent-rgb',`${r}, ${g}, ${b}`);}
-function switchSection(sec,subId){gCurrentSection=sec;document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.sec===sec));document.querySelectorAll('.section-panel').forEach(p=>p.classList.toggle('active',p.id==='sec-'+sec));if(subId)switchSubtab(sec,subId);if(sec==='overview'){refreshFanStatus(false);loadStorageHealth();loadCloudConflicts();}if(sec==='hardware'){refreshFanStatus(false);}if(sec==='platforms'){loadPortMasterStatus();loadInstalledFxp();loadScriptMods();}if(sec==='cloud'){loadCloudConfig();loadCloudConflicts();if(typeof window.npRefresh==='function')window.npRefresh();}if(sec==='ops'){loadClockStatus();loadStorageHealth();loadOtaStatus();loadOpsLogs();loadFsDir();}}
+function switchSection(sec,subId){gCurrentSection=sec;document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.sec===sec));document.querySelectorAll('.section-panel').forEach(p=>p.classList.toggle('active',p.id==='sec-'+sec));if(subId)switchSubtab(sec,subId);if(sec==='library'&&subId==='sub-lib-bios'){loadBiosStatus();}if(sec==='overview'){refreshFanStatus(false);loadStorageHealth();loadCloudConflicts();}if(sec==='hardware'){refreshFanStatus(false);}if(sec==='platforms'){loadPortMasterStatus();loadInstalledFxp();loadScriptMods();}if(sec==='cloud'){loadCloudConfig();loadCloudConflicts();if(typeof window.npRefresh==='function')window.npRefresh();}if(sec==='ops'){loadClockStatus();loadStorageHealth();loadOtaStatus();loadOpsLogs();loadFsDir();}}
 function switchSubtab(sec,subId){const bar=document.querySelector(`.subtabs[data-sec="${sec}"]`);if(bar)bar.querySelectorAll('.subtab').forEach(b=>b.classList.toggle('active',b.dataset.sub===subId));const panel=document.getElementById('sec-'+sec);if(panel)panel.querySelectorAll('.subpane').forEach(sp=>sp.classList.toggle('active',sp.id===subId));}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(window._toastTimer);window._toastTimer=setTimeout(()=>t.classList.remove('show'),2600);}
@@ -828,7 +852,85 @@ async function runLuaAction(modId,actionId,needConfirm){if(needConfirm&&!confirm
 (function initLanNetplayCard(){const card=document.getElementById('lan-netplay-card');if(!card)return;const $=id=>document.getElementById(id);async function npRefresh(){try{const [stRes,rmRes]=await Promise.all([fetch('/api/netplay/status'),fetch('/api/netplay/rooms')]),st=await stRes.json(),rm=await rmRes.json();$('np-state-badge').textContent=st.state||'idle';$('np-guard-cheats').style.display=st.cheats_disabled?'inline-flex':'none';$('np-guard-cloud').style.display=st.cloud_sync_disabled?'inline-flex':'none';$('np-status-detail').textContent=st.state==='idle'?'当前未联机。':`房间 ${st.room_id||'-'} | 模式 ${st.mode} | 座位 ${st.local_seat??'-'} | 帧 ${st.frame} | 核心 ${st.core_name||'-'} | 事件 ${st.last_event||'-'}`;const rooms=Array.isArray(rm.rooms)?rm.rooms:[];if(!rooms.length)$('np-rooms-list').innerHTML='<span style="color:var(--text-muted)">未扫描到局域网房间。</span>';else{$('np-rooms-list').innerHTML=rooms.map(r=>{const b=r.beacon||{};return `<div class="row" style="justify-content:space-between;padding:8px 0;border-top:1px solid var(--hairline)"><span>${esc(b.game_title||b.platform_id||'Room')} @ ${esc(r.host_ip)}:${esc(b.tcp_port)} (${esc(b.players_count)}/${esc(b.max_players)} · ${esc(b.core_name||'')})</span><button type="button" class="btn-sm btn-primary np-join-btn" data-ip="${esc(r.host_ip)}" data-port="${esc(b.tcp_port)}" data-sha="${esc(b.rom_sha256||'')}" data-core="${esc(b.core_name||'')}">加入</button></div>`;}).join('');card.querySelectorAll('.np-join-btn').forEach(btn=>{btn.onclick=async()=>{const res=await fetch('/api/netplay/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host_ip:btn.dataset.ip,tcp_port:Number(btn.dataset.port||55436),nickname:$('np-in-nick').value||'Player',rom_sha256:$('np-in-sha').value||btn.dataset.sha||'',core_name:$('np-in-core').value||btn.dataset.core||''})}),data=await res.json().catch(()=>({}));toast(res.ok?'已加入联机房间':('加入失败: '+(data.reason||data.error||res.status)));npRefresh();};});}}catch(_){}}window.npRefresh=npRefresh;$('np-btn-refresh').onclick=npRefresh;$('np-btn-host').onclick=async()=>{const res=await fetch('/api/netplay/host',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({platform_id:$('np-in-platform').value||'fc',core_name:$('np-in-core').value||'fceumm_libretro.so',rom_sha256:$('np-in-sha').value||'',nickname:$('np-in-nick').value||'Host',max_players:Number($('np-in-players').value||2)})}),data=await res.json().catch(()=>({}));toast(res.ok?'已创建联机主机':('建房失败: '+(data.error||res.status)));npRefresh();};$('np-btn-stop').onclick=async()=>{await fetch('/api/netplay/stop',{method:'POST'});toast('已关闭/退出联机房间');npRefresh();};npRefresh();})();
 refreshAll().then(()=>loadLibrary()).catch(e=>toast('加载失败: '+e.message));
 setTimeout(()=>{loadCloudConfig();loadCloudConflicts();loadStorageHealth();},400);
-setTimeout(()=>{loadInstalledMods();loadInstalledFxp();loadScriptMods();},700);
+async function loadBiosStatus(){
+  const pBox=document.getElementById('bios-platforms-box'),fBox=document.getElementById('bios-installed-box');
+  try{
+    const data=await api('/api/bios');
+    const tog=document.getElementById('bios-boot-anim-toggle');
+    if(tog)tog.checked=!!data.bios_boot_anim;
+    const db=document.getElementById('bios-dir-badge');
+    if(db)db.textContent='BIOS 目录: '+(data.bios_dir||'-');
+    const plats=data.platforms||[];
+    if(pBox){
+      pBox.innerHTML=plats.map(p=>{
+        const bad=p.required_missing>0||p.corrupted_count>0;
+        const statusBadge=bad?`<span class="badge" style="background:rgba(239,68,68,.18);color:#ef4444">异常 (缺必需 ${p.required_missing} / 异常 ${p.corrupted_count})</span>`:`<span class="badge" style="background:rgba(34,197,94,.18);color:#22c55e">就绪</span>`;
+        const cands=p.boot_candidates||[];
+        const sel=p.selected_bios_file||'';
+        const selHtml=p.supports_boot_anim?`<div class="row" style="gap:8px;margin-top:8px"><span style="font-size:12px;color:var(--text-subtle)">开机 BIOS 文件：</span><select style="max-width:260px" onchange="savePlatformBiosFile('${esc(p.platform_id)}',this.value)"><option value="">默认 / 自动</option>${cands.map(c=>`<option value="${esc(c)}" ${c===sel?'selected':''}>${esc(c)}</option>`).join('')}</select></div>`:'';
+        const entriesHtml=(p.entries||[]).map(e=>{
+          const stMap={ok:'✓ 正常',missing:'✗ 缺失',empty:'✗ 空文件',size_mismatch:'⚠ 大小不符',md5_mismatch:'⚠ MD5 不符'};
+          const stCol=e.state==='ok'?'#22c55e':(e.required?'#ef4444':'#f59e0b');
+          const reqTag=e.required?'[必需]':'[可选]';
+          return `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px dashed var(--hairline);font-size:12px"><span><code>${esc(e.rel_path)}</code> ${reqTag} ${esc(e.description)}</span><span style="color:${stCol};white-space:nowrap">${stMap[e.state]||e.state}${e.actual_size!=null?' ('+Math.round(e.actual_size/1024)+' KB)':''}</span></div>`;
+        }).join('');
+        return `<div style="border:1px solid var(--hairline);border-radius:var(--radius-sm);padding:12px;margin-bottom:10px;background:var(--surface)"><div class="row" style="justify-content:space-between"><div><strong>${esc(p.platform_name)}</strong> <span class="badge">${esc(p.platform_id.toUpperCase())}</span>${p.supports_boot_anim?' <span class="badge">支持开机动画</span>':''}</div>${statusBadge}</div>${selHtml}<div style="margin-top:8px">${entriesHtml}</div></div>`;
+      }).join('');
+    }
+    const files=data.installed_files||[];
+    const fc=document.getElementById('bios-file-count');
+    if(fc)fc.textContent=String(files.length);
+    if(fBox){
+      if(!files.length){fBox.innerHTML='<div style="color:var(--text-muted)">BIOS 目录暂无文件，请在上方上传。</div>';}
+      else{
+        fBox.innerHTML=files.map(f=>`<div class="row" style="justify-content:space-between;padding:6px 0;border-top:1px solid var(--hairline)"><div><code>${esc(f.rel_path)}</code> <span style="color:var(--text-muted)">(${Math.max(1,Math.round((f.size_bytes||0)/1024))} KB · MD5: ${esc((f.md5||'').slice(0,12))}…)</span></div><button class="btn-sm btn-danger" onclick='deleteBiosFile(${JSON.stringify(f.rel_path)})'>删除</button></div>`).join('');
+      }
+    }
+  }catch(e){if(pBox)pBox.innerHTML='<div style="color:var(--danger)">加载 BIOS 状态失败: '+esc(e.message)+'</div>';}
+}
+async function saveBiosBootAnimToggle(on){
+  try{
+    await api('/api/bios/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bios_boot_anim:!!on})});
+    toast(on?'已开启 BIOS 开机动画':'已关闭 BIOS 开机动画');
+  }catch(e){toast('保存失败: '+e.message);}
+}
+async function savePlatformBiosFile(pid,relPath){
+  try{
+    const map={};map[pid]=relPath||'';
+    await api('/api/bios/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({platform_bios_files:map})});
+    toast(`${pid.toUpperCase()} 开机 BIOS 已更新为: ${relPath||'默认 / 自动'}`);
+  }catch(e){toast('保存失败: '+e.message);}
+}
+async function uploadBiosFiles(){
+  const inp=document.getElementById('bios-upload-files'),sub=document.getElementById('bios-upload-subdir')?.value||'',st=document.getElementById('bios-upload-status');
+  const list=Array.from(inp?.files||[]);
+  if(!list.length){toast('请先选择至少一个 BIOS 文件');return;}
+  let ok=0,fail=0;
+  for(const f of list){
+    if(st)st.textContent=`正在上传 ${f.name}...`;
+    try{
+      const headers={'X-Filename':f.name};
+      if(sub)headers['X-Subdir']=sub;
+      const res=await fetch('/api/bios/upload',{method:'POST',headers,body:f});
+      const data=await res.json().catch(()=>({}));
+      if(!res.ok||!data.ok)throw new Error(data.error||res.statusText);
+      ok++;
+    }catch(e){fail++;toast(`${f.name} 上传失败: ${e.message}`);}
+  }
+  if(inp)inp.value='';
+  if(st)st.textContent=`上传完成：成功 ${ok}，失败 ${fail}`;
+  toast(`BIOS 上传完成 (+${ok})`);
+  loadBiosStatus();
+}
+async function deleteBiosFile(relPath){
+  if(!confirm(`确认删除 BIOS 文件 ${relPath}？`))return;
+  try{
+    await api(`/api/bios?rel_path=${encodeURIComponent(relPath)}`,{method:'DELETE'});
+    toast(`已删除 ${relPath}`);
+    loadBiosStatus();
+  }catch(e){toast('删除失败: '+e.message);}
+}
+setTimeout(()=>{loadInstalledMods();loadInstalledFxp();loadScriptMods();loadBiosStatus();},700);
 </script>
 </body>
 </html>
