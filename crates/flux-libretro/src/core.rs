@@ -2114,6 +2114,28 @@ impl LibretroCore {
         hw_host: Option<HwRenderHost>,
         render_scale: u8,
     ) -> Result<Self, LoadError> {
+        Self::load_with_hw_scale_and_opts(
+            core_path,
+            rom_path,
+            system_dir,
+            save_dir,
+            hw_host,
+            render_scale,
+            &[],
+        )
+    }
+
+    /// Load a libretro core shared library with optional host GLES `HW_RENDER` capabilities,
+    /// initial internal render scale (`1` / `2` / `3`), and pre-init core option overrides.
+    pub fn load_with_hw_scale_and_opts(
+        core_path: &Path,
+        rom_path: &Path,
+        system_dir: &Path,
+        save_dir: &Path,
+        hw_host: Option<HwRenderHost>,
+        render_scale: u8,
+        extra_core_options: &[(String, String)],
+    ) -> Result<Self, LoadError> {
         if CORE_ACTIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -2121,7 +2143,15 @@ impl LibretroCore {
             return Err(LoadError::CoreBusy);
         }
 
-        match Self::load_inner(core_path, rom_path, system_dir, save_dir, hw_host, render_scale) {
+        match Self::load_inner(
+            core_path,
+            rom_path,
+            system_dir,
+            save_dir,
+            hw_host,
+            render_scale,
+            extra_core_options,
+        ) {
             Ok(core) => Ok(core),
             Err(err) => {
                 ACTIVE_CTX.with(|c| c.set(ptr::null_mut()));
@@ -2138,6 +2168,7 @@ impl LibretroCore {
         save_dir: &Path,
         hw_host: Option<HwRenderHost>,
         render_scale: u8,
+        extra_core_options: &[(String, String)],
     ) -> Result<Self, LoadError> {
         let _ = fs::create_dir_all(save_dir);
 
@@ -2236,6 +2267,12 @@ impl LibretroCore {
 
             let mut ctx = Box::new(CallbackContext::new(c_sys, c_save, c_core, hw_host));
             ctx.render_scale = render_scale.clamp(1, 3);
+            for (k, v) in extra_core_options {
+                if !ctx.core_opt_overrides.iter().any(|(ek, _)| ek == k) {
+                    ctx.set_core_option(k, v);
+                }
+            }
+            ctx.variables_updated = false;
             ACTIVE_CTX.with(|c| c.set(&mut *ctx as *mut CallbackContext));
 
             fn_set_env(environment_cb);
@@ -2989,6 +3026,20 @@ impl LibretroCore {
         _save_dir: &Path,
         _hw_host: Option<HwRenderHost>,
         _render_scale: u8,
+    ) -> Result<Self, LoadError> {
+        Err(LoadError::Dlopen(
+            "in-process libretro dlopen is only supported on Unix targets".into(),
+        ))
+    }
+
+    pub fn load_with_hw_scale_and_opts(
+        _core_path: &Path,
+        _rom_path: &Path,
+        _system_dir: &Path,
+        _save_dir: &Path,
+        _hw_host: Option<HwRenderHost>,
+        _render_scale: u8,
+        _extra_core_options: &[(String, String)],
     ) -> Result<Self, LoadError> {
         Err(LoadError::Dlopen(
             "in-process libretro dlopen is only supported on Unix targets".into(),
