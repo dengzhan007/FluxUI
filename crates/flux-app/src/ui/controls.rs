@@ -64,6 +64,23 @@ pub fn write_joy_button(joy: &mut JoypadState, btn: GameButton, pressed: bool) {
     }
 }
 
+/// Rotate directional controls (D-pad + both analog sticks) for TATE mode where the game image
+/// is rotated 90° counter-clockwise and the user holds Pocket AIS rotated 90° clockwise:
+/// physical Left -> logical Up, Right -> Down, Up -> Right, Down -> Left.
+pub fn rotate_joypad_ccw90(joy: JoypadState) -> JoypadState {
+    JoypadState {
+        up: joy.left,
+        down: joy.right,
+        left: joy.down,
+        right: joy.up,
+        lx: joy.ly.saturating_neg(),
+        ly: joy.lx,
+        rx: joy.ry.saturating_neg(),
+        ry: joy.rx,
+        ..joy
+    }
+}
+
 /// Apply full 16-button remapping and frame-accurate Turbo duty-cycle pulsing.
 ///
 /// Analog stick axes (`lx`, `ly`, `rx`, `ry`) are preserved verbatim.
@@ -1275,5 +1292,26 @@ mod tests {
         );
         assert_eq!(prefs.hotkeys.rewind, HotkeyTrigger::Disabled);
         assert_eq!(out.toast.as_deref(), Some("请先按 A 指定按键"));
+    }
+
+    #[test]
+    fn rotate_joypad_ccw90_maps_dpad_and_analog_axes_safely() {
+        let raw = JoypadState {
+            left: true,
+            a: true,
+            lx: -20000,
+            ly: i16::MIN,
+            rx: 12000,
+            ry: -8000,
+            ..JoypadState::default()
+        };
+        let rot = rotate_joypad_ccw90(raw);
+        assert!(rot.up);
+        assert!(!rot.left && !rot.right && !rot.down);
+        assert!(rot.a);
+        assert_eq!(rot.lx, i16::MAX);
+        assert_eq!(rot.ly, -20000);
+        assert_eq!(rot.rx, 8000);
+        assert_eq!(rot.ry, 12000);
     }
 }
