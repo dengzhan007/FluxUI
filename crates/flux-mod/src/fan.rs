@@ -341,8 +341,8 @@ impl Default for FanPerfMap {
 impl FanPerfMap {
     pub fn target_for(&self, perf: PerfProfile) -> &str {
         match perf {
+            PerfProfile::Auto | PerfProfile::Balanced => &self.balanced,
             PerfProfile::PowerSave => &self.power_save,
-            PerfProfile::Balanced => &self.balanced,
             PerfProfile::Performance => &self.performance,
             PerfProfile::Max => &self.max,
         }

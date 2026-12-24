@@ -42,28 +42,24 @@ const GPU_BALANCED_MAX_HZ: u64 = 600_000_000;
 const GPU_PERFORMANCE_MIN_HZ: u64 = 500_000_000;
 const GPU_PERFORMANCE_MAX_HZ: u64 = 800_000_000;
 
-/// Resolve the effective CPU/GPU performance profile for the current context,
-/// consulting in priority order:
-/// 1. User per-platform override (`platform_override`)
-/// 2. Mod / custom platform declared default (`platform_default`, when global is `Balanced`)
-/// 3. Built-in platform heuristic (`flux_mod::default_platform_perf`, when global is `Balanced`)
-/// 4. Global profile fallback
-pub fn resolve_effective_perf_profile_with_hint(
+/// Resolve the effective CPU/GPU performance profile for the current context with strict 3-level
+/// in-game precedence:
+/// 1. Per-game override (`game_override`, ignoring `Auto`)
+/// 2. Per-platform override (`platform_override`, ignoring `Auto`)
+/// 3. If global is `Auto`: Mod/custom `platform_default` → built-in `flux_mod::default_platform_perf`
+/// 4. Else fixed global profile (`PowerSave` / `Balanced` / `Performance` / `Max`)
+///
+/// `Menu` and `Paused` ALWAYS stay cool & 60 FPS at `PowerSave` regardless of global mode.
+pub fn resolve_effective_perf_profile_for_game(
     global: PerfProfile,
     platform_override: Option<PerfProfile>,
+    game_override: Option<PerfProfile>,
     platform_id: Option<&str>,
     platform_default: Option<PerfProfile>,
     context: PerfContext,
 ) -> PerfProfile {
     match context {
-        PerfContext::Sleep => PerfProfile::PowerSave,
-        PerfContext::Menu | PerfContext::Paused => {
-            if global == PerfProfile::Balanced {
-                PerfProfile::PowerSave
-            } else {
-                global
-            }
-        }
+        PerfContext::Sleep | PerfContext::Menu | PerfContext::Paused => PerfProfile::PowerSave,
         PerfContext::MenuAnim => {
             if global == PerfProfile::Max {
                 PerfProfile::Max
@@ -72,10 +68,13 @@ pub fn resolve_effective_perf_profile_with_hint(
             }
         }
         PerfContext::InGame => {
-            if let Some(ov) = platform_override {
+            if let Some(gov) = game_override.filter(|&p| p != PerfProfile::Auto) {
+                gov
+            } else if let Some(ov) = platform_override.filter(|&p| p != PerfProfile::Auto) {
                 ov
-            } else if global == PerfProfile::Balanced {
+            } else if global == PerfProfile::Auto {
                 platform_default
+                    .filter(|&p| p != PerfProfile::Auto)
                     .or_else(|| platform_id.map(flux_mod::default_platform_perf))
                     .unwrap_or(PerfProfile::Balanced)
             } else {
@@ -84,6 +83,25 @@ pub fn resolve_effective_perf_profile_with_hint(
         }
         PerfContext::GameLoad | PerfContext::FastForward => PerfProfile::Max,
     }
+}
+
+/// Resolve the effective CPU/GPU performance profile for the current context,
+/// consulting platform override, Mod default hint, built-in heuristic (under `Auto`), and global fallback.
+pub fn resolve_effective_perf_profile_with_hint(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    platform_id: Option<&str>,
+    platform_default: Option<PerfProfile>,
+    context: PerfContext,
+) -> PerfProfile {
+    resolve_effective_perf_profile_for_game(
+        global,
+        platform_override,
+        None,
+        platform_id,
+        platform_default,
+        context,
+    )
 }
 
 /// Resolve the effective CPU/GPU performance profile for the current context,
@@ -350,9 +368,10 @@ fn pick_governor(prefs: &[&'static str], available: &str) -> &'static str {
 
 pub fn choose_governor(profile: PerfProfile, available: &str) -> &'static str {
     let prefs: &[&'static str] = match profile {
-        PerfProfile::PowerSave | PerfProfile::Balanced | PerfProfile::Performance => {
-            &["schedutil", "ondemand", "interactive", "powersave"]
-        }
+        PerfProfile::Auto
+        | PerfProfile::PowerSave
+        | PerfProfile::Balanced
+        | PerfProfile::Performance => &["schedutil", "ondemand", "interactive", "powersave"],
         PerfProfile::Max => &["performance", "schedutil", "ondemand"],
     };
     pick_governor(prefs, available)
@@ -429,9 +448,10 @@ pub fn discover_gpu_devfreq_in(root: &Path) -> Option<PathBuf> {
 
 pub fn choose_gpu_governor(profile: PerfProfile, available: &str) -> &'static str {
     let prefs: &[&'static str] = match profile {
-        PerfProfile::PowerSave | PerfProfile::Balanced | PerfProfile::Performance => {
-            &["simple_ondemand", "dmc_ondemand", "powersave"]
-        }
+        PerfProfile::Auto
+        | PerfProfile::PowerSave
+        | PerfProfile::Balanced
+        | PerfProfile::Performance => &["simple_ondemand", "dmc_ondemand", "powersave"],
         PerfProfile::Max => &["performance", "simple_ondemand"],
     };
     pick_governor(prefs, available)
@@ -468,7 +488,7 @@ pub fn apply_perf_profile_in(root: &Path, profile: PerfProfile) -> usize {
                     min_opp,
                     nearest_opp_at_or_below(&opps, CPU_POWERSAVE_MAX_KHZ).unwrap_or(max_opp),
                 ),
-                PerfProfile::Balanced => (
+                PerfProfile::Auto | PerfProfile::Balanced => (
                     nearest_opp_at_or_above(&opps, CPU_BALANCED_MIN_KHZ).unwrap_or(min_opp),
                     nearest_opp_at_or_below(&opps, CPU_BALANCED_MAX_KHZ).unwrap_or(max_opp),
                 ),
@@ -530,7 +550,7 @@ pub fn apply_gpu_perf_profile_in(root: &Path, profile: PerfProfile) -> bool {
                 min_opp,
                 nearest_opp_at_or_below(&opps, GPU_POWERSAVE_MAX_HZ).unwrap_or(max_opp),
             ),
-            PerfProfile::Balanced => (
+            PerfProfile::Auto | PerfProfile::Balanced => (
                 nearest_opp_at_or_above(&opps, GPU_BALANCED_MIN_HZ).unwrap_or(min_opp),
                 nearest_opp_at_or_below(&opps, GPU_BALANCED_MAX_HZ).unwrap_or(max_opp),
             ),
@@ -603,6 +623,26 @@ pub fn apply_perf_profile_for_context(
     apply_perf_state(target, context == PerfContext::Sleep)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn apply_perf_profile_for_game_with_hint(
+    global: PerfProfile,
+    platform_override: Option<PerfProfile>,
+    game_override: Option<PerfProfile>,
+    platform_default: Option<PerfProfile>,
+    platform_id: &str,
+    context: PerfContext,
+) -> usize {
+    let target = resolve_effective_perf_profile_for_game(
+        global,
+        platform_override,
+        game_override,
+        Some(platform_id),
+        platform_default,
+        context,
+    );
+    apply_perf_state(target, context == PerfContext::Sleep)
+}
+
 pub fn apply_perf_profile_for_platform_with_hint(
     global: PerfProfile,
     platform_override: Option<PerfProfile>,
@@ -610,14 +650,14 @@ pub fn apply_perf_profile_for_platform_with_hint(
     platform_id: &str,
     context: PerfContext,
 ) -> usize {
-    let target = resolve_effective_perf_profile_with_hint(
+    apply_perf_profile_for_game_with_hint(
         global,
         platform_override,
-        Some(platform_id),
+        None,
         platform_default,
+        platform_id,
         context,
-    );
-    apply_perf_state(target, context == PerfContext::Sleep)
+    )
 }
 
 #[allow(dead_code)]
@@ -762,21 +802,53 @@ mod tests {
 
     #[test]
     fn resolve_effective_perf_profile_covers_all_five_contexts() {
-        // Balanced global: Menu/Paused/Sleep drop to PowerSave; InGame uses Balanced or override; FastForward/GameLoad -> Max
+        // Menu/Paused/Sleep ALWAYS drop to PowerSave regardless of global mode
+        for global in [
+            PerfProfile::Auto,
+            PerfProfile::PowerSave,
+            PerfProfile::Balanced,
+            PerfProfile::Performance,
+            PerfProfile::Max,
+        ] {
+            assert_eq!(
+                resolve_effective_perf_profile(global, None, PerfContext::Menu),
+                PerfProfile::PowerSave
+            );
+            assert_eq!(
+                resolve_effective_perf_profile(global, None, PerfContext::Paused),
+                PerfProfile::PowerSave
+            );
+            assert_eq!(
+                resolve_effective_perf_profile(global, None, PerfContext::Sleep),
+                PerfProfile::PowerSave
+            );
+            assert_eq!(
+                resolve_effective_perf_profile(global, None, PerfContext::GameLoad),
+                PerfProfile::Max
+            );
+            assert_eq!(
+                resolve_effective_perf_profile(global, None, PerfContext::FastForward),
+                PerfProfile::Max
+            );
+        }
+
+        // Fixed Balanced does NOT auto-tier dc/gba; only Auto does
         assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Menu),
-            PerfProfile::PowerSave
+            resolve_effective_perf_profile_for_platform(
+                PerfProfile::Balanced,
+                None,
+                Some("dc"),
+                PerfContext::InGame
+            ),
+            PerfProfile::Balanced
         );
         assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Paused),
-            PerfProfile::PowerSave
-        );
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::Sleep),
-            PerfProfile::PowerSave
-        );
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::InGame),
+            resolve_effective_perf_profile_for_platform(
+                PerfProfile::Balanced,
+                None,
+                Some("gba"),
+                PerfContext::InGame
+            ),
             PerfProfile::Balanced
         );
         assert_eq!(
@@ -787,49 +859,54 @@ mod tests {
             ),
             PerfProfile::Performance
         );
+
+        // Strict 3-level hierarchy: game_override > platform_override > Auto(hint / heuristic) / Global
         assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::FastForward),
+            resolve_effective_perf_profile_for_game(
+                PerfProfile::Auto,
+                Some(PerfProfile::Performance),
+                Some(PerfProfile::Max),
+                Some("dc"),
+                Some(PerfProfile::Balanced),
+                PerfContext::InGame
+            ),
             PerfProfile::Max
         );
+        assert_eq!(
+            resolve_effective_perf_profile_for_game(
+                PerfProfile::Auto,
+                Some(PerfProfile::PowerSave),
+                Some(PerfProfile::Auto),
+                Some("dc"),
+                Some(PerfProfile::Max),
+                PerfContext::InGame
+            ),
+            PerfProfile::PowerSave
+        );
+        assert_eq!(
+            resolve_effective_perf_profile_for_game(
+                PerfProfile::Auto,
+                None,
+                None,
+                Some("dc"),
+                None,
+                PerfContext::InGame
+            ),
+            PerfProfile::Performance
+        );
+
+        // Short-lived menu animation boost: lifts Auto/PowerSave/Balanced/Performance to Performance; keeps Max
         for global in [
+            PerfProfile::Auto,
             PerfProfile::PowerSave,
             PerfProfile::Balanced,
             PerfProfile::Performance,
-            PerfProfile::Max,
         ] {
             assert_eq!(
-                resolve_effective_perf_profile(global, None, PerfContext::GameLoad),
-                PerfProfile::Max
+                resolve_effective_perf_profile(global, None, PerfContext::MenuAnim),
+                PerfProfile::Performance
             );
         }
-
-        // User-locked Performance: Menu/Paused stay Performance, Sleep still PowerSave
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::Menu),
-            PerfProfile::Performance
-        );
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::Paused),
-            PerfProfile::Performance
-        );
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::Sleep),
-            PerfProfile::PowerSave
-        );
-
-        // Short-lived menu animation boost: lifts PowerSave/Balanced/Performance to Performance; keeps Max
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::PowerSave, None, PerfContext::MenuAnim),
-            PerfProfile::Performance
-        );
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Balanced, None, PerfContext::MenuAnim),
-            PerfProfile::Performance
-        );
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Performance, None, PerfContext::MenuAnim),
-            PerfProfile::Performance
-        );
         assert_eq!(
             resolve_effective_perf_profile(PerfProfile::Max, None, PerfContext::MenuAnim),
             PerfProfile::Max
@@ -949,10 +1026,10 @@ mod tests {
         assert_eq!(gpu_gov, "powersave");
         assert_eq!(gpu_mhz, Some(300));
 
-        // Platform default perf resolution
+        // Platform default perf resolution (under Auto)
         assert_eq!(
             resolve_effective_perf_profile_for_platform(
-                PerfProfile::Balanced,
+                PerfProfile::Auto,
                 None,
                 Some("dc"),
                 PerfContext::InGame
@@ -961,7 +1038,7 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_perf_profile_for_platform(
-                PerfProfile::Balanced,
+                PerfProfile::Auto,
                 None,
                 Some("gba"),
                 PerfContext::InGame
@@ -970,7 +1047,7 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_perf_profile_for_platform(
-                PerfProfile::Balanced,
+                PerfProfile::Auto,
                 Some(PerfProfile::Balanced),
                 Some("dc"),
                 PerfContext::InGame
@@ -979,7 +1056,7 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_perf_profile_for_platform(
-                PerfProfile::Balanced,
+                PerfProfile::Auto,
                 None,
                 Some("dc"),
                 PerfContext::Menu
@@ -987,11 +1064,11 @@ mod tests {
             PerfProfile::PowerSave
         );
 
-        // Mod-declared default perf_profile hint beats built-in Balanced fallback,
+        // Mod-declared default perf_profile hint beats built-in Auto fallback,
         // while user per-platform override still takes top priority.
         assert_eq!(
             resolve_effective_perf_profile_with_hint(
-                PerfProfile::Balanced,
+                PerfProfile::Auto,
                 None,
                 Some("saturn_mod"),
                 Some(PerfProfile::Performance),
@@ -1001,7 +1078,7 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_perf_profile_with_hint(
-                PerfProfile::Balanced,
+                PerfProfile::Auto,
                 Some(PerfProfile::PowerSave),
                 Some("saturn_mod"),
                 Some(PerfProfile::Max),

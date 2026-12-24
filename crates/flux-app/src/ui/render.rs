@@ -947,8 +947,47 @@ pub fn render_frame_with_net(
         canvas.fill_round_rect(track_x, track_y, fill_w, 7, 3, accent);
     }
 
+    // Determine active overlay key for popup animation transform (applied to topmost overlay only).
+    let top_overlay_key: u16 = if state.power_menu.open {
+        12
+    } else if state.emmc_hook_modal.is_some() {
+        11
+    } else if state.cloud_sync_overlay.is_some() {
+        10
+    } else if state.guide_reader.is_some() {
+        9
+    } else if state.game_detail.is_some() {
+        8
+    } else if state.start_modal.is_some() {
+        7
+    } else if state.disc_select.is_some() {
+        6
+    } else if state.search_modal.is_some() {
+        5
+    } else if state.info_modal.is_some() {
+        4
+    } else if state.network_page != NetworkPage::None {
+        3
+    } else if state.sys_menu.open {
+        2
+    } else if state.show_grid {
+        1
+    } else {
+        0
+    };
+    let (pop_alpha, pop_dy, _) =
+        state
+            .popup_anim
+            .sample(Instant::now(), state.effective_anim_speed(), false);
+    let apply_top_popup = |canvas: &mut Canvas, key: u16| {
+        if top_overlay_key == key && (pop_dy != 0 || pop_alpha < 0.999) {
+            canvas.set_draw_transform(pop_dy, pop_alpha);
+        }
+    };
+
     // 5. Platform Grid Overlay
     if state.show_grid {
+        apply_top_popup(canvas, 1);
         render_platform_grid(
             canvas,
             &theme,
@@ -962,10 +1001,12 @@ pub fn render_frame_with_net(
             theme.card_radius,
             is_light,
         );
+        canvas.reset_draw_transform();
     }
 
     // 6. BACK System Menu (6-category linkSlot hierarchy) & Network Subpages
     if state.network_page != NetworkPage::None {
+        apply_top_popup(canvas, 3);
         render_network_modal(
             canvas,
             &theme,
@@ -980,7 +1021,9 @@ pub fn render_frame_with_net(
             hairline,
             is_light,
         );
+        canvas.reset_draw_transform();
     } else if state.sys_menu.open {
+        apply_top_popup(canvas, 2);
         render_system_menu(
             canvas,
             &theme,
@@ -997,10 +1040,12 @@ pub fn render_frame_with_net(
             hairline,
             is_light,
         );
+        canvas.reset_draw_transform();
     }
 
     // 6.2. Info Modal (Hotkeys / Controls Help / Network Services / Mods / DateTime / About)
     if let Some((title, lines)) = state.info_modal.as_ref() {
+        apply_top_popup(canvas, 4);
         render_info_modal(
             canvas,
             &theme,
@@ -1015,10 +1060,12 @@ pub fn render_frame_with_net(
             hairline,
             is_light,
         );
+        canvas.reset_draw_transform();
     }
 
     // 6.5. Cross-Platform Search Modal
     if let Some(sm) = state.search_modal.as_ref() {
+        apply_top_popup(canvas, 5);
         render_search_modal(
             canvas,
             &theme,
@@ -1033,10 +1080,12 @@ pub fn render_frame_with_net(
             hairline,
             is_light,
         );
+        canvas.reset_draw_transform();
     }
 
     // 7. Multi-disc Selection Modal
     if let Some(ds) = state.disc_select.as_ref() {
+        apply_top_popup(canvas, 6);
         render_disc_select_modal(
             canvas,
             &theme,
@@ -1049,10 +1098,12 @@ pub fn render_frame_with_net(
             divider,
             hairline,
         );
+        canvas.reset_draw_transform();
     }
 
-    // 7.2. START Quick Modal (Core + Cloud Sync Profile/Content + Manual Sync)
+    // 7.2. START Quick Modal (Core + Platform/Game Perf + Cloud Sync Profile/Content + Manual Sync)
     if let Some(sm) = state.start_modal.as_ref() {
+        apply_top_popup(canvas, 7);
         render_start_quick_modal(
             canvas,
             &theme,
@@ -1067,20 +1118,26 @@ pub fn render_frame_with_net(
             hairline,
             is_light,
         );
+        canvas.reset_draw_transform();
     }
 
     // 7.5. Game Detail Modal (TXT synopsis + looping MP4 preview + guide entry)
     if state.game_detail.is_some() {
+        apply_top_popup(canvas, 8);
         super::details::render_game_detail_modal(canvas, &theme, state, accent);
+        canvas.reset_draw_transform();
     }
 
     // 7.6. Guide Reader Overlay (TXT / EPUB, layered above Game Detail)
     if let Some(reader) = state.guide_reader.as_mut() {
+        apply_top_popup(canvas, 9);
         super::guide::render_guide_reader(canvas, &theme, reader, accent);
+        canvas.reset_draw_transform();
     }
 
     // 7.7. Manual Cloud Sync Progress / Result Overlay
     if let Some(overlay) = state.cloud_sync_overlay.as_ref() {
+        apply_top_popup(canvas, 10);
         render_cloud_sync_overlay(
             canvas,
             &theme,
@@ -1094,10 +1151,12 @@ pub fn render_frame_with_net(
             hairline,
             is_light,
         );
+        canvas.reset_draw_transform();
     }
 
     // 7.75. eMMC Stock ROMs Hook Confirmation Modal
     if let Some(em) = state.emmc_hook_modal.as_ref() {
+        apply_top_popup(canvas, 11);
         render_emmc_hook_modal(
             canvas,
             &theme,
@@ -1111,10 +1170,12 @@ pub fn render_frame_with_net(
             hairline,
             is_light,
         );
+        canvas.reset_draw_transform();
     }
 
     // 7.8. Long-Press Power Menu Modal (topmost interactive modal)
     if state.power_menu.open {
+        apply_top_popup(canvas, 12);
         render_power_menu_modal(
             canvas,
             &theme,
@@ -1122,6 +1183,7 @@ pub fn render_frame_with_net(
             sys.battery_pct,
             accent,
         );
+        canvas.reset_draw_transform();
     }
 
     // 8. Quick-Jump Initial Letter OSD (1.0s)
@@ -1129,8 +1191,27 @@ pub fn render_frame_with_net(
         render_jump_osd(canvas, &theme, letter, card_bg, txt_main, accent);
     }
 
-    // 9. Top Volume OSD (1.5s)
-    if let Some((vol, _)) = state.volume_osd {
+    // 9. Top Volume & Brightness OSD pills (animated enter/lerp/exit)
+    let osd_now = Instant::now();
+    let osd_speed = state.effective_anim_speed();
+    let mut osd_y_stack = 0i32;
+    if let Some((alpha, dy, bar_val)) = state.volume_osd_anim.sample(osd_now, osd_speed) {
+        canvas.set_draw_transform(dy + osd_y_stack, alpha);
+        render_osd_bar(
+            canvas,
+            &theme,
+            "音量",
+            bar_val,
+            state.volume_osd_anim.target_val,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+        );
+        canvas.reset_draw_transform();
+        osd_y_stack += 54;
+    } else if let Some((vol, _)) = state.volume_osd {
         render_volume_osd(
             canvas,
             &theme,
@@ -1141,6 +1222,23 @@ pub fn render_frame_with_net(
             txt_subtle,
             accent,
         );
+        osd_y_stack += 54;
+    }
+    if let Some((alpha, dy, bar_val)) = state.brightness_osd_anim.sample(osd_now, osd_speed) {
+        canvas.set_draw_transform(dy + osd_y_stack, alpha);
+        render_osd_bar(
+            canvas,
+            &theme,
+            "亮度",
+            bar_val,
+            state.brightness_osd_anim.target_val,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+        );
+        canvas.reset_draw_transform();
     }
 }
 
@@ -3117,8 +3215,8 @@ fn render_start_quick_modal(
     let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
-    let mw = 680;
-    let mh = 424;
+    let mw = 700;
+    let mh = 548;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
@@ -3153,17 +3251,28 @@ fn render_start_quick_modal(
     } else {
         format!("◀  {}  ▶", state.active_core_label(&sm.platform))
     };
+    let plat_perf_val = format!("◀  {}  ▶", state.platform_perf_override_label(&sm.platform));
+    let game_perf_val = if let Some(g) = sm.game.as_ref() {
+        format!(
+            "◀  {}  ▶",
+            state.game_perf_override_label(&sm.platform, &g.rom_path.to_string_lossy())
+        )
+    } else {
+        "未选中游戏".to_string()
+    };
     let cloud_profile_val = format!("◀  {}  ▶", state.cloud_profile_label());
     let cloud_content_val = format!("◀  {}  ▶", state.cloud_sync_content_label());
-    let rows: [(&str, String); 4] = [
+    let rows: [(&str, String); 6] = [
         ("当前核心", core_val),
+        ("平台性能模式", plat_perf_val),
+        ("当前游戏性能", game_perf_val),
         ("云存档方式", cloud_profile_val),
         ("云同步内容", cloud_content_val),
         ("立即手动云同步", "A / Y 立即同步 ›".to_string()),
     ];
 
-    let row_h = 68;
-    let start_y = my + 82;
+    let row_h = 66;
+    let start_y = my + 80;
     let lbl_sz = theme.scaled_font(23);
     let val_sz = theme.scaled_font(20);
     for (idx, (label, val)) in rows.iter().enumerate() {
@@ -3201,7 +3310,7 @@ fn render_start_quick_modal(
         theme.scaled_font(18),
         txt_subtle,
         mw - 52,
-        "[◀▶] 切换   ·   [A / Y] 立即云同步   ·   [B / START] 关闭",
+        "[◀▶ / A] 切换   ·   [Y] 立即云同步   ·   [B / START] 关闭",
     );
 }
 
@@ -4194,7 +4303,7 @@ fn sys_item_value_label(
                 "A 进入管理 ›".into()
             }
         }
-        SysMenuItem::PowerProfile => format!("◀  {}  ▶", state.user_prefs.perf_profile.label()),
+        SysMenuItem::PowerProfile => format!("◀  {}  ▶", state.global_perf_display_label()),
         SysMenuItem::AutoSleep => format!("◀  {}  ▶", state.sleep_timeout_label()),
         SysMenuItem::LedControl => {
             if state.user_prefs.led_enabled {
@@ -5103,10 +5212,12 @@ fn render_network_modal(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_volume_osd(
+pub(crate) fn render_osd_bar(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
-    vol: u8,
+    label: &str,
+    display_val: f32,
+    target_val: u8,
     card_bg: u32,
     surface: u32,
     txt_main: u32,
@@ -5123,21 +5234,48 @@ pub(crate) fn render_volume_osd(
 
     let lbl_sz = theme.scaled_font(19);
     let ty = by + (bh - lbl_sz as i32) / 2;
-    canvas.draw_text(bx + 20, ty, lbl_sz, txt_subtle, 60, "音量");
+    canvas.draw_text(bx + 20, ty, lbl_sz, txt_subtle, 60, label);
 
     let bar_x = bx + 76;
     let bar_w = 186;
     let bar_h = 8;
     let bar_y = by + (bh - bar_h) / 2;
     canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, 4, surface);
-    let fill_w = ((bar_w * vol as i32) / 100).max(if vol > 0 { 6 } else { 0 });
+    let clamped = display_val.clamp(0.0, 100.0);
+    let fill_w = ((bar_w as f32 * clamped) / 100.0).round() as i32;
+    let fill_w = fill_w.max(if clamped > 0.5 { 6 } else { 0 });
     if fill_w > 0 {
         canvas.fill_round_rect(bar_x, bar_y, fill_w, bar_h, 4, accent);
     }
 
-    let pct_s = format!("{vol}%");
+    let pct_s = format!("{target_val}%");
     let pw = canvas.measure_text(lbl_sz, &pct_s);
     canvas.draw_text(bx + bw - 20 - pw, ty, lbl_sz, txt_main, pw + 6, &pct_s);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_volume_osd(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    vol: u8,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+) {
+    render_osd_bar(
+        canvas,
+        theme,
+        "音量",
+        vol as f32,
+        vol,
+        card_bg,
+        surface,
+        txt_main,
+        txt_subtle,
+        accent,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

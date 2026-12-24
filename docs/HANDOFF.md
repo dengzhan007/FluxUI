@@ -1,6 +1,6 @@
 # FluxUI Dual-AI Handoff — Global `Auto` Perf Mode, Per-Platform/Per-Game Live Perf & Unified Menu/OSD Popup Animations
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `feat/perf-auto-and-per-game` (branched from `main` @ `9635443` after PR #73 merge)
 - **PR**: FluxUI PR #74 (Ready for implementation & Pocket AIS real-hardware verification)
 - **Previous Milestone**: PR #73 (`feat(libretro): Phase 2a HW_RENDER (EGL/GLES3/2) & flycast direct-launch`) merged to `main` (`9635443`).
@@ -164,10 +164,53 @@ Files: `crates/flux-app/src/ui/state.rs`, `crates/flux-app/src/ui/mod.rs`, `crat
 
 ---
 
-## 5. Execution Report (To Be Filled by Antigravity)
+## 5. Execution Report (Completed by Antigravity)
 
-- **Commit SHA**: *(pending)*
-- **WSL `cargo test --workspace`**: *(pending)*
-- **Device Build (`aarch64 --profile device`)**: *(pending)*
-- **Pocket AIS Hardware Verification**: *(pending)*
-- **Next Active Owner**: `Gemini-Web` (after completing & pushing)
+- **Branch**: `feat/perf-auto-and-per-game` (PR #74 — ready for upstream review, **not merged**)
+- **Summary of Changes**:
+  1. **`flux-mod` (`crates/flux-mod/src/lib.rs`, `fan.rs`)**:
+     - Added `#[default] PerfProfile::Auto` (`"auto"` / `"自动"`), `PerfProfile::as_str()`, `PerfProfile::FIXED_TIERS`, and `cycle_perf_override()` (`None <-> PowerSave <-> Balanced <-> Performance <-> Max`).
+     - Added `UserPrefs::game_perf: BTreeMap<String, PerfProfile>`, `platform_perf_override()`, `game_perf_override()`, `effective_perf_profile_for_game()`, and `rename_game_perf_key()`.
+     - Updated `evaluate_fan_for_with_hint` so menu (`active_platform = None`) always resolves to `PerfProfile::PowerSave` regardless of global mode.
+     - Added `PerfProfile::Auto => &self.balanced` in `FanPerfMap::target_for`.
+     - Updated/expanded unit tests covering `Auto` default, fixed `Balanced`, 3-level precedence, `rename_game_perf_key`, and legacy `user.toml` backward compatibility.
+  2. **`hwctrl` (`crates/flux-app/src/ui/hwctrl.rs`)**:
+     - Added `resolve_effective_perf_profile_for_game` and `apply_perf_profile_for_game_with_hint` with strict 3-level precedence (`game_override > platform_override > Auto(hint / heuristic) | Global`).
+     - Locked `PerfContext::Menu | PerfContext::Paused | PerfContext::Sleep` to `PerfProfile::PowerSave` regardless of global mode (`MenuAnim` brief boost & `GameLoad`/`FastForward` `Max` boost preserved).
+     - Handled `PerfProfile::Auto` defensively in `choose_governor`, `choose_gpu_governor`, `apply_perf_profile_in`, and `apply_gpu_perf_profile_in`.
+  3. **Handheld UI Entries (`crates/flux-app/src/ui/state.rs`, `render.rs`, `mod.rs`, `ingame.rs`)**:
+     - **Global `BACK → 系统 → 性能模式`**: cycles all 5 tiers, showing `自动 (按平台)` when `Auto`.
+     - **`START` Quick Modal**: expanded from 4 → 6 items adding `平台性能模式` (`platform_perf`) and `当前游戏性能` (`game_perf`), persisted live to `user.toml`.
+     - **In-Game `BACK` Pause Menu**: expanded from 7 → 8 items adding `性能模式` (`跟随平台 (<生效档位>)` / `<档位>`) with live `Left`/`Right`/`A` cycling; resuming immediately calls `apply_perf_profile_for_game_with_hint(..., PerfContext::InGame)`.
+     - Wired `game_perf` override into all in-game `apply_perf_profile_for_game_with_hint` call sites (`init`, `sleep/wake`, `pause/resume`, `fast-forward`, `mod.rs` launch).
+  4. **Web Management UI (`crates/flux-web/src/lib.rs`, `fan.rs`, `assets/index.html`)**:
+     - `GET /api/system/hardware` now returns `platform_perf`; `POST /api/system/hardware` accepts and sanitizes `platform_perf` (stripping `"auto"` entries) and re-evaluates fan.
+     - `GET /api/library` returns `perf_override` and `effective_perf` per game.
+     - Added `POST /api/library/game-perf` and wired `rename_game_perf_key` into `/api/roms/rename`.
+     - Updated `#ov-perf-btns`, `#hw-perf`, and `PERF_LABELS` with `auto` (`自动`); added **「按平台自定义性能模式」** rule table in `#sub-hw-perf`; added per-game performance `<select>` in `游戏库` cards.
+     - Added API integration assertions covering `/api/library/game-perf`, `/api/system/hardware` `platform_perf` filtering, and rename persistence.
+  5. **Unified Popup & OSD Animations (`crates/flux-app/src/canvas.rs`, `ui/state.rs`, `ui/render.rs`, `ui/mod.rs`, `ui/ingame.rs`)**:
+     - Added zero-allocation, zero-overhead-when-idle scoped `Canvas::set_draw_transform(dy, alpha)` / `reset_draw_transform()` (full-screen scrims fade alpha without shifting Y).
+     - Added `ease_out_cubic`, `PopupAnim` (`Full`: `160ms` main / `140ms` in-game, `Fast`: `95ms` / `85ms`, `Off`: `0ms`, `+24px -> 0px` slide + alpha), and `OsdAnim` (`Full`: `130ms` enter / `1600ms` hold / `160ms` exit, `Fast`: `80ms` / `90ms`, `Off`: `0ms`, `-18px -> 0px -> -14px`, repeat-press hold reset without replay, exit-fade reversal, and smooth ~70ms bar-fill lerp).
+     - Auto-triggered `PopupAnim` across all 12 main UI overlays (plus `sys_menu` category & `network_page` sub-page transitions), in-game `BACK` pause menu + all sub-modals (`SaveGallery`, `Cheats`, `Guide`, `Netplay`, `HotkeyOverview`, `Remap`), in-game `power_menu`, and `shader_panel`.
+     - Preserved `HW_RENDER` translucent scrim cutout via animated `modal_scrim` alpha passed to `replace_exact_scrim_with_alpha`.
+     - Added `brightness_osd` / `brightness_osd_anim` alongside `volume_osd` / `volume_osd_anim` in both Main UI and In-Game.
+     - All animations settle cleanly into `dirty_frames == 0` / `animating == false` (`0%` idle CPU wakeups).
+- **WSL `cargo test --workspace`**:
+  - `flux-app`: `124 passed; 0 failed` (incl. `popup_and_osd_animations_respect_speed_and_settle_cleanly`, `pause_menu_has_eight_linkslot_items_and_renders_cleanly`, updated `hwctrl` 3-level & `Menu/Paused -> PowerSave` tests)
+  - `flux-mod`: `27 passed; 0 failed` (incl. `Auto`, `cycle_perf_override`, `game_perf > platform_perf > Auto/Global`, `rename_game_perf_key`, legacy `user.toml`)
+  - `flux-web`: `35 passed; 0 failed` (incl. `/api/library/game-perf`, `platform_perf`, updated `Menu -> PowerSave` fan test)
+- **Device Build (`aarch64 --profile device`)**:
+  - `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app` succeeded in `57.54s` with exact baseline **19 warnings (0 new warnings)**.
+- **Pocket AIS Hardware Verification** (deployed only to `/mnt/sdcard/Frontends/fluxui/bin/fluxui`, backup at `/tmp/fluxui_backup/fluxui.pre_pr74`, `/dev/mmcblk0p3` remains `ro`):
+  - Boot log: `OpenGL ES 3.2 ... (requested ES 3.0)`, `FluxUI GLES3 ready: 1024x768`, FTP/SMB up, zero runtime errors.
+  - Menu CPU/GPU stayed cool at `PowerSave`: CPU `schedutil` `408–1008 MHz` (`cur=600 MHz`), GPU `simple_ondemand` `300–400 MHz` (`cur=300 MHz`).
+  - Live Web API `:8080` verified via `adb forward tcp:18080 tcp:8080`:
+    - Served HTML contains `data-perf="auto"`, `perf-plat-section`, `setGamePerf`.
+    - Setting global `perf_profile="max"` + `platform_perf={"dc":"performance","gba":"auto"}`: stripped `"gba":"auto"`, kept Menu CPU max `1008000 kHz` / GPU max `400000000 Hz`, and `fan.effective_perf_profile="power_save"`.
+    - `POST /api/library/game-perf` on `Crazy Taxi (USA)` toggled `"max"` → cleared cleanly (`follow`).
+    - Under `Auto`: `dc` effective=`performance`, `gba` effective=`power_save`.
+    - Under `Balanced`: `dc` effective=`balanced`, `gba` effective=`balanced` (pure fixed tier).
+    - Restored device `user.toml` to `perf_profile = "auto"` with empty `[platform_perf]` and `[game_perf]`.
+  - **Manual visual check recommended**: physical button sweep on Pocket AIS for `Crazy Taxi` in-game `BACK` pause menu live toggle (`跟随平台 (性能)` → `满血` → `2016 MHz / 900 MHz`), `START` quick modal, and popup/OSD animation smoothness in `流畅` / `快速` / `关闭`.
+- **Next Active Owner**: `Gemini-Web` (ready for review; **not merged**).

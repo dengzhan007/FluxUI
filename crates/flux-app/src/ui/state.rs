@@ -242,18 +242,318 @@ pub struct DiscSelectState {
     pub selected_idx: usize,
 }
 
+/// Smooth cubic ease-out (`0 -> 1`, zero overshoot).
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Unified lightweight popup entrance animation for menus, modals, and sub-pages.
+/// Runs with zero allocations and stops ticking as soon as settled (`0%` idle CPU).
+#[derive(Debug, Clone)]
+pub struct PopupAnim {
+    started_at: Option<Instant>,
+    pub max_slide_px: i32,
+}
+
+impl Default for PopupAnim {
+    fn default() -> Self {
+        Self {
+            started_at: None,
+            max_slide_px: 24,
+        }
+    }
+}
+
+impl PopupAnim {
+    pub fn trigger(&mut self, now: Instant) {
+        self.started_at = Some(now);
+    }
+
+    pub fn clear(&mut self) {
+        self.started_at = None;
+    }
+
+    pub fn duration_ms(speed: AnimationSpeed, ingame: bool) -> u64 {
+        match (speed, ingame) {
+            (AnimationSpeed::Off, _) => 0,
+            (AnimationSpeed::Fast, false) => 95,
+            (AnimationSpeed::Fast, true) => 85,
+            (AnimationSpeed::Full, false) => 160,
+            (AnimationSpeed::Full, true) => 140,
+        }
+    }
+
+    /// Returns `(eased_alpha, offset_y_px, still_animating)` for the current timestamp.
+    pub fn sample(&self, now: Instant, speed: AnimationSpeed, ingame: bool) -> (f32, i32, bool) {
+        let Some(started) = self.started_at else {
+            return (1.0, 0, false);
+        };
+        let dur_ms = Self::duration_ms(speed, ingame);
+        if dur_ms == 0 {
+            return (1.0, 0, false);
+        }
+        let elapsed_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+        let raw_t = (elapsed_ms / dur_ms as f32).clamp(0.0, 1.0);
+        let eased = ease_out_cubic(raw_t);
+        let dy = ((1.0 - eased) * self.max_slide_px as f32).round() as i32;
+        (eased, dy, raw_t < 1.0)
+    }
+
+    pub fn is_active(&self, now: Instant, speed: AnimationSpeed, ingame: bool) -> bool {
+        self.sample(now, speed, ingame).2
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OsdPhase {
+    Hidden,
+    Entering,
+    Holding,
+    Exiting,
+}
+
+/// Unified animated OSD pill state (Volume & Brightness) with:
+/// - slide-down fade-in (`-18px -> 0px`, `130/80/0 ms`)
+/// - repeated-press hold reset without replaying entrance (reversing exit fade cleanly)
+/// - smooth bar-fill lerp toward target value (~70 ms settle)
+/// - slide-up fade-out (`0px -> -14px`, `160/90/0 ms`) followed by clean idle state
+#[derive(Debug, Clone)]
+pub struct OsdAnim {
+    phase: OsdPhase,
+    phase_started_at: Instant,
+    hold_until: Instant,
+    pub target_val: u8,
+    pub display_val: f32,
+    alpha_at_phase_start: f32,
+}
+
+impl Default for OsdAnim {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            phase: OsdPhase::Hidden,
+            phase_started_at: now,
+            hold_until: now,
+            target_val: 0,
+            display_val: 0.0,
+            alpha_at_phase_start: 0.0,
+        }
+    }
+}
+
+impl OsdAnim {
+    pub const HOLD_MS: u64 = 1600;
+
+    pub fn enter_ms(speed: AnimationSpeed) -> u64 {
+        match speed {
+            AnimationSpeed::Off => 0,
+            AnimationSpeed::Fast => 80,
+            AnimationSpeed::Full => 130,
+        }
+    }
+
+    pub fn exit_ms(speed: AnimationSpeed) -> u64 {
+        match speed {
+            AnimationSpeed::Off => 0,
+            AnimationSpeed::Fast => 90,
+            AnimationSpeed::Full => 160,
+        }
+    }
+
+    pub fn show(&mut self, value: u8, now: Instant, speed: AnimationSpeed) {
+        let val = value.min(100);
+        let cur_alpha = self.current_alpha(now, speed);
+        self.target_val = val;
+        self.hold_until = now + Duration::from_millis(Self::HOLD_MS);
+
+        match self.phase {
+            OsdPhase::Hidden => {
+                self.display_val = val as f32;
+                if Self::enter_ms(speed) == 0 {
+                    self.phase = OsdPhase::Holding;
+                    self.alpha_at_phase_start = 1.0;
+                } else {
+                    self.phase = OsdPhase::Entering;
+                    self.alpha_at_phase_start = 0.0;
+                }
+                self.phase_started_at = now;
+            }
+            OsdPhase::Entering | OsdPhase::Holding => {
+                // Do not replay entrance on rapid repeat; just reset hold timer.
+                if speed == AnimationSpeed::Off {
+                    self.display_val = val as f32;
+                    self.phase = OsdPhase::Holding;
+                    self.alpha_at_phase_start = 1.0;
+                }
+            }
+            OsdPhase::Exiting => {
+                // Smoothly reverse fade-out back to visible.
+                if Self::enter_ms(speed) == 0 {
+                    self.phase = OsdPhase::Holding;
+                    self.alpha_at_phase_start = 1.0;
+                } else {
+                    self.phase = OsdPhase::Entering;
+                    self.alpha_at_phase_start = cur_alpha;
+                }
+                self.phase_started_at = now;
+            }
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.phase != OsdPhase::Hidden
+    }
+
+    pub fn current_alpha(&self, now: Instant, speed: AnimationSpeed) -> f32 {
+        match self.phase {
+            OsdPhase::Hidden => 0.0,
+            OsdPhase::Holding => 1.0,
+            OsdPhase::Entering => {
+                let dur = Self::enter_ms(speed);
+                if dur == 0 {
+                    1.0
+                } else {
+                    let t = ((now.saturating_duration_since(self.phase_started_at).as_secs_f32()
+                        * 1000.0)
+                        / dur as f32)
+                        .clamp(0.0, 1.0);
+                    let e = ease_out_cubic(t);
+                    self.alpha_at_phase_start + (1.0 - self.alpha_at_phase_start) * e
+                }
+            }
+            OsdPhase::Exiting => {
+                let dur = Self::exit_ms(speed);
+                if dur == 0 {
+                    0.0
+                } else {
+                    let t = ((now.saturating_duration_since(self.phase_started_at).as_secs_f32()
+                        * 1000.0)
+                        / dur as f32)
+                        .clamp(0.0, 1.0);
+                    let e = ease_out_cubic(t);
+                    self.alpha_at_phase_start * (1.0 - e)
+                }
+            }
+        }
+    }
+
+    /// Advance animation state and bar-fill lerp.
+    /// Returns `Some((alpha, offset_y, bar_pct, animating))` while visible, or `None` when hidden.
+    /// `animating` is `true` only while entering, exiting, or lerping the bar fill (`false` during steady hold).
+    pub fn tick(&mut self, now: Instant, dt_secs: f32, speed: AnimationSpeed) -> Option<(f32, i32, f32, bool)> {
+        if self.phase == OsdPhase::Hidden {
+            return None;
+        }
+        // Smooth bar-fill lerp (~70ms settle)
+        let mut bar_moving = false;
+        let target_f = self.target_val as f32;
+        if speed == AnimationSpeed::Off {
+            self.display_val = target_f;
+        } else {
+            let diff = target_f - self.display_val;
+            if diff.abs() > 0.25 {
+                let factor = (1.0 - (-dt_secs.max(0.0) * 48.0).exp()).clamp(0.25, 1.0);
+                self.display_val += diff * factor;
+                bar_moving = true;
+            } else {
+                self.display_val = target_f;
+            }
+        }
+
+        match self.phase {
+            OsdPhase::Hidden => None,
+            OsdPhase::Entering => {
+                let dur = Self::enter_ms(speed);
+                if dur == 0 {
+                    self.phase = OsdPhase::Holding;
+                    Some((1.0, 0, self.display_val, bar_moving))
+                } else {
+                    let t = ((now.saturating_duration_since(self.phase_started_at).as_secs_f32()
+                        * 1000.0)
+                        / dur as f32)
+                        .clamp(0.0, 1.0);
+                    let e = ease_out_cubic(t);
+                    let alpha = self.alpha_at_phase_start + (1.0 - self.alpha_at_phase_start) * e;
+                    let dy = -((1.0 - alpha) * 18.0).round() as i32;
+                    if t >= 1.0 {
+                        self.phase = OsdPhase::Holding;
+                        self.alpha_at_phase_start = 1.0;
+                    }
+                    Some((alpha, dy, self.display_val, t < 1.0 || bar_moving))
+                }
+            }
+            OsdPhase::Holding => {
+                if now >= self.hold_until {
+                    if Self::exit_ms(speed) == 0 {
+                        self.phase = OsdPhase::Hidden;
+                        None
+                    } else {
+                        self.phase = OsdPhase::Exiting;
+                        self.phase_started_at = now;
+                        self.alpha_at_phase_start = 1.0;
+                        Some((1.0, 0, self.display_val, true))
+                    }
+                } else {
+                    Some((1.0, 0, self.display_val, bar_moving))
+                }
+            }
+            OsdPhase::Exiting => {
+                let dur = Self::exit_ms(speed);
+                if dur == 0 {
+                    self.phase = OsdPhase::Hidden;
+                    None
+                } else {
+                    let t = ((now.saturating_duration_since(self.phase_started_at).as_secs_f32()
+                        * 1000.0)
+                        / dur as f32)
+                        .clamp(0.0, 1.0);
+                    let e = ease_out_cubic(t);
+                    let alpha = self.alpha_at_phase_start * (1.0 - e);
+                    let dy = -((1.0 - alpha) * 14.0).round() as i32;
+                    if t >= 1.0 {
+                        self.phase = OsdPhase::Hidden;
+                        None
+                    } else {
+                        Some((alpha, dy, self.display_val, true))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn sample(&self, now: Instant, speed: AnimationSpeed) -> Option<(f32, i32, f32)> {
+        if self.phase == OsdPhase::Hidden {
+            return None;
+        }
+        let alpha = self.current_alpha(now, speed);
+        let dy = match self.phase {
+            OsdPhase::Entering => -((1.0 - alpha) * 18.0).round() as i32,
+            OsdPhase::Exiting => -((1.0 - alpha) * 14.0).round() as i32,
+            _ => 0,
+        };
+        Some((alpha, dy, self.display_val))
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.phase = OsdPhase::Hidden;
+    }
+}
+
 /// linkSlot-aligned `START` quick modal on the main screen:
-/// switches core, switches cloud sync profile/method, toggles sync scope, or triggers manual sync (`A` / `Y`).
+/// switches core, platform/game perf mode, cloud sync profile/method, sync scope, or triggers manual sync (`A` / `Y`).
 #[derive(Debug, Clone)]
 pub struct StartQuickModalState {
     pub platform: PlatformDef,
     pub game: Option<GameEntry>,
-    /// 0 = 当前核心, 1 = 云存档方式, 2 = 云同步内容, 3 = 立即手动云同步
+    /// 0 = 当前核心, 1 = 平台性能模式, 2 = 当前游戏性能, 3 = 云存档方式, 4 = 云同步内容, 5 = 立即手动云同步
     pub selected_idx: usize,
 }
 
 impl StartQuickModalState {
-    pub const ITEM_COUNT: usize = 4;
+    pub const ITEM_COUNT: usize = 6;
 
     pub fn new(platform: PlatformDef, game: Option<GameEntry>) -> Self {
         Self {
@@ -467,6 +767,11 @@ pub struct AppState {
     pub emmc_hook_status: EmmcHookStatus,
     pub system_volume: u8,
     pub volume_osd: Option<(u8, Instant)>,
+    pub volume_osd_anim: OsdAnim,
+    pub brightness_osd: Option<(u8, Instant)>,
+    pub brightness_osd_anim: OsdAnim,
+    pub popup_anim: PopupAnim,
+    pub active_overlay_key: u16,
     pub user_prefs: UserPrefs,
     pub user_prefs_path: Option<PathBuf>,
     pub play_stats: PlayStatsStore,
@@ -698,6 +1003,11 @@ impl AppState {
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume,
             volume_osd: None,
+            volume_osd_anim: OsdAnim::default(),
+            brightness_osd: None,
+            brightness_osd_anim: OsdAnim::default(),
+            popup_anim: PopupAnim::default(),
+            active_overlay_key: 0,
             user_prefs,
             user_prefs_path,
             play_stats,
@@ -859,6 +1169,11 @@ impl AppState {
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
             volume_osd: None,
+            volume_osd_anim: OsdAnim::default(),
+            brightness_osd: None,
+            brightness_osd_anim: OsdAnim::default(),
+            popup_anim: PopupAnim::default(),
+            active_overlay_key: 0,
             user_prefs: UserPrefs::default(),
             user_prefs_path: None,
             play_stats: PlayStatsStore::default(),
@@ -1718,6 +2033,10 @@ impl AppState {
         let cur = self.user_prefs.effective_brightness_pct() as i16;
         let next = (cur + delta as i16).clamp(5, 100) as u8;
         self.user_prefs.brightness_pct = Some(next);
+        let now = Instant::now();
+        let speed = self.effective_anim_speed();
+        self.brightness_osd = Some((next, now + Duration::from_millis(OsdAnim::HOLD_MS + OsdAnim::exit_ms(speed))));
+        self.brightness_osd_anim.show(next, now, speed);
         super::hwctrl::apply_backlight_pct(next);
         self.save_user_prefs();
     }
@@ -1805,6 +2124,82 @@ impl AppState {
         self.save_user_prefs();
     }
 
+    pub fn global_perf_display_label(&self) -> &'static str {
+        if self.user_prefs.perf_profile == flux_mod::PerfProfile::Auto {
+            "自动 (按平台)"
+        } else {
+            self.user_prefs.perf_profile.label()
+        }
+    }
+
+    pub fn cycle_platform_perf(
+        &mut self,
+        platform_id: &str,
+        dir: i8,
+    ) -> Option<flux_mod::PerfProfile> {
+        let key = platform_id.trim().to_ascii_lowercase();
+        let cur = self.user_prefs.platform_perf_override(&key);
+        let next = flux_mod::cycle_perf_override(cur, dir);
+        match next {
+            Some(p) => {
+                self.user_prefs.platform_perf.insert(key, p);
+            }
+            None => {
+                self.user_prefs.platform_perf.remove(&key);
+                self.user_prefs.platform_perf.remove(platform_id);
+            }
+        }
+        self.save_user_prefs();
+        next
+    }
+
+    pub fn cycle_game_perf(&mut self, rom_path: &str, dir: i8) -> Option<flux_mod::PerfProfile> {
+        let cur = self.user_prefs.game_perf_override(rom_path);
+        let next = flux_mod::cycle_perf_override(cur, dir);
+        match next {
+            Some(p) => {
+                self.user_prefs
+                    .game_perf
+                    .insert(rom_path.to_string(), p);
+            }
+            None => {
+                self.user_prefs.game_perf.remove(rom_path);
+            }
+        }
+        self.save_user_prefs();
+        next
+    }
+
+    pub fn platform_perf_override_label(&self, platform: &PlatformDef) -> String {
+        if let Some(ov) = self.user_prefs.platform_perf_override(&platform.id) {
+            ov.label().to_string()
+        } else {
+            let hint = platform
+                .perf_profile
+                .as_deref()
+                .and_then(flux_mod::PerfProfile::from_str_opt);
+            let eff = self
+                .user_prefs
+                .effective_perf_profile_with_hint(&platform.id, hint);
+            format!("跟随全局 ({})", eff.label())
+        }
+    }
+
+    pub fn game_perf_override_label(&self, platform: &PlatformDef, rom_path: &str) -> String {
+        if let Some(ov) = self.user_prefs.game_perf_override(rom_path) {
+            ov.label().to_string()
+        } else {
+            let hint = platform
+                .perf_profile
+                .as_deref()
+                .and_then(flux_mod::PerfProfile::from_str_opt);
+            let eff = self
+                .user_prefs
+                .effective_perf_profile_for_game(&platform.id, None, hint);
+            format!("跟随平台 ({})", eff.label())
+        }
+    }
+
     pub fn cycle_fast_forward_speed(&mut self, dir: i8) {
         self.user_prefs.cycle_fast_forward_speed(dir as i32);
         self.save_user_prefs();
@@ -1818,7 +2213,10 @@ impl AppState {
     pub fn adjust_volume(&mut self, delta: i8) {
         let next = (self.system_volume as i16 + delta as i16).clamp(0, 100) as u8;
         self.system_volume = next;
-        self.volume_osd = Some((next, Instant::now() + Duration::from_millis(1500)));
+        let now = Instant::now();
+        let speed = self.effective_anim_speed();
+        self.volume_osd = Some((next, now + Duration::from_millis(OsdAnim::HOLD_MS + OsdAnim::exit_ms(speed))));
+        self.volume_osd_anim.show(next, now, speed);
         apply_rk817_volume_async(next);
     }
 
@@ -3012,9 +3410,61 @@ mod tests {
         let mut m = StartQuickModalState::new(gba, None);
         assert_eq!(m.selected_idx, 0);
         m.move_up();
-        assert_eq!(m.selected_idx, 3);
+        assert_eq!(m.selected_idx, StartQuickModalState::ITEM_COUNT - 1);
         m.move_down();
         assert_eq!(m.selected_idx, 0);
+    }
+
+    #[test]
+    fn popup_and_osd_animations_respect_speed_and_settle_cleanly() {
+        let t0 = Instant::now();
+        let mut pop = PopupAnim::default();
+        pop.trigger(t0);
+
+        // Off snaps instantaneously
+        let (a_off, dy_off, active_off) = pop.sample(t0, AnimationSpeed::Off, false);
+        assert_eq!((a_off, dy_off, active_off), (1.0, 0, false));
+
+        // Full starts slid down + transparent, eases smoothly, and settles at 160ms
+        let (a0, dy0, act0) = pop.sample(t0, AnimationSpeed::Full, false);
+        assert!(act0 && a0 < 0.05 && dy0 == 24);
+        let (a_mid, dy_mid, act_mid) =
+            pop.sample(t0 + Duration::from_millis(80), AnimationSpeed::Full, false);
+        assert!(act_mid && a_mid > 0.8 && dy_mid < 6);
+        let (a_end, dy_end, act_end) =
+            pop.sample(t0 + Duration::from_millis(170), AnimationSpeed::Full, false);
+        assert_eq!((a_end, dy_end, act_end), (1.0, 0, false));
+
+        // OSD enter, repeat hold reset (no replay), lerp, and exit fade to None
+        let mut osd = OsdAnim::default();
+        osd.show(50, t0, AnimationSpeed::Full);
+        let s0 = osd.tick(t0, 0.016, AnimationSpeed::Full).unwrap();
+        assert!(s0.3 && s0.1 == -18);
+        let s_hold = osd
+            .tick(t0 + Duration::from_millis(200), 0.016, AnimationSpeed::Full)
+            .unwrap();
+        assert!(!s_hold.3 && (s_hold.0 - 1.0).abs() < 0.001 && s_hold.1 == 0);
+        // Repeat press updates target smoothly without replaying enter
+        osd.show(60, t0 + Duration::from_millis(300), AnimationSpeed::Full);
+        let s_rep = osd
+            .tick(t0 + Duration::from_millis(316), 0.016, AnimationSpeed::Full)
+            .unwrap();
+        assert!(s_rep.3 && s_rep.1 == 0 && s_rep.2 > 50.0 && s_rep.2 < 60.0);
+        // Expire hold -> exit phase -> hidden (None)
+        let s_exit = osd
+            .tick(t0 + Duration::from_millis(2000), 0.016, AnimationSpeed::Full)
+            .unwrap();
+        assert!(s_exit.3);
+        let s_done = osd.tick(t0 + Duration::from_millis(2200), 0.016, AnimationSpeed::Full);
+        assert!(s_done.is_none());
+
+        // Off mode clears immediately after hold
+        osd.show(80, t0, AnimationSpeed::Off);
+        let off_hold = osd.tick(t0, 0.016, AnimationSpeed::Off).unwrap();
+        assert_eq!((off_hold.0, off_hold.1, off_hold.2, off_hold.3), (1.0, 0, 80.0, false));
+        assert!(osd
+            .tick(t0 + Duration::from_millis(OsdAnim::HOLD_MS + 10), 0.016, AnimationSpeed::Off)
+            .is_none());
     }
 
     #[test]

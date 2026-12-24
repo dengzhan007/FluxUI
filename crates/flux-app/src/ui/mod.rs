@@ -625,11 +625,28 @@ pub fn run_ui(
             }
         }
 
-        if let Some((_, until)) = &state.volume_osd {
-            if Instant::now() >= *until {
-                state.volume_osd = None;
-                dirty_frames = dirty_frames.max(2);
+        let osd_now = Instant::now();
+        let osd_speed = state.effective_anim_speed();
+        let mut osd_animating = false;
+        let prev_vol_vis = state.volume_osd_anim.is_visible();
+        let vol_res = state.volume_osd_anim.tick(osd_now, 0.016, osd_speed);
+        if let Some((_, _, _, mv)) = vol_res {
+            if mv {
+                osd_animating = true;
             }
+        } else if prev_vol_vis || state.volume_osd.is_some() {
+            state.volume_osd = None;
+            dirty_frames = dirty_frames.max(2);
+        }
+        let prev_bri_vis = state.brightness_osd_anim.is_visible();
+        let bri_res = state.brightness_osd_anim.tick(osd_now, 0.016, osd_speed);
+        if let Some((_, _, _, mv)) = bri_res {
+            if mv {
+                osd_animating = true;
+            }
+        } else if prev_bri_vis || state.brightness_osd.is_some() {
+            state.brightness_osd = None;
+            dirty_frames = dirty_frames.max(2);
         }
 
         if let Some((_, until)) = &state.jump_osd {
@@ -666,8 +683,66 @@ pub fn run_ui(
             AnimationSpeed::Fast => 0.22,
             AnimationSpeed::Full => 0.14,
         };
-        let mut animating = false;
-        let mut interactive_animating = false;
+        let mut animating = osd_animating;
+        let mut interactive_animating = osd_animating;
+
+        // Auto-trigger unified popup animation whenever any of the 12 main UI overlays opens
+        // or switches sub-page inside `sys_menu` / `network_page`.
+        let next_overlay_key: u16 = if state.power_menu.open {
+            12
+        } else if state.emmc_hook_modal.is_some() {
+            11
+        } else if state.cloud_sync_overlay.is_some() {
+            10
+        } else if state.guide_reader.is_some() {
+            9
+        } else if state.game_detail.is_some() {
+            8
+        } else if state.start_modal.is_some() {
+            7
+        } else if state.disc_select.is_some() {
+            6
+        } else if state.search_modal.is_some() {
+            5
+        } else if state.info_modal.is_some() {
+            4
+        } else if state.network_page != NetworkPage::None {
+            let sub = match state.network_page {
+                NetworkPage::Wifi => 1,
+                NetworkPage::WifiSaved => 2,
+                NetworkPage::WifiOsk => 3,
+                NetworkPage::Bluetooth => 4,
+                NetworkPage::None => 0,
+            };
+            0x0300 | sub
+        } else if state.sys_menu.open {
+            let sub = state
+                .sys_menu
+                .active_category
+                .map(|c| c as u16 + 1)
+                .unwrap_or(0);
+            0x0200 | sub
+        } else if state.show_grid {
+            1
+        } else {
+            0
+        };
+        if next_overlay_key != state.active_overlay_key {
+            state.active_overlay_key = next_overlay_key;
+            if next_overlay_key != 0 {
+                state.popup_anim.trigger(now_tick);
+            } else {
+                state.popup_anim.clear();
+            }
+            dirty_frames = dirty_frames.max(2);
+        }
+        if state
+            .popup_anim
+            .is_active(now_tick, state.effective_anim_speed(), false)
+        {
+            animating = true;
+            interactive_animating = true;
+        }
         let mut cloud_sfx: Option<SfxKind> = None;
         let mut cloud_finished = false;
         if let Some(ov) = state.cloud_sync_overlay.as_mut() {
@@ -1339,10 +1414,23 @@ pub fn run_ui(
                                     }
                                 }
                                 1 => {
-                                    state.cycle_cloud_profile(dir);
+                                    state.cycle_platform_perf(&sm.platform.id, dir);
+                                    let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, None);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 2 => {
+                                    if let Some(ref g) = sm.game {
+                                        state.cycle_game_perf(&g.rom_path.to_string_lossy(), dir);
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                3 => {
+                                    state.cycle_cloud_profile(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                4 => {
                                     state.toggle_cloud_sync_states();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
@@ -1366,14 +1454,27 @@ pub fn run_ui(
                                     }
                                 }
                                 1 => {
-                                    state.cycle_cloud_profile(1);
+                                    state.cycle_platform_perf(&sm.platform.id, 1);
+                                    let _ = flux_web::fan::apply_fan_for_user(&state.user_prefs, None);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 2 => {
+                                    if let Some(ref g) = sm.game {
+                                        state.cycle_game_perf(&g.rom_path.to_string_lossy(), 1);
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                    }
+                                }
+                                3 => {
+                                    state.cycle_cloud_profile(1);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                4 => {
                                     state.toggle_cloud_sync_states();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
-                                3 => {
+                                5 => {
                                     state.start_modal = None;
                                     let title = sm.game.as_ref().map(|g| g.title.clone());
                                     match state.start_manual_cloud_sync(
@@ -2999,9 +3100,13 @@ fn launch_game_now_opts(
     } else {
         hwctrl::PerfContext::InGame
     };
-    hwctrl::apply_perf_profile_for_platform_with_hint(
+    let game_perf_ov = state
+        .user_prefs
+        .game_perf_override(&game.rom_path.to_string_lossy());
+    hwctrl::apply_perf_profile_for_game_with_hint(
         state.user_prefs.perf_profile,
-        state.user_prefs.platform_perf.get(&platform.id).copied(),
+        state.user_prefs.platform_perf_override(&platform.id),
+        game_perf_ov,
         platform_perf_hint,
         &platform.id,
         initial_perf_ctx,
@@ -3393,11 +3498,12 @@ fn launch_game_now_opts(
                     (core, None)
                 };
 
-                // Drop from `GameLoad` (2016 MHz) back to the platform's `InGame` profile once
+                // Drop from `GameLoad` (2016 MHz) back to the game/platform's `InGame` profile once
                 // core loading and prewarm (`.resume.state` + first frame) are complete.
-                hwctrl::apply_perf_profile_for_platform_with_hint(
+                hwctrl::apply_perf_profile_for_game_with_hint(
                     state.user_prefs.perf_profile,
-                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    state.user_prefs.platform_perf_override(&platform.id),
+                    state.user_prefs.game_perf_override(&game.rom_path.to_string_lossy()),
                     platform_perf_hint,
                     &platform.id,
                     hwctrl::PerfContext::InGame,
@@ -3451,9 +3557,10 @@ fn launch_game_now_opts(
                 return Ok(());
             }
             Err(err) => {
-                hwctrl::apply_perf_profile_for_platform_with_hint(
+                hwctrl::apply_perf_profile_for_game_with_hint(
                     state.user_prefs.perf_profile,
-                    state.user_prefs.platform_perf.get(&platform.id).copied(),
+                    state.user_prefs.platform_perf_override(&platform.id),
+                    state.user_prefs.game_perf_override(&game.rom_path.to_string_lossy()),
                     platform_perf_hint,
                     &platform.id,
                     hwctrl::PerfContext::InGame,

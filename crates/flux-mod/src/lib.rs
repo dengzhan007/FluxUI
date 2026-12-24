@@ -2054,16 +2054,25 @@ impl DpadDebounceTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfProfile {
-    PowerSave,
     #[default]
+    Auto,
+    PowerSave,
     Balanced,
     Performance,
     Max,
 }
 
 impl PerfProfile {
+    pub const FIXED_TIERS: [PerfProfile; 4] = [
+        Self::PowerSave,
+        Self::Balanced,
+        Self::Performance,
+        Self::Max,
+    ];
+
     pub fn from_str_opt(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
             "power_save" | "powersave" => Some(Self::PowerSave),
             "balanced" => Some(Self::Balanced),
             "performance" | "perf" => Some(Self::Performance),
@@ -2072,8 +2081,19 @@ impl PerfProfile {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PowerSave => "power_save",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+            Self::Max => "max",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "自动",
             Self::PowerSave => "省电",
             Self::Balanced => "均衡",
             Self::Performance => "性能",
@@ -2082,8 +2102,14 @@ impl PerfProfile {
     }
 
     pub fn cycle(self, dir: i8) -> Self {
-        let all = [Self::PowerSave, Self::Balanced, Self::Performance, Self::Max];
-        let idx = all.iter().position(|&p| p == self).unwrap_or(1);
+        let all = [
+            Self::Auto,
+            Self::PowerSave,
+            Self::Balanced,
+            Self::Performance,
+            Self::Max,
+        ];
+        let idx = all.iter().position(|&p| p == self).unwrap_or(0);
         let next = if dir < 0 {
             if idx == 0 { all.len() - 1 } else { idx - 1 }
         } else {
@@ -2091,6 +2117,30 @@ impl PerfProfile {
         };
         all[next]
     }
+}
+
+/// Cycle an optional per-platform or per-game performance override:
+/// `None <-> PowerSave <-> Balanced <-> Performance <-> Max`.
+/// `Some(PerfProfile::Auto)` is treated identically to `None` (follow parent).
+pub fn cycle_perf_override(current: Option<PerfProfile>, dir: i8) -> Option<PerfProfile> {
+    let cur = match current {
+        Some(PerfProfile::Auto) => None,
+        other => other,
+    };
+    let all: [Option<PerfProfile>; 5] = [
+        None,
+        Some(PerfProfile::PowerSave),
+        Some(PerfProfile::Balanced),
+        Some(PerfProfile::Performance),
+        Some(PerfProfile::Max),
+    ];
+    let idx = all.iter().position(|&p| p == cur).unwrap_or(0);
+    let next = if dir < 0 {
+        if idx == 0 { all.len() - 1 } else { idx - 1 }
+    } else {
+        (idx + 1) % all.len()
+    };
+    all[next]
 }
 
 fn default_fast_forward_speed() -> u8 {
@@ -2190,6 +2240,8 @@ pub struct UserPrefs {
     pub perf_profile: PerfProfile,
     #[serde(default)]
     pub platform_perf: BTreeMap<String, PerfProfile>,
+    #[serde(default)]
+    pub game_perf: BTreeMap<String, PerfProfile>,
     #[serde(default = "default_fast_forward_speed")]
     pub fast_forward_speed: u8,
     #[serde(default)]
@@ -2274,8 +2326,9 @@ impl Default for UserPrefs {
             led_brightness: 3,
             led_effect: LedEffect::Solid,
             dpad_debounce: DpadDebounceTier::Off,
-            perf_profile: PerfProfile::Balanced,
+            perf_profile: PerfProfile::Auto,
             platform_perf: BTreeMap::new(),
+            game_perf: BTreeMap::new(),
             fast_forward_speed: default_fast_forward_speed(),
             bgm_enabled: false,
             bgm_volume: default_bgm_volume(),
@@ -2296,8 +2349,8 @@ impl Default for UserPrefs {
     }
 }
 
-/// Built-in per-platform default performance profile when global mode is `Balanced`
-/// and the user has not set a manual `user_prefs.platform_perf[platform_id]` override.
+/// Built-in per-platform default performance profile when global mode is `Auto`
+/// and the user has not set a manual `game_perf` or `platform_perf` override.
 pub fn default_platform_perf(platform_id: &str) -> PerfProfile {
     match platform_id.trim().to_ascii_lowercase().as_str() {
         "psp" | "dc" | "ss" | "saturn" | "n64" | "naomi" | "atomiswave" | "ps2" | "3ds" | "gc"
@@ -2428,31 +2481,68 @@ impl UserPrefs {
         self.led_brightness.clamp(1, 4)
     }
 
+    /// Look up a non-`Auto` per-platform performance override (case-insensitive).
+    pub fn platform_perf_override(&self, platform_id: &str) -> Option<PerfProfile> {
+        if let Some(&ov) = self.platform_perf.get(platform_id) {
+            if ov != PerfProfile::Auto {
+                return Some(ov);
+            }
+        }
+        let lower = platform_id.trim().to_ascii_lowercase();
+        if lower != platform_id {
+            if let Some(&ov) = self.platform_perf.get(&lower) {
+                if ov != PerfProfile::Auto {
+                    return Some(ov);
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up a non-`Auto` per-game performance override.
+    pub fn game_perf_override(&self, rom_path: &str) -> Option<PerfProfile> {
+        self.game_perf
+            .get(rom_path)
+            .copied()
+            .filter(|&p| p != PerfProfile::Auto)
+    }
+
+    /// Resolve effective in-game performance profile with strict 3-level precedence:
+    /// 1. User per-game override (`user.toml` `game_perf[rom_path]`, ignoring `Auto`)
+    /// 2. User per-platform override (`user.toml` `platform_perf[platform_id]`, ignoring `Auto`)
+    /// 3. If global `perf_profile == Auto`: Mod/custom `PlatformDef.perf_profile` → built-in `default_platform_perf(platform_id)`
+    /// 4. Else fixed global `perf_profile` (`PowerSave` / `Balanced` / `Performance` / `Max`)
+    pub fn effective_perf_profile_for_game(
+        &self,
+        platform_id: &str,
+        rom_path: Option<&str>,
+        platform_default: Option<PerfProfile>,
+    ) -> PerfProfile {
+        if let Some(rp) = rom_path {
+            if let Some(ov) = self.game_perf_override(rp) {
+                return ov;
+            }
+        }
+        if let Some(ov) = self.platform_perf_override(platform_id) {
+            return ov;
+        }
+        if self.perf_profile == PerfProfile::Auto {
+            platform_default
+                .filter(|&p| p != PerfProfile::Auto)
+                .unwrap_or_else(|| default_platform_perf(platform_id))
+        } else {
+            self.perf_profile
+        }
+    }
+
     /// Resolve effective performance profile for `platform_id` with an optional Mod/custom-platform
-    /// default hint (`PlatformDef.perf_profile`):
-    /// 1. User per-platform override (`user.toml` `platform_perf[platform_id]`)
-    /// 2. Mod/custom platform declared `perf_profile` (when global `perf_profile == Balanced`)
-    /// 3. Built-in `default_platform_perf(platform_id)` (when global `perf_profile == Balanced`)
-    /// 4. Global `perf_profile` (or `Balanced` fallback)
+    /// default hint (`PlatformDef.perf_profile`).
     pub fn effective_perf_profile_with_hint(
         &self,
         platform_id: &str,
         platform_default: Option<PerfProfile>,
     ) -> PerfProfile {
-        if let Some(&override_prof) = self.platform_perf.get(platform_id) {
-            return override_prof;
-        }
-        let lower = platform_id.trim().to_ascii_lowercase();
-        if lower != platform_id {
-            if let Some(&override_prof) = self.platform_perf.get(&lower) {
-                return override_prof;
-            }
-        }
-        if self.perf_profile == PerfProfile::Balanced {
-            platform_default.unwrap_or_else(|| default_platform_perf(platform_id))
-        } else {
-            self.perf_profile
-        }
+        self.effective_perf_profile_for_game(platform_id, None, platform_default)
     }
 
     pub fn effective_perf_profile(&self, platform_id: &str) -> PerfProfile {
@@ -2461,7 +2551,8 @@ impl UserPrefs {
 
     /// Resolve and evaluate target PWM fan duty (`0..=100`) with stop-spin hysteresis and optional
     /// Mod/custom-platform `perf_profile` hint.
-    /// When in menu under global `Balanced`, resolves effective perf to `PowerSave` to match `hwctrl`.
+    /// When in menu (`active_platform = None`), always resolves effective perf to `PowerSave`
+    /// to keep FluxUI cool and match `hwctrl`.
     pub fn evaluate_fan_for_with_hint(
         &self,
         active_platform: Option<&str>,
@@ -2473,13 +2564,7 @@ impl UserPrefs {
             Some(pid) if !pid.trim().is_empty() => {
                 self.effective_perf_profile_with_hint(pid, platform_default_perf)
             }
-            _ => {
-                if self.perf_profile == PerfProfile::Balanced {
-                    PerfProfile::PowerSave
-                } else {
-                    self.perf_profile
-                }
-            }
+            _ => PerfProfile::PowerSave,
         };
         self.fan.evaluate_duty_pct_for_with_hysteresis(
             active_platform,
@@ -2567,6 +2652,19 @@ impl UserPrefs {
         }
         if let Some(val) = self.game_controls.remove(old_path) {
             self.game_controls.insert(new_path.to_string(), val);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Migrate a per-game performance override when its ROM file is renamed on disk.
+    pub fn rename_game_perf_key(&mut self, old_path: &str, new_path: &str) -> bool {
+        if old_path == new_path {
+            return false;
+        }
+        if let Some(val) = self.game_perf.remove(old_path) {
+            self.game_perf.insert(new_path.to_string(), val);
             true
         } else {
             false
@@ -3255,25 +3353,34 @@ priority = 200
             assert_eq!(default_platform_perf(id), PerfProfile::Balanced, "{id}");
         }
 
+        assert_eq!(PerfProfile::from_str_opt("auto"), Some(PerfProfile::Auto));
         assert_eq!(PerfProfile::from_str_opt("power_save"), Some(PerfProfile::PowerSave));
         assert_eq!(PerfProfile::from_str_opt("BALANCED"), Some(PerfProfile::Balanced));
         assert_eq!(PerfProfile::from_str_opt("performance"), Some(PerfProfile::Performance));
         assert_eq!(PerfProfile::from_str_opt("max"), Some(PerfProfile::Max));
         assert_eq!(PerfProfile::from_str_opt("unknown"), None);
 
+        assert_eq!(PerfProfile::Auto.cycle(1), PerfProfile::PowerSave);
         assert_eq!(PerfProfile::PowerSave.cycle(1), PerfProfile::Balanced);
         assert_eq!(PerfProfile::Performance.cycle(1), PerfProfile::Max);
-        assert_eq!(PerfProfile::Max.cycle(1), PerfProfile::PowerSave);
-        assert_eq!(PerfProfile::PowerSave.cycle(-1), PerfProfile::Max);
+        assert_eq!(PerfProfile::Max.cycle(1), PerfProfile::Auto);
+        assert_eq!(PerfProfile::Auto.cycle(-1), PerfProfile::Max);
+        assert_eq!(PerfProfile::Auto.label(), "自动");
         assert_eq!(PerfProfile::Max.label(), "满血");
 
+        // Override cycler: None <-> PowerSave <-> Balanced <-> Performance <-> Max
+        assert_eq!(cycle_perf_override(None, 1), Some(PerfProfile::PowerSave));
+        assert_eq!(cycle_perf_override(Some(PerfProfile::Auto), 1), Some(PerfProfile::PowerSave));
+        assert_eq!(cycle_perf_override(Some(PerfProfile::Max), 1), None);
+        assert_eq!(cycle_perf_override(None, -1), Some(PerfProfile::Max));
+
         let mut prefs = UserPrefs::default();
-        assert_eq!(prefs.perf_profile, PerfProfile::Balanced);
+        assert_eq!(prefs.perf_profile, PerfProfile::Auto);
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Performance);
         assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::PowerSave);
         assert_eq!(prefs.effective_perf_profile("ps1"), PerfProfile::Balanced);
 
-        // Mod-added platform hint overrides built-in fallback under Balanced
+        // Mod-added platform hint overrides built-in fallback under Auto
         assert_eq!(prefs.effective_perf_profile_with_hint("psv", None), PerfProfile::Balanced);
         assert_eq!(
             prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
@@ -3289,12 +3396,35 @@ priority = 200
             prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
             PerfProfile::Performance
         );
+        // Per-game override beats per-platform override
+        prefs.game_perf.insert("/roms/psv/a.vpk".into(), PerfProfile::Max);
+        assert_eq!(
+            prefs.effective_perf_profile_for_game("psv", Some("/roms/psv/a.vpk"), Some(PerfProfile::PowerSave)),
+            PerfProfile::Max
+        );
+        assert!(prefs.rename_game_perf_key("/roms/psv/a.vpk", "/roms/psv/b.vpk"));
+        assert_eq!(prefs.game_perf.get("/roms/psv/a.vpk"), None);
+        assert_eq!(prefs.game_perf.get("/roms/psv/b.vpk"), Some(&PerfProfile::Max));
+        prefs.game_perf.clear();
         prefs.platform_perf.remove("psv");
 
-        // Menu under Balanced resolves fan effective perf to PowerSave
+        // Menu always resolves fan effective perf to PowerSave regardless of global mode
         let (_, menu_target) = prefs.evaluate_fan_for(None, Some(45.0));
         assert_eq!(menu_target.effective_perf, PerfProfile::PowerSave);
+        prefs.perf_profile = PerfProfile::Max;
+        let (_, menu_target_max) = prefs.evaluate_fan_for(None, Some(45.0));
+        assert_eq!(menu_target_max.effective_perf, PerfProfile::PowerSave);
 
+        // Balanced is now a pure fixed tier (does NOT auto-tier dc/gba)
+        prefs.perf_profile = PerfProfile::Balanced;
+        assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Balanced);
+        assert_eq!(prefs.effective_perf_profile("gba"), PerfProfile::Balanced);
+        assert_eq!(
+            prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
+            PerfProfile::Balanced
+        );
+
+        prefs.perf_profile = PerfProfile::Auto;
         prefs.platform_perf.insert("dc".into(), PerfProfile::Balanced);
         prefs.platform_perf.insert("gba".into(), PerfProfile::Max);
         assert_eq!(prefs.effective_perf_profile("dc"), PerfProfile::Balanced);
@@ -3307,6 +3437,11 @@ priority = 200
             prefs.effective_perf_profile_with_hint("psv", Some(PerfProfile::Max)),
             PerfProfile::PowerSave
         );
+
+        // Backward compatibility: legacy user.toml without game_perf & with perf_profile = "balanced"
+        let legacy: UserPrefs = toml::from_str("perf_profile = \"balanced\"\n").unwrap();
+        assert_eq!(legacy.perf_profile, PerfProfile::Balanced);
+        assert!(legacy.game_perf.is_empty());
     }
 
     #[test]

@@ -307,9 +307,54 @@ pub struct Canvas {
     symbol_fallback_fonts: Vec<(PathBuf, FontArc)>,
     fallback_fonts: Vec<FontArc>,
     glyph_cache: HashMap<(char, u16), RasterizedGlyph>,
+    /// Optional scoped Y-offset applied to modal/OSD draw calls (0 when inactive).
+    draw_y_offset: i32,
+    /// Optional scoped alpha multiplier `0..=255` applied to modal/OSD draw calls (255 when inactive).
+    draw_alpha_mul: u8,
 }
 
 impl Canvas {
+    /// Set a temporary Y-offset and alpha multiplier for popup/OSD entrance/exit animations.
+    /// Full-screen scrim `fill_rect(0, 0, SCREEN_W, SCREEN_H, ..)` fades alpha without shifting Y.
+    #[inline]
+    pub fn set_draw_transform(&mut self, dy: i32, alpha: f32) {
+        self.draw_y_offset = dy;
+        self.draw_alpha_mul = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+
+    #[inline]
+    pub fn reset_draw_transform(&mut self) {
+        self.draw_y_offset = 0;
+        self.draw_alpha_mul = 255;
+    }
+
+    #[inline]
+    fn scale_color_alpha(&self, color: u32) -> u32 {
+        if self.draw_alpha_mul == 255 {
+            return color;
+        }
+        let a = div255(((color >> 24) & 0xFF) * self.draw_alpha_mul as u32);
+        (a << 24) | (color & 0x00FF_FFFF)
+    }
+
+    #[inline]
+    fn blend_src_with_alpha(&self, dst: u32, src: u32) -> u32 {
+        if self.draw_alpha_mul == 255 {
+            if (src >> 24) == 255 {
+                src
+            } else {
+                blend_pixel(dst, src)
+            }
+        } else {
+            let scaled = self.scale_color_alpha(src);
+            if (scaled >> 24) == 0 {
+                dst
+            } else {
+                blend_pixel(dst, scaled)
+            }
+        }
+    }
+
     pub fn new() -> Self {
         let (font, primary_path) = load_system_font(None);
         let canonical_primary = primary_path.as_deref().map(canonical_or_owned);
@@ -325,6 +370,8 @@ impl Canvas {
             symbol_fallback_fonts,
             fallback_fonts: Vec::new(),
             glyph_cache: HashMap::with_capacity(512),
+            draw_y_offset: 0,
+            draw_alpha_mul: 255,
         };
         canvas.rebuild_fallback_fonts();
         eprintln!(
@@ -608,9 +655,15 @@ impl Canvas {
         radius: i32,
         strength: f32,
     ) {
+        let strength = if self.draw_alpha_mul == 255 {
+            strength
+        } else {
+            strength * (self.draw_alpha_mul as f32 / 255.0)
+        };
         if strength <= 0.01 || w <= 0 || h <= 0 {
             return;
         }
+        let y = y + self.draw_y_offset;
         let cut_r = radius.min(w / 2).min(h / 2).max(0);
         let cut_x0 = (x + cut_r).max(0) as usize;
         let cut_x1 = (x + w - cut_r).min(SCREEN_W as i32).max(0) as usize;
@@ -672,6 +725,14 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return;
         }
+        let is_fullscreen_scrim =
+            x == 0 && y == 0 && w == SCREEN_W as i32 && h == SCREEN_H as i32;
+        let y = if is_fullscreen_scrim {
+            y
+        } else {
+            y + self.draw_y_offset
+        };
+        let color = self.scale_color_alpha(color);
         let x0 = x.max(0) as usize;
         let y0 = y.max(0) as usize;
         let x1 = (x + w).min(SCREEN_W as i32).max(0) as usize;
@@ -704,13 +765,18 @@ impl Canvas {
     }
 
     pub fn fill_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
-        let a = (color >> 24) & 0xFF;
-        if w <= 0 || h <= 0 || a == 0 {
+        if w <= 0 || h <= 0 {
             return;
         }
         let r = r.min(w / 2).min(h / 2).max(0);
         if r == 0 {
             self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let y = y + self.draw_y_offset;
+        let color = self.scale_color_alpha(color);
+        let a = (color >> 24) & 0xFF;
+        if a == 0 {
             return;
         }
         let r2 = (r * r) as f32;
@@ -756,6 +822,8 @@ impl Canvas {
 
     /// Crisp 1px rounded outline stroke for subtle glass/paper edges.
     pub fn stroke_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+        let y = y + self.draw_y_offset;
+        let color = self.scale_color_alpha(color);
         if w <= 2 || h <= 2 || (color >> 24) == 0 {
             return;
         }
@@ -844,7 +912,7 @@ impl Canvas {
         let dw = ((img.width as f32 * scale) as i32).max(1);
         let dh = ((img.height as f32 * scale) as i32).max(1);
         let ox = x + (max_w - dw) / 2;
-        let oy = y + (max_h - dh) / 2;
+        let oy = y + (max_h - dh) / 2 + self.draw_y_offset;
 
         let py0 = oy.max(0);
         let py1 = (oy + dh).min(SCREEN_H as i32);
@@ -858,6 +926,7 @@ impl Canvas {
         let max_sx = img.width - 1;
         let start_dx = (px0 - ox) as u64;
         let init_sx = start_dx * step_x;
+        let alpha_mul = self.draw_alpha_mul;
 
         for py in py0..py1 {
             let dy = (py - oy) as usize;
@@ -866,14 +935,26 @@ impl Canvas {
             let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
             let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
             let mut sx_acc = init_sx;
-            for dst in dst_slice.iter_mut() {
-                let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                sx_acc += step_x;
-                let src = src_row[sx];
-                if (src >> 24) == 255 {
-                    *dst = src;
-                } else {
-                    *dst = blend_pixel(*dst, src);
+            if alpha_mul == 255 {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    if (src >> 24) == 255 {
+                        *dst = src;
+                    } else {
+                        *dst = blend_pixel(*dst, src);
+                    }
+                }
+            } else if alpha_mul > 0 {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    let sa = div255(((src >> 24) & 0xFF) * alpha_mul as u32);
+                    if sa > 0 {
+                        *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
+                    }
                 }
             }
         }
@@ -898,6 +979,7 @@ impl Canvas {
         let scaled_h = img.height as f32 * scale;
         let crop_ox = (scaled_w - w as f32) * 0.5;
         let crop_oy = (scaled_h - h as f32) * 0.5;
+        let y = y + self.draw_y_offset;
 
         let py0 = y.max(0);
         let py1 = (y + h).min(SCREEN_H as i32);
@@ -911,6 +993,7 @@ impl Canvas {
         let step_x = ((inv_scale * 65536.0) as u64).max(1);
         let init_sx = (((px0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
         let max_sx = img.width - 1;
+        let alpha_mul = self.draw_alpha_mul;
 
         for py in py0..py1 {
             let dy = py - y;
@@ -919,14 +1002,26 @@ impl Canvas {
             let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
             let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
             let mut sx_acc = init_sx;
-            for dst in dst_slice.iter_mut() {
-                let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                sx_acc += step_x;
-                let src = src_row[sx];
-                if (src >> 24) == 255 {
-                    *dst = src;
-                } else {
-                    *dst = blend_pixel(*dst, src);
+            if alpha_mul == 255 {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    if (src >> 24) == 255 {
+                        *dst = src;
+                    } else {
+                        *dst = blend_pixel(*dst, src);
+                    }
+                }
+            } else if alpha_mul > 0 {
+                for dst in dst_slice.iter_mut() {
+                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    let sa = div255(((src >> 24) & 0xFF) * alpha_mul as u32);
+                    if sa > 0 {
+                        *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
+                    }
                 }
             }
         }
@@ -967,6 +1062,7 @@ impl Canvas {
             self.draw_image_cover(img, x, y, w, h);
             return;
         }
+        let y = y + self.draw_y_offset;
         let scale = (w as f32 / img.width as f32).max(h as f32 / img.height as f32);
         let scaled_w = img.width as f32 * scale;
         let scaled_h = img.height as f32 * scale;
@@ -1013,7 +1109,29 @@ impl Canvas {
             let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
             let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
             let mut sx_acc = init_sx;
-            if img.is_opaque && darken_alpha == 0 {
+            if self.draw_alpha_mul < 255 {
+                let am = self.draw_alpha_mul as u32;
+                if am > 0 {
+                    for dst in dst_slice.iter_mut() {
+                        let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                        sx_acc += step_x;
+                        let src = src_row[sx];
+                        let sa = div255(((src >> 24) & 0xFF) * am);
+                        if sa > 0 {
+                            let (sr, sg, sb) = if darken_alpha == 0 {
+                                ((src >> 16) & 0xFF, (src >> 8) & 0xFF, src & 0xFF)
+                            } else {
+                                (
+                                    div255(((src >> 16) & 0xFF) * inv_dim),
+                                    div255(((src >> 8) & 0xFF) * inv_dim),
+                                    div255((src & 0xFF) * inv_dim),
+                                )
+                            };
+                            *dst = blend_pixel(*dst, (sa << 24) | (sr << 16) | (sg << 8) | sb);
+                        }
+                    }
+                }
+            } else if img.is_opaque && darken_alpha == 0 {
                 for dst in dst_slice.iter_mut() {
                     let sx = ((sx_acc >> 16) as usize).min(max_sx);
                     sx_acc += step_x;
@@ -1086,6 +1204,7 @@ impl Canvas {
         let max_sx = (img.width - 1) as i32;
         let max_sy = (img.height - 1) as i32;
 
+        let cy = cy + self.draw_y_offset;
         let y0 = (cy - outer_r).max(0);
         let y1 = (cy + outer_r + 1).min(SCREEN_H as i32);
         for py in y0..y1 {
@@ -1113,12 +1232,9 @@ impl Canvas {
                 let sx = ((base_u + dx_f * cos_a) as i32).clamp(0, max_sx) as usize;
                 let sy = ((base_v + dx_f * sin_a) as i32).clamp(0, max_sy) as usize;
                 let src = img.pixels[sy * img.width + sx];
-                let dst = &mut self.pixels[row + px as usize];
-                if (src >> 24) == 255 {
-                    *dst = src;
-                } else {
-                    *dst = blend_pixel(*dst, src);
-                }
+                let idx = row + px as usize;
+                let dst_val = self.pixels[idx];
+                self.pixels[idx] = self.blend_src_with_alpha(dst_val, src);
             }
         }
     }
@@ -1317,6 +1433,8 @@ impl Canvas {
         if vis_min_x >= vis_max_x {
             return;
         }
+        let y = y + self.draw_y_offset;
+        let color = self.scale_color_alpha(color);
         let mut cursor_x = start_x;
         let baseline = y as f32 + size as f32 * 0.85;
         let cr = (color >> 16) & 0xFF;
@@ -1410,6 +1528,8 @@ impl Canvas {
         if self.font.is_none() && self.fallback_fonts.is_empty() {
             return;
         }
+        let y = y + self.draw_y_offset;
+        let color = self.scale_color_alpha(color);
         let mut cursor_x = x as f32;
         let baseline = y as f32 + size as f32 * 0.85;
         let limit_x = (x + max_w) as f32;
