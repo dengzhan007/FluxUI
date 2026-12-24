@@ -886,10 +886,12 @@ pub fn run_ingame_loop(
         && state.user_prefs.effective_auto_load_state(&platform.id)
         && resume_state_path.is_file()
     {
+        let load_t0 = Instant::now();
         match load_state_file(core, &resume_state_path, 0) {
             Ok(bytes) => {
                 eprintln!(
-                    "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) <- {}",
+                    "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) in {}ms <- {}",
+                    load_t0.elapsed().as_millis(),
                     resume_state_path.display()
                 );
                 ingame_toast = Some((

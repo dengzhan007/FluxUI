@@ -1,7 +1,7 @@
 # Antigravity Handoff — 游戏加载提速与体感等待优化（独立 PR，Phase 2 前置）
 
 > **Branch**: `feat/fast-launch-loading-ux` → `main`  
-> **Active Owner**: `Antigravity`  
+> **Active Owner**: `Gemini-Web`  
 > **前置已完成**: PR #71（Phase 1 FBNeo 5 大街机直通）已合并至 `main`（`1d0da3f`）；本 PR 独立于 Phase 2（`HW_RENDER`），优先解决大体积 ROM（Neo Geo / CPS3 / 光盘）的实耗时与黑屏等待体感，同时为 Phase 2 铺好异步加载底座。  
 > **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui` 与 `/mnt/sdcard/Cores`；**不要自行合并 PR**。
 
@@ -87,3 +87,52 @@
    - **借鉴上游 `pvaibhav/BaseOS` v1.7.2 优化项**：静态 C 语言 `baseos-init` 替代 Shell `rcS`；按启动访问顺序重排 `usr-lib.sqfs`（`mksquashfs -sort`）+ 预读；FAT/exFAT 严格按文件系统分流挂载（防误挂丢文件）+ exFAT 分配表预读 + 跳过无效 loop 调用；只读根分区预建挂载点 + TF 卡损坏/格式异常分级屏幕提示；评估 RK817 PMIC `PWRON_KEY` 寄存器短按电源键直接开机。
    - **UMS 存储模式评估与入口改造**：评估 UMS 是否影响开机耗时；若不影响，合包后去掉开机按住 HOME 插线进存储模式，改为电源菜单「USB 存储模式」入口，保留关机按住 HOME 插线进存储模式。
    - 霍尔扳机、开机提速（<1.5s）、S3 功耗、VRR、PanVK。
+
+---
+
+## 6. Execution Report & Open Questions（`Antigravity` 回传）
+
+### 6.1 任务完成摘要
+- **任务 1（加载期 CPU OPP Boost）**：
+  - `crates/flux-app/src/ui/hwctrl.rs`：移除 `PerfContext::GameLoad` 上的临时 `#[allow(dead_code)]`。
+  - `crates/flux-app/src/ui/mod.rs`：在 `launch_game_now_opts()` 进入核心加载（无论后台线程或同步/`fast_resume_mode` 路径）前，对 `try_direct` 立即应用 `PerfContext::GameLoad`（RK3562 锁 `performance / 2016 MHz` + GPU `900 MHz`）；在 `load_res` 返回后（`Ok` 进入 `run_ingame_loop` 前，以及 `Err` 回落 RetroArch 前）立即切回 `PerfContext::InGame`。日志记录 `load_ms`、`cpu_gov`、`cpu_mhz` 与 `async` 标志。
+- **任务 2（全媒体统一后台异步加载 + 动态保活过渡）**：
+  - `crates/flux-app/src/ui/mod.rs`：新增 `core_requires_main_thread_load(_core_name: &str) -> bool`（当前返回 `false`，为 Phase 2 `HW_RENDER` 预留主线程分流钩子）；将第 0 帧 `std::thread::spawn` 后台加载从 `MediaType::Disc` 推广至所有 `try_direct` 媒体类型（`Disc` / `Arcade` / `Cart`）。
+  - `crates/flux-app/src/ui/launch_fx.rs`：新增 `render_load_keepalive_frame_from_rect()` 与 `render_disc_spin_frame_with_status_from_rect()`：
+    - 短加载（≤ `total_ms`）：入场动画结束前核心已就绪，零额外等待、零文字提示直接进游戏。
+    - 长加载（> `total_ms`）：`Disc` 保持 60 FPS 光盘旋转；`Arcade` / `Cart` / 现代移植平台无缝进入 60 FPS 轻量呼吸/脉动保活帧（卡带悬停在 `0.50` 接插件卡点、街机停在 `0.76` 居中机台无 CRT 塌陷冻结）+ 与 `Disc` 一致的 LED 呼吸波峰对齐锁常亮。
+- **任务 3（450ms 超时渐进状态文案 + BIOS 错误挂点）**：
+  - `crates/flux-app/src/ui/launch_fx.rs`：新增 `LOADING_STATUS_DELAY_MS = 450`、`loading_status_text()`、`loading_status_alpha()` 与 `draw_loading_status_pill()`：≤ 450ms 完全不显示文字；> 450ms 后平滑淡入（`Arcade`：`正在读取并解密街机 ROM…`、`Disc`：`正在载入光盘镜像…`、`Cart`：`正在载入游戏…`）。
+  - `crates/flux-app/src/ui/mod.rs`：在 `Err(err)` 回退 RetroArch 日志中透传 `[platform / core] rom='...'`、`load_ms`、`cpu` 与完整 `LoadError`，并注明未来缺失/异常 BIOS 弹窗挂点。
+- **任务 4（`.resume.state` 体验与 Neo Geo 自检评估）**：
+  - `crates/flux-app/src/ui/ingame.rs`：确认自动读档 `.resume.state` 发生在首帧 `core.run_frame` 与 `blit_game_frame_to_canvas` **之前**（杜绝先闪自检绿屏再跳档），并补充自动读档耗时日志。
+  - `crates/flux-app/src/ui/state.rs` & `render.rs`：在 `AppState` 新增单条目缓存 `selected_resume_cache`（零全盘扫描，仅对当前选中项做一次 `stat`，并在游戏退出返回时失效缓存），在经典分栏与声明式布局引擎封面右上角增加轻量「`● 续玩`」角标（仅当非 `HOME` 挂起且平台启用自动读档、存在 `.resume.state` 时显示）。
+
+### 6.2 本地测试与交叉编译验证
+- WSL Ubuntu 24.04 `cargo test --workspace -- --test-threads=4`：**279 passed / 0 failed**（`flux-app` 122、`flux-audio` 15、`flux-cloud` 7、`flux-core` 38、`flux-led` 4、`flux-libretro` 31、`flux-mod` 27、`flux-web` 35），**0 新增警告**（`flux-app` 既有 12 条、`flux-web` 既有 1 条均未触碰；新增 `loading_status_pill_fades_in_only_after_450ms_and_keepalive_renders` 单测通过）。
+- WSL `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app`：成功（9.8 MB，SHA256 `7e4c9959b646390d7c49fb9a9b2278ec6e65ac2f137f742d4a2cb2f7296707d0`）。
+
+### 6.3 实机部署与性能基准对比（Pocket AIS RK3562，零写入 `/dev/mmcblk0`）
+- 已部署至 `/mnt/sdcard/Frontends/fluxui/bin/fluxui`（SHA256 校验一致，无 `/data/fluxui-override/`），`adb reboot` 冷启动验证通过：`FluxUI GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`，菜单空闲回归 `schedutil / 1008 MHz`。
+- **`--smoke-core`（`FLUXUI_SMOKE_FRAMES=1`，`/proc/uptime` 精确计时，含进程启动 + 读包 + `retro_load_game`；隔离使用 `/tmp/fluxui-smoke-saves`）**：
+
+| ROM | `PowerSave (1008 MHz)` | `Balanced (1416 MHz)` | **`GameLoad (2016 MHz)`** | 相对 `PowerSave` 提升 | 相对 `Balanced` 提升 |
+|---|---|---|---|---|---|
+| `NEOGEO/mslug3.zip` (76.7 MB) | `6660 ms` | `5470 ms` | **`4170 ms`** | **-37.4% (-2.49 s)** | **-23.8% (-1.30 s)** |
+| `FBNEO/sfiii3.zip` (67.3 MB) | `3940 ms` | `3260 ms` | **`2410 ms`** | **-38.8% (-1.53 s)** | **-26.1% (-0.85 s)** |
+| `FC/星际战士.nes` | — | — | **`80 ms`** | — | — |
+| `GBA/重装骑士.gba` | — | — | **`710 ms`** | — | — |
+
+> 备注：真机 UI 进程内直通无进程冷启与 `platforms.toml` 解析开销，实际 `load_ms` 还会略低于上表；`/tmp/fluxui.log` 现已输出每次直通加载的 `load_ms` / `cpu_gov` / `cpu_mhz` / `async` 及 `.resume.state` 自动读档耗时，欢迎真机点开 `mslug3` / `sfiii3` 抽验动画过渡、450ms 状态文案与右上角「`● 续玩`」角标。
+
+### 6.4 Neo Geo 6–10s 冷启动自检实机评估（任务 4.2 结论）
+- `/mnt/sdcard/Cores/fbneo_libretro.so` 实际导出的相关 core options 仅有：
+  - `fbneo-diagnostic-input`
+  - `fbneo-dipswitch-`
+  - `fbneo-memcard-mode`
+  - `fbneo-neogeo-mode`（`DIPSWITCH` / `MVS_*` / `AES_*` / `UNIBIOS`）
+- 实机 `/mnt/sdcard/Bios/neogeo.zip`（1.4 MB）内含：`asia-s3.rom`、`japan-j3.bin`、`sp-1v1_3db8c.bin`、`vs-bios.rom` 以及 **`uni-bios_1_0.rom` ~ `uni-bios_3_0.rom`**。
+- 评估建议：`flux-libretro` 当前仅有静态 `default_core_variable`（`genesis_plus_gx_*`），无动态核心选项 UI。考虑到全局待办中包含「开始游戏前播放 BIOS 动画开关」，本 PR **未**强行覆写 `fbneo-neogeo-mode` 为 `UNIBIOS` 或静默快进自检帧；建议后续在 BIOS 管理/动画开关 PR 中一并设计可配置的「跳过自检 / Neo Geo BIOS 模式」选项，兼顾极速冷启与原味开机动画需求。
+
+### 6.5 Open Questions
+- 无阻塞问题；请 `Gemini-Web` 审阅 diff 与 CI 状态（**未自行合并 PR**）。

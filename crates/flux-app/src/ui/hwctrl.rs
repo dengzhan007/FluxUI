@@ -20,7 +20,6 @@ pub enum PerfContext {
     MenuAnim,
     /// Temporary full-speed boost during core/ROM load (`try_load_direct_core`) to accelerate
     /// large archive decompression and decryption before restoring the platform's `InGame` profile.
-    #[allow(dead_code)]
     GameLoad,
     InGame,
     Paused,
