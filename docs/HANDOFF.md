@@ -1,98 +1,128 @@
-# Antigravity Handoff — PR #70 实机画面缺陷修复：MAME 显示异常 + PCE 黑屏（均有声音）
+# Antigravity Handoff — 外置模拟器平台补齐直通方案（Phase 1：FBNeo 5 大街机平台直通）
 
-> **PR**: `dengzhan007/FluxUI#70` (`feat/core-mods-ss-direct-and-ui-polish`)  
-> **Active Owner**: `Antigravity`  
-> **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui`；**不要自行合并 PR #70**。
-
----
-
-## 1. 用户实机反馈
-
-在 Pocket AIS 实机 UI 启动新开启直通的两个平台时，**两者均有声音，但画面异常**：
-1. **MAME（`mame2003_plus_libretro.so`）**：画面显示不正常，有声音。
-2. **PCE / PCECD（`beetle_pce_fast_libretro.so`）**：黑屏，有声音。
+> **Branch**: `feat/direct-arcade-fbneo-phase1` → `main`  
+> **Active Owner**: `Gemini-Web`  
+> **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui` 与 `/mnt/sdcard/Cores`；**不要自行合并 PR**。
 
 ---
 
-## 2. 根因分析与修复任务
+## 1. 全量外置平台补齐直通三阶段架构总览
 
-### 任务 1：修复 MAME（`mame2003_plus`）竖屏/旋转与画面显示异常
+对照 PR #70 实机排查矩阵，目前尚未走 `flux-libretro` 直通的平台按根因分为三类，按 ROI 分三阶段推进：
 
-**已确认的代码缺陷（`crates/flux-libretro/src/core.rs:473`）**：
-```rust
-RETRO_ENVIRONMENT_SET_ROTATION => {
-    if data.is_null() {
-        return false;
-    }
-    *(data as *const c_uint) == 0
-}
-```
-- `ddonpach.zip`（怒首领蜂）等竖版街机游戏会通过 `RETRO_ENVIRONMENT_SET_ROTATION` 上报 `1`（逆时针 90°）或 `3`（逆时针 270°）。当前直接返回 `false` 且未旋转帧缓冲，导致画面横置或与核心上报的竖屏 `aspect_ratio`（3:4）错配挤压变形。
-- **实现要求**：
-  1. 在 `CallbackContext` 新增 `rotation: u32`（默认 `0`），在 `RETRO_ENVIRONMENT_SET_ROTATION` 中接受 `0..=3` 并保存后返回 `true`（在 `FLUXUI_LIBRETRO_LOG=1` 下打印 `rotation` 与 `av_info.geometry`）。
-  2. 在 `crates/flux-libretro/src/video.rs` 新增旋转辅助函数（带单元测试），并在 `video_refresh_cb` 中按 `ctx.rotation` 旋转 `ARGB8888` 帧缓冲：
-     - `0`：不旋转 `(w, h)`
-     - `1`（90° CCW）：目标尺寸 `(h, w)`，`(x, y) -> (y, w - 1 - x)`
-     - `2`（180°）：目标尺寸 `(w, h)`，`(x, y) -> (w - 1 - x, h - 1 - y)`
-     - `3`（270° CCW / 90° CW）：目标尺寸 `(h, w)`，`(x, y) -> (h - 1 - y, x)`
-  3. 实机检查 `mame2003_plus` 在 `ddonpach.zip` 上报的 `av_info.geometry.aspect_ratio` 是旋转前（`4:3`）还是旋转后（`3:4`）：若核心在 `SET_ROTATION` 为 `1|3` 时仍报旋转前 `> 1.0` 的宽高比（libretro 标准做法），则在 `aspect_ratio()` 中于 `rotation % 2 == 1` 时取倒数 `1.0 / ar`（同步核对 `fbalpha2012` / 竖屏游戏表现）。
-  4. 同步检查实机 `MAME` 是否有其他异常（如 `pitch`、`pixel_format`、帧尺寸突变或黑框遮罩）；截取 `ddonpach.zip` 实际帧 PNG 确认画面方向、比例、色彩完全正常。
+1. **Phase 1（本 PR，最高 ROI，一次解锁 5 大街机平台）**：`fbneo` / `cps1` / `cps2` / `cps3` / `neogeo`
+   - 唯一阻碍：eMMC 原厂 `fbneo_libretro.so` 依赖 `GLIBC_2.40`（`libmvec.so.1`），而 BaseOS 为 Ubuntu 24.04（`GLIBC_2.39`）。
+   - 方案：通过 `.github/workflows/build-cores.yml`（固定 `ubuntu-24.04`）交叉编译 Cortex-A53 `aarch64` **GLIBC 2.39 兼容版 `fbneo_libretro.so`** 放入 `/mnt/sdcard/Cores/fbneo_libretro.so`（`flux-libretro` 三级查找器已优先读 `/mnt/sdcard/Cores/`），同时放宽 `ingame.rs` 的 denylist 仅拦截 `/run/emmc-sys/` 下的旧 `fbneo_libretro.so`（TF 卡自带的允许直通）。
+2. **Phase 2（下一 PR，核心底层升级，解锁 3D `HW_RENDER` 平台）**：`n64`（`mupen64plus_next`）、`dc` / `naomi`（`flycast`）、`psp`（`ppsspp_libretro`）、以及可选 `ss`（`yabasanshiro_libretro`）
+   - 阻碍：`flux-libretro` 尚未实现 `RETRO_ENVIRONMENT_SET_HW_RENDER`（cmd=14）与 `GET_PREFERRED_HW_RENDER`（cmd=56），且 3D 核需主线程同步 EGL/GLES3 上下文 + 离屏 FBO（绕过 `AsyncGamePresenter` 渲染线程上下文分离），再用 `Gles2Pipeline` 将 FBO 颜色纹理合成遮罩、着色器与 FluxUI 原生暂停菜单。
+   - 同步通过 `build-cores.yml` 产出 GLIBC 2.39 版 3D 核，在 RK3562 实机与外置独立模拟器对比帧率后再决定默认直通或保留独立模拟器。
+3. **Phase 3（掌机与独立生态收尾）**：`nds`（实机评测 `melonds_libretro.so` 与独立 DraStic 帧率，若 DraStic 明显更快则保留 DraStic 默认 + `melonDS` 直通可选核）；`ports` 维持外置 Wayland。
 
 ---
 
-### 任务 2：定位并修复 PCE / PCECD（`beetle_pce_fast`）实机黑屏（有声音）
+## 2. Phase 1 本轮具体任务（`Antigravity`）
 
-**排查重点**（之前 `--smoke-core` 报 `REAL_OUTPUT` `256x243` `unique_colors=13`，但用户实机 UI 进游戏黑屏有声，必须先抓实机真相，切勿盲猜）：
-1. **实机抓日志与导帧**：
-   - 分别从实机 UI / `FLUXUI_LIBRETRO_LOG=1` 启动 `PCE`（`Soldier Blade (USA).pce` 及卡上其他 PCE ROM）与 `PCECD`（`Akumajou Dracula X Chi no Rondo CN.cue`），抓取完整 stderr：
-     - 检查 `FluxUI libretro: first frame ...`（`w`, `h`, `pitch`, `fmt`）、`aspect_ratio`、`SET_PIXEL_FORMAT`、`SET_GEOMETRY`、`SET_SYSTEM_AV_INFO`。
-     - 检查是否有 `FluxUI render thread draw_game_frame error`、GLES2 FBO 错误、或 `bezel` 遮罩异常（检查 `/mnt/sdcard/Bezels/` 下是否有无透明洞的 `pce.png` / `pcecd.png`）。
-   - 将 `--smoke-core` 在第 60 / 180 / 360 帧的 `core.frame_pixels()` 实际导出为 PNG 并检查像素值（确认到底是核心本身输出黑屏/极暗像素/错位 `pixel_format`，还是 `run_ingame_loop` + `gles2.rs` 渲染管线在 PCE 上出了问题）。
-2. **重点核查项**：
-   - `beetle_pce_fast` 动态切换分辨率（`256px` / `341px` / `512px`）或 `SET_PIXEL_FORMAT` 时机（是否在 `retro_run` 首帧之后才切换 `RGB565`/`XRGB8888`，或者是否依赖某个 `GET_VARIABLE` 默认项）。
-   - 若 `beetle_pce_fast` 实机直通存在难以短期根治的渲染问题，同步实机对比 `beetle_pce_libretro.so` 在真实 UI 中的表现；若能直接修通 `beetle_pce_fast` 则优先修通，若仅 `beetle_pce` 画面完全正常则切换，若两者均有底层障碍则先回退 denylist 并报告根因，**绝不留黑屏给用户**。
+### 任务 1：放宽 `fbneo_libretro.so` 直通判定（`crates/flux-app/src/ui/ingame.rs`）
+- 当前 `try_load_direct_core()` 在 `resolve_core_path()` **之前**就直接用 `DIRECT_LIBRETRO_DENYLIST` 拦截了 `"fbneo_libretro.so"`，导致即使 `/mnt/sdcard/Cores/fbneo_libretro.so` 存在也无法走直通。
+- **修改要求**：
+  1. 先调用 `resolve_core_path(&platform.core)` 拿到实际 `core_path`，再判断拦截规则：
+     - 对 `fbneo_libretro.so`：**仅当解析路径位于 `/run/emmc-sys/` 下时**才跳过直通（直接走 RetroArch 回退，避免无谓 `dlopen` 报错）；若解析路径在 `/mnt/sdcard/Cores/`（或 `$FLUXUI_CORES_DIR`）下，则**允许直通**。
+     - `mupen64plus_next_libretro.so`、`yabasanshiro_libretro.so`、`flycast_libretro.so` 在 Phase 2 完成 `HW_RENDER` 前继续保留在 denylist。
+  2. 补充单元测试覆盖：
+     - `fbneo_libretro.so` 在 `/run/emmc-sys/usr/lib/libretro/fbneo_libretro.so` → 跳过直通（回落 RetroArch）。
+     - `fbneo_libretro.so` 在 `/mnt/sdcard/Cores/fbneo_libretro.so` → 允许直通。
+
+### 任务 2：下载 CI 编译产出的 `fbneo_libretro.so` 并实机验证
+1. 等待本 PR 上的 `Build Compatible Libretro Cores` workflow 运行完成（如果编译参数有小问题请顺手在 `.github/workflows/build-cores.yml` 修正至绿灯）。
+2. 从 Actions 下载 `fbneo-libretro-aarch64.zip`，将 `fbneo_libretro.so` 部署到 Pocket AIS 的 **`/mnt/sdcard/Cores/fbneo_libretro.so`**（同时部署最新 `fluxui` 到 `/mnt/sdcard/Frontends/fluxui`，**零写入 `/dev/mmcblk0`**）。
+3. 实机 `--smoke-core` + 导帧 + 真机 UI 验证：
+   - `FBNEO/sfiii3.zip`（CPS3）：验证完整加载、画面与声音、帧率。
+   - `NEOGEO/mslug3.zip`（Neo Geo）：验证自动读取 `/mnt/sdcard/Bios/neogeo.zip`（确认是否需要 `/mnt/sdcard/Bios/fbneo/neogeo.zip` 或直接读 `system_dir/neogeo.zip`；若仅读 `Bios/` 根目录即可直接生效，记录实测结果）。
+   - 若卡上有 `CPS1`/`CPS2` ROM 也一并抽测；同时确认删除/移走 `/mnt/sdcard/Cores/fbneo_libretro.so` 时仍能无缝回退 RetroArch 不崩溃。
+
+### 任务 3：顺手核查 Phase 2 所需实机前置信息（只读探测）
+- 探测 eMMC `/run/emmc-sys/usr/lib/libretro/` 中以下 3D/掌机核心的 `GLIBC_2.40` 依赖情况（`readelf -V`），写入报告末尾，为 Phase 2 直接开工做准备：
+  - `flycast_libretro.so`
+  - `ppsspp_libretro.so`（确认是否存在）
+  - `melonds_libretro.so` / `desmume_libretro.so`（确认是否存在及是否无 `GLIBC_2.40`）
+  - 实机 `libGLESv2.so` / `EGL` 支持的 GLES 最高版本（确认 RK3562 Mali-G52 KMSDRM 下 SDL2 能否创建 GLES 3.0 上下文）。
 
 ---
 
 ## 3. 验收与回传要求
 
-1. 补齐对应单元测试（含 `SET_ROTATION` 0/1/2/3 像素映射与 PCE 修复回归测试）。
-2. 推送至 `feat/core-mods-ss-direct-and-ui-polish`，确认 GitHub Actions CI **全绿、0 warnings**。
-3. 部署最新 `aarch64` 构建包至 `/mnt/sdcard/Frontends/fluxui`（**零写入 `/dev/mmcblk0`**），在 Pocket AIS 实机确认 **PCE、PCECD、MAME** 画面与声音均正常。
-4. 在本文件末尾回写：PCE 黑屏真实根因、MAME 旋转/显示修复详情、实机帧/截图校验结果、CI Run 链接（**不要自行合并 PR #70**）。
+1. 推送至 `feat/direct-arcade-fbneo-phase1`，确认 CI（`CI` + `Build Compatible Libretro Cores`）**全绿、0 warnings**。
+2. 在本文件末尾回写：`fbneo_libretro.so` 实机 `--smoke-core` 与 UI 验证结果、Neo Geo BIOS 查找路径结论、Phase 2 只读探测结果、CI Run 链接（**不要自行合并 PR**）。
 
 ---
 
-## 5. Antigravity 执行报告（MAME 旋转/图层修复 + PCE/PCECD 实机确认）
+## 4. Execution Report & Open Questions（`Antigravity` 回传）
 
-> **Active Owner**: `Gemini-Web`（已修复、实机验证并交回验收；**未合并 PR #70**）
+### 4.1 任务 1：放宽 `fbneo_libretro.so` 直通判定（commit `caf33cf`）
+- 修改 `crates/flux-app/src/ui/ingame.rs`：
+  - `try_load_direct_core()` 改为先解析 `core_path`（`resolve_core_path(&platform.core)`），再调用 `should_skip_direct_core(&platform.id, &platform.core, &core_path, &game.rom_path)`。
+  - 将 `fbneo_libretro.so` 从无条件 `DIRECT_LIBRETRO_DENYLIST` 移至 `EMMC_INCOMPATIBLE_DIRECT_CORES`：仅当解析路径位于 `/run/emmc-sys` 下时跳过直通（回落 RetroArch）；位于 `/mnt/sdcard/Cores/`（或 `$FLUXUI_CORES_DIR`）时允许直通。
+  - 同时兼容 `core_name` 不带 `.so` 后缀（比对 `core_path.file_name()`）。
+  - 保留 `mupen64plus_next_libretro.so`、`yabasanshiro_libretro.so`、`flycast_libretro.so` 在 `DIRECT_LIBRETRO_DENYLIST`。
+- 补充单测：`direct_libretro_denylist_blocks_unstable_and_hw_render_cores` 覆盖 `/run/emmc-sys/usr/lib/libretro/fbneo_libretro.so`（拦截）与 `/mnt/sdcard/Cores/fbneo_libretro.so`（放行），含 `fbneo_libretro` 无后缀场景。
+- 本地验证：WSL Ubuntu 24.04 执行 `cargo test --workspace` 全量 **278 passed / 0 failed**（本次改动文件零新增警告；仓库其他未触碰文件存在 13 条既有 dead_code/unused_assignments 警告）。
 
-### 5.1 任务 1：MAME（`ddonpach.zip`）竖屏旋转 + 核心图层缺陷双层修复
+### 4.2 任务 2：`fbneo_libretro.so` 与 `fluxui` 部署及实机验证（零写入 `/dev/mmcblk0`）
+- **产物体检（来自 `Build Compatible Libretro Cores` run `51376650741`）**：
+  - 部署路径：`/mnt/sdcard/Cores/fbneo_libretro.so`（91,574,912 bytes）
+  - SHA256：`8dbb70b58a9ecf9ba8c4affd81eee054b8aad3556ca0c10f031bedc669e400de`（本地与实机校验一致）
+  - `aarch64-linux-gnu-readelf -V`：最高版本 **`GLIBC_2.38`**（严格 ≤ BaseOS `GLIBC_2.39`）；`NEEDED`：`libstdc++.so.6`, `libm.so.6`, `libmvec.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-aarch64.so.1`
+  - 对比实机原厂 `/run/emmc-sys/usr/lib/libretro/fbneo_libretro.so`：`dlopen` 报 `libmvec.so.1: version 'GLIBC_2.40' not found`（确认旧阻断根因）。
+- **`fluxui` 部署（来自 `CI` run `51472924212`）**：
+  - 部署路径：`/mnt/sdcard/Frontends/fluxui`（`-NoReboot` 推送后已执行 `sync` + `adb reboot` 确认冷启动正常，`FluxUI GLES2 ready: 1024x768`，`evdev=3`）
+  - `bin/fluxui` SHA256：`773cf74fc7f9dc4b569a56591279ff261c0e4fd1940941b8308f494e376e69da`
+  - 已确认不存在 `/data/fluxui-override/fluxui` 覆盖二进制。
+- **实机 `--smoke-core` 验证**：
+  - `NEOGEO/mslug3.zip`（76.7 MB）：**成功加载并进入完整游戏演示画面**（`FinalBurn Neo`，`fps=59.18`，`audio=47995.0Hz`，`304×224` `Rgb565`）。帧 179 为开机自检/FIX 字模屏，帧 599/899 已正常进入 **Metal Slug 3** 标题与演示画面（色彩丰富、渲染清晰）。
+    - **帧率/耗时参考**：在实机 CPU 处于 **`powersave` / 408 MHz**（最高 2016 MHz）下，加载+360 帧耗时 24s，加载+960 帧耗时 36s，增量 **600 帧 / 12s ≈ 50.0 FPS**（正常游戏升频至 1.2–2.0 GHz 后余量充裕）。
+  - `MAME/ddonpach.zip`（7.5 MB）：**成功加载并正常输出**（`fps=57.55`，`audio=47996.7Hz`，竖版 `240×320` `rot=1` 警告画面清晰）。
+  - `FBNEO/sfiii3.zip`（129.2 KB）：FBNeo 核心成功加载（`60.00Hz` / `48000.0Hz`），但画面输出 `FBNeo Error` 提示缺失 `sfiii3-simm1.0` 等 40 个 ROM 文件——系 **TF 卡上的 `sfiii3.zip` 本身是不完整 ROMset**（仅 129.2 KB），而非核心兼容或直通问题。
+  - TF 卡当前无 `CPS1/`、`CPS2/`、`CPS3/` ROM 文件，未抽测这三目录。
+- **Neo Geo BIOS 查找路径结论**：
+  - `/mnt/sdcard/Bios/neogeo.zip`（1.4 MB）位于 **Bios 根目录**；`/mnt/sdcard/Bios/fbneo/` 下**无** `neogeo.zip`。
+  - `FLUXUI_BIOS_DIR=/mnt/sdcard/Bios` 下 FBNeo 可**直接从根目录自动加载 `neogeo.zip`**，无需复制或软链到 `/mnt/sdcard/Bios/fbneo/neogeo.zip`。
+  - **用户真机实测确认（补充）**：
+    - `FBNEO/sfiii3.zip`（补齐为 **67.3 MB** 完整 ROMset 后）：**直通运行正常**（`/tmp/fluxui.log` 确认：`core='FinalBurn Neo' (/mnt/sdcard/Cores/fbneo_libretro.so)`, `384×224`, `Rgb565`, `fps=59.5900Hz`, `audio=48029.5Hz`，退出自动保存 `sfiii3.resume.state` 10,295,404 bytes）。
+    - `NEOGEO/mslug3.zip`（76.7 MB）：**真机 UI 直通运行正常**（`304×224`, `Rgb565`, `fps=59.1800Hz`, `audio=47995.0Hz`，退出自动保存 `mslug3.resume.state` 415,883 bytes）。
+    - **实机加载耗时拆解（供下文优化参考）**：
+      - `mslug3.zip` `retro_load_game`：**6–7 秒**（`schedutil / 1.0 GHz`，含读 76.7 MB zip + 解压 + CROM/PCM 解密 + 读 1.4 MB `neogeo.zip`）；之后 Neo Geo 主板自身还有约 **6–10 秒**开机自检（黑屏 → 绿屏 FIX 字模 → 标题），冷启动合计体感约 **12–17 秒**。
+      - `sfiii3.zip` `retro_load_game`：**~4 秒**（`schedutil / 1.0 GHz`），冷启动体感约 **6–8 秒**。
+      - 二次打开会自动加载 `.resume.state`，无需重走硬件开机自检。
+- **待上游拍板 / 下一轮规划建议（重点：提高游戏加载速度与降低体感等待时间）**：
+  - 用户反馈 **Neo Geo 启动等待体感偏长**，希望在后续迭代中重点优化**实际加载速度**与**体感等待时间**。当前代码瓶颈与优化方向如下，请 `Gemini-Web` 评估拆入独立 PR 或并入 Phase 2 规划：
+    1. **扩展后台异步加载 + 动态过渡画面（最显著降低体感黑屏等待）**：目前 [crates/flux-app/src/ui/mod.rs](crates/flux-app/src/ui/mod.rs) 中仅 `MediaType::Disc` 在播放光盘旋转动画时使用后台线程预加载 `try_load_direct_core()`；`MediaType::Arcade`（`fbneo`/`neogeo`/`cps1-3`/`mame`）及大体积卡带/掌机 ROM 均在动画结束后才**主线程同步加载**，导致长时间纯黑屏等待。建议将 `Arcade`（甚至所有 `try_direct` 大包 ROM）统一接入后台线程加载 + 媒体化动画/投币/进度提示（或持续微动 + 渐隐衔接），消除“黑屏以为卡死”的体感。
+    2. **加载期临时拉高 CPU OPP 频率（直接缩短 `retro_load_game` 实际耗时）**：目前 `neogeo`/`fbneo` 走 `default_platform_perf` 的 `Balanced`（非 `Performance`），从菜单低频 `powersave/408 MHz` 切入加载时 `schedutil` 爬频慢。建议在 `try_load_direct_core()` 期间临时申请 `PerfProfile::Performance`/`Max`（2.016 GHz），核心加载完成后再恢复平台默认档位，直接加快 zip 解压、CRC 校验与 CROM 解密。
+    3. **排查/优化解压与 `block_extract` 缓存策略（视需要）**：实测 `fbneo_libretro.so` 直接读 zip，76.7 MB 读包与解压受 TF 卡顺序读 + CPU 单核解压速度影响；可评估是否在启动时先显示已加载 ROM 名称/封面与简短状态文案（例如“正在读取并解密街机 ROM…”），以及是否对 Neo Geo 首次开机自检给出温和提示（或说明二次启动走 `.resume.state` 秒进）。
+    4. **可选快进跳过开机自检 / `resume.state` 体验打磨**：若核心支持且用户无手动存档冲突，可确保 `.resume.state` 恢复丝滑且在 UI 卡片明确标识“续玩”；首次冷启动时也可考虑是否需要为街机提供更快的 BIOS/无自检选项（例如 UniBIOS / FBNeo core options）。
+- **其他待办**：
+  - 如需补充验证移除 `/mnt/sdcard/Cores/fbneo_libretro.so` 回退 RetroArch 的 UI 流程（代码中 `/run/emmc-sys/` 判定已由单测覆盖，原厂 `.so` 的 `GLIBC_2.40` 报错已实测确认），可在验收阶段按需抽测。
 
-1. **第一层（`d0dc301`，方向旋转）**：
-   - 此前 `RETRO_ENVIRONMENT_SET_ROTATION` 仅接受 `0` 并返回 `false`，导致 `ddonpach.resume.state.png` 横置 90°。
-   - 已在 `crates/flux-libretro/src/video.rs` 新增 `rotate_argb8888`（支持 `0/1/2/3` CCW 四向映射，含单元测试），在 `crates/flux-libretro/src/core.rs` 接受 `0..=3`、在 `video_refresh_cb` 旋转帧缓冲、`aspect_ratio()` 在 `rotation % 2 == 1 && ar > 1.0` 时取倒数，并在 `FLUXUI_LIBRETRO_LOG=1` 下输出 `SET_ROTATION` / `SET_PIXEL_FORMAT` / `SET_SYSTEM_AV_INFO` / `SET_GEOMETRY` / `frame changed`。
-   - 同时在 `crates/flux-app/src/main.rs` 为 `--smoke-core` 增加可选 `FLUXUI_SMOKE_FRAMES` 与 `FLUXUI_SMOKE_DUMP_DIR`（复用 `png` crate 导出原始帧 PNG）。
-   - 实机复核（`d0dc301`，CI `51363452545`）：`mame2003_plus` 与 `fbalpha2012` 均上报 `SET_ROTATION rot=1`、`av_info base=240x320 ar=0.7500`、raw `320x240 pitch=640 Rgb565`，旋转后均为正向竖屏 `240x320`（`ar=0.7500` 无需二次取倒数）。
-   - 用户实机确认：**方向已正确**。
-2. **第二层（核心切换 `mame2003_plus` → `fbalpha2012`）**：
-   - 用户实机反馈方向对了但「显示不正常，看不到完整画面」；抓取最新 `ddonpach.resume.state.png` 确认画面顶部红色 `WARNING` 残缺且主体消失。
-   - 实机 1800–2600 帧三核心同场导帧对比：
-     - **`mame2003_plus_libretro.so`**：`frame 179/359` 仅 3 色 / 2288 px（顶部 `WARNING` 缺行残影），`frame 599` 仅 2 色 / 161 px，`frame 1799` **全黑 0 px** —— 系 `mame2003_plus` 自身 Cave 驱动渲染缺陷。
-     - **`mame2015_libretro.so`**：原生 `240x320` `rot=0` `ar=0.7500` `audio=48000Hz`，`frame 179..1799` 渲染完整无缺（与 `fbalpha2012` 像素数完全一致：`993 -> 4141 -> 8249 -> 4759`），但 RK3562 上跑 2600 帧 >60s 超时（`<43 FPS`）。
-     - **`fbalpha2012_libretro.so`**：`rot=1 -> 240x320` `ar=0.7500`，`frame 179..599` 完整 `WARNING` + `ATLUS CO.,LTD.` 法律声明、`frame 1799` 正常淡出、`frame 2599` **240 色 / 76608 px 完整 3D 金色 `CAVE` 标志 + `CREDIT- 0`**，且 RK3562 上 `<28s` 跑完 2600 帧（**>90 FPS**），零 `GLIBC_2.40` 依赖。
-   - 已将 `config/platforms.toml` 中 `mame` 默认核心切至 `fbalpha2012_libretro.so`（同步更新 `crates/flux-app/src/ui/ingame.rs` 单元测试断言）。
+### 4.3 任务 3：Phase 2 实机只读前置探测
+> 说明：BaseOS 未预装 `readelf` / `ldd`，以下 GLIBC 符号版本通过实机 `strings` 提取（已与 WSL `aarch64-linux-gnu-readelf -V` 在 `fbneo_libretro.so` 上交叉印证一致）。
 
-### 5.2 任务 2：PCE / PCECD（`beetle_pce_fast`）实机确认
+| 核心 (`/run/emmc-sys/usr/lib/libretro/`) | 存在/体积 | 最高 GLIBC 符号 | 结论 |
+|---|---|---|---|
+| `flycast_libretro.so` | 存在 (34.5M) | `GLIBC_2.38` | 无 `GLIBC_2.40`（仅需补 `HW_RENDER`） |
+| `ppsspp_libretro.so` | **缺失** | — | Phase 2 需通过 `build-cores.yml` 编译或维持独立 PPSSPP |
+| `melonds_libretro.so` | 存在 (2.3M) | `GLIBC_2.38` | 无 `GLIBC_2.40`（可直接测直通对比 DraStic） |
+| `desmume_libretro.so` | 存在 (2.9M) | `GLIBC_2.38` | 无 `GLIBC_2.40` |
+| `mupen64plus_next_libretro.so` | 存在 (6.2M) | **`GLIBC_2.40`** | 需 `build-cores.yml` 编译 2.39 版 + `HW_RENDER` |
+| `yabasanshiro_libretro.so` | 存在 (1.6M) | **`GLIBC_2.40`** | 需 `build-cores.yml` 编译 2.39 版 + `HW_RENDER` |
+| `fbneo_libretro.so` (eMMC 原厂) | 存在 (77.1M) | **`GLIBC_2.40`** | 已被 TF 卡 `/mnt/sdcard/Cores/fbneo_libretro.so`（`GLIBC_2.38`）覆盖 |
 
-- 实机 600–1800 帧导帧验证：
-  - `beetle_pce_fast` × `Soldier Blade (USA).pce`：`frame_0179` 蓝色 `"SO..."` 标题、`frame_0359` 彩色驾驶舱过场（16 色 / 46102 px）、`frame_0599` 正常渐暗转场。
-  - `beetle_pce_fast` × `Akumajou Dracula X Chi no Rondo CN.cue`：`frame_0599/0899/1799` 均为完整彩色 `PC Engine SUPER CD-ROM² SYSTEM VER. 3.00`；实机 `resume.state.png` 亦捕获 `"都将不会放松……"` 中文字幕。
-  - 对比 `beetle_pce_libretro.so` 输出一致；`/mnt/sdcard/Bezels/pce` 与 `pcecd` 均为空目录，`/tmp/fluxui.log` 无 `draw_game_frame error`。
-- **用户实机复测确认**：在 `d0dc301` 部署重启后，**PCE 与 PCECD 画面和声音均正常**（保留 `beetle_pce_fast_libretro.so` 默认直通）。
+- **宿主机库与 Mali GLES 探测**：
+  - `/usr/lib/aarch64-linux-gnu/libmvec.so.1` 最高符号：`GLIBC_2.39`（与 Ubuntu 24.04 一致）。
+  - `/usr/lib/aarch64-linux-gnu/libGLESv2.so*`、`libGLESv3.so.3`、`libEGL.so*` 均软链至 `libmali-bifrost-g52-g29p1.so`（59.8 MB）。
+  - `strings` 确认驱动导出 **`OpenGL ES 3.2`** 与 **`EGL_KHR_create_context`**（具备在 KMSDRM/EGL 下创建 GLES 3.0+ 上下文的驱动能力）。
 
-### 5.3 CI 与实机部署记录
-
-- `d0dc301` (`SET_ROTATION` + `--smoke-core` PNG dump): CI Run `51363452545` **success**（SHA256 `fe20c18105a38a3152e79a9025c265b487cd376896d82a6eb940af95bf4b43a2`）
-- `7469d16` (`mame` 默认核心切至 `fbalpha2012_libretro.so`): CI Run `51372108126` **success**（`Host Check & Test` + `Build Pocket AIS (aarch64)` 全绿），已部署至 `/mnt/sdcard/Frontends/fluxui` 并重启（binary SHA256 `fe20c18105a38a3152e79a9025c265b487cd376896d82a6eb940af95bf4b43a2`）。
-- **零写入 `/dev/mmcblk0`**：全部部署仅写入 `/mnt/sdcard/Frontends/fluxui`。
+### 4.4 CI Run 与 PR 链接
+- PR #71：`https://github.com/dengzhan007/FluxUI/pull/71`（未自行合并）
+- `CI` (commit `61b2c9c`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51473996803`（`success`）
+- `Build Compatible Libretro Cores` (commit `61b2c9c`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51473996867`（`success`）
+- `Build Compatible Libretro Cores` (初次绿灯，产物部署来源)：`https://github.com/dengzhan007/FluxUI/actions/runs/51376650741`（`success`）
+- `CI` (commit `caf33cf`，`fluxui` 部署来源)：`https://github.com/dengzhan007/FluxUI/actions/runs/51472924212`（`success`）

@@ -550,16 +550,38 @@ pub fn rom_save_paths(saves_root: &Path, platform_id: &str, rom_path: &Path) -> 
 }
 
 const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
-    // Host BaseOS libmvec.so.1 lacks GLIBC_2.40 required by eMMC fbneo_libretro.so.
-    "fbneo_libretro.so",
     // 3D HW_RENDER / GLIBC_2.40 cores defer to RetroArch or standalone emulators.
     "mupen64plus_next_libretro.so",
     "yabasanshiro_libretro.so",
     "flycast_libretro.so",
 ];
 
-pub(crate) fn should_skip_direct_core(_platform_id: &str, core_name: &str, _rom_path: &Path) -> bool {
-    DIRECT_LIBRETRO_DENYLIST.contains(&core_name)
+// Stock eMMC fbneo_libretro.so requires GLIBC_2.40 (libmvec.so.1), which BaseOS 2.39 lacks.
+// A TF-card / $FLUXUI_CORES_DIR GLIBC_2.39 override is allowed to run in-process.
+const EMMC_INCOMPATIBLE_DIRECT_CORES: &[&str] = &["fbneo_libretro.so"];
+
+pub(crate) fn should_skip_direct_core(
+    _platform_id: &str,
+    core_name: &str,
+    core_path: &Path,
+    _rom_path: &Path,
+) -> bool {
+    let file_name = core_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(core_name);
+    if DIRECT_LIBRETRO_DENYLIST.contains(&core_name)
+        || DIRECT_LIBRETRO_DENYLIST.contains(&file_name)
+    {
+        return true;
+    }
+    if (EMMC_INCOMPATIBLE_DIRECT_CORES.contains(&core_name)
+        || EMMC_INCOMPATIBLE_DIRECT_CORES.contains(&file_name))
+        && core_path.starts_with("/run/emmc-sys")
+    {
+        return true;
+    }
+    false
 }
 
 pub fn try_load_direct_core(
@@ -571,12 +593,6 @@ pub fn try_load_direct_core(
         return Err(LoadError::CoreNotFound(
             "disabled via FLUXUI_DIRECT_LIBRETRO=0".into(),
         ));
-    }
-    if core_mod.is_none() && should_skip_direct_core(&platform.id, &platform.core, &game.rom_path) {
-        return Err(LoadError::CoreNotFound(format!(
-            "{} routed to RetroArch (direct-libretro denylist)",
-            platform.core
-        )));
     }
     let core_path = if let Some(m) = core_mod {
         if m.entry.runner == CoreRunnerPreference::Retroarch {
@@ -590,6 +606,15 @@ pub fn try_load_direct_core(
         resolve_core_path(&platform.core)
             .ok_or_else(|| LoadError::CoreNotFound(platform.core.clone()))?
     };
+    if core_mod.is_none()
+        && should_skip_direct_core(&platform.id, &platform.core, &core_path, &game.rom_path)
+    {
+        return Err(LoadError::CoreNotFound(format!(
+            "{} at {} routed to RetroArch (direct-libretro denylist)",
+            platform.core,
+            core_path.display()
+        )));
+    }
     let sys_dir = bios_dir();
     let saves_root = saves_root_dir();
     let save_dir = platform_save_dir(&saves_root, &platform.id);
@@ -4096,53 +4121,83 @@ mod tests {
         assert!(!should_skip_direct_core(
             "pce",
             "beetle_pce_fast_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/beetle_pce_fast_libretro.so"),
             Path::new("/mnt/sdcard/Roms/PCE/Soldier Blade (USA).pce"),
         ));
         assert!(!should_skip_direct_core(
             "pcecd",
             "beetle_pce_fast_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/beetle_pce_fast_libretro.so"),
             Path::new("/mnt/sdcard/Roms/PCECD/DraculaX.cue"),
         ));
         assert!(!should_skip_direct_core(
             "mame",
             "fbalpha2012_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/fbalpha2012_libretro.so"),
             Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
         ));
         assert!(!should_skip_direct_core(
             "mame",
             "mame2003_plus_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/mame2003_plus_libretro.so"),
             Path::new("/mnt/sdcard/Roms/MAME/ddonpach.zip"),
         ));
-        // Incompatible (GLIBC_2.40) / HW_RENDER cores stay on RetroArch or standalone emulators.
+        // Stock eMMC fbneo_libretro.so (GLIBC_2.40) falls back to RetroArch,
+        // while a TF-card GLIBC_2.39 override in /mnt/sdcard/Cores is allowed direct.
         assert!(should_skip_direct_core(
             "fbneo",
             "fbneo_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/fbneo_libretro.so"),
+            Path::new("/mnt/sdcard/Roms/FBNEO/sfiii3.zip"),
+        ));
+        assert!(!should_skip_direct_core(
+            "fbneo",
+            "fbneo_libretro.so",
+            Path::new("/mnt/sdcard/Cores/fbneo_libretro.so"),
             Path::new("/mnt/sdcard/Roms/FBNEO/sfiii3.zip"),
         ));
         assert!(should_skip_direct_core(
+            "neogeo",
+            "fbneo_libretro",
+            Path::new("/run/emmc-sys/usr/lib/libretro/fbneo_libretro.so"),
+            Path::new("/mnt/sdcard/Roms/NEOGEO/mslug3.zip"),
+        ));
+        assert!(!should_skip_direct_core(
+            "neogeo",
+            "fbneo_libretro",
+            Path::new("/mnt/sdcard/Cores/fbneo_libretro.so"),
+            Path::new("/mnt/sdcard/Roms/NEOGEO/mslug3.zip"),
+        ));
+        // HW_RENDER cores stay on RetroArch or standalone emulators until Phase 2.
+        assert!(should_skip_direct_core(
             "n64",
             "mupen64plus_next_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/mupen64plus_next_libretro.so"),
             Path::new("/mnt/sdcard/Roms/N64/sm64.z64"),
         ));
         assert!(should_skip_direct_core(
             "ss",
             "yabasanshiro_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/yabasanshiro_libretro.so"),
             Path::new("/mnt/sdcard/Roms/SATURN/panzer.chd"),
         ));
         assert!(should_skip_direct_core(
             "dc",
             "flycast_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/flycast_libretro.so"),
             Path::new("/mnt/sdcard/Roms/DC/sa2.chd"),
         ));
         // Known-good 2D software cores remain allowed for direct mode.
         assert!(!should_skip_direct_core(
             "gba",
             "mgba_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/mgba_libretro.so"),
             Path::new("/mnt/sdcard/Roms/GBA/test.gba"),
         ));
         assert!(!should_skip_direct_core(
             "sfc",
             "snes9x2010_libretro.so",
+            Path::new("/run/emmc-sys/usr/lib/libretro/snes9x2010_libretro.so"),
             Path::new("/mnt/sdcard/Roms/SFC/test.sfc"),
         ));
     }
