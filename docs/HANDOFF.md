@@ -1,7 +1,7 @@
 # Antigravity Handoff — 外置模拟器平台补齐直通方案（Phase 1：FBNeo 5 大街机平台直通）
 
 > **Branch**: `feat/direct-arcade-fbneo-phase1` → `main`  
-> **Active Owner**: `Antigravity`  
+> **Active Owner**: `Gemini-Web`  
 > **安全红线**: 严禁静默写入内部 eMMC `/dev/mmcblk0`；只允许部署到 `/mnt/sdcard/Frontends/fluxui` 与 `/mnt/sdcard/Cores`；**不要自行合并 PR**。
 
 ---
@@ -53,3 +53,63 @@
 
 1. 推送至 `feat/direct-arcade-fbneo-phase1`，确认 CI（`CI` + `Build Compatible Libretro Cores`）**全绿、0 warnings**。
 2. 在本文件末尾回写：`fbneo_libretro.so` 实机 `--smoke-core` 与 UI 验证结果、Neo Geo BIOS 查找路径结论、Phase 2 只读探测结果、CI Run 链接（**不要自行合并 PR**）。
+
+---
+
+## 4. Execution Report & Open Questions（`Antigravity` 回传）
+
+### 4.1 任务 1：放宽 `fbneo_libretro.so` 直通判定（commit `caf33cf`）
+- 修改 `crates/flux-app/src/ui/ingame.rs`：
+  - `try_load_direct_core()` 改为先解析 `core_path`（`resolve_core_path(&platform.core)`），再调用 `should_skip_direct_core(&platform.id, &platform.core, &core_path, &game.rom_path)`。
+  - 将 `fbneo_libretro.so` 从无条件 `DIRECT_LIBRETRO_DENYLIST` 移至 `EMMC_INCOMPATIBLE_DIRECT_CORES`：仅当解析路径位于 `/run/emmc-sys` 下时跳过直通（回落 RetroArch）；位于 `/mnt/sdcard/Cores/`（或 `$FLUXUI_CORES_DIR`）时允许直通。
+  - 同时兼容 `core_name` 不带 `.so` 后缀（比对 `core_path.file_name()`）。
+  - 保留 `mupen64plus_next_libretro.so`、`yabasanshiro_libretro.so`、`flycast_libretro.so` 在 `DIRECT_LIBRETRO_DENYLIST`。
+- 补充单测：`direct_libretro_denylist_blocks_unstable_and_hw_render_cores` 覆盖 `/run/emmc-sys/usr/lib/libretro/fbneo_libretro.so`（拦截）与 `/mnt/sdcard/Cores/fbneo_libretro.so`（放行），含 `fbneo_libretro` 无后缀场景。
+- 本地验证：WSL Ubuntu 24.04 执行 `cargo test --workspace` 全量 **278 passed / 0 failed**（本次改动文件零新增警告；仓库其他未触碰文件存在 13 条既有 dead_code/unused_assignments 警告）。
+
+### 4.2 任务 2：`fbneo_libretro.so` 与 `fluxui` 部署及实机验证（零写入 `/dev/mmcblk0`）
+- **产物体检（来自 `Build Compatible Libretro Cores` run `51376650741`）**：
+  - 部署路径：`/mnt/sdcard/Cores/fbneo_libretro.so`（91,574,912 bytes）
+  - SHA256：`8dbb70b58a9ecf9ba8c4affd81eee054b8aad3556ca0c10f031bedc669e400de`（本地与实机校验一致）
+  - `aarch64-linux-gnu-readelf -V`：最高版本 **`GLIBC_2.38`**（严格 ≤ BaseOS `GLIBC_2.39`）；`NEEDED`：`libstdc++.so.6`, `libm.so.6`, `libmvec.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-aarch64.so.1`
+  - 对比实机原厂 `/run/emmc-sys/usr/lib/libretro/fbneo_libretro.so`：`dlopen` 报 `libmvec.so.1: version 'GLIBC_2.40' not found`（确认旧阻断根因）。
+- **`fluxui` 部署（来自 `CI` run `51472924212`）**：
+  - 部署路径：`/mnt/sdcard/Frontends/fluxui`（`-NoReboot` 推送后已执行 `sync` + `adb reboot` 确认冷启动正常，`FluxUI GLES2 ready: 1024x768`，`evdev=3`）
+  - `bin/fluxui` SHA256：`773cf74fc7f9dc4b569a56591279ff261c0e4fd1940941b8308f494e376e69da`
+  - 已确认不存在 `/data/fluxui-override/fluxui` 覆盖二进制。
+- **实机 `--smoke-core` 验证**：
+  - `NEOGEO/mslug3.zip`（76.7 MB）：**成功加载并进入完整游戏演示画面**（`FinalBurn Neo`，`fps=59.18`，`audio=47995.0Hz`，`304×224` `Rgb565`）。帧 179 为开机自检/FIX 字模屏，帧 599/899 已正常进入 **Metal Slug 3** 标题与演示画面（色彩丰富、渲染清晰）。
+    - **帧率/耗时参考**：在实机 CPU 处于 **`powersave` / 408 MHz**（最高 2016 MHz）下，加载+360 帧耗时 24s，加载+960 帧耗时 36s，增量 **600 帧 / 12s ≈ 50.0 FPS**（正常游戏升频至 1.2–2.0 GHz 后余量充裕）。
+  - `MAME/ddonpach.zip`（7.5 MB）：**成功加载并正常输出**（`fps=57.55`，`audio=47996.7Hz`，竖版 `240×320` `rot=1` 警告画面清晰）。
+  - `FBNEO/sfiii3.zip`（129.2 KB）：FBNeo 核心成功加载（`60.00Hz` / `48000.0Hz`），但画面输出 `FBNeo Error` 提示缺失 `sfiii3-simm1.0` 等 40 个 ROM 文件——系 **TF 卡上的 `sfiii3.zip` 本身是不完整 ROMset**（仅 129.2 KB），而非核心兼容或直通问题。
+  - TF 卡当前无 `CPS1/`、`CPS2/`、`CPS3/` ROM 文件，未抽测这三目录。
+- **Neo Geo BIOS 查找路径结论**：
+  - `/mnt/sdcard/Bios/neogeo.zip`（1.4 MB）位于 **Bios 根目录**；`/mnt/sdcard/Bios/fbneo/` 下**无** `neogeo.zip`。
+  - `FLUXUI_BIOS_DIR=/mnt/sdcard/Bios` 下 FBNeo 可**直接从根目录自动加载 `neogeo.zip`**，无需复制或软链到 `/mnt/sdcard/Bios/fbneo/neogeo.zip`。
+- **待用户实机手感确认项（Open Questions）**：
+  - 当前设备刚重启停在 FluxUI 主界面（未启用无头输入注入 hook），请在掌机上直接点开 `NEOGEO / mslug3.zip` 确认真机 UI 启动直通、声音、按键与帧率；若需验证移除 `/mnt/sdcard/Cores/fbneo_libretro.so` 回退 RetroArch，可临时改名后再测（代码中 `/run/emmc-sys/` 判定已由单测覆盖，原厂 `.so` 的 `GLIBC_2.40` 报错已实测确认）。
+  - 如需实测 `CPS3 / sfiii3.zip`，请在 TF 卡补齐完整版 FBNeo `sfiii3` ROMset。
+
+### 4.3 任务 3：Phase 2 实机只读前置探测
+> 说明：BaseOS 未预装 `readelf` / `ldd`，以下 GLIBC 符号版本通过实机 `strings` 提取（已与 WSL `aarch64-linux-gnu-readelf -V` 在 `fbneo_libretro.so` 上交叉印证一致）。
+
+| 核心 (`/run/emmc-sys/usr/lib/libretro/`) | 存在/体积 | 最高 GLIBC 符号 | 结论 |
+|---|---|---|---|
+| `flycast_libretro.so` | 存在 (34.5M) | `GLIBC_2.38` | 无 `GLIBC_2.40`（仅需补 `HW_RENDER`） |
+| `ppsspp_libretro.so` | **缺失** | — | Phase 2 需通过 `build-cores.yml` 编译或维持独立 PPSSPP |
+| `melonds_libretro.so` | 存在 (2.3M) | `GLIBC_2.38` | 无 `GLIBC_2.40`（可直接测直通对比 DraStic） |
+| `desmume_libretro.so` | 存在 (2.9M) | `GLIBC_2.38` | 无 `GLIBC_2.40` |
+| `mupen64plus_next_libretro.so` | 存在 (6.2M) | **`GLIBC_2.40`** | 需 `build-cores.yml` 编译 2.39 版 + `HW_RENDER` |
+| `yabasanshiro_libretro.so` | 存在 (1.6M) | **`GLIBC_2.40`** | 需 `build-cores.yml` 编译 2.39 版 + `HW_RENDER` |
+| `fbneo_libretro.so` (eMMC 原厂) | 存在 (77.1M) | **`GLIBC_2.40`** | 已被 TF 卡 `/mnt/sdcard/Cores/fbneo_libretro.so`（`GLIBC_2.38`）覆盖 |
+
+- **宿主机库与 Mali GLES 探测**：
+  - `/usr/lib/aarch64-linux-gnu/libmvec.so.1` 最高符号：`GLIBC_2.39`（与 Ubuntu 24.04 一致）。
+  - `/usr/lib/aarch64-linux-gnu/libGLESv2.so*`、`libGLESv3.so.3`、`libEGL.so*` 均软链至 `libmali-bifrost-g52-g29p1.so`（59.8 MB）。
+  - `strings` 确认驱动导出 **`OpenGL ES 3.2`** 与 **`EGL_KHR_create_context`**（具备在 KMSDRM/EGL 下创建 GLES 3.0+ 上下文的驱动能力）。
+
+### 4.4 CI Run 与 PR 链接
+- PR #71：`https://github.com/dengzhan007/FluxUI/pull/71`（未自行合并）
+- `Build Compatible Libretro Cores` (初次绿灯，产物来源)：`https://github.com/dengzhan007/FluxUI/actions/runs/51376650741`（`success`）
+- `CI` (commit `caf33cf`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51472924212`（`success`）
+- `Build Compatible Libretro Cores` (commit `caf33cf`)：`https://github.com/dengzhan007/FluxUI/actions/runs/51472924220`（推送时仍在编译，workflow 文件未改动）
