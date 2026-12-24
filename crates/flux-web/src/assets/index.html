@@ -863,16 +863,22 @@ async function loadBiosStatus(){
     const plats=data.platforms||[];
     if(pBox){
       pBox.innerHTML=plats.map(p=>{
-        const bad=p.required_missing>0||p.corrupted_count>0;
-        const statusBadge=bad?`<span class="badge" style="background:rgba(239,68,68,.18);color:#ef4444">异常 (缺必需 ${p.required_missing} / 异常 ${p.corrupted_count})</span>`:`<span class="badge" style="background:rgba(34,197,94,.18);color:#22c55e">就绪</span>`;
-        const cands=p.boot_candidates||[];
+        const stInfo={
+          ok:{txt:'就绪',bg:'rgba(34,197,94,.18)',fg:'#22c55e'},
+          missing:{txt:'缺少必需 BIOS',bg:'rgba(239,68,68,.18)',fg:'#ef4444'},
+          invalid:{txt:'BIOS 文件异常',bg:'rgba(239,68,68,.18)',fg:'#ef4444'},
+          optional_missing:{txt:'可选 BIOS 未放',bg:'rgba(245,158,11,.18)',fg:'#f59e0b'}
+        }[p.status]||{txt:p.status||'未知',bg:'rgba(148,163,184,.18)',fg:'#94a3b8'};
+        const statusBadge=`<span class="badge" style="background:${stInfo.bg};color:${stInfo.fg}">${esc(stInfo.txt)}</span>`;
+        const cands=p.boot_candidates||p.boot_anim_candidates||[];
         const sel=p.selected_bios_file||'';
         const selHtml=p.supports_boot_anim?`<div class="row" style="gap:8px;margin-top:8px"><span style="font-size:12px;color:var(--text-subtle)">开机 BIOS 文件：</span><select style="max-width:260px" onchange="savePlatformBiosFile('${esc(p.platform_id)}',this.value)"><option value="">默认 / 自动</option>${cands.map(c=>`<option value="${esc(c)}" ${c===sel?'selected':''}>${esc(c)}</option>`).join('')}</select></div>`:'';
         const entriesHtml=(p.entries||[]).map(e=>{
-          const stMap={ok:'✓ 正常',missing:'✗ 缺失',empty:'✗ 空文件',size_mismatch:'⚠ 大小不符',md5_mismatch:'⚠ MD5 不符'};
-          const stCol=e.state==='ok'?'#22c55e':(e.required?'#ef4444':'#f59e0b');
+          const stMap={ok:'✓ 正常',missing:'✗ 缺失',empty:'✗ 空文件',invalid_size:'⚠ 大小不符'};
+          const stCol=e.state==='ok'?'#22c55e':(e.required||e.state==='empty'||e.state==='invalid_size'?'#ef4444':'#f59e0b');
           const reqTag=e.required?'[必需]':'[可选]';
-          return `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px dashed var(--hairline);font-size:12px"><span><code>${esc(e.rel_path)}</code> ${reqTag} ${esc(e.description)}</span><span style="color:${stCol};white-space:nowrap">${stMap[e.state]||e.state}${e.actual_size!=null?' ('+Math.round(e.actual_size/1024)+' KB)':''}</span></div>`;
+          const fname=e.found_rel_path||(e.accepted_filenames||[]).join(' / ');
+          return `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px dashed var(--hairline);font-size:12px"><span><code>${esc(fname)}</code> ${reqTag} ${esc(e.label)}</span><span style="color:${stCol};white-space:nowrap">${stMap[e.state]||e.state}${e.actual_bytes!=null?' ('+Math.max(1,Math.round(e.actual_bytes/1024))+' KB)':''}</span></div>`;
         }).join('');
         return `<div style="border:1px solid var(--hairline);border-radius:var(--radius-sm);padding:12px;margin-bottom:10px;background:var(--surface)"><div class="row" style="justify-content:space-between"><div><strong>${esc(p.platform_name)}</strong> <span class="badge">${esc(p.platform_id.toUpperCase())}</span>${p.supports_boot_anim?' <span class="badge">支持开机动画</span>':''}</div>${statusBadge}</div>${selHtml}<div style="margin-top:8px">${entriesHtml}</div></div>`;
       }).join('');
@@ -883,7 +889,7 @@ async function loadBiosStatus(){
     if(fBox){
       if(!files.length){fBox.innerHTML='<div style="color:var(--text-muted)">BIOS 目录暂无文件，请在上方上传。</div>';}
       else{
-        fBox.innerHTML=files.map(f=>`<div class="row" style="justify-content:space-between;padding:6px 0;border-top:1px solid var(--hairline)"><div><code>${esc(f.rel_path)}</code> <span style="color:var(--text-muted)">(${Math.max(1,Math.round((f.size_bytes||0)/1024))} KB · MD5: ${esc((f.md5||'').slice(0,12))}…)</span></div><button class="btn-sm btn-danger" onclick='deleteBiosFile(${JSON.stringify(f.rel_path)})'>删除</button></div>`).join('');
+        fBox.innerHTML=files.map(f=>`<div class="row" style="justify-content:space-between;padding:6px 0;border-top:1px solid var(--hairline)"><div><code>${esc(f.rel_path)}</code> <span style="color:var(--text-muted)">(${Math.max(1,Math.round((f.size_bytes||0)/1024))} KB${(f.platform_ids||[]).length?' · '+esc(f.platform_ids.join('/').toUpperCase()):''})</span></div><button class="btn-sm btn-danger" onclick='deleteBiosFile(${JSON.stringify(f.rel_path)})'>删除</button></div>`).join('');
       }
     }
   }catch(e){if(pBox)pBox.innerHTML='<div style="color:var(--danger)">加载 BIOS 状态失败: '+esc(e.message)+'</div>';}
