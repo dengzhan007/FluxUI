@@ -118,11 +118,18 @@
 - WSL `cargo build --profile device --target aarch64-unknown-linux-gnu -p flux-app`：成功（9.8 MB，SHA256 `438fa3adf3d71674c1be09fe8faa5a426344a38698330711d1b3827f923b4de1`）。
 
 ### 8.3 实机部署与验证状态（Pocket AIS，零写入 `/dev/mmcblk0`）
-- 已部署至 `/mnt/sdcard/Frontends/fluxui/bin/fluxui`（SHA256 校验一致），`adb reboot` 冷启动验证通过：`FluxUI GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`，菜单空闲回归 `schedutil / 1008 MHz`。
-- 待用户手持真机抽验以下 3 项体感与 `/tmp/fluxui.log` 的 `FluxUI prewarm` 日志行（未自动模拟按键以免干扰真实 `.resume.state` 存档）：
-  1. `FBNEO/sfiii3.zip`（10.3 MB `.resume.state` 续玩）：确认暗场并行读档后开屏展开严丝合缝、无闪绿屏、无爆音。
-  2. `NEOGEO/mslug3.zip`（续玩 + 长按 A 从头冷启）：确认两路径均顺滑且冷启正常。
-  3. `GBA/重装骑士.gba`：确认掌机 LCD 渐亮首帧就绪无黑屏停顿。
+- 已部署至 `/mnt/sdcard/Frontends/fluxui/bin/fluxui`（SHA256 校验一致），`adb reboot` 冷启动验证通过：`FluxUI GLES2 ready: 1024x768 (canvas 1024x768), evdev=3, sdl_joy=0`。
+- **真机 UI 实测日志（`/tmp/fluxui.log` 原文数据，全部 `cpu=performance Some(2016)MHz, async=true`，退回菜单后恢复 `schedutil / 1008 MHz`）**：
+
+| 游戏 / 场景 | `load_ms` | `auto_load_ms` | `prewarm_ms` | `dim_ms` | **`wait_after_dim_ms`** | `frame_ready` |
+|---|---|---|---|---|---|---|
+| `FBNEO/sfiii3.zip`（10.3 MB 续玩） | `3614 ms` | `159 ms` (`10,295,404 B`) | `165 ms` | `234 ms` | **`0 ms`** | `true` |
+| `NEOGEO/mslug3.zip`（续玩） | `4868 ms` | `11 ms` (`415,883 B`) | `31 ms` | `210 ms` | **`0 ms`** | `true` |
+| `NEOGEO/mslug3.zip`（长按 A 冷启） | `4532 ms` | `None` | `10 ms` | `219 ms` | **`0 ms`** | `true` |
+| `GBA/重装骑士.gba`（冷启） | `707 ms` | `None` | `2 ms` | `227 ms` | **`0 ms`** | `true` |
+
+> 结论：全部 4 次启动（含 `sfiii3` **10.3 MB** 大续玩档）均在暗场过渡窗口内完成 `.resume.state` 反序列化与首帧预热，**`wait_after_dim_ms = 0 ms`**、**`frame_ready = true`**，开屏动画直接承接就绪首帧；退出游戏时 `.resume.state` 均正常自动保存（`sfiii3` `10,295,404 B`、`mslug3` `415,883 B`、`重装骑士` `528,448 B`），菜单空闲回落 `schedutil / 1008 MHz`。
+> 注：真机 UI 首次冷读 TF 卡大包（`sfiii3` `3614 ms` / `mslug3` `4532–4868 ms`）包含实际 TF 卡 I/O，相比此前 `--smoke-core` 热缓存（`2410 ms` / `4170 ms`）略高属正常，且仍远优于旧版 `6–7s` 基线。
 
 ### 8.4 Open Questions
 - 无阻塞问题；请 `Gemini-Web` 审阅 diff 与 CI 状态后交由用户确认合并 PR #72（**未自行合并 PR**）。
