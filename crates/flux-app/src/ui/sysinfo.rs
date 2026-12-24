@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 pub const RK817_AUDIO_BIN: &str = "/usr/sbin/baseos-rk817-audio";
 pub const BASEOS_REBOOT_BIN: &str = "/usr/sbin/baseos-reboot";
 pub const BASEOS_POWEROFF_BIN: &str = "/usr/sbin/baseos-poweroff";
+pub const BASEOS_USB_NEXT_BOOT_FLAG: &str = "/data/usb-storage-next-boot";
 
 pub struct SystemStatus {
     pub time_str: String,
@@ -261,6 +262,36 @@ pub fn exec_power_command(primary: &str, fallback: &str) -> Result<(), String> {
     }
 }
 
+/// Write the one-shot USB Mass Storage next-boot trigger file checked by `baseos-init`.
+pub fn write_usb_storage_next_boot_flag(flag_path: &Path) -> Result<(), String> {
+    if let Some(parent) = flag_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+    }
+    fs::write(flag_path, b"1\n")
+        .map_err(|e| format!("failed to write {}: {e}", flag_path.display()))
+}
+
+/// Request `baseos-init` to enter USB Mass Storage (UMS) mode on the next boot.
+/// Remounts `/data` read-write and retries once if `/data` is currently read-only.
+pub fn request_usb_storage_next_boot() -> Result<(), String> {
+    let flag_path = Path::new(BASEOS_USB_NEXT_BOOT_FLAG);
+    if let Err(first_err) = write_usb_storage_next_boot_flag(flag_path) {
+        let _ = Command::new("mount")
+            .args(["-o", "remount,rw", "/data"])
+            .status();
+        write_usb_storage_next_boot_flag(flag_path)
+            .map_err(|retry_err| format!("{first_err}; retry after remount: {retry_err}"))?;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::sync();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +325,18 @@ mod tests {
         assert!(is_usable_lan_ip("192.168.1.42"));
         assert!(is_usable_lan_ip("10.0.0.8"));
         assert!(is_usable_lan_ip("172.16.5.9"));
+    }
+
+    #[test]
+    fn write_usb_storage_next_boot_flag_creates_flag_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxui-ums-flag-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let flag = dir.join("nested").join("usb-storage-next-boot");
+        write_usb_storage_next_boot_flag(&flag).expect("should write next-boot flag");
+        assert_eq!(fs::read_to_string(&flag).unwrap(), "1\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
