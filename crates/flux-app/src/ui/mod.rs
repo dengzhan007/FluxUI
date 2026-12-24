@@ -48,7 +48,7 @@ use menu::{PowerAction, SysCategory, SysMenuItem};
 use network::{NetworkCommand, NetworkManager, NetworkSnapshot};
 use page_fx::{
     LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_dim_out_duration_ms,
-    launch_transition_duration_ms, render_launch_transition_frame,
+    launch_transition_duration_ms, render_launch_transition_frame_rotated,
 };
 use render::{render_frame, render_frame_with_net};
 use state::{
@@ -3906,7 +3906,30 @@ pub(super) fn play_launch_transition_with_style(
     accent: u32,
     warmup_black: bool,
 ) {
-    play_launch_transition_with_duration_ms(
+    play_launch_transition_with_style_rotated(
+        sdl,
+        canvas,
+        style,
+        anim_speed,
+        dir,
+        accent,
+        warmup_black,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn play_launch_transition_with_style_rotated(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    style: LaunchTransitionStyle,
+    anim_speed: AnimationSpeed,
+    dir: LaunchTransitionDir,
+    accent: u32,
+    warmup_black: bool,
+    tate_ccw90: bool,
+) {
+    play_launch_transition_with_duration_ms_rotated(
         sdl,
         canvas,
         style,
@@ -3914,6 +3937,7 @@ pub(super) fn play_launch_transition_with_style(
         dir,
         accent,
         warmup_black,
+        tate_ccw90,
     );
 }
 
@@ -3925,6 +3949,29 @@ pub(super) fn play_launch_transition_with_duration_ms(
     dir: LaunchTransitionDir,
     accent: u32,
     warmup_black: bool,
+) {
+    play_launch_transition_with_duration_ms_rotated(
+        sdl,
+        canvas,
+        style,
+        duration_ms,
+        dir,
+        accent,
+        warmup_black,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_launch_transition_with_duration_ms_rotated(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    style: LaunchTransitionStyle,
+    duration_ms: u32,
+    dir: LaunchTransitionDir,
+    accent: u32,
+    warmup_black: bool,
+    tate_ccw90: bool,
 ) {
     if duration_ms == 0 {
         return;
@@ -3946,7 +3993,9 @@ pub(super) fn play_launch_transition_with_duration_ms(
         last_frame = frame_t0;
         elapsed_ms += dt_ms;
         let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
-        render_launch_transition_frame(canvas, &snapshot, style, dir, progress, accent);
+        render_launch_transition_frame_rotated(
+            canvas, &snapshot, style, dir, progress, accent, tate_ccw90,
+        );
         let _ = sdl.present(&canvas.pixels);
         if progress >= 1.0 {
             break;
