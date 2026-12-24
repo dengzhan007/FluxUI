@@ -1,19 +1,19 @@
-# FluxUI Dual-AI Handoff — Global `Auto` Perf Mode + Per-Platform & Per-Game / In-Game Live Perf Control
+# FluxUI Dual-AI Handoff — Global `Auto` Perf Mode, Per-Platform/Per-Game Live Perf & Unified Menu/OSD Popup Animations
 
 - **Active Owner**: `Antigravity`
 - **Branch**: `feat/perf-auto-and-per-game` (branched from `main` @ `9635443` after PR #73 merge)
-- **PR**: FluxUI PR #74 (Draft / Ready for implementation & Pocket AIS real-hardware verification)
+- **PR**: FluxUI PR #74 (Ready for implementation & Pocket AIS real-hardware verification)
 - **Previous Milestone**: PR #73 (`feat(libretro): Phase 2a HW_RENDER (EGL/GLES3/2) & flycast direct-launch`) merged to `main` (`9635443`).
 
 ---
 
 ## 1. Objective & Design Decisions
 
-Users previously had no UI entry for per-platform (`platform_perf`) or per-game (`game_perf`) performance profiles, no in-game live toggle, and global `Balanced` was overloaded to mean both "auto per-platform tiering" and the `1.4 GHz / 600 MHz` OPP tier.
+Users previously had no UI entry for per-platform (`platform_perf`) or per-game (`game_perf`) performance profiles, no in-game live toggle, global `Balanced` was overloaded to mean both "auto per-platform tiering" and the `1.4 GHz / 600 MHz` OPP tier, and menus/modals/OSD bars popped in abruptly without transition animations.
 
-This PR cleanly separates those concepts and wires all three UI surfaces:
+This PR delivers two cohesive UX & performance upgrades:
 
-1. **Global `Auto` Mode (`PerfProfile::Auto`, new default)**:
+1. **Global `Auto` Mode (`PerfProfile::Auto`, new default) + Cool 60 FPS UI**:
    - Replaces the old implicit auto-tiering behavior of `Balanced`.
    - `Balanced` becomes a **pure fixed tier** (`600–1416 MHz` CPU / `300–600 MHz` GPU), matching `PowerSave`, `Performance`, and `Max`.
    - **UI Menu & Pause Menu always stay cool & 60 FPS at `PowerSave`** (`408–1008 MHz` CPU / `300–400 MHz` GPU) regardless of whether global is `Auto` / `Balanced` / `Performance` / `Max` (`MenuAnim` brief boost & `GameLoad`/`FastForward` `Max` boost remain intact).
@@ -23,13 +23,15 @@ This PR cleanly separates those concepts and wires all three UI surfaces:
    3. **Global Mode**:
       - If `global == PerfProfile::Auto`: Mod/custom `PlatformDef.perf_profile` → built-in `flux_mod::default_platform_perf(platform_id)` (`dc/psp/ss/n64/... -> Performance`, `gb/gbc/gba/fc/md/... -> PowerSave`, others -> `Balanced`)
       - Else (`PowerSave` / `Balanced` / `Performance` / `Max`): locked to that fixed tier
-3. **Three High-Frequency UI Entries**:
+3. **Three High-Frequency Perf UI Entries**:
    - **In-Game `BACK` Pause Menu**: live per-game perf row (`跟随平台 (<生效档位>) / 省电 / 均衡 / 性能 / 满血`), immediately writes `game_perf` and applies CPU/GPU OPP + fan perf context upon resuming (zero restart).
    - **Main UI `START` Quick Modal**: adds `平台性能模式` (`platform_perf`) and `当前游戏性能` (`game_perf`) right below existing core / cloud-sync rows.
    - **Web Management UI (`:8080`)**:
      - Global perf selectors (`概览` quick buttons + `硬件与显示 → 性能与游戏体验`) add `自动 (按平台)` as first option.
      - `硬件与显示 → 性能与游戏体验` adds **按平台自定义性能模式** rule table (mirroring `按平台自定义风扇模式`).
      - `游戏库` game cards add a per-game performance `<select>` right next to the per-game core `<select>`.
+4. **Unified Popup Animations for All Menus, Modals & Volume/Brightness OSD Bars**:
+   - Every main UI overlay/modal (12 overlays), every in-game pause menu & sub-modal, and both main-UI & in-game **Volume / Brightness OSD bars** get smooth, lightweight 60 FPS entrance transitions (plus smooth auto-hide exit & bar-fill interpolation for Volume/Brightness OSD), respecting `AnimationSpeed` (`Full` / `Fast` / `Off`) with zero idle CPU wakeups.
 
 ---
 
@@ -38,6 +40,7 @@ This PR cleanly separates those concepts and wires all three UI surfaces:
 - **NEVER** write to internal eMMC `/dev/mmcblk0`. Deploy only to `/mnt/sdcard/Frontends/fluxui/`.
 - **NEVER** push directly to `main`. Commit and push to `feat/perf-auto-and-per-game`.
 - Backward compatibility: existing `user.toml` files without `game_perf` or with `perf_profile = "balanced"` must deserialize cleanly without error.
+- Frame budget on RK3562 software canvas (`1024×768`): popup/OSD animations must NOT perform full-screen offscreen scaling/copies per frame; use lightweight scrim alpha + Y-offset slide + card alpha so every frame stays `< 4 ms` at 60 FPS.
 
 ---
 
@@ -106,11 +109,50 @@ Files: `crates/flux-web/src/lib.rs`, `crates/flux-web/src/assets/index.html`
    - Add a **「按平台自定义性能模式」** subpanel inside `硬件与显示 → 性能与游戏体验` (same clean UX as `按平台自定义风扇模式`: platform select + tier select + Add/Update button + table with Remove button).
    - In `游戏库` cards (`loadLibrary`), add a compact per-game performance `<select>` right below/beside the core selector (`性能: 跟随平台 / 省电 / 均衡 / 性能 / 满血`) calling `POST /api/library/game-perf`.
 
+### Task 5: Unified Popup Animations for All Menus, Modals & Volume/Brightness OSD Bars
+Files: `crates/flux-app/src/ui/state.rs`, `crates/flux-app/src/ui/mod.rs`, `crates/flux-app/src/ui/render.rs`, `crates/flux-app/src/ui/menu.rs`, `crates/flux-app/src/ui/ingame.rs` (and any overlay/OSD draw helpers)
+
+1. **Unified Lightweight Animation Primitive (`PopupAnim` / `OsdAnim`)**:
+   - Use `ease_out_cubic(t) = 1.0 - (1.0 - t).powi(3)` for crisp, zero-overshoot motion.
+   - Respect `state.effective_anim_speed()`:
+     - `AnimationSpeed::Full`: Main UI modals `160 ms`, In-Game pause/sub-modals `140 ms`, Volume/Brightness OSD enter `130 ms` / exit `160 ms`.
+     - `AnimationSpeed::Fast`: Main UI modals `95 ms`, In-Game `85 ms`, Volume/Brightness OSD enter `80 ms` / exit `90 ms`.
+     - `AnimationSpeed::Off`: `0 ms` (instant `t = 1.0`, zero delay).
+   - Visual treatment (software-canvas 60 FPS safe, zero per-frame full-screen offscreen scaling):
+     - **Backdrop Scrim**: alpha smoothly ramps `0 -> target_alpha` over `eased_t`.
+     - **Modal / Menu Card**: smooth vertical slide-up (`offset_y = ((1.0 - eased_t) * 24.0).round() as i32`, i.e., `+24 px -> 0 px`) combined with card alpha fade (`alpha = (base_alpha * eased_t)`).
+     - **Closing / Dismiss**: Closing a menu/modal must never block subsequent button presses (instant input responsiveness; if a quick dismiss fade is added, new button input immediately cancels it).
+2. **Full Main UI Overlay Coverage (all 12 overlays)**:
+   Trigger `popup_anim.trigger(Instant::now())` whenever any of these opens (or switches sub-page inside `sys_menu` / `network_page`):
+   1. `state.sys_menu` (`BACK` 6-category System Settings Menu + category sub-page transitions)
+   2. `state.start_modal` (`START` Quick Modal)
+   3. `state.power_menu` (Long-press Power Menu)
+   4. `state.show_grid` (`Y` Platform Grid overlay)
+   5. `state.search_modal` (`X` Cross-Platform Search OSK)
+   6. `state.game_detail` (Game Detail modal)
+   7. `state.disc_select` (Multi-disc selector modal)
+   8. `state.guide_reader` (TXT/EPUB Guide Reader modal)
+   9. `state.info_modal` (Info/Help/About/Network Services modal)
+   10. `state.emmc_hook_modal` (eMMC stock ROMs hook modal)
+   11. `state.cloud_sync_overlay` (Manual Cloud Sync progress overlay)
+   12. `state.network_page` (`Wifi` / `WifiSaved` / `WifiOsk` / `Bluetooth`)
+3. **Full In-Game Menu & Sub-Modal Coverage (`ingame.rs`)**:
+   - `BACK` Pause Menu (`pause_menu`): scrim fade + panel Y-slide (`+24 px -> 0 px`) over `140 ms` / `85 ms` / `0 ms` while core is paused (zero impact on gameplay FPS).
+   - All in-game sub-modals opened from pause menu or hotkeys: Save State Gallery (`即时存档相册`), Cheats (`金手指`), Guide Reader (`查看攻略`), Netplay (`联机`), Hotkey / Button Remap (`快捷键一览`), and Live Display/Shader Panel (`shader_panel`, `Modifier + A`).
+4. **Volume & Brightness OSD Bars (Both Main UI & In-Game!)**:
+   - **Enter**: Slide down smoothly from top anchor (`offset_y = -((1.0 - eased_t) * 18.0).round() as i32`, i.e., `-18 px -> 0 px`) + fade in (`alpha: 0 -> 1`) over `130 ms` (`Full`) / `80 ms` (`Fast`) / `0 ms` (`Off`).
+   - **Hold & Rapid Repeat**: Repeated volume/brightness presses while OSD is visible do **not** replay the entrance animation — simply reset the hold timer (`~1.5s–2.0s`); if currently fading out, smoothly reverse back to `alpha = 1.0`.
+   - **Smooth Bar Fill**: Interpolate the displayed fill ratio toward the target volume/brightness (`display_val += (target_val - display_val) * lerp_factor`, settling within `~70 ms`) so step adjustments glide smoothly instead of jumping rigidly.
+   - **Auto-Hide Exit**: After hold timeout expires, smoothly fade out + slide up (`0 px -> -14 px`, `alpha: 1 -> 0`) over `160 ms` (`Full`) / `90 ms` (`Fast`) / `0 ms` (`Off`), then clear active OSD state so zero redraws occur when idle.
+5. **Frame Pacing & Idle Power Hygiene**:
+   - Wire active modal/OSD animation state into `animating` / `interactive_animating` in `mod.rs` (and the pause render loop in `ingame.rs`) so animations run at steady `60 FPS` (`16.6 ms`) and **immediately stop requesting redraws once settled** (`0%` idle wakeups).
+   - Brief modal entrance in main UI may trigger existing `PerfContext::MenuAnim`, automatically dropping back to `PowerSave` as soon as the `~160 ms` transition finishes.
+
 ---
 
 ## 4. Verification & Acceptance Criteria
 
-1. `cargo test --workspace` in WSL passes 100% (including new unit tests for `PerfProfile::Auto`, `game_perf > platform_perf > Auto/Global`, `Menu/Paused -> PowerSave`, `rename_game_perf_key`, and Web API endpoints).
+1. `cargo test --workspace` in WSL passes 100% (including new unit tests for `PerfProfile::Auto`, `game_perf > platform_perf > Auto/Global`, `Menu/Paused -> PowerSave`, `rename_game_perf_key`, Web API endpoints, and `PopupAnim` / `OsdAnim` easing & `AnimationSpeed::Off` instant completion).
 2. `cargo build --release --profile device --target aarch64-unknown-linux-gnu` passes with 0 new warnings.
 3. Real Pocket AIS hardware verification (deployed to `/mnt/sdcard/Frontends/fluxui/`):
    - UI menu stays smooth 60 FPS at `PowerSave` (`<= 1008 MHz` CPU / `<= 400 MHz` GPU) even when global mode is `Auto` or `Max`.
@@ -118,6 +160,7 @@ Files: `crates/flux-web/src/lib.rs`, `crates/flux-web/src/assets/index.html`
    - `START` quick modal successfully sets & persists both `platform_perf` and `game_perf`.
    - In-game `BACK` pause menu live-switches `Crazy Taxi` from `跟随平台 (性能)` to `满血`, and resuming immediately boosts CPU to `2016 MHz` / GPU to `900 MHz` (verified via `/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq` or `FLUXUI_BENCH_FPS=1`).
    - Web UI `:8080` shows `自动` global button, per-platform perf rule table, and per-game perf dropdown in Game Library, syncing cleanly with `user.toml`.
+   - All main UI menus/modals (`BACK` 设置、`START` 快捷菜单、长按电源菜单、`Y` 九宫格、`X` 搜索、游戏详情等), in-game `BACK` pause menu & sub-modals, and **Volume / Brightness OSD bars** (both main UI & in-game) animate smoothly at 60 FPS in `流畅`/`快速` modes, snap instantaneously in `关闭` mode, and cause 0% idle CPU wakeups once settled.
 
 ---
 
