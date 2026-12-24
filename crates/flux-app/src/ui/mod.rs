@@ -2810,7 +2810,7 @@ pub fn run_ui(
                 InputAction::Home => {
                     if let Some(mut sess) = suspended_session.take() {
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                        led.mode(&sess.platform.led_color);
+                        apply_ingame_led_state(&led, &state.user_prefs, &sess.platform.led_color);
                         let platform_perf_hint = sess
                             .platform
                             .perf_profile
@@ -2962,7 +2962,7 @@ fn launch_or_resume_row(
     {
         if let Some(mut sess) = suspended_session.take() {
             trigger_sfx(state, audio, SfxKind::Confirm);
-            led.mode(&sess.platform.led_color);
+            apply_ingame_led_state(led, &state.user_prefs, &sess.platform.led_color);
             let platform_perf_hint = sess
                 .platform
                 .perf_profile
@@ -3673,6 +3673,7 @@ fn launch_game_now_opts(
                         ..InGameSessionState::default()
                     },
                 };
+                apply_ingame_led_state(led, &state.user_prefs, &plan.led_color);
                 let run_res = run_ingame_loop_with_prewarm(
                     sdl_slot.as_mut().unwrap(),
                     canvas,
@@ -3833,6 +3834,7 @@ fn launch_game_now_opts(
         &default_fast_resume_dir(),
         &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, runner_tier),
     );
+    apply_ingame_led_state(led, &state.user_prefs, &plan.led_color);
     let res = execute_launch_plan_cancellable_with_opts(
         &plan,
         &NoopCloudHook,
@@ -3863,7 +3865,7 @@ fn launch_game_now_opts(
     led_throttler.reset();
     *dirty_frames = 2;
     let lcol = state.active_led_color().to_string();
-    led_state.set_color(led, &lcol);
+    restore_menu_led_state(led, led_state, &state.user_prefs, &lcol);
     state.record_play_session(&platform.id, game, play_secs);
     match res {
         Ok(0) => {}
@@ -3957,6 +3959,29 @@ pub(super) fn play_launch_transition_with_duration_ms(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn apply_ingame_led_state(led: &LedClient, prefs: &flux_mod::UserPrefs, game_led_color: &str) {
+    if prefs.led_off_in_game {
+        led.brightness(0);
+    } else if prefs.led_enabled {
+        led.mode(game_led_color);
+        led.brightness(prefs.effective_led_brightness());
+    }
+}
+
+fn restore_menu_led_state(
+    led: &LedClient,
+    led_state: &mut LedPulseState,
+    prefs: &flux_mod::UserPrefs,
+    menu_led_color: &str,
+) {
+    led_state.set_color(led, menu_led_color);
+    if prefs.led_enabled {
+        led.brightness(prefs.effective_led_brightness());
+    } else {
+        led.brightness(0);
+    }
+}
+
 fn finish_ingame_return(
     run_res: Result<InGameExit, String>,
     play_secs: u64,
@@ -3982,7 +4007,7 @@ fn finish_ingame_return(
     *dirty_frames = 2;
     state.reset_marquee();
     let lcol = state.active_led_color().to_string();
-    led_state.set_color(led, &lcol);
+    restore_menu_led_state(led, led_state, &state.user_prefs, &lcol);
     let platform_category = sess.platform.category;
     let stats_t0 = Instant::now();
     state.record_play_session(&sess.platform.id, &sess.game, play_secs);
