@@ -283,13 +283,16 @@ jobs:
           set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
           EOF
           cat << 'EOF' >> libretro/CMakeLists.txt
-          target_link_libraries(ppsspp_libretro GLESv2 EGL)
+
+          target_link_libraries(ppsspp_libretro "-Wl,--no-as-needed" GLESv2 EGL "-Wl,--as-needed")
           EOF
+          tail -n 5 libretro/CMakeLists.txt
           cmake -G Ninja -B build \
             -DCMAKE_TOOLCHAIN_FILE=/tmp/aarch64-toolchain.cmake \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="-mcpu=cortex-a53" \
             -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--no-as-needed -lGLESv2 -lEGL -Wl,--as-needed" \
             -DLIBRETRO=ON \
             -DUSING_GLES2=ON \
             -DUSING_EGL=ON \
