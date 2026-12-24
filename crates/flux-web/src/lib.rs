@@ -3230,6 +3230,165 @@ fn handle_request(
             let status = ctx.netplay.status();
             json_response(200, serde_json::to_value(status).unwrap_or_else(|_| json!({})))
         }
+        (Method::Get, "/api/bios") => {
+            let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+            let reports = flux_core::inspect_all_bios(&bios_dir);
+            let installed = flux_core::list_installed_bios_files(&bios_dir);
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let platforms_json: Vec<serde_json::Value> = reports
+                .into_iter()
+                .map(|r| {
+                    let candidates =
+                        flux_core::discover_boot_anim_bios_files(&bios_dir, &r.platform_id);
+                    let selected_file = prefs
+                        .effective_platform_bios_file(&r.platform_id)
+                        .map(str::to_string);
+                    let mut val = serde_json::to_value(&r).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("boot_candidates".into(), json!(candidates));
+                        obj.insert("selected_bios_file".into(), json!(selected_file));
+                    }
+                    val
+                })
+                .collect();
+            json_response(
+                200,
+                json!({
+                    "bios_dir": bios_dir.to_string_lossy(),
+                    "bios_boot_anim": prefs.bios_boot_anim,
+                    "platform_bios_files": prefs.platform_bios_files,
+                    "platforms": platforms_json,
+                    "installed_files": installed,
+                }),
+            )
+        }
+        (Method::Post, "/api/bios/upload") => {
+            let raw_name = query_param(&raw_url, "filename")
+                .or_else(|| header_val(&req, "X-Filename"))
+                .unwrap_or_default();
+            let raw_subdir = query_param(&raw_url, "subdir")
+                .or_else(|| header_val(&req, "X-Subdir"))
+                .unwrap_or_default();
+            let clean_sub = raw_subdir.trim().trim_matches('/');
+            let clean_name = raw_name.trim();
+            let rel_path = if clean_sub.is_empty() {
+                clean_name.to_string()
+            } else {
+                format!("{clean_sub}/{clean_name}")
+            };
+            if !flux_core::is_safe_bios_rel_path(&rel_path) {
+                err_response(400, "invalid BIOS filename or subdir")
+            } else {
+                const MAX_BIOS_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+                match read_body_limited(&mut req, MAX_BIOS_UPLOAD_BYTES) {
+                    Ok(body) if body.is_empty() => err_response(400, "empty BIOS payload"),
+                    Ok(body) => {
+                        let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+                        let dest = bios_dir.join(&rel_path);
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let tmp = dest.with_extension(format!(
+                            "fluxtmp.{}",
+                            std::process::id()
+                        ));
+                        if let Err(e) = fs::write(&tmp, &body)
+                            .and_then(|_| fs::rename(&tmp, &dest))
+                        {
+                            let _ = fs::remove_file(&tmp);
+                            err_response(500, &format!("write BIOS failed: {e}"))
+                        } else {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "rel_path": rel_path,
+                                    "size_bytes": body.len(),
+                                    "bios_dir": bios_dir.to_string_lossy(),
+                                }),
+                            )
+                        }
+                    }
+                    Err(e) => err_response(400, e),
+                }
+            }
+        }
+        (Method::Delete, "/api/bios") => {
+            let mut rel = query_param(&raw_url, "rel_path").unwrap_or_default();
+            if rel.is_empty() {
+                if let Ok(body) = read_body_limited(&mut req, 64 * 1024) {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                        if let Some(s) = v.get("rel_path").and_then(|x| x.as_str()) {
+                            rel = s.to_string();
+                        }
+                    }
+                }
+            }
+            let rel = rel.trim().to_string();
+            if !flux_core::is_safe_bios_rel_path(&rel) {
+                err_response(400, "invalid BIOS rel_path")
+            } else {
+                let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+                let target = bios_dir.join(&rel);
+                if !target.is_file() {
+                    err_response(404, "BIOS file not found")
+                } else if let Err(e) = fs::remove_file(&target) {
+                    err_response(500, &format!("delete BIOS failed: {e}"))
+                } else {
+                    ctx.reload_seq.fetch_add(1, Ordering::Release);
+                    json_response(200, json!({ "ok": true, "deleted": rel }))
+                }
+            }
+        }
+        (Method::Post, "/api/bios/config") => match read_body_limited(&mut req, 256 * 1024) {
+            Ok(body) => match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(val) => {
+                    let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                    if let Some(on) = val.get("bios_boot_anim").and_then(|v| v.as_bool()) {
+                        prefs.bios_boot_anim = on;
+                    }
+                    if let Some(map) = val
+                        .get("platform_bios_files")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (plat, file_v) in map {
+                            let pid = plat.trim().to_ascii_lowercase();
+                            if pid.is_empty() {
+                                continue;
+                            }
+                            let f = file_v.as_str().unwrap_or("").trim();
+                            if f.is_empty() {
+                                prefs.platform_bios_files.remove(&pid);
+                            } else if flux_core::is_safe_bios_rel_path(f) {
+                                prefs.platform_bios_files.insert(pid, f.to_string());
+                            } else {
+                                let _ = req.respond(err_response(
+                                    400,
+                                    "invalid BIOS file path in platform_bios_files",
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                        err_response(500, &e)
+                    } else {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(
+                            200,
+                            json!({
+                                "ok": true,
+                                "bios_boot_anim": prefs.bios_boot_anim,
+                                "platform_bios_files": prefs.platform_bios_files,
+                            }),
+                        )
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid json: {e}")),
+            },
+            Err(e) => err_response(400, e),
+        },
         (Method::Post, "/api/bezels/upload") => {
             let plat_id = query_param(&raw_url, "platform").unwrap_or_else(|| "default".into());
             let raw_stem = query_param(&raw_url, "stem").unwrap_or_default();
@@ -5081,6 +5240,127 @@ core = "mgba_libretro.so"
             &bad,
         );
         assert_eq!(code, 404);
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bios_api_upload_inspect_config_and_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "flux_web_bios_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = root.join("config");
+        let games = root.join("Games");
+        let _ = fs::create_dir_all(&cfg);
+        let _ = fs::create_dir_all(&games);
+
+        let base_plat = cfg.join("platforms.toml");
+        fs::write(&base_plat, "").unwrap();
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: cfg.join("user.toml"),
+            play_stats_path: cfg.join("play_stats.json"),
+            wallpapers_dir: cfg.join("wallpapers"),
+            fonts_dir: cfg.join("fonts"),
+            platforms_overlay_dir: cfg.join("platforms"),
+            base_platforms_path: base_plat,
+            themes_root: cfg.join("themes"),
+            mods_roots: vec![],
+            games_dir: games.clone(),
+            cloud_config_path: cfg.join("cloud.toml"),
+            saves_dir: cfg.join("saves"),
+            bezels_dir: cfg.join("bezels"),
+            cheats_dir: cfg.join("cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+            netplay: NetplayManager::new(),
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // 1. Initial GET /api/bios shows segacd missing required BIOS
+        let (code, body) = http_call(port, "GET", "/api/bios", &[], &[]);
+        assert_eq!(code, 200, "GET /api/bios failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["bios_boot_anim"], false);
+        let scd = v["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["platform_id"] == "segacd")
+            .unwrap();
+        assert_eq!(scd["status"], "missing");
+
+        // 2. Reject path traversal upload
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/bios/upload",
+            &[("X-Filename", "../evil.bin")],
+            b"bad",
+        );
+        assert_eq!(code, 400);
+
+        // 3. Upload valid-size PS1 BIOS (512 KiB)
+        let dummy_bios = vec![0xA5u8; 524_288];
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/bios/upload",
+            &[("X-Filename", "scph5501.bin")],
+            &dummy_bios,
+        );
+        assert_eq!(code, 200, "upload failed: {body}");
+        assert!(root.join("Bios/scph5501.bin").is_file());
+
+        // 4. Configure bios_boot_anim + platform_bios_files
+        let cfg_body = serde_json::to_vec(&json!({
+            "bios_boot_anim": true,
+            "platform_bios_files": { "ps1": "scph5501.bin" },
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/bios/config",
+            &[("Content-Type", "application/json")],
+            &cfg_body,
+        );
+        assert_eq!(code, 200, "config failed: {body}");
+
+        // 5. Re-inspect reflects boot anim enabled and selected file
+        let (code, body) = http_call(port, "GET", "/api/bios", &[], &[]);
+        assert_eq!(code, 200);
+        let v2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v2["bios_boot_anim"], true);
+        assert_eq!(v2["platform_bios_files"]["ps1"], "scph5501.bin");
+        assert!(v2["installed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rel_path"] == "scph5501.bin"));
+
+        // 6. Delete BIOS file
+        let (code, body) = http_call(
+            port,
+            "DELETE",
+            "/api/bios?rel_path=scph5501.bin",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 200, "delete failed: {body}");
+        assert!(!root.join("Bios/scph5501.bin").exists());
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);

@@ -789,6 +789,7 @@ pub struct AppState {
     pub y_hold_progress: f32,
     pub info_modal: Option<(String, Vec<String>)>,
     pub emmc_hook_modal: Option<EmmcHookModalState>,
+    pub bios_alert_modal: Option<BiosAlertModalState>,
     pub emmc_hook_status: EmmcHookStatus,
     pub system_volume: u8,
     pub volume_osd: Option<(u8, Instant)>,
@@ -1025,6 +1026,7 @@ impl AppState {
             y_hold_progress: 0.0,
             info_modal: None,
             emmc_hook_modal: None,
+            bios_alert_modal: None,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume,
             volume_osd: None,
@@ -1191,6 +1193,7 @@ impl AppState {
             y_hold_progress: 0.0,
             info_modal: None,
             emmc_hook_modal: None,
+            bios_alert_modal: None,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
             volume_osd: None,
@@ -2052,6 +2055,60 @@ impl AppState {
         }
         self.save_user_prefs();
         self.active_platform_bezel_label()
+    }
+
+    pub fn toggle_bios_boot_anim(&mut self) -> bool {
+        self.user_prefs.bios_boot_anim = !self.user_prefs.bios_boot_anim;
+        self.save_user_prefs();
+        self.user_prefs.bios_boot_anim
+    }
+
+    pub fn platform_bios_file_label(&self) -> String {
+        let Some(pid) = self.active_platform_id() else {
+            return "默认 / 自动".to_string();
+        };
+        match self.user_prefs.effective_platform_bios_file(&pid) {
+            Some(rel) => rel.to_string(),
+            None => "默认 / 自动".to_string(),
+        }
+    }
+
+    /// Cycle preferred BIOS file for the active platform: 默认 / 自动 -> installed candidate BIOS files.
+    pub fn cycle_platform_bios_file(&mut self, dir: i8) -> String {
+        let Some(pid) = self.active_platform_id() else {
+            return "默认 / 自动".to_string();
+        };
+        let bios_dir = flux_core::resolve_bios_dir_from_games(&self.games_dir);
+        let mut options: Vec<Option<String>> = vec![None];
+        for rel in flux_core::discover_boot_anim_bios_files(&bios_dir, &pid) {
+            options.push(Some(rel));
+        }
+        let cur = self.user_prefs.effective_platform_bios_file(&pid);
+        let cur_idx = options
+            .iter()
+            .position(|o| o.as_deref() == cur)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        match &options[next_idx] {
+            None => {
+                self.user_prefs.platform_bios_files.remove(&pid);
+            }
+            Some(val) => {
+                self.user_prefs
+                    .platform_bios_files
+                    .insert(pid.clone(), val.clone());
+            }
+        }
+        self.save_user_prefs();
+        self.platform_bios_file_label()
     }
 
     pub fn adjust_brightness(&mut self, delta: i8) {
@@ -3213,6 +3270,38 @@ impl EmmcHookModalState {
 
     pub fn first_boot(status: EmmcHookStatus) -> Self {
         Self::new(true, status)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BiosAlertModalState {
+    pub platform: PlatformDef,
+    pub game: GameEntry,
+    pub report: flux_core::PlatformBiosReport,
+    pub bios_dir: PathBuf,
+    pub web_url: Option<String>,
+    pub skip_auto_load: bool,
+    pub selected_idx: usize,
+}
+
+impl BiosAlertModalState {
+    pub fn new(
+        platform: PlatformDef,
+        game: GameEntry,
+        report: flux_core::PlatformBiosReport,
+        bios_dir: PathBuf,
+        web_url: Option<String>,
+        skip_auto_load: bool,
+    ) -> Self {
+        Self {
+            platform,
+            game,
+            report,
+            bios_dir,
+            web_url,
+            skip_auto_load,
+            selected_idx: 0,
+        }
     }
 }
 

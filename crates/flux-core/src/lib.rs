@@ -1,3 +1,4 @@
+pub mod bios;
 pub mod fast_resume;
 pub mod history;
 pub mod launcher;
@@ -7,6 +8,13 @@ pub mod portmaster;
 pub mod scanner;
 pub mod search;
 
+pub use bios::{
+    BiosEntryStatus, BiosFileInfo, BiosFileState, BiosSpec, PLATFORM_BIOS_CATALOG,
+    PlatformBiosDef, PlatformBiosReport, bios_core_options_for_platform,
+    discover_boot_anim_bios_files, inspect_all_bios, inspect_platform_bios, is_safe_bios_rel_path,
+    list_installed_bios_files, normalize_bios_platform_id, prepare_effective_system_dir,
+    resolve_bios_dir_from_games,
+};
 pub use fast_resume::{
     FAST_RESUME_ATTEMPTING_FILE, FAST_RESUME_FILE, FastResumeEntry, FastResumeStartup,
     check_startup_fast_resume, clear_attempting, clear_fast_resume, default_fast_resume_dir,

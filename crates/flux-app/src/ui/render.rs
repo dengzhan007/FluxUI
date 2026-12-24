@@ -11,9 +11,9 @@ use super::silhouettes::{
     render_framed_cover, render_platform_media_badge_for_platform, render_tactile_media,
 };
 use super::state::{
-    AppState, BrowseItem, CategoryTab, CloudSyncOverlayState, CloudSyncStage, DiscSelectState,
-    EmmcHookModalState, EmmcHookStatus, NetworkPage, SearchFocus, SearchModalState,
-    StartQuickModalState, visible_window,
+    AppState, BiosAlertModalState, BrowseItem, CategoryTab, CloudSyncOverlayState,
+    CloudSyncStage, DiscSelectState, EmmcHookModalState, EmmcHookStatus, NetworkPage,
+    SearchFocus, SearchModalState, StartQuickModalState, visible_window,
 };
 use super::sysinfo::SystemStatus;
 use crate::canvas::{
@@ -950,6 +950,8 @@ pub fn render_frame_with_net(
     // Determine active overlay key for popup animation transform (applied to topmost overlay only).
     let top_overlay_key: u16 = if state.power_menu.open {
         12
+    } else if state.bios_alert_modal.is_some() {
+        13
     } else if state.emmc_hook_modal.is_some() {
         11
     } else if state.cloud_sync_overlay.is_some() {
@@ -1161,6 +1163,25 @@ pub fn render_frame_with_net(
             canvas,
             &theme,
             em,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+            is_light,
+        );
+        canvas.reset_draw_transform();
+    }
+
+    // 7.8. Pre-launch Missing / Corrupted BIOS Alert Modal
+    if let Some(bm) = state.bios_alert_modal.as_ref() {
+        apply_top_popup(canvas, 13);
+        render_bios_alert_modal(
+            canvas,
+            &theme,
+            bm,
             card_bg,
             surface,
             txt_main,
@@ -3855,6 +3876,8 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
         | SysMenuItem::FastForwardRate
         | SysMenuItem::ShowFps
         | SysMenuItem::AutoSaveLoad
+        | SysMenuItem::BiosBootAnim
+        | SysMenuItem::BiosBootFile
         | SysMenuItem::HotkeyOverview
         | SysMenuItem::HotkeyRemap
         | SysMenuItem::DpadDebounce => {
@@ -4295,6 +4318,14 @@ fn sys_item_value_label(
                 "◀  关闭  ▶".into()
             }
         }
+        SysMenuItem::BiosBootAnim => {
+            if state.user_prefs.bios_boot_anim {
+                "◀  开启  ▶".into()
+            } else {
+                "◀  关闭  ▶".into()
+            }
+        }
+        SysMenuItem::BiosBootFile => format!("◀  {}  ▶", state.platform_bios_file_label()),
         SysMenuItem::HotkeyOverview => "A 查看 ›".into(),
         SysMenuItem::HotkeyRemap => "Web 端 / 游戏内设置 ›".into(),
         SysMenuItem::DpadDebounce => format!("◀  {}  ▶", state.user_prefs.dpad_debounce.label()),
@@ -4731,6 +4762,141 @@ fn render_emmc_hook_modal(
         accent,
         mw - 56,
         "[← / →] 切换选项   [A] 确认   [B / BACK] 关闭",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bios_alert_modal(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    modal: &BiosAlertModalState,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+
+    let mw = 760;
+    let mh = 476;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
+    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+
+    let title_sz = theme.scaled_font(26);
+    let body_sz = theme.scaled_font(19);
+    let btn_sz = theme.scaled_font(21);
+    let hint_sz = theme.scaled_font(17);
+
+    let title = if modal.report.status == "missing" {
+        "缺少必需 BIOS 文件"
+    } else {
+        "BIOS 文件校验异常"
+    };
+    canvas.draw_text_ellipsis(mx + 30, my + 22, title_sz, txt_main, mw - 240, title);
+
+    let badge_lbl = format!(
+        "{} · {}",
+        modal.platform.name,
+        modal.platform.id.to_uppercase()
+    );
+    let sw = (canvas.measure_text(hint_sz, &badge_lbl) + 24).max(110);
+    let warn_col = if modal.report.status == "missing" {
+        0xFFEF_4444
+    } else {
+        0xFFF5_9E0B
+    };
+    canvas.fill_round_rect(mx + mw - 30 - sw, my + 22, sw, 30, 8, with_alpha(warn_col, 42));
+    canvas.stroke_round_rect(
+        mx + mw - 30 - sw,
+        my + 22,
+        sw,
+        30,
+        8,
+        with_alpha(warn_col, 150),
+    );
+    canvas.draw_text_centered(
+        mx + mw - 30 - sw / 2,
+        my + 27,
+        hint_sz,
+        warn_col,
+        sw - 10,
+        &badge_lbl,
+    );
+    canvas.fill_rect(mx + 28, my + 64, mw - 56, 1, with_alpha(divider, 160));
+
+    let game_line = format!("即将启动：{}", modal.game.title);
+    canvas.draw_text_ellipsis(mx + 34, my + 78, body_sz, txt_main, mw - 68, &game_line);
+
+    let problems = modal.report.problem_lines();
+    let mut ny = my + 114;
+    for line in problems.iter().take(4) {
+        let bullet = format!("• {line}");
+        canvas.draw_text_ellipsis(mx + 34, ny, body_sz, warn_col, mw - 68, &bullet);
+        ny += 30;
+    }
+    if problems.len() > 4 {
+        let more = format!("• 另有 {} 项 BIOS 问题，请在 Web 管理页查看详情", problems.len() - 4);
+        canvas.draw_text_ellipsis(mx + 34, ny, hint_sz, txt_subtle, mw - 68, &more);
+    }
+
+    let box_y = my + 250;
+    canvas.fill_round_rect(mx + 32, box_y, mw - 64, 78, 10, with_alpha(surface, 185));
+    canvas.stroke_round_rect(mx + 32, box_y, mw - 64, 78, 10, with_alpha(divider, 140));
+    let dir_line = format!("BIOS 目录：{}", modal.bios_dir.display());
+    canvas.draw_text_ellipsis(mx + 46, box_y + 12, hint_sz, txt_main, mw - 92, &dir_line);
+    let web_line = match modal.web_url.as_deref() {
+        Some(url) => format!("Web 上传：{url} → 游戏库 → BIOS 与开机动画"),
+        None => "请连接 Wi-Fi 后通过 Web 管理页「游戏库 → BIOS 与开机动画」上传".to_string(),
+    };
+    canvas.draw_text_ellipsis(mx + 46, box_y + 44, hint_sz, txt_subtle, mw - 92, &web_line);
+
+    let bw = 230;
+    let bh = 50;
+    let by = my + mh - 116;
+    let gap = 28;
+    let bx0 = mx + (mw - (bw * 2 + gap)) / 2;
+    let bx1 = bx0 + bw + gap;
+
+    for (idx, (bx, lbl)) in [(bx0, "返回"), (bx1, "仍要尝试启动")].iter().enumerate() {
+        let selected = modal.selected_idx == idx;
+        let bg = if selected {
+            if idx == 1 { warn_col } else { accent }
+        } else {
+            with_alpha(surface, 175)
+        };
+        let fg = if selected { 0xFF0A_0D12 } else { txt_main };
+        canvas.fill_round_rect(*bx, by, bw, bh, 12, bg);
+        canvas.stroke_round_rect(
+            *bx,
+            by,
+            bw,
+            bh,
+            12,
+            if selected {
+                if idx == 1 { warn_col } else { accent }
+            } else {
+                hairline
+            },
+        );
+        canvas.draw_text_centered(*bx + bw / 2, by + 13, btn_sz, fg, bw - 16, lbl);
+    }
+
+    canvas.fill_rect(mx + 28, my + mh - 50, mw - 56, 1, with_alpha(divider, 150));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 34,
+        hint_sz,
+        accent,
+        mw - 56,
+        "[← / →] 切换选项   [A] 确认   [B / BACK] 返回",
     );
 }
 

@@ -664,6 +664,27 @@ pub fn try_load_direct_core_with_hw_and_scale(
     hw_host: Option<HwRenderHost>,
     render_scale: u8,
 ) -> Result<LibretroCore, LoadError> {
+    try_load_direct_core_with_hw_scale_and_bios(
+        platform,
+        game,
+        core_mod,
+        hw_host,
+        render_scale,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_load_direct_core_with_hw_scale_and_bios(
+    platform: &PlatformDef,
+    game: &GameEntry,
+    core_mod: Option<&DiscoveredCoreMod>,
+    hw_host: Option<HwRenderHost>,
+    render_scale: u8,
+    bios_boot_anim: bool,
+    selected_bios: Option<&str>,
+) -> Result<LibretroCore, LoadError> {
     if std::env::var("FLUXUI_DIRECT_LIBRETRO").as_deref() == Ok("0") {
         return Err(LoadError::CoreNotFound(
             "disabled via FLUXUI_DIRECT_LIBRETRO=0".into(),
@@ -708,15 +729,20 @@ pub fn try_load_direct_core_with_hw_and_scale(
             )));
         }
     }
+    let effective_sys_dir =
+        flux_core::prepare_effective_system_dir(&sys_dir, &platform.id, selected_bios);
+    let bios_opts =
+        flux_core::bios_core_options_for_platform(&platform.id, core_file, bios_boot_anim);
     let saves_root = saves_root_dir();
     let save_dir = platform_save_dir(&saves_root, &platform.id);
-    let mut core = LibretroCore::load_with_hw_and_scale(
+    let mut core = LibretroCore::load_with_hw_scale_and_opts(
         &core_path,
         &game.rom_path,
-        &sys_dir,
+        &effective_sys_dir,
         &save_dir,
         hw_host,
         render_scale,
+        &bios_opts,
     )?;
 
     let sram_load_path = rom_sram_load_path(&saves_root, &platform.id, &game.rom_path);

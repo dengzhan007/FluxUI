@@ -2414,6 +2414,12 @@ pub struct UserPrefs {
     /// Enable SSH server (port 22, reusing BaseOS `dropbear`). Default `false`.
     #[serde(default)]
     pub ssh_enabled: bool,
+    /// Play authentic console BIOS boot animation before launching games (when BIOS is present).
+    #[serde(default)]
+    pub bios_boot_anim: bool,
+    /// Optional per-platform BIOS file override (`platform_id -> relative path in Bios/`).
+    #[serde(default)]
+    pub platform_bios_files: BTreeMap<String, String>,
 }
 
 impl Default for UserPrefs {
@@ -2480,6 +2486,8 @@ impl Default for UserPrefs {
             smb_enabled: true,
             ftp_enabled: true,
             ssh_enabled: false,
+            bios_boot_anim: false,
+            platform_bios_files: BTreeMap::new(),
         }
     }
 }
@@ -2569,6 +2577,33 @@ impl UserPrefs {
         for (k, v) in &self.platform_bezels {
             let trimmed = v.trim();
             if !trimmed.is_empty() && k.trim().eq_ignore_ascii_case(pid) {
+                return Some(trimmed);
+            }
+        }
+        None
+    }
+
+    /// Resolve optional per-platform selected BIOS relative path (case-insensitive platform lookup).
+    pub fn effective_platform_bios_file(&self, platform_id: &str) -> Option<&str> {
+        let pid = platform_id.trim();
+        if pid.is_empty() {
+            return None;
+        }
+        if let Some(val) = self
+            .platform_bios_files
+            .get(pid)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            return Some(val);
+        }
+        for (k, v) in &self.platform_bios_files {
+            let trimmed = v.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("auto")
+                && k.trim().eq_ignore_ascii_case(pid)
+            {
                 return Some(trimmed);
             }
         }

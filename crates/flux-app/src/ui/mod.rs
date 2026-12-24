@@ -37,7 +37,7 @@ use guide::GuideReaderState;
 use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended,
     prewarm_direct_core, rom_resume_state_path, run_ingame_loop, run_ingame_loop_with_prewarm,
-    saves_root_dir, try_load_direct_core_with_hw_and_scale,
+    saves_root_dir, try_load_direct_core_with_hw_scale_and_bios,
 };
 use launch_fx::{
     GALLERY_CENTER_RECT, RIGHT_STAGE_RECT, launch_duration_ms,
@@ -52,8 +52,9 @@ use page_fx::{
 };
 use render::{render_frame, render_frame_with_net};
 use state::{
-    ActiveGameRow, AppState, BrowseItem, CategoryTab, CloudSyncStage, DiscSelectState,
-    EmmcHookModalState, EmmcHookStatus, LedPulseState, NetworkPage, SearchFocus, SearchModalState,
+    ActiveGameRow, AppState, BiosAlertModalState, BrowseItem, CategoryTab, CloudSyncStage,
+    DiscSelectState, EmmcHookModalState, EmmcHookStatus, LedPulseState, NetworkPage, SearchFocus,
+    SearchModalState,
     StartQuickModalState, SuspendedGameBadge, WifiOskState, build_disc_options,
     emmc_hook_pending_first_boot, probe_emmc_hook_status, run_emmc_hook_action,
     visible_selected_row,
@@ -537,6 +538,7 @@ pub fn run_ui(
                     &mut dirty_frames,
                     false,
                     true,
+                    true,
                 );
                 clear_fast_resume(&fr_dir);
             } else {
@@ -740,6 +742,8 @@ pub fn run_ui(
         // or switches sub-page inside `sys_menu` / `network_page`.
         let next_overlay_key: u16 = if state.power_menu.open {
             12
+        } else if state.bios_alert_modal.is_some() {
+            13
         } else if state.emmc_hook_modal.is_some() {
             11
         } else if state.cloud_sync_overlay.is_some() {
@@ -828,6 +832,7 @@ pub fn run_ui(
             && !state.power_menu.open
             && state.info_modal.is_none()
             && state.emmc_hook_modal.is_none()
+            && state.bios_alert_modal.is_none()
             && !state.show_grid
             && state.search_modal.is_none()
             && state.game_detail.is_none()
@@ -887,6 +892,7 @@ pub fn run_ui(
             && !state.power_menu.open
             && state.info_modal.is_none()
             && state.emmc_hook_modal.is_none()
+            && state.bios_alert_modal.is_none()
             && !state.show_grid
             && state.search_modal.is_none()
             && state.game_detail.is_none()
@@ -1065,6 +1071,7 @@ pub fn run_ui(
             let any_overlay_open = state.power_menu.open
                 || state.cloud_sync_overlay.is_some()
                 || state.emmc_hook_modal.is_some()
+                || state.bios_alert_modal.is_some()
                 || state.info_modal.is_some()
                 || state.guide_reader.is_some()
                 || state.game_detail.is_some()
@@ -1086,6 +1093,7 @@ pub fn run_ui(
                 state.power_menu.close();
                 state.cloud_sync_overlay = None;
                 state.emmc_hook_modal = None;
+                state.bios_alert_modal = None;
                 state.info_modal = None;
                 state.guide_reader = None;
                 state.game_detail = None;
@@ -1190,6 +1198,61 @@ pub fn run_ui(
                     if still_running {
                         state.set_toast("云同步已在后台继续运行");
                     }
+                }
+                continue;
+            }
+
+            if state.bios_alert_modal.is_some() {
+                match action {
+                    InputAction::Up
+                    | InputAction::Down
+                    | InputAction::Left
+                    | InputAction::Right => {
+                        if let Some(m) = state.bios_alert_modal.as_mut() {
+                            m.selected_idx = if m.selected_idx == 0 { 1 } else { 0 };
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                    }
+                    InputAction::Confirm => {
+                        let sel = state
+                            .bios_alert_modal
+                            .as_ref()
+                            .map(|m| m.selected_idx)
+                            .unwrap_or(0);
+                        if sel == 1 {
+                            if let Some(m) = state.bios_alert_modal.take() {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                let _ = launch_game_now_opts(
+                                    &m.platform,
+                                    &m.game,
+                                    &mut state,
+                                    &mut sdl_slot,
+                                    &mut canvas,
+                                    &mut audio,
+                                    &sys,
+                                    &mut suspended_session,
+                                    &mut axis_state,
+                                    &mut led_throttler,
+                                    &mut led_state,
+                                    &led,
+                                    &web_active_platform,
+                                    &mut dirty_frames,
+                                    m.skip_auto_load,
+                                    false,
+                                    true,
+                                );
+                                clear_fast_resume(&default_fast_resume_dir());
+                            }
+                        } else {
+                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                            state.bios_alert_modal = None;
+                        }
+                    }
+                    InputAction::Back | InputAction::Menu | InputAction::Exit => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.bios_alert_modal = None;
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -2256,6 +2319,22 @@ pub fn run_ui(
                                     state.save_user_prefs();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::BiosBootAnim => {
+                                    let on = state.toggle_bios_boot_anim();
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(if on {
+                                        "BIOS 开机动画：开启（PS1/GBA/GB/GBC/Sega CD/Saturn/DC）"
+                                            .to_string()
+                                    } else {
+                                        "BIOS 开机动画：关闭".to_string()
+                                    });
+                                }
+                                SysMenuItem::BiosBootFile => {
+                                    let dir = if action == InputAction::Left { -1 } else { 1 };
+                                    let lbl = state.cycle_platform_bios_file(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("当前平台 BIOS：{lbl}"));
+                                }
                                 SysMenuItem::HotkeyOverview if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                     state.info_modal = Some((
@@ -3061,6 +3140,7 @@ fn launch_or_resume_row(
         dirty_frames,
         skip_auto_load,
         false,
+        false,
     );
     clear_fast_resume(&default_fast_resume_dir());
     res
@@ -3100,6 +3180,7 @@ fn launch_game_now(
         dirty_frames,
         false,
         false,
+        false,
     )
 }
 
@@ -3132,6 +3213,7 @@ fn launch_game_now_opts(
     dirty_frames: &mut u8,
     skip_auto_load: bool,
     fast_resume_mode: bool,
+    ignore_bios_alert: bool,
 ) -> Result<(), String> {
     if platform.id.eq_ignore_ascii_case("ports")
         && !flux_core::is_portmaster_installed(Some(&state.games_dir))
@@ -3155,6 +3237,28 @@ fn launch_game_now_opts(
         ));
         *dirty_frames = 2;
         return Ok(());
+    }
+
+    if !fast_resume_mode && !ignore_bios_alert {
+        let bios_dir = flux_core::resolve_bios_dir_from_games(&state.games_dir);
+        let report = flux_core::inspect_platform_bios(&bios_dir, &platform.id);
+        if report.needs_launch_alert() {
+            trigger_sfx(state, audio, SfxKind::Back);
+            let web_url = state
+                .web_listen_addr
+                .as_deref()
+                .map(|a| format!("http://{a}"));
+            state.bios_alert_modal = Some(BiosAlertModalState::new(
+                platform.clone(),
+                game.clone(),
+                report,
+                bios_dir,
+                web_url,
+                skip_auto_load,
+            ));
+            *dirty_frames = 2;
+            return Ok(());
+        }
     }
 
     if let Some(old) = suspended_session.take() {
@@ -3294,19 +3398,27 @@ fn launch_game_now_opts(
         .user_prefs
         .effective_render_scale(&direct_platform.id, Some(&game.rom_path.to_string_lossy()))
         .multiplier();
+    let launch_bios_boot_anim = state.user_prefs.bios_boot_anim;
+    let launch_bios_file = state
+        .user_prefs
+        .effective_platform_bios_file(&direct_platform.id)
+        .map(str::to_string);
     let load_rx = if spawn_bg_load {
         let lp_bg = direct_platform.clone();
         let game_bg = game.clone();
         let cm_bg = core_mod.clone();
+        let bios_file_bg = launch_bios_file.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let res = try_load_direct_core_with_hw_and_scale(
+            let res = try_load_direct_core_with_hw_scale_and_bios(
                 &lp_bg,
                 &game_bg,
                 cm_bg.as_ref(),
                 None,
                 launch_render_scale,
+                launch_bios_boot_anim,
+                bios_file_bg.as_deref(),
             );
             let load_ms = t0.elapsed().as_millis() as u64;
             let (gov, mhz) = hwctrl::read_cpu_freq_info();
@@ -3547,12 +3659,14 @@ fn launch_game_now_opts(
         let (load_res, load_ms, load_gov, load_mhz) = preloaded_direct.unwrap_or_else(|| {
             let t0 = Instant::now();
             let hw_host = sdl_slot.as_ref().map(SdlVideo::hw_render_host);
-            let res = try_load_direct_core_with_hw_and_scale(
+            let res = try_load_direct_core_with_hw_scale_and_bios(
                 &direct_platform,
                 game,
                 core_mod.as_ref(),
                 hw_host,
                 launch_render_scale,
+                launch_bios_boot_anim,
+                launch_bios_file.as_deref(),
             );
             let ms = t0.elapsed().as_millis() as u64;
             let (gov, mhz) = hwctrl::read_cpu_freq_info();
