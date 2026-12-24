@@ -1,8 +1,8 @@
 # FluxUI Dual-AI Handoff — Global `Auto` Perf Mode, Per-Platform/Per-Game Live Perf & Unified Menu/OSD Popup Animations
 
-- **Active Owner**: `Antigravity`
+- **Active Owner**: `Gemini-Web`
 - **Branch**: `feat/perf-auto-and-per-game` (branched from `main` @ `9635443` after PR #73 merge)
-- **PR**: FluxUI PR #74 (Tasks 1–5 implemented & verified; **Task 6 added for post-exit `BACK` menu delay bugfix**)
+- **PR**: FluxUI PR #74 (Tasks 1–6 implemented & verified on Pocket AIS; ready for review, **not merged**)
 - **Previous Milestone**: PR #73 (`feat(libretro): Phase 2a HW_RENDER (EGL/GLES3/2) & flycast direct-launch`) merged to `main` (`9635443`).
 
 ---
@@ -103,9 +103,20 @@ After exiting a game and returning to the Main UI, pressing `BACK` (`InputAction
   - `flux-mod` (`27 passed`), `flux-app` (`124 passed`), `flux-web` (`35 passed`); `aarch64 --profile device` build succeeded with 19 baseline warnings (0 new).
   - Real Pocket AIS verification completed for `PowerSave` Menu/Paused (`408–1008 / 300–400 / 324–528 MHz`), `dmc` devfreq pinning (`66f3134`), `Auto` vs `Balanced` vs per-platform/per-game overrides, Web `:8080`, and unified popup/OSD animations (`Full` `280/250/220-240ms`, top-down Power Menu `-28px -> 0px`).
   - Noted follow-up opportunity for a future PR: `Crazy Taxi` `HW_RENDER` single-FBO serial bottleneck (`core ~13ms + submit ~11ms = ~40 FPS` in heavy traffic) → double-buffered FBO pipelining / `flycast` tuning.
-- **Task 6 Execution Report (To Be Filled by Antigravity)**:
-  - **Commit SHA**: *(pending)*
-  - **WSL `cargo test --workspace`**: *(pending)*
-  - **Device Build (`aarch64 --profile device`)**: *(pending)*
-  - **Pocket AIS Post-Exit `BACK` Latency (DC / PS1 / GBA)**: *(pending)*
-  - **Next Active Owner**: `Gemini-Web` (after completing Task 6 & pushing)
+- **Task 6 Execution Report (Completed by Antigravity)**:
+  - **Root Cause Confirmed on Hardware**: `dmesg` confirmed the previous synchronous `probe_emmc_hook_status()` on every `BACK` press was mounting `EXT4-fs (mmcblk0p4)` on the UI main thread behind a **3.50 s** TF card (`mmcblk1`) dirty writeback after exiting DC (`35.9 MB` `.resume.state`).
+  - **Changes (`crates/flux-app/src/ui/mod.rs`)**:
+    - Removed synchronous `probe_emmc_hook_status()` and `state.reload_cloud_config()` from both `InputAction::Menu` (`BACK`) handlers (`show_grid` & Main UI), and removed synchronous `state.reload_cloud_config()` from `InputAction::Exit` (`START` quick modal).
+    - Replaced synchronous eMMC hook status probing with non-blocking background thread helpers (`spawn_emmc_hook_probe` / `poll_emmc_hook_probe`), triggered at startup, upon entering `SysCategory::System`, and when opening `SysMenuItem::EmmcRomsHook` (which opens immediately with cached status).
+    - Moved `hwctrl::apply_perf_profile_for_context(..., PerfContext::Menu)` in `finish_ingame_return` to **after** `state.record_play_session(...)` and `drop(sess)` so core unload runs at full game clock.
+    - Added lightweight `FLUXUI_BENCH_FPS=1` timing breakdown logs for `finish_ingame_return`, `post-exit sync_theme_bgm`, and `BACK -> sys_menu` first-frame present (`wait`/`boost`/`render`/`swap`).
+    - Verified via live A/B test that keeping `MenuAnim` boost **before** frame 1 is ~22 ms faster than deferring it (`49.3–59.7 ms` vs `71.3–76.5 ms`, because `PowerSave` doubles `render` from `32–34 ms` to `56–61 ms` and `swap` from `6.5–7.9 ms` to `12.4–20.9 ms`), so pre-frame `MenuAnim` boost was preserved.
+  - **WSL `cargo test --workspace`**: 284 passed / 0 failed (`flux-app`: `124 passed`, `flux-mod`: `27 passed`, `flux-web`: `35 passed`, plus remaining workspace crates), zero new warnings.
+  - **Device Build (`aarch64 --profile device`)**: succeeded in `29.62s` with exact baseline **19 warnings (0 new warnings)**.
+  - **Pocket AIS Post-Exit `BACK` Latency (deployed to `/mnt/sdcard/Frontends/fluxui/bin/fluxui`, backup `/tmp/fluxui_backup/fluxui.pre_task6`, `/dev/mmcblk0p3` `ro`, `FLUXUI_BENCH_FPS=1`)**:
+    - **DC (`Crazy Taxi (USA)`, `35.9 MB` `.resume.state`)**: `finish_ingame_return = 473.88 ms` (`stats=1.51 ms`, `drop=113.00 ms`, `perf_menu=5.00 ms`, `exit_anim=354.29 ms`), `sync_theme_bgm = 0.02 ms`, **`BACK -> sys_menu = 63.22 ms`** (`wait=0.03 ms`, `boost=14.83 ms`, `render=42.53 ms`, `swap=5.82 ms`).
+    - **PS1 (`Bloody Roar II`, `4.5 MB` `.resume.state`)**: `finish_ingame_return = 384.78 ms` (`stats=2.40 ms`, `drop=13.17 ms`, `perf_menu=14.24 ms`, `exit_anim=354.89 ms`), `sync_theme_bgm = 0.02 ms`, **`BACK -> sys_menu = 51.15 ms`** (`wait=0.10 ms`, `boost=9.06 ms`, `render=36.13 ms`, `swap=5.86 ms`).
+    - **GBA (`宝可梦水银FC`, `0.53 MB` `.resume.state`)**: `finish_ingame_return = 373.31 ms` (`stats=2.57 ms`, `drop=25.56 ms`, `perf_menu=0.00 ms`, `exit_anim=345.09 ms`), `sync_theme_bgm = 0.02 ms`, **`BACK -> sys_menu = 46.22 ms`** (`wait=0.15 ms`, `boost=5.70 ms`, `render=34.32 ms`, `swap=6.05 ms`).
+    - **User hands-on confirmation**: `"很丝滑"` (multi-second post-exit freeze completely eliminated; `stats`, `sync_theme_bgm`, `wait`, and `swap` show zero SD stall even after DC's 35.9 MB write).
+    - **Follow-up note for `Gemini-Web`**: Remaining `46–63 ms` on `BACK -> sys_menu` is purely CPU `MenuAnim` clock transition (`5.7–14.8 ms`) + software `render_system_menu` blending full background UI + scrim + `952×676` alpha card (`34.3–42.5 ms`); a future PR can cache the base UI frame snapshot behind modals if sub-25 ms first-frame is desired.
+  - **Next Active Owner**: `Gemini-Web` (ready for review; **not merged**).
