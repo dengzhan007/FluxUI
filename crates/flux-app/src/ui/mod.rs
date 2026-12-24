@@ -185,6 +185,7 @@ pub(crate) fn parse_debug_input_action(raw: &str) -> Option<InputAction> {
         "jump_next" | "r2" => Some(InputAction::JumpNext),
         "toggle_favorite" | "select" | "sel" => Some(InputAction::ToggleFavorite),
         "exit" | "start" | "st" => Some(InputAction::Exit),
+        "quit" => Some(InputAction::Quit),
         "menu" | "back_sys" => Some(InputAction::Menu),
         "home" => Some(InputAction::Home),
         "volume_up" | "vol_up" => Some(InputAction::VolumeUp),
@@ -524,7 +525,7 @@ pub fn run_ui(
                     plat.id, game.title, entry.runner
                 );
                 let _ = mark_attempting(&fr_dir);
-                let _ = launch_game_now_opts(
+                let shutdown_requested = launch_game_now_opts(
                     &plat,
                     &game,
                     &mut state,
@@ -542,8 +543,12 @@ pub fn run_ui(
                     false,
                     true,
                     true,
-                );
+                )
+                .unwrap_or(false);
                 clear_fast_resume(&fr_dir);
+                if shutdown_requested {
+                    return Ok(());
+                }
             } else {
                 eprintln!(
                     "FluxUI fast-resume: target ROM not found ({:?}); clearing stale marker",
@@ -590,6 +595,17 @@ pub fn run_ui(
             } else {
                 false
             };
+            if wake_actions.contains(&InputAction::Quit) {
+                state.remember_nav_state();
+                if let Some(old) = suspended_session.take() {
+                    persist_sram_for_suspended(&old);
+                    drop(old);
+                    state.suspended_game = None;
+                }
+                audio.pause_and_release();
+                drop(sdl_slot.take());
+                return Ok(());
+            }
             if !wake_actions.is_empty() || unplugged_wake {
                 if unplugged_wake {
                     eprintln!(
@@ -1033,6 +1049,17 @@ pub fn run_ui(
             dirty_frames = 2;
 
             match action {
+                InputAction::Quit => {
+                    state.remember_nav_state();
+                    if let Some(old) = suspended_session.take() {
+                        persist_sram_for_suspended(&old);
+                        drop(old);
+                        state.suspended_game = None;
+                    }
+                    audio.pause_and_release();
+                    drop(sdl_slot.take());
+                    return Ok(());
+                }
                 InputAction::PowerButton => {
                     enter_menu_sleep(
                         &mut state,
@@ -1244,7 +1271,7 @@ pub fn run_ui(
                         if sel == 1 {
                             if let Some(m) = state.bios_alert_modal.take() {
                                 trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                let _ = launch_game_now_opts(
+                                let shutdown_requested = launch_game_now_opts(
                                     &m.platform,
                                     &m.game,
                                     &mut state,
@@ -1262,8 +1289,12 @@ pub fn run_ui(
                                     m.skip_auto_load,
                                     false,
                                     true,
-                                );
+                                )
+                                .unwrap_or(false);
                                 clear_fast_resume(&default_fast_resume_dir());
+                                if shutdown_requested {
+                                    return Ok(());
+                                }
                             }
                         } else {
                             trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -1445,7 +1476,7 @@ pub fn run_ui(
                                 platform: detail.platform,
                                 game: detail.game,
                             };
-                            launch_or_resume_row(
+                            if launch_or_resume_row(
                                 row,
                                 &mut state,
                                 &mut sdl_slot,
@@ -1459,7 +1490,9 @@ pub fn run_ui(
                                 &led,
                                 &web_active_platform,
                                 &mut dirty_frames,
-                            )?;
+                            )? {
+                                return Ok(());
+                            }
                             menu_anim_boosted = false;
                             menu_anim_hold_until = None;
                         }
@@ -1515,7 +1548,7 @@ pub fn run_ui(
                             if let Some(opt) = ds.options.get(ds.selected_idx) {
                                 launch_game.rom_path = opt.rom_path.clone();
                             }
-                            launch_game_now(
+                            if launch_game_now(
                                 &ds.platform,
                                 &launch_game,
                                 &mut state,
@@ -1530,7 +1563,9 @@ pub fn run_ui(
                                 &led,
                                 &web_active_platform,
                                 &mut dirty_frames,
-                            )?;
+                            )? {
+                                return Ok(());
+                            }
                             menu_anim_boosted = false;
                             menu_anim_hold_until = None;
                         }
@@ -1854,7 +1889,7 @@ pub fn run_ui(
                     state.search_modal = None;
                 }
                 if let Some(row) = launch_row {
-                    launch_or_resume_row(
+                    if launch_or_resume_row(
                         row,
                         &mut state,
                         &mut sdl_slot,
@@ -1868,7 +1903,9 @@ pub fn run_ui(
                         &led,
                         &web_active_platform,
                         &mut dirty_frames,
-                    )?;
+                    )? {
+                        return Ok(());
+                    }
                     menu_anim_boosted = false;
                     menu_anim_hold_until = None;
                 }
@@ -2944,6 +2981,14 @@ pub fn run_ui(
                             &mut sess.session,
                         );
                         let play_secs = play_start.elapsed().as_secs();
+                        if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                            state.remember_nav_state();
+                            clear_fast_resume(&default_fast_resume_dir());
+                            drop(sess);
+                            audio.pause_and_release();
+                            drop(sdl_slot.take());
+                            return Ok(());
+                        }
                         finish_ingame_return(
                             run_res,
                             play_secs,
@@ -2970,7 +3015,7 @@ pub fn run_ui(
                             state.enter_folder(rel_path);
                         }
                         Some(BrowseItem::Game(row)) => {
-                            launch_or_resume_row(
+                            if launch_or_resume_row(
                                 row,
                                 &mut state,
                                 &mut sdl_slot,
@@ -2984,7 +3029,9 @@ pub fn run_ui(
                                 &led,
                                 &web_active_platform,
                                 &mut dirty_frames,
-                            )?;
+                            )? {
+                                return Ok(());
+                            }
                             menu_anim_boosted = false;
                             menu_anim_hold_until = None;
                         }
@@ -3023,7 +3070,8 @@ pub fn run_ui(
                     }
                     trigger_sfx(&state, &mut audio, SfxKind::Back);
                 }
-                InputAction::VolumeUp
+                InputAction::Quit
+                | InputAction::VolumeUp
                 | InputAction::VolumeDown
                 | InputAction::PowerButton
                 | InputAction::PowerLongPress => {}
@@ -3056,7 +3104,7 @@ fn launch_or_resume_row(
     led: &LedClient,
     web_active_platform: &Arc<Mutex<Option<String>>>,
     dirty_frames: &mut u8,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if suspended_session
         .as_ref()
         .is_some_and(|s| s.game.rom_path == row.game.rom_path)
@@ -3096,6 +3144,14 @@ fn launch_or_resume_row(
                 &mut sess.session,
             );
             let play_secs = play_start.elapsed().as_secs();
+            if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                state.remember_nav_state();
+                clear_fast_resume(&default_fast_resume_dir());
+                drop(sess);
+                audio.pause_and_release();
+                drop(sdl_slot.take());
+                return Ok(true);
+            }
             finish_ingame_return(
                 run_res,
                 play_secs,
@@ -3111,7 +3167,7 @@ fn launch_or_resume_row(
                 led,
                 dirty_frames,
             );
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -3124,7 +3180,7 @@ fn launch_or_resume_row(
             options,
             selected_idx: 0,
         });
-        return Ok(());
+        return Ok(false);
     }
 
     let mut skip_auto_load = false;
@@ -3184,7 +3240,7 @@ fn launch_game_now(
     led: &LedClient,
     web_active_platform: &Arc<Mutex<Option<String>>>,
     dirty_frames: &mut u8,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     launch_game_now_opts(
         platform,
         game,
@@ -3236,7 +3292,7 @@ fn launch_game_now_opts(
     skip_auto_load: bool,
     fast_resume_mode: bool,
     ignore_bios_alert: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if platform.id.eq_ignore_ascii_case("ports")
         && !flux_core::is_portmaster_installed(Some(&state.games_dir))
     {
@@ -3258,7 +3314,7 @@ fn launch_game_now_opts(
             ],
         ));
         *dirty_frames = 2;
-        return Ok(());
+        return Ok(false);
     }
 
     if !fast_resume_mode && !ignore_bios_alert {
@@ -3279,7 +3335,7 @@ fn launch_game_now_opts(
                 skip_auto_load,
             ));
             *dirty_frames = 2;
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -3822,6 +3878,14 @@ fn launch_game_now_opts(
                     prewarmed,
                 );
                 let play_secs = play_start.elapsed().as_secs();
+                if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                    state.remember_nav_state();
+                    clear_fast_resume(&default_fast_resume_dir());
+                    drop(sess);
+                    audio.pause_and_release();
+                    drop(sdl_slot.take());
+                    return Ok(true);
+                }
                 let is_exited = matches!(run_res, Ok(InGameExit::Exited));
                 if is_exited {
                     clear_fast_resume(&default_fast_resume_dir());
@@ -3849,7 +3913,7 @@ fn launch_game_now_opts(
                         bgm_t0.elapsed().as_secs_f32() * 1000.0
                     );
                 }
-                return Ok(());
+                return Ok(false);
             }
             Err(err) => {
                 hwctrl::apply_perf_profile_for_game_with_hint(
@@ -4027,7 +4091,7 @@ fn launch_game_now_opts(
             true,
         );
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Play a CRT or Handheld LCD transition using the current `canvas.pixels` as the snapshot.
@@ -4208,7 +4272,7 @@ fn finish_ingame_return(
             });
             *suspended_slot = Some(sess);
         }
-        Ok(InGameExit::Exited) => {
+        Ok(InGameExit::Exited | InGameExit::Shutdown) => {
             drop(sess);
             *suspended_slot = None;
             state.suspended_game = None;
@@ -4462,6 +4526,7 @@ mod tests {
             parse_debug_input_action("Y_LONG"),
             Some(InputAction::CloudSync)
         );
+        assert_eq!(parse_debug_input_action("quit"), Some(InputAction::Quit));
         assert_eq!(parse_debug_input_action("unknown_btn"), None);
     }
 }
