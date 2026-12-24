@@ -559,13 +559,17 @@ pub(crate) fn platform_uses_triggers(platform_id: &str) -> bool {
     )
 }
 
-const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[];
+const DIRECT_LIBRETRO_DENYLIST: &[&str] = &[
+    // Real-hardware Pocket AIS test (PR #75): mupen64plus_next (GLES3 GLideN64) shows black
+    // frames and segfaults/crashes on Mali-G52 Bifrost in both single-FBO and double-FBO modes.
+    // Keep safely routed to RetroArch until Phase 2c investigates GLES2 / ParaLLEl N64.
+    "mupen64plus_next_libretro.so",
+];
 
 // Stock eMMC builds of these cores require GLIBC_2.40 (BaseOS is 2.39).
 // TF-card / $FLUXUI_CORES_DIR GLIBC_2.39 overrides are allowed to run in-process.
 const EMMC_INCOMPATIBLE_DIRECT_CORES: &[&str] = &[
     "fbneo_libretro.so",
-    "mupen64plus_next_libretro.so",
     "yabasanshiro_libretro.so",
 ];
 
@@ -4655,20 +4659,21 @@ mod tests {
             Path::new("/mnt/sdcard/Cores/fbneo_libretro.so"),
             Path::new("/mnt/sdcard/Roms/NEOGEO/mslug3.zip"),
         ));
-        // Stock eMMC GLIBC_2.40 HW_RENDER cores stay blocked (fallback),
-        // while TF-card GLIBC_2.39 overrides in /mnt/sdcard/Cores run direct in-process.
+        // mupen64plus_next_libretro.so remains on RetroArch pending Phase 2c GLideN64/Mali-G52 fix.
         assert!(should_skip_direct_core(
             "n64",
             "mupen64plus_next_libretro.so",
             Path::new("/run/emmc-sys/usr/lib/libretro/mupen64plus_next_libretro.so"),
             Path::new("/mnt/sdcard/Roms/N64/sm64.z64"),
         ));
-        assert!(!should_skip_direct_core(
+        assert!(should_skip_direct_core(
             "n64",
             "mupen64plus_next_libretro.so",
             Path::new("/mnt/sdcard/Cores/mupen64plus_next_libretro.so"),
             Path::new("/mnt/sdcard/Roms/N64/sm64.z64"),
         ));
+        // Stock eMMC GLIBC_2.40 yabasanshiro_libretro.so stays blocked (fallback),
+        // while TF-card GLIBC_2.39 overrides for ss and psp run direct in-process.
         assert!(should_skip_direct_core(
             "ss",
             "yabasanshiro_libretro.so",
