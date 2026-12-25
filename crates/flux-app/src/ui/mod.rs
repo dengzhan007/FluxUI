@@ -51,7 +51,7 @@ use page_fx::{
     LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_dim_out_duration_ms,
     launch_transition_duration_ms, render_launch_transition_frame_rotated,
 };
-use render::{render_frame, render_frame_with_net};
+use render::{render_frame, render_frame_with_net, render_frame_with_net_timed};
 use state::{
     ActiveGameRow, AppState, BiosAlertModalState, BrowseItem, CategoryTab, CloudSyncStage,
     DiscSelectState, EmmcHookModalState, EmmcHookStatus, LedPulseState, NetworkPage, SearchFocus,
@@ -392,9 +392,13 @@ pub fn run_ui(
     clear_linux_fb0();
     boot_timing.mark_fb0();
     let mut sdl_slot = Some(SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?);
-    if let Some(ref handoff) = boot_handoff {
+    let handoff_present_ms = if let Some(ref handoff) = boot_handoff {
+        let t_hp = Instant::now();
         let _ = sdl_slot.as_mut().unwrap().present(handoff);
-    }
+        t_hp.elapsed().as_millis() as u64
+    } else {
+        0
+    };
     boot_timing.mark_sdl();
     let mut canvas = Canvas::new();
     boot_timing.mark_canvas();
@@ -585,7 +589,16 @@ pub fn run_ui(
 
     boot_timing.mark_sys_web();
     if !did_fast_resume {
-        render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
+        let cpu_pre = hwctrl::read_cpu_freq_info();
+        let mut fr_breakdown = boot_fx::FirstRenderBreakdown::default();
+        render_frame_with_net_timed(
+            &mut canvas,
+            &mut state,
+            &sys,
+            Some(&net_mgr.snapshot),
+            &mut fr_breakdown,
+        );
+        let cpu_post = hwctrl::read_cpu_freq_info();
         boot_timing.mark_first_render();
         if boot_fx::boot_crossfade_duration_ms(state.effective_anim_speed()) > 0 {
             boot_fx::play_boot_handoff_crossfade(
@@ -600,6 +613,13 @@ pub fn run_ui(
             boot_timing.mark_first_present();
         }
         boot_timing.emit_once();
+        boot_fx::emit_boot_timing_detail(
+            sdl_slot.as_ref().unwrap().open_timing(),
+            handoff_present_ms,
+            &fr_breakdown,
+            &cpu_pre,
+            &cpu_post,
+        );
         dirty_frames = 1;
     }
     drop(boot_handoff);
