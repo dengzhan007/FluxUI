@@ -1764,8 +1764,139 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         }
 
         #[allow(clippy::too_many_arguments)]
-        unsafe fn draw(
+        unsafe fn draw_pass_quad(
+            gl: &GlFns,
+            pass: &FourPassProgram,
+            cur_tex: c_uint,
+            sw: f32,
+            sh: f32,
+            out_w: f32,
+            out_h: f32,
+            mvp: &[f32; 16],
+            color: Option<DisplayColorUniforms>,
+        ) {
+            // VertexCoord in [0,1]x[0,1], TexCoord in [0,1]x[0,1]
+            const VERTS: [f32; 16] = [
+                0.0, 0.0, 0.0, 0.0,
+                1.0, 0.0, 1.0, 0.0,
+                0.0, 1.0, 0.0, 1.0,
+                1.0, 1.0, 1.0, 1.0,
+            ];
+
+            (gl.use_program)(pass.program);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, cur_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+            if pass.loc_texture >= 0 {
+                (gl.uniform_1i)(pass.loc_texture, 0);
+            }
+            if pass.loc_frame_dir >= 0 {
+                (gl.uniform_1i)(pass.loc_frame_dir, 1);
+            }
+            if pass.loc_frame_count >= 0 {
+                (gl.uniform_1i)(pass.loc_frame_count, 0);
+            }
+            if pass.loc_tex_size >= 0 {
+                (gl.uniform_2f)(pass.loc_tex_size, sw, sh);
+            }
+            if pass.loc_input_size >= 0 {
+                (gl.uniform_2f)(pass.loc_input_size, sw, sh);
+            }
+            if pass.loc_orig_input_size >= 0 {
+                (gl.uniform_2f)(pass.loc_orig_input_size, sw, sh);
+            }
+            if pass.loc_output_size >= 0 {
+                (gl.uniform_2f)(pass.loc_output_size, out_w, out_h);
+            }
+            for &(loc, val) in &pass.param_locs {
+                if loc >= 0 {
+                    (gl.uniform_1f)(loc, val);
+                }
+            }
+            if pass.loc_mvp >= 0 {
+                (gl.uniform_matrix_4fv)(pass.loc_mvp, 1, 0, mvp.as_ptr());
+            }
+            if let Some(c) = color {
+                set_bcsh_tint_raw(gl, pass.loc_bcsh, pass.loc_tint, c);
+            }
+
+            let stride = (4 * std::mem::size_of::<f32>()) as c_int;
+            if pass.loc_vertex_coord >= 0 {
+                (gl.enable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
+                (gl.vertex_attrib_pointer)(
+                    pass.loc_vertex_coord as c_uint,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    stride,
+                    VERTS.as_ptr() as *const c_void,
+                );
+            }
+            if pass.loc_tex_coord >= 0 {
+                (gl.enable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
+                (gl.vertex_attrib_pointer)(
+                    pass.loc_tex_coord as c_uint,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    stride,
+                    VERTS.as_ptr().add(2) as *const c_void,
+                );
+            }
+            if pass.loc_color >= 0 {
+                (gl.disable_vertex_attrib_array)(pass.loc_color as c_uint);
+                (gl.vertex_attrib_4f)(pass.loc_color as c_uint, 1.0, 1.0, 1.0, 1.0);
+            }
+            (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            if pass.loc_vertex_coord >= 0 {
+                (gl.disable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
+            }
+            if pass.loc_tex_coord >= 0 {
+                (gl.disable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
+            }
+        }
+
+        /// Run off-screen passes 0..3 into ping-pong FBOs before FBO 0 is bound.
+        /// Clears each off-screen FBO before drawing so Mali-G52 TBDR skips DRAM tile-load.
+        unsafe fn prepare_offscreen(
             &mut self,
+            gl: &GlFns,
+            input_tex: c_uint,
+            src_w: i32,
+            src_h: i32,
+        ) -> Option<c_uint> {
+            if !self.ensure_size(gl, src_w, src_h) {
+                return None;
+            }
+            (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            let sw = src_w.max(1) as f32;
+            let sh = src_h.max(1) as f32;
+            // Maps (0,0) -> (-1,-1) and (1,1) -> (1,1) preserving row 0 in FBO
+            const FBO_MVP: [f32; 16] = [
+                2.0, 0.0, 0.0, 0.0,
+                0.0, 2.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                -1.0, -1.0, 0.0, 1.0,
+            ];
+
+            let mut cur_tex = input_tex;
+            for (i, pass) in self.passes.iter().take(3).enumerate() {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i % 2]);
+                (gl.viewport)(0, 0, src_w, src_h);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+                Self::draw_pass_quad(gl, pass, cur_tex, sw, sh, sw, sh, &FBO_MVP, None);
+                cur_tex = self.texs[i % 2];
+            }
+            Some(cur_tex)
+        }
+
+        /// Draw final pass 3 (`lcd1x`) onto the already-bound FBO 0.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw_final(
+            &self,
             gl: &GlFns,
             input_tex: c_uint,
             src_w: i32,
@@ -1774,139 +1905,33 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             win_w: i32,
             win_h: i32,
             color: DisplayColorUniforms,
-        ) -> bool {
-            if !self.ensure_size(gl, src_w, src_h) {
-                return false;
-            }
-            let mut prev_fb: c_int = 0;
-            let mut prev_vp = [0 as c_int; 4];
-            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
-            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
-            (gl.disable)(GL_BLEND);
-            (gl.active_texture)(GL_TEXTURE0);
-
+        ) {
             let sw = src_w.max(1) as f32;
             let sh = src_h.max(1) as f32;
             let fw = win_w.max(1) as f32;
             let fh = win_h.max(1) as f32;
-
-            // VertexCoord in [0,1]x[0,1], TexCoord in [0,1]x[0,1]
-            let verts: [f32; 16] = [
-                0.0, 0.0, 0.0, 0.0,
-                1.0, 0.0, 1.0, 0.0,
-                0.0, 1.0, 0.0, 1.0,
-                1.0, 1.0, 1.0, 1.0,
+            let rx = rect.0 as f32;
+            let ry = rect.1 as f32;
+            let rw = rect.2.max(1) as f32;
+            let rh = rect.3.max(1) as f32;
+            // Maps (0,0) -> (left, top) and (1,1) -> (right, bottom) in screen NDC
+            let mvp = [
+                2.0 * rw / fw, 0.0, 0.0, 0.0,
+                0.0, -2.0 * rh / fh, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                2.0 * rx / fw - 1.0, 1.0 - 2.0 * ry / fh, 0.0, 1.0,
             ];
-
-            let mut cur_tex = input_tex;
-            for (i, pass) in self.passes.iter().enumerate() {
-                let last = i == 3;
-                let (out_w, out_h, mvp) = if last {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
-                    (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
-                    let rx = rect.0 as f32;
-                    let ry = rect.1 as f32;
-                    let rw = rect.2.max(1) as f32;
-                    let rh = rect.3.max(1) as f32;
-                    // Maps (0,0) -> (left, top) and (1,1) -> (right, bottom) in screen NDC
-                    let m = [
-                        2.0 * rw / fw, 0.0, 0.0, 0.0,
-                        0.0, -2.0 * rh / fh, 0.0, 0.0,
-                        0.0, 0.0, 1.0, 0.0,
-                        2.0 * rx / fw - 1.0, 1.0 - 2.0 * ry / fh, 0.0, 1.0,
-                    ];
-                    (rw, rh, m)
-                } else {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i % 2]);
-                    (gl.viewport)(0, 0, src_w, src_h);
-                    // Maps (0,0) -> (-1,-1) and (1,1) -> (1,1) preserving row 0 in FBO
-                    let m = [
-                        2.0, 0.0, 0.0, 0.0,
-                        0.0, 2.0, 0.0, 0.0,
-                        0.0, 0.0, 1.0, 0.0,
-                        -1.0, -1.0, 0.0, 1.0,
-                    ];
-                    (sw, sh, m)
-                };
-
-                (gl.use_program)(pass.program);
-                (gl.bind_texture)(GL_TEXTURE_2D, cur_tex);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-
-                if pass.loc_texture >= 0 {
-                    (gl.uniform_1i)(pass.loc_texture, 0);
-                }
-                if pass.loc_frame_dir >= 0 {
-                    (gl.uniform_1i)(pass.loc_frame_dir, 1);
-                }
-                if pass.loc_frame_count >= 0 {
-                    (gl.uniform_1i)(pass.loc_frame_count, 0);
-                }
-                if pass.loc_tex_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_tex_size, sw, sh);
-                }
-                if pass.loc_input_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_input_size, sw, sh);
-                }
-                if pass.loc_orig_input_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_orig_input_size, sw, sh);
-                }
-                if pass.loc_output_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_output_size, out_w, out_h);
-                }
-                for &(loc, val) in &pass.param_locs {
-                    if loc >= 0 {
-                        (gl.uniform_1f)(loc, val);
-                    }
-                }
-                if pass.loc_mvp >= 0 {
-                    (gl.uniform_matrix_4fv)(pass.loc_mvp, 1, 0, mvp.as_ptr());
-                }
-                if last {
-                    set_bcsh_tint_raw(gl, pass.loc_bcsh, pass.loc_tint, color);
-                }
-
-                let stride = (4 * std::mem::size_of::<f32>()) as c_int;
-                if pass.loc_vertex_coord >= 0 {
-                    (gl.enable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
-                    (gl.vertex_attrib_pointer)(
-                        pass.loc_vertex_coord as c_uint,
-                        2,
-                        GL_FLOAT,
-                        0,
-                        stride,
-                        verts.as_ptr() as *const c_void,
-                    );
-                }
-                if pass.loc_tex_coord >= 0 {
-                    (gl.enable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
-                    (gl.vertex_attrib_pointer)(
-                        pass.loc_tex_coord as c_uint,
-                        2,
-                        GL_FLOAT,
-                        0,
-                        stride,
-                        verts.as_ptr().add(2) as *const c_void,
-                    );
-                }
-                if pass.loc_color >= 0 {
-                    (gl.disable_vertex_attrib_array)(pass.loc_color as c_uint);
-                    (gl.vertex_attrib_4f)(pass.loc_color as c_uint, 1.0, 1.0, 1.0, 1.0);
-                }
-                (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-                if pass.loc_vertex_coord >= 0 {
-                    (gl.disable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
-                }
-                if pass.loc_tex_coord >= 0 {
-                    (gl.disable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
-                }
-
-                if !last {
-                    cur_tex = self.texs[i % 2];
-                }
-            }
-            true
+            Self::draw_pass_quad(
+                gl,
+                &self.passes[3],
+                input_tex,
+                sw,
+                sh,
+                rw,
+                rh,
+                &mvp,
+                Some(color),
+            );
         }
 
         unsafe fn destroy(&self, gl: &GlFns) {
