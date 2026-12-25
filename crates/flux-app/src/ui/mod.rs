@@ -387,18 +387,25 @@ pub fn run_ui(
     games_dir: PathBuf,
     audio_enabled: bool,
 ) -> Result<(), String> {
+    let mut boot_timing = boot_fx::BootTiming::start_run_ui();
     let boot_handoff = boot_fx::capture_linux_fb0();
     clear_linux_fb0();
+    boot_timing.mark_fb0();
     let mut sdl_slot = Some(SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?);
     if let Some(ref handoff) = boot_handoff {
         let _ = sdl_slot.as_mut().unwrap().present(handoff);
     }
+    boot_timing.mark_sdl();
     let mut canvas = Canvas::new();
+    boot_timing.mark_canvas();
     let led = LedClient::from_env();
     let mut state = AppState::new(catalog, games_dir.clone());
+    boot_timing.mark_state();
     state.apply_theme_assets(&mut canvas);
+    boot_timing.mark_assets();
     let mut audio = AudioEngine::open_best_effort(audio_enabled);
     sync_theme_bgm(&state, &mut audio);
+    boot_timing.mark_audio();
     let mut led_throttler = LedAudioThrottler::default_25hz();
     let mut sys = SystemStatus::new();
 
@@ -576,14 +583,23 @@ pub fn run_ui(
         spawn_emmc_hook_probe(&mut emmc_hook_probe_rx);
     }
 
-    if !did_fast_resume && boot_fx::boot_crossfade_duration_ms(state.effective_anim_speed()) > 0 {
+    boot_timing.mark_sys_web();
+    if !did_fast_resume {
         render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
-        boot_fx::play_boot_handoff_crossfade(
-            sdl_slot.as_mut().unwrap(),
-            &mut canvas,
-            boot_handoff.as_deref(),
-            state.effective_anim_speed(),
-        );
+        boot_timing.mark_first_render();
+        if boot_fx::boot_crossfade_duration_ms(state.effective_anim_speed()) > 0 {
+            boot_fx::play_boot_handoff_crossfade(
+                sdl_slot.as_mut().unwrap(),
+                &mut canvas,
+                boot_handoff.as_deref(),
+                state.effective_anim_speed(),
+            );
+            boot_timing.mark_crossfade();
+        } else {
+            sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
+            boot_timing.mark_first_present();
+        }
+        boot_timing.emit_once();
         dirty_frames = 1;
     }
     drop(boot_handoff);
