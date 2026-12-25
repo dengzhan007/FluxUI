@@ -90,6 +90,20 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    let is_ui_launch = !list_platforms
+        && !scan_only
+        && !led_test
+        && dump_frame_dir.is_none()
+        && smoke_core.is_none()
+        && bench_hw.is_none();
+    if is_ui_launch {
+        ui::hwctrl::apply_perf_profile_for_context(
+            flux_mod::PerfProfile::Auto,
+            None,
+            ui::hwctrl::PerfContext::Boot,
+        );
+    }
+
     let pkg_dir = env::var("BASEOS_PACKAGE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
