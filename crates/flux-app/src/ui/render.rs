@@ -1321,7 +1321,9 @@ fn render_frame_with_net_inner(
     }
 
     if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_overlays) {
-        t.rest_ms += t0.elapsed().as_millis() as u64;
+        let ms = t0.elapsed().as_millis() as u64;
+        t.overlays_ms += ms;
+        t.rest_ms += ms;
     }
     if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_total) {
         t.total_ms = t0.elapsed().as_millis() as u64;
@@ -1830,6 +1832,7 @@ fn render_declarative_layout(
                     y + page_fx.stage_dy,
                     w,
                     h,
+                    timing.as_deref_mut(),
                 );
             }
             ElementKind::GameList => {
@@ -1864,6 +1867,7 @@ fn render_declarative_layout(
                         gy,
                         w,
                         h,
+                        timing.as_deref_mut(),
                     ),
                     ListStyle::Carousel => render_layout_game_list_carousel(
                         canvas,
@@ -1878,6 +1882,7 @@ fn render_declarative_layout(
                         gy,
                         w,
                         h,
+                        timing.as_deref_mut(),
                     ),
                 }
             }
@@ -1889,7 +1894,30 @@ fn render_declarative_layout(
                 ElementKind::CategoryBar | ElementKind::StatusBar => t.topbar_ms += ms,
                 ElementKind::GameList => t.list_ms += ms,
                 ElementKind::MediaStage | ElementKind::SpecPlate => t.stage_ms += ms,
-                _ => t.rest_ms += ms,
+                ElementKind::Image => {
+                    t.decl_img_ms += ms;
+                    t.rest_ms += ms;
+                }
+                ElementKind::PlatformIcon => {
+                    t.decl_icon_ms += ms;
+                    t.rest_ms += ms;
+                }
+                ElementKind::Text => {
+                    t.decl_text_ms += ms;
+                    t.rest_ms += ms;
+                }
+                ElementKind::KeyHints => {
+                    t.decl_keys_ms += ms;
+                    t.rest_ms += ms;
+                }
+                ElementKind::Rect => {
+                    t.decl_rect_ms += ms;
+                    t.rest_ms += ms;
+                }
+                ElementKind::SuspendedPill => {
+                    t.decl_pill_ms += ms;
+                    t.rest_ms += ms;
+                }
             }
         }
     }
@@ -2548,6 +2576,7 @@ fn render_layout_media_stage(
     y: i32,
     w: i32,
     h: i32,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
 ) {
     let green_live = 0xFF22_C55E;
     match browse_items.get(state.game_idx).cloned() {
@@ -2581,11 +2610,15 @@ fn render_layout_media_stage(
                 CoverMode::Auto => state.user_prefs.cover_presentation == CoverPresentation::Framed,
             };
 
-            let cover_ptr = game
-                .cover_path
-                .as_ref()
-                .and_then(|p| state.get_cover(p))
-                .map(|img| img as *const DecodedImage);
+            let cover_ptr = game.cover_path.as_ref().and_then(|p| {
+                let t_cov = timing.as_ref().map(|_| Instant::now());
+                let img = state.get_cover(p).map(|img| img as *const DecodedImage);
+                if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_cov) {
+                    t.cover_ms += t0.elapsed().as_millis() as u64;
+                    t.cover_count += 1;
+                }
+                img
+            });
 
             if let Some(ptr) = cover_ptr {
                 let img = unsafe { &*ptr };
@@ -2871,6 +2904,7 @@ fn draw_cover_card_content(
     radius: i32,
     title_sz: u16,
     veil_alpha: u8,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
 ) -> CoverCardDrawResult {
     let gold_star = 0xFFFA_CC15;
     let green_live = 0xFF22_C55E;
@@ -2912,11 +2946,15 @@ fn draw_cover_card_content(
             let game = &row.game;
             let plat = &row.platform;
             let pcol = parse_hex_color(&plat.theme_color, pal.accent);
-            let cover_ptr = game
-                .cover_path
-                .as_ref()
-                .and_then(|p| state.get_cover(p))
-                .map(|img| img as *const DecodedImage);
+            let cover_ptr = game.cover_path.as_ref().and_then(|p| {
+                let t_cov = timing.as_ref().map(|_| Instant::now());
+                let img = state.get_cover(p).map(|img| img as *const DecodedImage);
+                if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_cov) {
+                    t.cover_ms += t0.elapsed().as_millis() as u64;
+                    t.cover_count += 1;
+                }
+                img
+            });
 
             // 决策 1：仅当 Raw 模式且有封面图时保留平铺圆角原图；
             // 其余情况（Framed 有封面、或任意模式下无封面）统一接入 `render_framed_cover()`（悬浮无外框）。
@@ -3054,6 +3092,7 @@ fn render_layout_game_list_grid(
     y: i32,
     w: i32,
     h: i32,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
 ) {
     if browse_items.is_empty() {
         canvas.draw_text_centered(
@@ -3113,6 +3152,7 @@ fn render_layout_game_list_grid(
             radius,
             if selected { sel_sz } else { base_sz },
             0,
+            timing.as_deref_mut(),
         );
         if selected && !res.floating_media {
             canvas.draw_drop_shadow(cx, cy, cell_w, cell_h, radius, theme.shadow_strength);
@@ -3149,6 +3189,7 @@ fn render_layout_game_list_carousel(
     y: i32,
     w: i32,
     h: i32,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
 ) {
     if browse_items.is_empty() {
         canvas.draw_text_centered(
@@ -3247,6 +3288,7 @@ fn render_layout_game_list_carousel(
             radius,
             if selected { sel_sz } else { unsel_sz },
             veil_alpha,
+            timing.as_deref_mut(),
         );
 
         if !res.veil_fused && veil_alpha > 0 {
