@@ -1662,7 +1662,9 @@ fn render_declarative_layout(
     is_light: bool,
     marquee_secs: f32,
     rapid_scrolling: bool,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
 ) {
+    let t_bg = timing.as_ref().map(|_| Instant::now());
     let has_wallpaper_el = layout
         .elements
         .iter()
@@ -1697,6 +1699,9 @@ fn render_declarative_layout(
     } else {
         canvas.clear_gradient(pal.bg_top, pal.bg_bot);
     }
+    if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_bg) {
+        t.bg_ms += t0.elapsed().as_millis() as u64;
+    }
 
     let content_pal = LayoutPalette {
         txt_main: apply_alpha_mul(pal.txt_main, page_fx.content_alpha),
@@ -1720,6 +1725,7 @@ fn render_declarative_layout(
             continue;
         }
 
+        let t_el = timing.as_ref().map(|_| Instant::now());
         match el.kind {
             ElementKind::Wallpaper => {
                 render_layout_wallpaper(
@@ -1874,6 +1880,16 @@ fn render_declarative_layout(
                         h,
                     ),
                 }
+            }
+        }
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_el) {
+            let ms = t0.elapsed().as_millis() as u64;
+            match el.kind {
+                ElementKind::Wallpaper => t.bg_ms += ms,
+                ElementKind::CategoryBar | ElementKind::StatusBar => t.topbar_ms += ms,
+                ElementKind::GameList => t.list_ms += ms,
+                ElementKind::MediaStage | ElementKind::SpecPlate => t.stage_ms += ms,
+                _ => t.rest_ms += ms,
             }
         }
     }
