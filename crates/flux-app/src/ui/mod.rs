@@ -391,9 +391,14 @@ pub fn run_ui(
     let boot_handoff = boot_fx::capture_linux_fb0();
     clear_linux_fb0();
     boot_timing.mark_fb0();
-    // Defer Canvas::new() + AppState::new() until libSDL2 (+ 58MB libmali) finishes dlopen so
-    // dlopen gets exclusive TF-card read bandwidth (reclaiming ~325ms of SD I/O contention),
-    // while both threads still overlap SDL_Init + win_ctx + GLES init + handoff_present (~485ms).
+    // Two-stage I/O stagger after libSDL2 (+ 58MB libmali) finishes dlopen:
+    // 1. Spawn AppState::new() right after dlopen so it overlaps SDL_Init + win_ctx + ui_shader
+    //    (~255ms) without competing against the 19.2MB sequential font pre-read.
+    // 2. When boot_handoff is present (Pocket AIS cold boot), defer Canvas::new() until
+    //    SdlVideo::open_with_post_dlopen_hook returns, overlapping the 19.2MB font pre-read
+    //    (~340ms) with the I/O-idle KMSDRM handoff_present window (~340ms) so win_ctx (~92ms),
+    //    ui_shader (~5ms), and AppState::new (~2ms) avoid ~130-150ms of TF-card queue contention.
+    let defer_canvas_to_handoff = boot_handoff.is_some();
     let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
     let mut state_handle: Option<std::thread::JoinHandle<AppState>> = None;
     let mut boot_inputs = Some((catalog, games_dir.clone()));
@@ -403,12 +408,17 @@ pub fn run_ui(
         SCREEN_W as i32,
         SCREEN_H as i32,
         || {
-            canvas_handle = Some(std::thread::spawn(Canvas::new));
+            if !defer_canvas_to_handoff {
+                canvas_handle = Some(std::thread::spawn(Canvas::new));
+            }
             if let Some((cat, gdir)) = boot_inputs.take() {
                 state_handle = Some(std::thread::spawn(move || AppState::new(cat, gdir)));
             }
         },
     )?);
+    if defer_canvas_to_handoff {
+        canvas_handle = Some(std::thread::spawn(Canvas::new));
+    }
     let handoff_present_ms = if let Some(ref handoff) = boot_handoff {
         let t_hp = Instant::now();
         let _ = sdl_slot.as_mut().unwrap().present(handoff);
