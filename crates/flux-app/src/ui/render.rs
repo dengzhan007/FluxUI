@@ -39,8 +39,33 @@ pub fn render_frame_with_net(
     sys: &SystemStatus,
     net: Option<&NetworkSnapshot>,
 ) {
+    render_frame_with_net_inner(canvas, state, sys, net, None);
+}
+
+pub(crate) fn render_frame_with_net_timed(
+    canvas: &mut Canvas,
+    state: &mut AppState,
+    sys: &SystemStatus,
+    net: Option<&NetworkSnapshot>,
+    timing: &mut super::boot_fx::FirstRenderBreakdown,
+) {
+    render_frame_with_net_inner(canvas, state, sys, net, Some(timing));
+}
+
+fn render_frame_with_net_inner(
+    canvas: &mut Canvas,
+    state: &mut AppState,
+    sys: &SystemStatus,
+    net: Option<&NetworkSnapshot>,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
+) {
+    let t_total = timing.as_ref().map(|_| Instant::now());
     state.marquee_active = false;
     let theme = state.effective_theme();
+    if let Some(t) = timing.as_deref_mut() {
+        t.theme_id = theme.id.clone();
+        t.declarative = theme.layout.is_some();
+    }
     let marquee_secs = if theme.anim_speed == AnimationSpeed::Off {
         0.0
     } else {
@@ -104,8 +129,10 @@ pub fn render_frame_with_net(
             is_light,
             marquee_secs,
             rapid_scrolling,
+            timing.as_deref_mut(),
         );
     } else {
+        let t_bg = timing.as_ref().map(|_| Instant::now());
         // 1. Cached static gradient canvas + wallpaper (custom, per-platform, or built-in default).
         // Keyed on `target_accent` (not interpolated `display_accent`) so page-turn transitions
         // hit the memcpy fast path on every frame and hold a steady 60 FPS on RK3562.
@@ -151,7 +178,12 @@ pub fn render_frame_with_net(
             );
         }
 
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_bg) {
+            t.bg_ms += t0.elapsed().as_millis() as u64;
+        }
+
         // 2. Top Editorial Bar (y = 0..56)
+        let t_top = timing.as_ref().map(|_| Instant::now());
         let visible_tabs = state.visible_tabs();
         if theme.show_category_bar || theme.show_status_bar {
             if theme.show_category_bar {
@@ -228,7 +260,12 @@ pub fn render_frame_with_net(
             }
         }
 
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_top) {
+            t.topbar_ms += t0.elapsed().as_millis() as u64;
+        }
+
         // 3. Main Two-Column Layout (y = 66..698)
+        let t_list = timing.as_ref().map(|_| Instant::now());
         let ratio = theme.list_ratio.clamp(0.46, 0.56);
         let base_left_x = 32;
         let left_w = ((SCREEN_W as f32 - 92.0) * ratio) as i32;
