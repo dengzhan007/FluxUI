@@ -1688,9 +1688,10 @@ fn resolve_existing_font_path(custom: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn load_font_mmap_unix(path: &Path) -> Option<FontArc> {
+    use std::io::Read;
     use std::os::unix::io::AsRawFd;
 
-    let file = fs::File::open(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -1745,13 +1746,30 @@ fn load_font_mmap_unix(path: &Path) -> Option<FontArc> {
                 }
                 guard.insert(key, font.clone());
             }
-            // Trigger sequential asynchronous kernel readahead into the clean file
-            // page cache (`RssFile`, `Private_Dirty = 0`). Runs on the post-`dlopen`
-            // `Canvas::new()` thread during the ~564ms `sdl_init + win_ctx + handoff`
-            // window and eliminates the ~479 synchronous random 4KB major page faults
-            // observed on cold TF-card boot during `first_render` (`topbar`).
+            // Sequentially warm the kernel page cache (`RssFile`, `Private_Dirty = 0`)
+            // using a fixed 64 KiB stack buffer instead of `madvise(MADV_WILLNEED)`
+            // (which barely prefetched on Linux 5.10.226, leaving cold-boot `topbar`
+            // stalled +1.35s on random font page faults during boot I/O contention).
+            // Runs inside the post-`dlopen` `Canvas::new()` thread (~340ms for ~19.2MB
+            // fits within the ~580ms `sdl_init + win_ctx + handoff` window) while
+            // keeping `RssAnon` reduced by ~19.1MB.
+            #[cfg(target_os = "linux")]
             unsafe {
-                let _ = libc::madvise(ptr, len, libc::MADV_WILLNEED);
+                let _ = libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    0,
+                    0,
+                    libc::POSIX_FADV_SEQUENTIAL,
+                );
+            }
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
             }
             Some(font)
         }
