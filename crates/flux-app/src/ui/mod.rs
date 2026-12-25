@@ -381,6 +381,56 @@ fn enter_menu_sleep(
     }
 }
 
+/// Collect unique non-ASCII characters from the initial visible screen (active tabs,
+/// platform names, and game titles around `state.game_idx`) so `Canvas::prewarm_boot_glyphs`
+/// faults their font pages during `handoff_present` instead of stalling `first_render -> list`.
+fn collect_boot_prewarm_text(state: &AppState) -> String {
+    let mut out = String::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_str = |s: &str| {
+        for ch in s.chars() {
+            if !ch.is_ascii() && seen.insert(ch) {
+                out.push(ch);
+            }
+        }
+    };
+
+    for tab in state.visible_tabs() {
+        push_str(tab.label());
+    }
+    if let Some(lib) = state.active_library() {
+        push_str(&lib.platform.name);
+        push_str(&lib.platform.core);
+    }
+    for lib in state.filtered_libraries().iter().take(16) {
+        push_str(&lib.platform.name);
+    }
+
+    let items = state.active_browse_items();
+    if !items.is_empty() {
+        let len = items.len();
+        let center = state.game_idx.min(len - 1);
+        let mut indices = Vec::with_capacity(32);
+        let start = center.saturating_sub(10);
+        let end = (center + 14).min(len);
+        for i in start..end {
+            indices.push(i);
+        }
+        for offset in 1..=4usize {
+            indices.push((center + len - (offset % len)) % len);
+            indices.push((center + offset) % len);
+        }
+        for idx in indices {
+            if let Some(BrowseItem::Game(row)) = items.get(idx) {
+                push_str(&row.game.title);
+                push_str(&row.platform.name);
+                push_str(&row.platform.core);
+            }
+        }
+    }
+    out
+}
+
 pub fn run_ui(
     catalog: PlatformCatalog,
     base_platforms_path: PathBuf,
@@ -416,8 +466,25 @@ pub fn run_ui(
             }
         },
     )?);
+    let mut state_ready: Option<AppState> = None;
     if defer_canvas_to_handoff {
-        canvas_handle = Some(std::thread::spawn(Canvas::new));
+        // AppState::new() started right after dlopen and finishes well within sdl_open (~2ms join);
+        // join it now so Canvas::prewarm_boot_glyphs() also faults the exact visible first-screen
+        // game titles and platform names during handoff_present instead of stalling first_render.
+        let state_now = match state_handle.take() {
+            Some(h) => h
+                .join()
+                .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
+            None => {
+                let (cat, gdir) = boot_inputs.take().unwrap();
+                AppState::new(cat, gdir)
+            }
+        };
+        let boot_text = collect_boot_prewarm_text(&state_now);
+        state_ready = Some(state_now);
+        canvas_handle = Some(std::thread::spawn(move || {
+            Canvas::new_with_boot_text(&boot_text)
+        }));
     }
     let handoff_present_ms = if let Some(ref handoff) = boot_handoff {
         let t_hp = Instant::now();
@@ -435,14 +502,17 @@ pub fn run_ui(
     };
     boot_timing.mark_canvas();
     let led = LedClient::from_env();
-    let mut state = match state_handle {
-        Some(h) => h
-            .join()
-            .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
-        None => {
-            let (cat, gdir) = boot_inputs.take().unwrap();
-            AppState::new(cat, gdir)
-        }
+    let mut state = match state_ready {
+        Some(s) => s,
+        None => match state_handle {
+            Some(h) => h
+                .join()
+                .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
+            None => {
+                let (cat, gdir) = boot_inputs.take().unwrap();
+                AppState::new(cat, gdir)
+            }
+        },
     };
     boot_timing.mark_state();
     state.apply_theme_assets(&mut canvas);
