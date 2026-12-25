@@ -423,8 +423,21 @@ pub struct SdlVideo {
 
 impl SdlVideo {
     pub fn open(title: &str, width: i32, height: i32) -> Result<Self, String> {
+        Self::open_with_post_dlopen_hook(title, width, height, || {})
+    }
+
+    /// Open SDL2 KMSDRM/GLES video and invoke `on_after_dlopen` right after `libSDL2`
+    /// (+ `libmali`) finishes loading, so callers can defer TF-card-heavy init until
+    /// `dlopen` has finished monopolizing SD read bandwidth.
+    pub fn open_with_post_dlopen_hook<F: FnOnce()>(
+        title: &str,
+        width: i32,
+        height: i32,
+        on_after_dlopen: F,
+    ) -> Result<Self, String> {
         let open_t0 = Instant::now();
         // Overlap /dev/input/event* probing (~75-94ms) with libSDL2 dlopen + KMSDRM/GLES init.
+        // /dev/input + /sys/class/input live on devtmpfs/sysfs (zero TF-card I/O contention).
         let evdev_handle = std::thread::spawn(EvdevDevice::open_all);
         let sdl = unsafe {
             Library::new("libSDL2-2.0.so.0")
@@ -432,6 +445,7 @@ impl SdlVideo {
                 .map_err(|e| format!("failed to load libSDL2-2.0.so.0: {e}"))?
         };
         let dlopen_ms = open_t0.elapsed().as_millis() as u64;
+        on_after_dlopen();
 
         unsafe {
             type SetHintFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
@@ -1355,7 +1369,16 @@ pub struct SdlVideo;
 
 #[cfg(not(unix))]
 impl SdlVideo {
-    pub fn open(_title: &str, _width: i32, _height: i32) -> Result<Self, String> {
+    pub fn open(title: &str, width: i32, height: i32) -> Result<Self, String> {
+        Self::open_with_post_dlopen_hook(title, width, height, || {})
+    }
+
+    pub fn open_with_post_dlopen_hook<F: FnOnce()>(
+        _title: &str,
+        _width: i32,
+        _height: i32,
+        _on_after_dlopen: F,
+    ) -> Result<Self, String> {
         Err("SDL2 KMSDRM/GLES2 display backend is only supported on Linux; use --dump-frame on Windows".into())
     }
 

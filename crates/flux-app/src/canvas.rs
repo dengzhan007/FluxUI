@@ -5,6 +5,10 @@ use ab_glyph::{Font as AbFont, FontArc, GlyphId, PxScale, ScaleFont};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+#[cfg(unix)]
+use std::time::SystemTime;
 
 pub const SCREEN_W: usize = 1024;
 pub const SCREEN_H: usize = 768;
@@ -428,18 +432,16 @@ impl Canvas {
                 return;
             }
         }
-        if let Ok(bytes) = fs::read(&target_path) {
-            if let Ok(f) = FontArc::try_from_vec(bytes) {
-                self.font = Some(f);
-                self.primary_font_path = Some(canonical_target);
-                self.rebuild_fallback_fonts();
-                self.glyph_cache.clear();
-                eprintln!(
-                    "FluxUI fonts: switched primary={} fallbacks={}",
-                    target_path.display(),
-                    self.fallback_fonts.len()
-                );
-            }
+        if let Some(f) = load_font_file(&target_path) {
+            self.font = Some(f);
+            self.primary_font_path = Some(canonical_target);
+            self.rebuild_fallback_fonts();
+            self.glyph_cache.clear();
+            eprintln!(
+                "FluxUI fonts: switched primary={} fallbacks={}",
+                target_path.display(),
+                self.fallback_fonts.len()
+            );
         }
     }
 
@@ -1684,14 +1686,93 @@ fn resolve_existing_font_path(custom: Option<&Path>) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+#[cfg(unix)]
+fn load_font_mmap_unix(path: &Path) -> Option<FontArc> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = usize::try_from(meta.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+
+    let key = (canonical_or_owned(path), len, meta.modified().ok());
+    static MMAP_FONT_CACHE: OnceLock<
+        Mutex<HashMap<(PathBuf, usize, Option<SystemTime>), FontArc>>,
+    > = OnceLock::new();
+    let cache = MMAP_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Some(existing.clone());
+        }
+    }
+
+    // Demand-paged read-only mapping so the kernel faults in only the glyph tables
+    // actually touched at boot instead of eagerly reading ~18.8MB of CJK/emoji fonts
+    // from the TF card into private heap memory.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+
+    // Safety: `ptr` is a valid read-only `MAP_PRIVATE` mapping of `len` bytes.
+    // On `Ok`, the mapping is kept alive for the process lifetime and deduplicated
+    // in `MMAP_FONT_CACHE`; on `Err` or concurrent duplicate insert, `font` is dropped
+    // before `munmap` so no dangling `'static` reference can outlive the mapping.
+    let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    match FontArc::try_from_slice(slice) {
+        Ok(font) => {
+            if let Ok(mut guard) = cache.lock() {
+                if let Some(existing) = guard.get(&key) {
+                    drop(font);
+                    unsafe {
+                        libc::munmap(ptr, len);
+                    }
+                    return Some(existing.clone());
+                }
+                guard.insert(key, font.clone());
+            }
+            Some(font)
+        }
+        Err(_) => {
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            None
+        }
+    }
+}
+
+fn load_font_file(path: &Path) -> Option<FontArc> {
+    #[cfg(unix)]
+    {
+        if let Some(font) = load_font_mmap_unix(path) {
+            return Some(font);
+        }
+    }
+    let bytes = fs::read(path).ok()?;
+    FontArc::try_from_vec(bytes).ok()
+}
+
 fn load_system_font(custom: Option<&Path>) -> (Option<FontArc>, Option<PathBuf>) {
     let env_font = std::env::var_os("FLUXUI_FONT_PATH").map(PathBuf::from);
     let pkg_dir = detect_pkg_dir().or_else(|| Some(PathBuf::from(".")));
     for path in resolve_font_candidates_with_pkg(custom, env_font.as_deref(), pkg_dir.as_deref()) {
-        if let Ok(bytes) = fs::read(&path) {
-            if let Ok(font) = FontArc::try_from_vec(bytes) {
-                return (Some(font), Some(path));
-            }
+        if let Some(font) = load_font_file(&path) {
+            return (Some(font), Some(path));
         }
     }
     (None, None)
@@ -1709,10 +1790,8 @@ fn load_symbol_fallback_fonts(primary_path: Option<&Path>) -> Vec<(PathBuf, Font
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        if let Ok(bytes) = fs::read(&path) {
-            if let Ok(font) = FontArc::try_from_vec(bytes) {
-                out.push((canonical, font));
-            }
+        if let Some(font) = load_font_file(&path) {
+            out.push((canonical, font));
         }
     }
     out
@@ -1947,5 +2026,28 @@ mod tests {
         canvas.pixels.fill(0xFF00_0000);
         canvas.draw_image_round_cover_dimmed(&img, 100, 100, 120, 120, 16, 0);
         assert_eq!(canvas.pixels[160 * SCREEN_W + 160], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn load_font_file_mmap_matches_vec_and_rejects_invalid_files() {
+        let dir = std::env::temp_dir().join("fluxui_mmap_font_test");
+        let _ = fs::create_dir_all(&dir);
+        let empty = dir.join("empty.ttf");
+        let garbage = dir.join("garbage.ttf");
+        fs::write(&empty, b"").unwrap();
+        fs::write(&garbage, b"not a valid font payload").unwrap();
+        assert!(load_font_file(&empty).is_none());
+        assert!(load_font_file(&garbage).is_none());
+        let _ = fs::remove_dir_all(&dir);
+
+        if let Some(path) = resolve_existing_font_path(None) {
+            let f1 = load_font_file(&path).expect("mmap font load should succeed");
+            let f2 = load_font_file(&path).expect("cached mmap font load should succeed");
+            let raw = fs::read(&path).unwrap();
+            let vec_font = FontArc::try_from_vec(raw).unwrap();
+            assert_eq!(f1.units_per_em(), vec_font.units_per_em());
+            assert_eq!(f1.glyph_id('A'), vec_font.glyph_id('A'));
+            assert_eq!(f2.glyph_id('A'), vec_font.glyph_id('A'));
+        }
     }
 }
