@@ -271,8 +271,8 @@ mod timing_tests {
 pub(crate) fn boot_crossfade_duration_ms(anim_speed: AnimationSpeed) -> u32 {
     match anim_speed {
         AnimationSpeed::Off => 0,
-        AnimationSpeed::Fast => 200,
-        AnimationSpeed::Full => 320,
+        AnimationSpeed::Fast => 100,
+        AnimationSpeed::Full => 160,
     }
 }
 
@@ -430,6 +430,11 @@ pub(crate) fn play_boot_handoff_crossfade(
         }
     };
 
+    if matches!(sdl.present_boot_crossfade(from, &target, duration_ms), Ok(true)) {
+        canvas.pixels.copy_from_slice(&target);
+        return;
+    }
+
     let mut elapsed_ms = 0.0f32;
     let mut last_frame = Instant::now();
     loop {
@@ -467,8 +472,8 @@ mod tests {
     #[test]
     fn boot_crossfade_duration_tracks_animation_speed() {
         assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Off), 0);
-        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 200);
-        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 320);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 100);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 160);
     }
 
     #[test]

@@ -26,6 +26,15 @@ pub struct GlesInitTiming {
     pub total_ms: u64,
 }
 
+/// Downsampled blur FBO dimensions for `GlowPass`: half source resolution clamped to
+/// `[16..=120] x [16..=90]`. Cuts 3x3 box-blur texel fetches 4x-16x on Mali-G52 while
+/// producing a wider, smoother edge-spill glow.
+pub(crate) fn glow_blur_dimensions(src_w: i32, src_h: i32) -> (i32, i32) {
+    let w = (src_w.max(1) / 2).clamp(16, 120);
+    let h = (src_h.max(1) / 2).clamp(16, 90);
+    (w, h)
+}
+
 const SHADER_CACHE_MAGIC: &[u8; 8] = b"FXSB0001";
 const MAX_SHADER_BINARY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -943,7 +952,11 @@ mod unix_gles2 {
     type GlDrawArraysFn = unsafe extern "C" fn(c_uint, c_int, c_int);
     type GlEnableFn = unsafe extern "C" fn(c_uint);
     type GlDisableFn = unsafe extern "C" fn(c_uint);
+    const GL_CONSTANT_ALPHA: c_uint = 0x8003;
+    const GL_ONE_MINUS_CONSTANT_ALPHA: c_uint = 0x8004;
+
     type GlBlendFuncFn = unsafe extern "C" fn(c_uint, c_uint);
+    type GlBlendColorFn = unsafe extern "C" fn(f32, f32, f32, f32);
     type GlColorMaskFn = unsafe extern "C" fn(u8, u8, u8, u8);
     type GlBlendEquationFn = unsafe extern "C" fn(c_uint);
     type GlBindBufferFn = unsafe extern "C" fn(c_uint, c_uint);
@@ -982,6 +995,7 @@ mod unix_gles2 {
         enable: GlEnableFn,
         disable: GlDisableFn,
         blend_func: GlBlendFuncFn,
+        blend_color: Option<GlBlendColorFn>,
         color_mask: GlColorMaskFn,
         blend_equation: Option<GlBlendEquationFn>,
         bind_buffer: Option<GlBindBufferFn>,
@@ -1040,6 +1054,10 @@ mod unix_gles2 {
                 enable: load_sym!(b"glEnable\0", GlEnableFn),
                 disable: load_sym!(b"glDisable\0", GlDisableFn),
                 blend_func: load_sym!(b"glBlendFunc\0", GlBlendFuncFn),
+                blend_color: lib
+                    .get::<GlBlendColorFn>(b"glBlendColor\0")
+                    .ok()
+                    .map(|s| *s),
                 color_mask: load_sym!(b"glColorMask\0", GlColorMaskFn),
                 blend_equation: lib
                     .get::<GlBlendEquationFn>(b"glBlendEquation\0")
@@ -1265,7 +1283,9 @@ mod unix_gles2 {
             ok
         }
 
-        /// Blend `input_tex` against the previous frame and return the blended texture ID.
+        /// Blend `input_tex` against the previous frame into an off-screen ping-pong FBO
+        /// before FBO 0 is bound, and return the blended texture ID. Clears the FBO before
+        /// drawing so Mali-G52 TBDR skips DRAM tile-load.
         unsafe fn apply(
             &mut self,
             gl: &GlFns,
@@ -1289,14 +1309,11 @@ mod unix_gles2 {
                 input_tex
             };
 
-            let mut prev_fb: c_int = 0;
-            let mut prev_vp = [0 as c_int; 4];
-            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
-            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
-
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[write_idx]);
             (gl.viewport)(0, 0, w, h);
             (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
             (gl.use_program)(self.program);
 
             (gl.active_texture)(GL_TEXTURE0);
@@ -1309,6 +1326,8 @@ mod unix_gles2 {
 
             (gl.active_texture)(GL_TEXTURE1);
             (gl.bind_texture)(GL_TEXTURE_2D, prev_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             if self.loc_prev >= 0 {
                 (gl.uniform_1i)(self.loc_prev, 1);
             }
@@ -1319,8 +1338,6 @@ mod unix_gles2 {
             draw_quad_raw(gl, self.loc_pos, self.loc_uv, &FBO_COPY_VERTS);
 
             (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
-            (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
 
             self.read_idx = write_idx;
             self.primed = true;
@@ -1480,31 +1497,24 @@ mod unix_gles2 {
             ok
         }
 
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn draw(
+        /// Pass 1 (off-screen): 3x3 box blur into a downsampled FBO (`glow_blur_dimensions`)
+        /// before FBO 0 is bound. Clears the FBO so Mali-G52 TBDR skips DRAM tile-load.
+        unsafe fn prepare_blur(
             &mut self,
             gl: &GlFns,
             src_tex: c_uint,
             src_w: i32,
             src_h: i32,
-            rect: (usize, usize, usize, usize),
-            win_w: i32,
-            win_h: i32,
-            mask_tex: Option<c_uint>,
-            color: DisplayColorUniforms,
-        ) {
-            if !self.ensure_size(gl, src_w, src_h) {
-                return;
+        ) -> bool {
+            let (bw, bh) = glow_blur_dimensions(src_w, src_h);
+            if !self.ensure_size(gl, bw, bh) {
+                return false;
             }
-            let mut prev_fb: c_int = 0;
-            let mut prev_vp = [0 as c_int; 4];
-            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
-            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
-
-            // Pass 1: 3x3 box blur into source-resolution FBO.
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.blur_fbo);
-            (gl.viewport)(0, 0, src_w, src_h);
+            (gl.viewport)(0, 0, bw, bh);
             (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
             (gl.use_program)(self.blur_program);
             (gl.active_texture)(GL_TEXTURE0);
             (gl.bind_texture)(GL_TEXTURE_2D, src_tex);
@@ -1514,17 +1524,24 @@ mod unix_gles2 {
                 (gl.uniform_1i)(self.blur_loc_tex, 0);
             }
             if self.blur_loc_texel >= 0 {
-                (gl.uniform_2f)(
-                    self.blur_loc_texel,
-                    1.0 / src_w.max(1) as f32,
-                    1.0 / src_h.max(1) as f32,
-                );
+                (gl.uniform_2f)(self.blur_loc_texel, 1.0 / bw as f32, 1.0 / bh as f32);
             }
             draw_quad_raw(gl, self.blur_loc_pos, self.blur_loc_uv, &FBO_COPY_VERTS);
+            true
+        }
 
-            // Pass 2: Edge-spill reflection blended onto main framebuffer (after bezel).
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
-            (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+        /// Pass 2 (on-screen): Edge-spill reflection blended onto the already-bound FBO 0
+        /// (after bezel, with zero FBO switch).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw_reflect(
+            &self,
+            gl: &GlFns,
+            rect: (usize, usize, usize, usize),
+            win_w: i32,
+            win_h: i32,
+            mask_tex: Option<c_uint>,
+            color: DisplayColorUniforms,
+        ) {
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (gl.use_program)(self.reflect_program);
@@ -1755,8 +1772,139 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         }
 
         #[allow(clippy::too_many_arguments)]
-        unsafe fn draw(
+        unsafe fn draw_pass_quad(
+            gl: &GlFns,
+            pass: &FourPassProgram,
+            cur_tex: c_uint,
+            sw: f32,
+            sh: f32,
+            out_w: f32,
+            out_h: f32,
+            mvp: &[f32; 16],
+            color: Option<DisplayColorUniforms>,
+        ) {
+            // VertexCoord in [0,1]x[0,1], TexCoord in [0,1]x[0,1]
+            const VERTS: [f32; 16] = [
+                0.0, 0.0, 0.0, 0.0,
+                1.0, 0.0, 1.0, 0.0,
+                0.0, 1.0, 0.0, 1.0,
+                1.0, 1.0, 1.0, 1.0,
+            ];
+
+            (gl.use_program)(pass.program);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, cur_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+            if pass.loc_texture >= 0 {
+                (gl.uniform_1i)(pass.loc_texture, 0);
+            }
+            if pass.loc_frame_dir >= 0 {
+                (gl.uniform_1i)(pass.loc_frame_dir, 1);
+            }
+            if pass.loc_frame_count >= 0 {
+                (gl.uniform_1i)(pass.loc_frame_count, 0);
+            }
+            if pass.loc_tex_size >= 0 {
+                (gl.uniform_2f)(pass.loc_tex_size, sw, sh);
+            }
+            if pass.loc_input_size >= 0 {
+                (gl.uniform_2f)(pass.loc_input_size, sw, sh);
+            }
+            if pass.loc_orig_input_size >= 0 {
+                (gl.uniform_2f)(pass.loc_orig_input_size, sw, sh);
+            }
+            if pass.loc_output_size >= 0 {
+                (gl.uniform_2f)(pass.loc_output_size, out_w, out_h);
+            }
+            for &(loc, val) in &pass.param_locs {
+                if loc >= 0 {
+                    (gl.uniform_1f)(loc, val);
+                }
+            }
+            if pass.loc_mvp >= 0 {
+                (gl.uniform_matrix_4fv)(pass.loc_mvp, 1, 0, mvp.as_ptr());
+            }
+            if let Some(c) = color {
+                set_bcsh_tint_raw(gl, pass.loc_bcsh, pass.loc_tint, c);
+            }
+
+            let stride = (4 * std::mem::size_of::<f32>()) as c_int;
+            if pass.loc_vertex_coord >= 0 {
+                (gl.enable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
+                (gl.vertex_attrib_pointer)(
+                    pass.loc_vertex_coord as c_uint,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    stride,
+                    VERTS.as_ptr() as *const c_void,
+                );
+            }
+            if pass.loc_tex_coord >= 0 {
+                (gl.enable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
+                (gl.vertex_attrib_pointer)(
+                    pass.loc_tex_coord as c_uint,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    stride,
+                    VERTS.as_ptr().add(2) as *const c_void,
+                );
+            }
+            if pass.loc_color >= 0 {
+                (gl.disable_vertex_attrib_array)(pass.loc_color as c_uint);
+                (gl.vertex_attrib_4f)(pass.loc_color as c_uint, 1.0, 1.0, 1.0, 1.0);
+            }
+            (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            if pass.loc_vertex_coord >= 0 {
+                (gl.disable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
+            }
+            if pass.loc_tex_coord >= 0 {
+                (gl.disable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
+            }
+        }
+
+        /// Run off-screen passes 0..3 into ping-pong FBOs before FBO 0 is bound.
+        /// Clears each off-screen FBO before drawing so Mali-G52 TBDR skips DRAM tile-load.
+        unsafe fn prepare_offscreen(
             &mut self,
+            gl: &GlFns,
+            input_tex: c_uint,
+            src_w: i32,
+            src_h: i32,
+        ) -> Option<c_uint> {
+            if !self.ensure_size(gl, src_w, src_h) {
+                return None;
+            }
+            (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            let sw = src_w.max(1) as f32;
+            let sh = src_h.max(1) as f32;
+            // Maps (0,0) -> (-1,-1) and (1,1) -> (1,1) preserving row 0 in FBO
+            const FBO_MVP: [f32; 16] = [
+                2.0, 0.0, 0.0, 0.0,
+                0.0, 2.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                -1.0, -1.0, 0.0, 1.0,
+            ];
+
+            let mut cur_tex = input_tex;
+            for (i, pass) in self.passes.iter().take(3).enumerate() {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i % 2]);
+                (gl.viewport)(0, 0, src_w, src_h);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+                Self::draw_pass_quad(gl, pass, cur_tex, sw, sh, sw, sh, &FBO_MVP, None);
+                cur_tex = self.texs[i % 2];
+            }
+            Some(cur_tex)
+        }
+
+        /// Draw final pass 3 (`lcd1x`) onto the already-bound FBO 0.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw_final(
+            &self,
             gl: &GlFns,
             input_tex: c_uint,
             src_w: i32,
@@ -1765,139 +1913,33 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             win_w: i32,
             win_h: i32,
             color: DisplayColorUniforms,
-        ) -> bool {
-            if !self.ensure_size(gl, src_w, src_h) {
-                return false;
-            }
-            let mut prev_fb: c_int = 0;
-            let mut prev_vp = [0 as c_int; 4];
-            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
-            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
-            (gl.disable)(GL_BLEND);
-            (gl.active_texture)(GL_TEXTURE0);
-
+        ) {
             let sw = src_w.max(1) as f32;
             let sh = src_h.max(1) as f32;
             let fw = win_w.max(1) as f32;
             let fh = win_h.max(1) as f32;
-
-            // VertexCoord in [0,1]x[0,1], TexCoord in [0,1]x[0,1]
-            let verts: [f32; 16] = [
-                0.0, 0.0, 0.0, 0.0,
-                1.0, 0.0, 1.0, 0.0,
-                0.0, 1.0, 0.0, 1.0,
-                1.0, 1.0, 1.0, 1.0,
+            let rx = rect.0 as f32;
+            let ry = rect.1 as f32;
+            let rw = rect.2.max(1) as f32;
+            let rh = rect.3.max(1) as f32;
+            // Maps (0,0) -> (left, top) and (1,1) -> (right, bottom) in screen NDC
+            let mvp = [
+                2.0 * rw / fw, 0.0, 0.0, 0.0,
+                0.0, -2.0 * rh / fh, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                2.0 * rx / fw - 1.0, 1.0 - 2.0 * ry / fh, 0.0, 1.0,
             ];
-
-            let mut cur_tex = input_tex;
-            for (i, pass) in self.passes.iter().enumerate() {
-                let last = i == 3;
-                let (out_w, out_h, mvp) = if last {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
-                    (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
-                    let rx = rect.0 as f32;
-                    let ry = rect.1 as f32;
-                    let rw = rect.2.max(1) as f32;
-                    let rh = rect.3.max(1) as f32;
-                    // Maps (0,0) -> (left, top) and (1,1) -> (right, bottom) in screen NDC
-                    let m = [
-                        2.0 * rw / fw, 0.0, 0.0, 0.0,
-                        0.0, -2.0 * rh / fh, 0.0, 0.0,
-                        0.0, 0.0, 1.0, 0.0,
-                        2.0 * rx / fw - 1.0, 1.0 - 2.0 * ry / fh, 0.0, 1.0,
-                    ];
-                    (rw, rh, m)
-                } else {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i % 2]);
-                    (gl.viewport)(0, 0, src_w, src_h);
-                    // Maps (0,0) -> (-1,-1) and (1,1) -> (1,1) preserving row 0 in FBO
-                    let m = [
-                        2.0, 0.0, 0.0, 0.0,
-                        0.0, 2.0, 0.0, 0.0,
-                        0.0, 0.0, 1.0, 0.0,
-                        -1.0, -1.0, 0.0, 1.0,
-                    ];
-                    (sw, sh, m)
-                };
-
-                (gl.use_program)(pass.program);
-                (gl.bind_texture)(GL_TEXTURE_2D, cur_tex);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-
-                if pass.loc_texture >= 0 {
-                    (gl.uniform_1i)(pass.loc_texture, 0);
-                }
-                if pass.loc_frame_dir >= 0 {
-                    (gl.uniform_1i)(pass.loc_frame_dir, 1);
-                }
-                if pass.loc_frame_count >= 0 {
-                    (gl.uniform_1i)(pass.loc_frame_count, 0);
-                }
-                if pass.loc_tex_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_tex_size, sw, sh);
-                }
-                if pass.loc_input_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_input_size, sw, sh);
-                }
-                if pass.loc_orig_input_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_orig_input_size, sw, sh);
-                }
-                if pass.loc_output_size >= 0 {
-                    (gl.uniform_2f)(pass.loc_output_size, out_w, out_h);
-                }
-                for &(loc, val) in &pass.param_locs {
-                    if loc >= 0 {
-                        (gl.uniform_1f)(loc, val);
-                    }
-                }
-                if pass.loc_mvp >= 0 {
-                    (gl.uniform_matrix_4fv)(pass.loc_mvp, 1, 0, mvp.as_ptr());
-                }
-                if last {
-                    set_bcsh_tint_raw(gl, pass.loc_bcsh, pass.loc_tint, color);
-                }
-
-                let stride = (4 * std::mem::size_of::<f32>()) as c_int;
-                if pass.loc_vertex_coord >= 0 {
-                    (gl.enable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
-                    (gl.vertex_attrib_pointer)(
-                        pass.loc_vertex_coord as c_uint,
-                        2,
-                        GL_FLOAT,
-                        0,
-                        stride,
-                        verts.as_ptr() as *const c_void,
-                    );
-                }
-                if pass.loc_tex_coord >= 0 {
-                    (gl.enable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
-                    (gl.vertex_attrib_pointer)(
-                        pass.loc_tex_coord as c_uint,
-                        2,
-                        GL_FLOAT,
-                        0,
-                        stride,
-                        verts.as_ptr().add(2) as *const c_void,
-                    );
-                }
-                if pass.loc_color >= 0 {
-                    (gl.disable_vertex_attrib_array)(pass.loc_color as c_uint);
-                    (gl.vertex_attrib_4f)(pass.loc_color as c_uint, 1.0, 1.0, 1.0, 1.0);
-                }
-                (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-                if pass.loc_vertex_coord >= 0 {
-                    (gl.disable_vertex_attrib_array)(pass.loc_vertex_coord as c_uint);
-                }
-                if pass.loc_tex_coord >= 0 {
-                    (gl.disable_vertex_attrib_array)(pass.loc_tex_coord as c_uint);
-                }
-
-                if !last {
-                    cur_tex = self.texs[i % 2];
-                }
-            }
-            true
+            Self::draw_pass_quad(
+                gl,
+                &self.passes[3],
+                input_tex,
+                sw,
+                sh,
+                rw,
+                rh,
+                &mvp,
+                Some(color),
+            );
         }
 
         unsafe fn destroy(&self, gl: &GlFns) {
@@ -2467,6 +2509,94 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             Ok(())
         }
 
+        /// Returns `true` when GLES2 `glBlendColor` is available so boot handoff crossfade
+        /// can blend two pre-uploaded textures on the GPU without per-frame CPU pixel blending
+        /// or per-frame 3 MB texture uploads.
+        pub fn supports_gpu_crossfade(&self) -> bool {
+            self.gl.blend_color.is_some()
+        }
+
+        /// Upload the static `from` (boot splash) and `to` (first FluxUI frame) ARGB8888
+        /// textures once into the existing ping-pong UI textures (`tex_ids[0]` and `tex_ids[1]`).
+        pub unsafe fn upload_crossfade_textures(
+            &self,
+            from: &[u32],
+            to: &[u32],
+        ) -> Result<(), String> {
+            let min_len = (self.width * self.height) as usize;
+            if from.len() < min_len || to.len() < min_len {
+                return Err("crossfade framebuffer smaller than texture dimensions".into());
+            }
+            self.reset_gl_state();
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[0]);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                from.as_ptr() as *const c_void,
+            );
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[1]);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                to.as_ptr() as *const c_void,
+            );
+            self.tex_idx.set(0);
+            Ok(())
+        }
+
+        /// Render one GPU crossfade step between `tex_ids[0]` (`from`) and `tex_ids[1]` (`to`)
+        /// at blend factor `alpha` in `[0.0, 1.0]`, reusing the already-cached UI shader program
+        /// (`UI_FRAGMENT_SHADER_SRC`) plus GLES2 `glBlendColor(0, 0, 0, alpha)` with
+        /// `GL_CONSTANT_ALPHA` / `GL_ONE_MINUS_CONSTANT_ALPHA`.
+        pub unsafe fn draw_crossfade_step(&self, alpha: f32, color: DisplayColorUniforms) {
+            let a = alpha.clamp(0.0, 1.0);
+            self.reset_gl_state();
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            (self.gl.clear_color)(0.05, 0.07, 0.10, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            (self.gl.use_program)(self.program);
+            (self.gl.active_texture)(GL_TEXTURE0);
+            if self.loc_tex >= 0 {
+                (self.gl.uniform_1i)(self.loc_tex, 0);
+            }
+            set_bcsh_tint_raw(&self.gl, self.loc_bcsh, self.loc_tint, color);
+
+            if a < 0.999 {
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[0]);
+                draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+            }
+            if a > 0.001 {
+                let blending = a < 0.999;
+                if blending {
+                    if let Some(blend_color) = self.gl.blend_color {
+                        (self.gl.enable)(GL_BLEND);
+                        blend_color(0.0, 0.0, 0.0, a);
+                        (self.gl.blend_func)(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+                    }
+                }
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[1]);
+                draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+                if blending {
+                    (self.gl.disable)(GL_BLEND);
+                    (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                }
+            }
+        }
+
         pub unsafe fn upload_bezel(
             &mut self,
             pixels: &[u32],
@@ -2577,18 +2707,19 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             draw_overlay: bool,
             color: DisplayColorUniforms,
         ) -> Result<(), String> {
-            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
-            (self.gl.disable)(GL_BLEND);
-            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
-            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
-
             let dst_w = self.win_w.max(1) as usize;
             let dst_h = self.win_h.max(1) as usize;
             let mut active_tex: Option<c_uint> = None;
             let mut active_rect: Option<(usize, usize, usize, usize)> = None;
             let mut sw_i32: i32 = 0;
             let mut sh_i32: i32 = 0;
+            let mut glow_ready = false;
+            let mut four_pass_tex: Option<c_uint> = None;
 
+            // Phase A: Execute ALL off-screen FBO passes (GhostPass, GlowPass blur,
+            // FourPass passes 0..3) BEFORE binding/clearing FBO 0. On Mali-G52 TBDR
+            // this guarantees FBO 0 is resolved in a single uninterrupted render pass
+            // with zero mid-frame tile-store/tile-load round-trips to DRAM.
             if src_w > 0 && src_h > 0 && src_pixels.len() >= src_w * src_h {
                 let sw = src_w as i32;
                 let sh = src_h as i32;
@@ -2626,7 +2757,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     );
                 }
 
-                // Stage 2: Optional source-resolution GPU frame blending (Mix / Ghosting).
+                // Stage 1: Optional source-resolution GPU frame blending (Mix / Ghosting).
                 let blended_tex = if let Some(keep) = frame_blend.keep_factors(lcd_response) {
                     self.ensure_ghost_pass();
                     if let Some(ghost) = self.ghost_pass.as_mut() {
@@ -2647,28 +2778,46 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 active_tex = Some(blended_tex);
                 active_rect = Some(rect);
 
-                // Stage 3: Main game shader (FourPass or single-pass GAME_FRAGMENT_SHADER_SRC).
-                let drew_four_pass = if filter == VideoFilter::FourPass {
+                // Stage 2: Optional downsampled 3x3 glow blur FBO (prepared off-screen).
+                let has_margins =
+                    rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
+                if reflective_bezel && has_margins {
+                    self.ensure_glow_pass();
+                    if let Some(glow) = self.glow_pass.as_mut() {
+                        glow_ready = glow.prepare_blur(&self.gl, blended_tex, sw, sh);
+                    }
+                }
+
+                // Stage 3: Optional FourPass off-screen passes 0..3.
+                if filter == VideoFilter::FourPass {
                     self.ensure_four_pass();
                     if let Some(fp) = self.four_pass.as_mut() {
-                        fp.draw(
-                            &self.gl,
-                            blended_tex,
-                            sw,
-                            sh,
-                            rect,
-                            self.win_w,
-                            self.win_h,
-                            color,
-                        )
-                    } else {
-                        false
+                        four_pass_tex = fp.prepare_offscreen(&self.gl, blended_tex, sw, sh);
                     }
-                } else {
-                    false
-                };
+                }
+            }
 
-                if !drew_four_pass {
+            // Phase B: Bind and clear FBO 0 ONCE, then draw game -> bezel -> glow -> overlay
+            // in a single uninterrupted TBDR render pass.
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            (self.gl.disable)(GL_BLEND);
+            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            if let (Some(blended_tex), Some(rect)) = (active_tex, active_rect) {
+                if let (Some(fp_tex), Some(fp)) = (four_pass_tex, self.four_pass.as_ref()) {
+                    fp.draw_final(
+                        &self.gl,
+                        fp_tex,
+                        sw_i32,
+                        sh_i32,
+                        rect,
+                        self.win_w,
+                        self.win_h,
+                        color,
+                    );
+                } else {
                     // Ensure GameShader BEFORE binding blended_tex to GL_TEXTURE0 because
                     // GameShader::new binds paper_tex_id during initial upload.
                     self.ensure_game_shader()?;
@@ -2750,31 +2899,16 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 (self.gl.disable)(GL_BLEND);
             }
 
-            // Stage 5: Optional 2-pass screen glow (drawn AFTER bezel so glow spills through
-            // transparent bezel holes or open margins, BEFORE HUD/shader-panel overlay).
-            if let (Some(src_tex), Some(rect)) = (active_tex, active_rect) {
-                let has_margins =
-                    rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
-                if reflective_bezel && has_margins {
-                    self.ensure_glow_pass();
-                    if let Some(glow) = self.glow_pass.as_mut() {
-                        let mask = if show_bezel {
-                            Some(self.bezel_tex_id)
-                        } else {
-                            None
-                        };
-                        glow.draw(
-                            &self.gl,
-                            src_tex,
-                            sw_i32,
-                            sh_i32,
-                            rect,
-                            self.win_w,
-                            self.win_h,
-                            mask,
-                            color,
-                        );
-                    }
+            // Stage 5: Optional screen glow reflection (uses pre-blurred FBO from Phase A,
+            // drawn AFTER bezel with zero FBO switch).
+            if glow_ready {
+                if let (Some(rect), Some(glow)) = (active_rect, self.glow_pass.as_ref()) {
+                    let mask = if show_bezel {
+                        Some(self.bezel_tex_id)
+                    } else {
+                        None
+                    };
+                    glow.draw_reflect(&self.gl, rect, self.win_w, self.win_h, mask, color);
                 }
             }
 
@@ -3095,5 +3229,14 @@ mod tests {
         assert_eq!(LcdResponse::for_platform("gb"), LcdResponse::Dmg);
         assert_eq!(LcdResponse::for_platform("gbc"), LcdResponse::Gbc);
         assert_eq!(LcdResponse::for_platform("gba"), LcdResponse::Gba);
+    }
+
+    #[test]
+    fn glow_blur_dimensions_downsamples_and_clamps() {
+        assert_eq!(glow_blur_dimensions(240, 160), (120, 80));
+        assert_eq!(glow_blur_dimensions(640, 480), (120, 90));
+        assert_eq!(glow_blur_dimensions(160, 144), (80, 72));
+        assert_eq!(glow_blur_dimensions(16, 16), (16, 16));
+        assert_eq!(glow_blur_dimensions(0, 0), (16, 16));
     }
 }
