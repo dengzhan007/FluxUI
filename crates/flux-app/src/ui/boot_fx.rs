@@ -133,9 +133,6 @@ impl BootTiming {
         self.first_present_ms = self.take_stage_ms();
     }
 
-    pub(crate) fn is_emitted(&self) -> bool {
-        self.emitted
-    }
 
     pub(crate) fn emit_once(&mut self) {
         if self.emitted {
