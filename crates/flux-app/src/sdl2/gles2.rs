@@ -2160,27 +2160,24 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
 
+            let mut gpu_vendor = String::from("?");
+            let mut gpu_renderer = String::from("?");
+            let mut gpu_version = String::from("?");
             if let Ok(get_str) = lib.get::<GlGetStringFn>(b"glGetString\0") {
                 let v = get_str(GL_VENDOR);
                 let r = get_str(GL_RENDERER);
                 let ver = get_str(GL_VERSION);
-                let vs = if !v.is_null() {
-                    CStr::from_ptr(v).to_string_lossy()
-                } else {
-                    std::borrow::Cow::Borrowed("?")
-                };
-                let rs = if !r.is_null() {
-                    CStr::from_ptr(r).to_string_lossy()
-                } else {
-                    std::borrow::Cow::Borrowed("?")
-                };
-                let vers = if !ver.is_null() {
-                    CStr::from_ptr(ver).to_string_lossy()
-                } else {
-                    std::borrow::Cow::Borrowed("?")
-                };
+                if !v.is_null() {
+                    gpu_vendor = CStr::from_ptr(v).to_string_lossy().into_owned();
+                }
+                if !r.is_null() {
+                    gpu_renderer = CStr::from_ptr(r).to_string_lossy().into_owned();
+                }
+                if !ver.is_null() {
+                    gpu_version = CStr::from_ptr(ver).to_string_lossy().into_owned();
+                }
                 eprintln!(
-                    "FluxUI GPU: {vs} / {rs} | GL_VERSION={vers} (requested ES {active_gles_major}.0)"
+                    "FluxUI GPU: {gpu_vendor} / {gpu_renderer} | GL_VERSION={gpu_version} (requested ES {active_gles_major}.0)"
                 );
             }
 
@@ -2208,7 +2205,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
 
-            let program = compile_program(&lib, VERTEX_SHADER_SRC, UI_FRAGMENT_SHADER_SRC)?;
+            let (program, ui_shader_cached) = load_or_compile_ui_program(
+                &lib,
+                &gl,
+                proc_addr,
+                &gpu_vendor,
+                &gpu_renderer,
+                &gpu_version,
+            )?;
             let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
             let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
             let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
@@ -2271,6 +2275,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 init_timing: GlesInitTiming {
                     dlopen_ms,
                     ui_shader_ms,
+                    ui_shader_cached,
                     ui_tex_ms,
                     total_ms,
                 },
