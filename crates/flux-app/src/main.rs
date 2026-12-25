@@ -13,6 +13,7 @@ use std::process::ExitCode;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
+    ui::boot_fx::mark_process_start();
     let args: Vec<String> = env::args().skip(1).collect();
     let mut platforms_path = PathBuf::from("config/platforms.toml");
     let mut games_dir = PathBuf::from(

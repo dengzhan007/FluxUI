@@ -7,7 +7,178 @@
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::SdlVideo;
 use flux_mod::AnimationSpeed;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+static PROCESS_START: OnceLock<(Instant, Option<u64>)> = OnceLock::new();
+
+/// Parse the first floating-point seconds column from `/proc/uptime` into milliseconds.
+pub(crate) fn parse_proc_uptime_ms(raw: &str) -> Option<u64> {
+    let first = raw.split_whitespace().next()?;
+    let secs: f64 = first.parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some((secs * 1000.0).round() as u64)
+}
+
+/// Read Linux kernel uptime in milliseconds from `/proc/uptime`.
+pub(crate) fn read_linux_uptime_ms() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| parse_proc_uptime_ms(&s))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Record process entry time (`Instant` + `/proc/uptime`) at the start of `main()`.
+pub(crate) fn mark_process_start() {
+    let _ = PROCESS_START.set((Instant::now(), read_linux_uptime_ms()));
+}
+
+/// Lightweight per-stage startup timing breakdown from `main()` entry to first visible UI frame.
+pub(crate) struct BootTiming {
+    proc_t0: Instant,
+    proc_uptime_ms: Option<u64>,
+    stage_t0: Instant,
+    pre_ui_ms: u64,
+    fb0_ms: u64,
+    sdl_ms: u64,
+    canvas_ms: u64,
+    state_ms: u64,
+    assets_ms: u64,
+    audio_ms: u64,
+    sys_web_ms: u64,
+    first_render_ms: u64,
+    crossfade_ms: u64,
+    first_present_ms: u64,
+    emitted: bool,
+}
+
+impl BootTiming {
+    pub(crate) fn start_run_ui() -> Self {
+        let (proc_t0, proc_uptime_ms) = PROCESS_START
+            .get()
+            .copied()
+            .unwrap_or_else(|| (Instant::now(), read_linux_uptime_ms()));
+        let now = Instant::now();
+        Self {
+            proc_t0,
+            proc_uptime_ms,
+            stage_t0: now,
+            pre_ui_ms: now.saturating_duration_since(proc_t0).as_millis() as u64,
+            fb0_ms: 0,
+            sdl_ms: 0,
+            canvas_ms: 0,
+            state_ms: 0,
+            assets_ms: 0,
+            audio_ms: 0,
+            sys_web_ms: 0,
+            first_render_ms: 0,
+            crossfade_ms: 0,
+            first_present_ms: 0,
+            emitted: false,
+        }
+    }
+
+    fn take_stage_ms(&mut self) -> u64 {
+        let now = Instant::now();
+        let ms = now.saturating_duration_since(self.stage_t0).as_millis() as u64;
+        self.stage_t0 = now;
+        ms
+    }
+
+    pub(crate) fn mark_fb0(&mut self) {
+        self.fb0_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_sdl(&mut self) {
+        self.sdl_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_canvas(&mut self) {
+        self.canvas_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_state(&mut self) {
+        self.state_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_assets(&mut self) {
+        self.assets_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_audio(&mut self) {
+        self.audio_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_sys_web(&mut self) {
+        self.sys_web_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_first_render(&mut self) {
+        self.first_render_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_crossfade(&mut self) {
+        self.crossfade_ms = self.take_stage_ms();
+    }
+
+    pub(crate) fn mark_first_present(&mut self) {
+        self.first_present_ms = self.take_stage_ms();
+    }
+
+
+    pub(crate) fn emit_once(&mut self) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+        let uptime_ui = read_linux_uptime_ms();
+        let total_ms = self.proc_t0.elapsed().as_millis() as u64;
+        let fmt_opt = |v: Option<u64>| {
+            v.map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "n/a".to_string())
+        };
+        eprintln!(
+            "FluxUI boot_timing: uptime_start={} uptime_ui={} total={}ms (pre_ui={}ms fb0={}ms sdl={}ms canvas={}ms state={}ms assets={}ms audio={}ms sys_web={}ms first_render={}ms crossfade={}ms first_present={}ms)",
+            fmt_opt(self.proc_uptime_ms),
+            fmt_opt(uptime_ui),
+            total_ms,
+            self.pre_ui_ms,
+            self.fb0_ms,
+            self.sdl_ms,
+            self.canvas_ms,
+            self.state_ms,
+            self.assets_ms,
+            self.audio_ms,
+            self.sys_web_ms,
+            self.first_render_ms,
+            self.crossfade_ms,
+            self.first_present_ms,
+        );
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::parse_proc_uptime_ms;
+
+    #[test]
+    fn parse_proc_uptime_ms_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_proc_uptime_ms("2.34 8.91\n"), Some(2340));
+        assert_eq!(parse_proc_uptime_ms("0.00 0.00"), Some(0));
+        assert_eq!(parse_proc_uptime_ms("12.345 40.00"), Some(12345));
+        assert_eq!(parse_proc_uptime_ms(""), None);
+        assert_eq!(parse_proc_uptime_ms("-1.0 0.0"), None);
+        assert_eq!(parse_proc_uptime_ms("NaN 0.0"), None);
+    }
+}
 
 /// Duration (in ms) of the boot-to-UI crossfade transition for each `AnimationSpeed`.
 pub(crate) fn boot_crossfade_duration_ms(anim_speed: AnimationSpeed) -> u32 {
