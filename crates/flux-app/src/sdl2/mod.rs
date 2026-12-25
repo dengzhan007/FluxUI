@@ -860,6 +860,57 @@ impl SdlVideo {
         Ok(())
     }
 
+    /// GPU-blended boot-to-UI crossfade using the already-cached UI shader and
+    /// GLES2 `glBlendColor(GL_CONSTANT_ALPHA)`: uploads `from` and `to` once into
+    /// the ping-pong UI textures and blends them in VRAM with zero CPU pixel blend
+    /// or per-frame texture upload. Returns `Ok(false)` if `glBlendColor` is unavailable.
+    pub fn present_boot_crossfade(
+        &self,
+        from: &[u32],
+        to: &[u32],
+        duration_ms: u32,
+    ) -> Result<bool, String> {
+        if duration_ms == 0 {
+            return Ok(true);
+        }
+        let target = self
+            .gl_target
+            .as_ref()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        if !target.gles.supports_gpu_crossfade() {
+            return Ok(false);
+        }
+        unsafe {
+            target.gles.upload_crossfade_textures(from, to)?;
+        }
+        let mut elapsed_ms = 0.0f32;
+        let mut last_frame = Instant::now();
+        loop {
+            let frame_t0 = Instant::now();
+            let dt_ms = frame_t0
+                .duration_since(last_frame)
+                .as_secs_f32()
+                .mul_add(1000.0, 0.0)
+                .clamp(0.0, 33.4);
+            last_frame = frame_t0;
+            elapsed_ms += dt_ms;
+            let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - progress).powi(3);
+            unsafe {
+                target.gles.draw_crossfade_step(eased, self.ui_color);
+                (target.swap_window)(target.window);
+            }
+            if progress >= 1.0 {
+                break;
+            }
+            let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+            if elapsed_us < 16_600 {
+                std::thread::sleep(Duration::from_micros(16_600 - elapsed_us));
+            }
+        }
+        Ok(true)
+    }
+
     pub fn make_current(&self) -> Result<(), String> {
         if let Some(ref target) = self.gl_target {
             target.make_current()?;
@@ -1368,6 +1419,15 @@ impl SdlVideo {
 
     pub fn present(&self, _argb: &[u32]) -> Result<(), String> {
         Ok(())
+    }
+
+    pub fn present_boot_crossfade(
+        &self,
+        _from: &[u32],
+        _to: &[u32],
+        _duration_ms: u32,
+    ) -> Result<bool, String> {
+        Ok(false)
     }
 
     pub fn upload_bezel(&mut self, _pixels: &[u32], _width: i32, _height: i32) -> Result<(), String> {
