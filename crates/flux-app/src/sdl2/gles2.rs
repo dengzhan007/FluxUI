@@ -1489,31 +1489,24 @@ mod unix_gles2 {
             ok
         }
 
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn draw(
+        /// Pass 1 (off-screen): 3x3 box blur into a downsampled FBO (`glow_blur_dimensions`)
+        /// before FBO 0 is bound. Clears the FBO so Mali-G52 TBDR skips DRAM tile-load.
+        unsafe fn prepare_blur(
             &mut self,
             gl: &GlFns,
             src_tex: c_uint,
             src_w: i32,
             src_h: i32,
-            rect: (usize, usize, usize, usize),
-            win_w: i32,
-            win_h: i32,
-            mask_tex: Option<c_uint>,
-            color: DisplayColorUniforms,
-        ) {
-            if !self.ensure_size(gl, src_w, src_h) {
-                return;
+        ) -> bool {
+            let (bw, bh) = glow_blur_dimensions(src_w, src_h);
+            if !self.ensure_size(gl, bw, bh) {
+                return false;
             }
-            let mut prev_fb: c_int = 0;
-            let mut prev_vp = [0 as c_int; 4];
-            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
-            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
-
-            // Pass 1: 3x3 box blur into source-resolution FBO.
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.blur_fbo);
-            (gl.viewport)(0, 0, src_w, src_h);
+            (gl.viewport)(0, 0, bw, bh);
             (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
             (gl.use_program)(self.blur_program);
             (gl.active_texture)(GL_TEXTURE0);
             (gl.bind_texture)(GL_TEXTURE_2D, src_tex);
@@ -1523,17 +1516,24 @@ mod unix_gles2 {
                 (gl.uniform_1i)(self.blur_loc_tex, 0);
             }
             if self.blur_loc_texel >= 0 {
-                (gl.uniform_2f)(
-                    self.blur_loc_texel,
-                    1.0 / src_w.max(1) as f32,
-                    1.0 / src_h.max(1) as f32,
-                );
+                (gl.uniform_2f)(self.blur_loc_texel, 1.0 / bw as f32, 1.0 / bh as f32);
             }
             draw_quad_raw(gl, self.blur_loc_pos, self.blur_loc_uv, &FBO_COPY_VERTS);
+            true
+        }
 
-            // Pass 2: Edge-spill reflection blended onto main framebuffer (after bezel).
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
-            (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+        /// Pass 2 (on-screen): Edge-spill reflection blended onto the already-bound FBO 0
+        /// (after bezel, with zero FBO switch).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw_reflect(
+            &self,
+            gl: &GlFns,
+            rect: (usize, usize, usize, usize),
+            win_w: i32,
+            win_h: i32,
+            mask_tex: Option<c_uint>,
+            color: DisplayColorUniforms,
+        ) {
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (gl.use_program)(self.reflect_program);
