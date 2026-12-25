@@ -39,8 +39,33 @@ pub fn render_frame_with_net(
     sys: &SystemStatus,
     net: Option<&NetworkSnapshot>,
 ) {
+    render_frame_with_net_inner(canvas, state, sys, net, None);
+}
+
+pub(crate) fn render_frame_with_net_timed(
+    canvas: &mut Canvas,
+    state: &mut AppState,
+    sys: &SystemStatus,
+    net: Option<&NetworkSnapshot>,
+    timing: &mut super::boot_fx::FirstRenderBreakdown,
+) {
+    render_frame_with_net_inner(canvas, state, sys, net, Some(timing));
+}
+
+fn render_frame_with_net_inner(
+    canvas: &mut Canvas,
+    state: &mut AppState,
+    sys: &SystemStatus,
+    net: Option<&NetworkSnapshot>,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
+) {
+    let t_total = timing.as_ref().map(|_| Instant::now());
     state.marquee_active = false;
     let theme = state.effective_theme();
+    if let Some(t) = timing.as_deref_mut() {
+        t.theme_id = theme.id.clone();
+        t.declarative = theme.layout.is_some();
+    }
     let marquee_secs = if theme.anim_speed == AnimationSpeed::Off {
         0.0
     } else {
@@ -104,8 +129,10 @@ pub fn render_frame_with_net(
             is_light,
             marquee_secs,
             rapid_scrolling,
+            timing.as_deref_mut(),
         );
     } else {
+        let t_bg = timing.as_ref().map(|_| Instant::now());
         // 1. Cached static gradient canvas + wallpaper (custom, per-platform, or built-in default).
         // Keyed on `target_accent` (not interpolated `display_accent`) so page-turn transitions
         // hit the memcpy fast path on every frame and hold a steady 60 FPS on RK3562.
@@ -151,7 +178,12 @@ pub fn render_frame_with_net(
             );
         }
 
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_bg) {
+            t.bg_ms += t0.elapsed().as_millis() as u64;
+        }
+
         // 2. Top Editorial Bar (y = 0..56)
+        let t_top = timing.as_ref().map(|_| Instant::now());
         let visible_tabs = state.visible_tabs();
         if theme.show_category_bar || theme.show_status_bar {
             if theme.show_category_bar {
@@ -228,7 +260,12 @@ pub fn render_frame_with_net(
             }
         }
 
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_top) {
+            t.topbar_ms += t0.elapsed().as_millis() as u64;
+        }
+
         // 3. Main Two-Column Layout (y = 66..698)
+        let mut t_list = timing.as_ref().map(|_| Instant::now());
         let ratio = theme.list_ratio.clamp(0.46, 0.56);
         let base_left_x = 32;
         let left_w = ((SCREEN_W as f32 - 92.0) * ratio) as i32;
@@ -462,7 +499,12 @@ pub fn render_frame_with_net(
                 }
             }
 
+            if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_list.take()) {
+                t.list_ms += t0.elapsed().as_millis() as u64;
+            }
+
             if theme.show_media_stage {
+                let t_stage = timing.as_ref().map(|_| Instant::now());
                 match browse_items.get(state.game_idx).cloned() {
                     Some(BrowseItem::Folder {
                         name,
@@ -531,11 +573,15 @@ pub fn render_frame_with_net(
                         let stage_w = right_w;
                         let stage_h = 424;
 
-                        let cover_ptr = game
-                            .cover_path
-                            .as_ref()
-                            .and_then(|p| state.get_cover(p))
-                            .map(|img| img as *const DecodedImage);
+                        let cover_ptr = game.cover_path.as_ref().and_then(|p| {
+                            let t_cov = timing.as_ref().map(|_| Instant::now());
+                            let img = state.get_cover(p).map(|img| img as *const DecodedImage);
+                            if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_cov) {
+                                t.cover_ms += t0.elapsed().as_millis() as u64;
+                                t.cover_count += 1;
+                            }
+                            img
+                        });
 
                         if let Some(ptr) = cover_ptr {
                             let img = unsafe { &*ptr };
@@ -785,6 +831,9 @@ pub fn render_frame_with_net(
                     }
                     None => {}
                 }
+                if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_stage) {
+                    t.stage_ms += t0.elapsed().as_millis() as u64;
+                }
             }
         } else {
             canvas.draw_text(left_x, content_y + 32, theme.scaled_font(36), page_txt_main, left_w, "准备好装入游戏");
@@ -831,6 +880,11 @@ pub fn render_frame_with_net(
             canvas.draw_text(cx + 28, cy + 226, card_info_sz, page_txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
             canvas.draw_text(cx + 28, cy + 264, card_info_sz, accent, cw - 56, "支持 Web 强调色与平台壁纸");
         }
+
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_list.take()) {
+            t.list_ms += t0.elapsed().as_millis() as u64;
+        }
+        let t_rest = timing.as_ref().map(|_| Instant::now());
 
         // 4. Bottom Physical Keycap Bar (left) + Fixed-Width Suspended Game Pill (bottom-right)
         if theme.show_key_hints {
@@ -895,8 +949,12 @@ pub fn render_frame_with_net(
                 &susp.game_title,
             );
         }
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_rest) {
+            t.rest_ms += t0.elapsed().as_millis() as u64;
+        }
     }
 
+    let t_overlays = timing.as_ref().map(|_| Instant::now());
     // Shared toast notification (visible over both classic and declarative layouts)
     if let Some((msg, _)) = &state.status_msg {
         let toast_sz = theme.scaled_font(20);
@@ -1261,6 +1319,13 @@ pub fn render_frame_with_net(
         );
         canvas.reset_draw_transform();
     }
+
+    if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_overlays) {
+        t.rest_ms += t0.elapsed().as_millis() as u64;
+    }
+    if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_total) {
+        t.total_ms = t0.elapsed().as_millis() as u64;
+    }
 }
 
 // ============================================================================
@@ -1597,7 +1662,9 @@ fn render_declarative_layout(
     is_light: bool,
     marquee_secs: f32,
     rapid_scrolling: bool,
+    mut timing: Option<&mut super::boot_fx::FirstRenderBreakdown>,
 ) {
+    let t_bg = timing.as_ref().map(|_| Instant::now());
     let has_wallpaper_el = layout
         .elements
         .iter()
@@ -1632,6 +1699,9 @@ fn render_declarative_layout(
     } else {
         canvas.clear_gradient(pal.bg_top, pal.bg_bot);
     }
+    if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_bg) {
+        t.bg_ms += t0.elapsed().as_millis() as u64;
+    }
 
     let content_pal = LayoutPalette {
         txt_main: apply_alpha_mul(pal.txt_main, page_fx.content_alpha),
@@ -1655,6 +1725,7 @@ fn render_declarative_layout(
             continue;
         }
 
+        let t_el = timing.as_ref().map(|_| Instant::now());
         match el.kind {
             ElementKind::Wallpaper => {
                 render_layout_wallpaper(
@@ -1809,6 +1880,16 @@ fn render_declarative_layout(
                         h,
                     ),
                 }
+            }
+        }
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_el) {
+            let ms = t0.elapsed().as_millis() as u64;
+            match el.kind {
+                ElementKind::Wallpaper => t.bg_ms += ms,
+                ElementKind::CategoryBar | ElementKind::StatusBar => t.topbar_ms += ms,
+                ElementKind::GameList => t.list_ms += ms,
+                ElementKind::MediaStage | ElementKind::SpecPlate => t.stage_ms += ms,
+                _ => t.rest_ms += ms,
             }
         }
     }
