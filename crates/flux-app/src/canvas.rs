@@ -378,6 +378,7 @@ impl Canvas {
             draw_alpha_mul: 255,
         };
         canvas.rebuild_fallback_fonts();
+        canvas.prewarm_boot_glyphs();
         eprintln!(
             "FluxUI fonts: primary={} fallbacks={}",
             primary_path
@@ -387,6 +388,94 @@ impl Canvas {
             canvas.fallback_fonts.len()
         );
         canvas
+    }
+
+    /// Fault in only the SFNT/CFF index tables and boot UI chrome glyphs (~4.5 MB)
+    /// into clean `RssFile` page cache during `handoff_present`, avoiding ~14.7 MB
+    /// of cold TF-card contention from full-file pre-read while keeping `topbar`
+    /// free of cold-boot page-fault stalls.
+    fn prewarm_boot_glyphs(&self) {
+        const BOOT_CHROME_EXTRA: &str =
+            "全部最近收藏掌机卡带光盘街机移植启动返回搜索平台核心云菜单游玩时长次数运行·×…（）【】《》「」『』—–★♥●◆▶";
+        let scale = PxScale::from(24.0);
+        let touch = |ch: char| {
+            let chosen = if let Some(primary) = self.font.as_ref() {
+                if primary.glyph_id(ch) != GlyphId(0) {
+                    Some(primary)
+                } else {
+                    self.fallback_fonts
+                        .iter()
+                        .find(|f| f.glyph_id(ch) != GlyphId(0))
+                        .or(Some(primary))
+                }
+            } else {
+                self.fallback_fonts
+                    .iter()
+                    .find(|f| f.glyph_id(ch) != GlyphId(0))
+                    .or_else(|| self.fallback_fonts.first())
+            };
+            if let Some(font) = chosen {
+                let gid = font.glyph_id(ch);
+                let _ = font.as_scaled(scale).h_advance(gid);
+                let _ = font.outline_glyph(gid.with_scale(scale));
+            }
+        };
+        for ch in ' '..='~' {
+            touch(ch);
+        }
+        for ch in BOOT_CHROME_EXTRA.chars() {
+            touch(ch);
+        }
+    }
+
+    /// Sequentially warm the remaining mmapped font pages into clean `RssFile` page
+    /// cache on a detached background thread after the boot crossfade completes, so
+    /// scrolling arbitrary CJK game titles never stalls while adding 0ms to boot time.
+    pub fn spawn_background_font_preread(&self) {
+        #[cfg(unix)]
+        {
+            let mut paths = Vec::new();
+            if let Some(ref p) = self.primary_font_path {
+                paths.push(p.clone());
+            }
+            for (p, _) in &self.symbol_fallback_fonts {
+                if !paths.contains(p) {
+                    paths.push(p.clone());
+                }
+            }
+            if paths.is_empty() {
+                return;
+            }
+            std::thread::spawn(move || {
+                use std::io::Read;
+                #[cfg(target_os = "linux")]
+                use std::os::unix::io::AsRawFd;
+
+                let mut buf = [0u8; 64 * 1024];
+                for path in paths {
+                    let Ok(mut file) = fs::File::open(&path) else {
+                        continue;
+                    };
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let _ = libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            0,
+                            0,
+                            libc::POSIX_FADV_SEQUENTIAL,
+                        );
+                    }
+                    loop {
+                        match file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn rebuild_fallback_fonts(&mut self) {
@@ -1688,10 +1777,9 @@ fn resolve_existing_font_path(custom: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn load_font_mmap_unix(path: &Path) -> Option<FontArc> {
-    use std::io::Read;
     use std::os::unix::io::AsRawFd;
 
-    let mut file = fs::File::open(path).ok()?;
+    let file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -1745,31 +1833,6 @@ fn load_font_mmap_unix(path: &Path) -> Option<FontArc> {
                     return Some(existing.clone());
                 }
                 guard.insert(key, font.clone());
-            }
-            // Sequentially warm the kernel page cache (`RssFile`, `Private_Dirty = 0`)
-            // using a fixed 64 KiB stack buffer instead of `madvise(MADV_WILLNEED)`
-            // (which barely prefetched on Linux 5.10.226, leaving cold-boot `topbar`
-            // stalled +1.35s on random font page faults during boot I/O contention).
-            // Runs inside the post-`dlopen` `Canvas::new()` thread (~340ms for ~19.2MB
-            // fits within the ~580ms `sdl_init + win_ctx + handoff` window) while
-            // keeping `RssAnon` reduced by ~19.1MB.
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = libc::posix_fadvise(
-                    file.as_raw_fd(),
-                    0,
-                    0,
-                    libc::POSIX_FADV_SEQUENTIAL,
-                );
-            }
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
             }
             Some(font)
         }
