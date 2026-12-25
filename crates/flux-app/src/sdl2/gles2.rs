@@ -2457,18 +2457,21 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 if let Some(fp) = self.four_pass.take() {
                     fp.destroy(&self.gl);
                 }
+                if let Some(gs) = self.game_shader.take() {
+                    gs.destroy(&self.gl);
+                }
+                if let Some(ov) = self.overlay_shader.take() {
+                    ov.destroy(&self.gl);
+                }
                 (self.gl.delete_program)(self.program);
-                (self.gl.delete_program)(self.game_program);
-                (self.gl.delete_program)(self.overlay_program);
                 let texs = [
                     self.tex_ids[0],
                     self.tex_ids[1],
                     self.game_tex_id,
-                    self.paper_tex_id,
                     self.bezel_tex_id,
                     self.overlay_tex_id,
                 ];
-                (self.gl.delete_textures)(6, texs.as_ptr());
+                (self.gl.delete_textures)(5, texs.as_ptr());
             }
         }
     }
