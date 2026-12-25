@@ -424,6 +424,8 @@ pub struct SdlVideo {
 impl SdlVideo {
     pub fn open(title: &str, width: i32, height: i32) -> Result<Self, String> {
         let open_t0 = Instant::now();
+        // Overlap /dev/input/event* probing (~75-94ms) with libSDL2 dlopen + KMSDRM/GLES init.
+        let evdev_handle = std::thread::spawn(EvdevDevice::open_all);
         let sdl = unsafe {
             Library::new("libSDL2-2.0.so.0")
                 .or_else(|_| Library::new("libSDL2-2.0.so"))
@@ -572,7 +574,9 @@ impl SdlVideo {
             let gles_timing = gles.init_timing();
 
             let evdev_t0 = Instant::now();
-            let evdevs = EvdevDevice::open_all();
+            let evdevs = evdev_handle
+                .join()
+                .unwrap_or_else(|_| EvdevDevice::open_all());
             let mut joysticks = Vec::new();
             if evdevs.is_empty() {
                 if let Ok(init_sub) = sdl.get::<InitFn>(b"SDL_InitSubSystem\0") {
