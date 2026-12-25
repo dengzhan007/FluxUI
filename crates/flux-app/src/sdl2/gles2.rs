@@ -2476,6 +2476,94 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             Ok(())
         }
 
+        /// Returns `true` when GLES2 `glBlendColor` is available so boot handoff crossfade
+        /// can blend two pre-uploaded textures on the GPU without per-frame CPU pixel blending
+        /// or per-frame 3 MB texture uploads.
+        pub fn supports_gpu_crossfade(&self) -> bool {
+            self.gl.blend_color.is_some()
+        }
+
+        /// Upload the static `from` (boot splash) and `to` (first FluxUI frame) ARGB8888
+        /// textures once into the existing ping-pong UI textures (`tex_ids[0]` and `tex_ids[1]`).
+        pub unsafe fn upload_crossfade_textures(
+            &self,
+            from: &[u32],
+            to: &[u32],
+        ) -> Result<(), String> {
+            let min_len = (self.width * self.height) as usize;
+            if from.len() < min_len || to.len() < min_len {
+                return Err("crossfade framebuffer smaller than texture dimensions".into());
+            }
+            self.reset_gl_state();
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[0]);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                from.as_ptr() as *const c_void,
+            );
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[1]);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                to.as_ptr() as *const c_void,
+            );
+            self.tex_idx.set(0);
+            Ok(())
+        }
+
+        /// Render one GPU crossfade step between `tex_ids[0]` (`from`) and `tex_ids[1]` (`to`)
+        /// at blend factor `alpha` in `[0.0, 1.0]`, reusing the already-cached UI shader program
+        /// (`UI_FRAGMENT_SHADER_SRC`) plus GLES2 `glBlendColor(0, 0, 0, alpha)` with
+        /// `GL_CONSTANT_ALPHA` / `GL_ONE_MINUS_CONSTANT_ALPHA`.
+        pub unsafe fn draw_crossfade_step(&self, alpha: f32, color: DisplayColorUniforms) {
+            let a = alpha.clamp(0.0, 1.0);
+            self.reset_gl_state();
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            (self.gl.clear_color)(0.05, 0.07, 0.10, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            (self.gl.use_program)(self.program);
+            (self.gl.active_texture)(GL_TEXTURE0);
+            if self.loc_tex >= 0 {
+                (self.gl.uniform_1i)(self.loc_tex, 0);
+            }
+            set_bcsh_tint_raw(&self.gl, self.loc_bcsh, self.loc_tint, color);
+
+            if a < 0.999 {
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[0]);
+                draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+            }
+            if a > 0.001 {
+                let blending = a < 0.999;
+                if blending {
+                    if let Some(blend_color) = self.gl.blend_color {
+                        (self.gl.enable)(GL_BLEND);
+                        blend_color(0.0, 0.0, 0.0, a);
+                        (self.gl.blend_func)(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+                    }
+                }
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[1]);
+                draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+                if blending {
+                    (self.gl.disable)(GL_BLEND);
+                    (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                }
+            }
+        }
+
         pub unsafe fn upload_bezel(
             &mut self,
             pixels: &[u32],
