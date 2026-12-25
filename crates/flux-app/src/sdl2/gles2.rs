@@ -1636,9 +1636,142 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         }
     }
 
+    /// Lazily compiled single-pass game shader (`GAME_FRAGMENT_SHADER_SRC`) +
+    /// procedural 64x64 paper-grain texture for `VideoFilter::Simpletex`.
+    struct GameShader {
+        program: c_uint,
+        loc_pos: c_int,
+        loc_uv: c_int,
+        loc_tex: c_int,
+        loc_paper: c_int,
+        loc_filter: c_int,
+        loc_src_size: c_int,
+        loc_dst_size: c_int,
+        loc_bcsh: c_int,
+        loc_tint: c_int,
+        loc_handheld_mode: c_int,
+        loc_gb_palette: c_int,
+        loc_is_rgba: c_int,
+        loc_uv_max: c_int,
+        paper_tex_id: c_uint,
+    }
+
+    impl GameShader {
+        unsafe fn new(lib: &Library, gl: &GlFns) -> Result<Self, String> {
+            type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            let get_attrib: Symbol<GlGetAttribLocFn> =
+                lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
+            let get_unif: Symbol<GlGetUniformLocFn> =
+                lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
+
+            let program = compile_program(lib, VERTEX_SHADER_SRC, GAME_FRAGMENT_SHADER_SRC)?;
+            let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
+            let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
+            let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
+            let loc_paper = get_unif(program, b"u_paper\0".as_ptr() as *const c_char);
+            let loc_filter = get_unif(program, b"u_filter\0".as_ptr() as *const c_char);
+            let loc_src_size = get_unif(program, b"u_src_size\0".as_ptr() as *const c_char);
+            let loc_dst_size = get_unif(program, b"u_dst_size\0".as_ptr() as *const c_char);
+            let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
+            let loc_handheld_mode =
+                get_unif(program, b"u_handheld_mode\0".as_ptr() as *const c_char);
+            let loc_gb_palette = get_unif(program, b"u_gb_palette\0".as_ptr() as *const c_char);
+            let loc_is_rgba = get_unif(program, b"u_is_rgba\0".as_ptr() as *const c_char);
+            let loc_uv_max = get_unif(program, b"u_uv_max\0".as_ptr() as *const c_char);
+
+            let mut paper_tex_id: c_uint = 0;
+            (gl.gen_textures)(1, &mut paper_tex_id);
+            let paper_rgba = generate_paper_grain_rgba();
+            (gl.bind_texture)(GL_TEXTURE_2D, paper_tex_id);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                64,
+                64,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                paper_rgba.as_ptr() as *const c_void,
+            );
+
+            Ok(Self {
+                program,
+                loc_pos,
+                loc_uv,
+                loc_tex,
+                loc_paper,
+                loc_filter,
+                loc_src_size,
+                loc_dst_size,
+                loc_bcsh,
+                loc_tint,
+                loc_handheld_mode,
+                loc_gb_palette,
+                loc_is_rgba,
+                loc_uv_max,
+                paper_tex_id,
+            })
+        }
+
+        unsafe fn destroy(&self, gl: &GlFns) {
+            (gl.delete_program)(self.program);
+            (gl.delete_textures)(1, &self.paper_tex_id);
+        }
+    }
+
+    /// Lazily compiled alpha-blended overlay shader (`OVERLAY_FRAGMENT_SHADER_SRC`)
+    /// used for bezel artwork and HUD / live shader-panel overlays.
+    struct OverlayShader {
+        program: c_uint,
+        loc_pos: c_int,
+        loc_uv: c_int,
+        loc_tex: c_int,
+        loc_bcsh: c_int,
+        loc_tint: c_int,
+    }
+
+    impl OverlayShader {
+        unsafe fn new(lib: &Library) -> Result<Self, String> {
+            type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            let get_attrib: Symbol<GlGetAttribLocFn> =
+                lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
+            let get_unif: Symbol<GlGetUniformLocFn> =
+                lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
+
+            let program = compile_program(lib, VERTEX_SHADER_SRC, OVERLAY_FRAGMENT_SHADER_SRC)?;
+            let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
+            let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
+            let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
+            let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
+
+            Ok(Self {
+                program,
+                loc_pos,
+                loc_uv,
+                loc_tex,
+                loc_bcsh,
+                loc_tint,
+            })
+        }
+
+        unsafe fn destroy(&self, gl: &GlFns) {
+            (gl.delete_program)(self.program);
+        }
+    }
+
     pub struct Gles2Pipeline {
-        _lib: Library,
+        lib: Library,
         gl: GlFns,
+        init_timing: GlesInitTiming,
         // UI full-canvas pipeline (ping-pong textures avoid Mali-G52 upload stalls)
         tex_ids: [c_uint; 2],
         tex_idx: Cell<usize>,
@@ -1652,32 +1785,13 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         height: i32,
         win_w: i32,
         win_h: i32,
-        // Native game texture + GPU shader pipeline
+        // Native game texture + lazily compiled GPU shader pipeline
         game_tex_id: c_uint,
-        paper_tex_id: c_uint,
-        game_program: c_uint,
-        game_loc_pos: c_int,
-        game_loc_uv: c_int,
-        game_loc_tex: c_int,
-        game_loc_paper: c_int,
-        game_loc_filter: c_int,
-        game_loc_src_size: c_int,
-        game_loc_dst_size: c_int,
-        game_loc_bcsh: c_int,
-        game_loc_tint: c_int,
-        game_loc_handheld_mode: c_int,
-        game_loc_gb_palette: c_int,
-        game_loc_is_rgba: c_int,
-        game_loc_uv_max: c_int,
+        game_shader: Option<GameShader>,
         game_w: i32,
         game_h: i32,
-        // Alpha-blended bezel & overlay pipeline
-        overlay_program: c_uint,
-        ov_loc_pos: c_int,
-        ov_loc_uv: c_int,
-        ov_loc_tex: c_int,
-        ov_loc_bcsh: c_int,
-        ov_loc_tint: c_int,
+        // Alpha-blended bezel & overlay pipeline (lazily compiled)
+        overlay_shader: Option<OverlayShader>,
         bezel_tex_id: c_uint,
         bezel_w: i32,
         bezel_h: i32,
@@ -1686,10 +1800,13 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         overlay_w: i32,
         overlay_h: i32,
         has_overlay: bool,
-        // Optional FBO passes (gracefully degrade if a driver rejects FBO/shader)
+        // Optional FBO passes (lazily initialized on first in-game use)
         ghost_pass: Option<GhostPass>,
+        ghost_attempted: bool,
         glow_pass: Option<GlowPass>,
+        glow_attempted: bool,
         four_pass: Option<FourPass>,
+        four_pass_attempted: bool,
     }
 
     impl Gles2Pipeline {
@@ -1701,6 +1818,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             active_gles_major: u32,
             proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
         ) -> Result<Self, String> {
+            let t_total = std::time::Instant::now();
+            let t_dl = std::time::Instant::now();
             let lib = Library::new("libGLESv2.so.2")
                 .or_else(|_| Library::new("libGLESv2.so"))
                 .map_err(|e| format!("failed to load libGLESv2.so.2: {e}"))?;
@@ -1746,7 +1865,12 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 }
             }
             (gl.viewport)(0, 0, win_w, win_h);
+            let dlopen_ms = t_dl.elapsed().as_millis() as u64;
 
+            // Boot-critical path: compile ONLY the UI fullscreen shader; all 8 in-game
+            // shader programs (GameShader, OverlayShader, GhostPass, GlowPass, FourPass)
+            // and the procedural paper-grain texture are lazily initialized on first use.
+            let t_ui_shader = std::time::Instant::now();
             let get_attrib: Symbol<GlGetAttribLocFn> =
                 lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
             let get_unif: Symbol<GlGetUniformLocFn> =
@@ -1758,44 +1882,15 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
             let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
             let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
+            let ui_shader_ms = t_ui_shader.elapsed().as_millis() as u64;
 
-            let game_program = compile_program(&lib, VERTEX_SHADER_SRC, GAME_FRAGMENT_SHADER_SRC)?;
-            let game_loc_pos = get_attrib(game_program, b"a_pos\0".as_ptr() as *const c_char);
-            let game_loc_uv = get_attrib(game_program, b"a_uv\0".as_ptr() as *const c_char);
-            let game_loc_tex = get_unif(game_program, b"u_tex\0".as_ptr() as *const c_char);
-            let game_loc_paper = get_unif(game_program, b"u_paper\0".as_ptr() as *const c_char);
-            let game_loc_filter = get_unif(game_program, b"u_filter\0".as_ptr() as *const c_char);
-            let game_loc_src_size =
-                get_unif(game_program, b"u_src_size\0".as_ptr() as *const c_char);
-            let game_loc_dst_size =
-                get_unif(game_program, b"u_dst_size\0".as_ptr() as *const c_char);
-            let game_loc_bcsh = get_unif(game_program, b"u_bcsh\0".as_ptr() as *const c_char);
-            let game_loc_tint = get_unif(game_program, b"u_color_tint\0".as_ptr() as *const c_char);
-            let game_loc_handheld_mode =
-                get_unif(game_program, b"u_handheld_mode\0".as_ptr() as *const c_char);
-            let game_loc_gb_palette =
-                get_unif(game_program, b"u_gb_palette\0".as_ptr() as *const c_char);
-            let game_loc_is_rgba =
-                get_unif(game_program, b"u_is_rgba\0".as_ptr() as *const c_char);
-            let game_loc_uv_max =
-                get_unif(game_program, b"u_uv_max\0".as_ptr() as *const c_char);
-
-            let overlay_program =
-                compile_program(&lib, VERTEX_SHADER_SRC, OVERLAY_FRAGMENT_SHADER_SRC)?;
-            let ov_loc_pos = get_attrib(overlay_program, b"a_pos\0".as_ptr() as *const c_char);
-            let ov_loc_uv = get_attrib(overlay_program, b"a_uv\0".as_ptr() as *const c_char);
-            let ov_loc_tex = get_unif(overlay_program, b"u_tex\0".as_ptr() as *const c_char);
-            let ov_loc_bcsh = get_unif(overlay_program, b"u_bcsh\0".as_ptr() as *const c_char);
-            let ov_loc_tint =
-                get_unif(overlay_program, b"u_color_tint\0".as_ptr() as *const c_char);
-
-            let mut tex_ids = [0 as c_uint; 6];
-            (gl.gen_textures)(6, tex_ids.as_mut_ptr());
+            let t_ui_tex = std::time::Instant::now();
+            let mut tex_ids = [0 as c_uint; 5];
+            (gl.gen_textures)(5, tex_ids.as_mut_ptr());
             let [
                 ui_tex_0,
                 ui_tex_1,
                 game_tex_id,
-                paper_tex_id,
                 bezel_tex_id,
                 overlay_tex_id,
             ] = tex_ids;
@@ -1827,25 +1922,6 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-            // Procedural 64x64 paper-grain texture for Simpletex
-            let paper_rgba = generate_paper_grain_rgba();
-            (gl.bind_texture)(GL_TEXTURE_2D, paper_tex_id);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-            (gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as c_int,
-                64,
-                64,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                paper_rgba.as_ptr() as *const c_void,
-            );
-
             // Bezel & overlay textures
             for &tid in &[bezel_tex_id, overlay_tex_id] {
                 (gl.bind_texture)(GL_TEXTURE_2D, tid);
@@ -1854,32 +1930,18 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             }
-
-            let ghost_pass = match GhostPass::new(&lib, &gl) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    eprintln!("FluxUI GPU: GhostPass init disabled ({e})");
-                    None
-                }
-            };
-            let glow_pass = match GlowPass::new(&lib, &gl) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    eprintln!("FluxUI GPU: GlowPass init disabled ({e})");
-                    None
-                }
-            };
-            let four_pass = match FourPass::new(&lib, &gl) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    eprintln!("FluxUI GPU: FourPass init disabled ({e})");
-                    None
-                }
-            };
+            let ui_tex_ms = t_ui_tex.elapsed().as_millis() as u64;
+            let total_ms = t_total.elapsed().as_millis() as u64;
 
             Ok(Self {
-                _lib: lib,
+                lib,
                 gl,
+                init_timing: GlesInitTiming {
+                    dlopen_ms,
+                    ui_shader_ms,
+                    ui_tex_ms,
+                    total_ms,
+                },
                 tex_ids: [ui_tex_0, ui_tex_1],
                 tex_idx: Cell::new(0),
                 program,
@@ -1893,29 +1955,10 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 win_w,
                 win_h,
                 game_tex_id,
-                paper_tex_id,
-                game_program,
-                game_loc_pos,
-                game_loc_uv,
-                game_loc_tex,
-                game_loc_paper,
-                game_loc_filter,
-                game_loc_src_size,
-                game_loc_dst_size,
-                game_loc_bcsh,
-                game_loc_tint,
-                game_loc_handheld_mode,
-                game_loc_gb_palette,
-                game_loc_is_rgba,
-                game_loc_uv_max,
+                game_shader: None,
                 game_w: 0,
                 game_h: 0,
-                overlay_program,
-                ov_loc_pos,
-                ov_loc_uv,
-                ov_loc_tex,
-                ov_loc_bcsh,
-                ov_loc_tint,
+                overlay_shader: None,
                 bezel_tex_id,
                 bezel_w: 0,
                 bezel_h: 0,
@@ -1924,10 +1967,103 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 overlay_w: 0,
                 overlay_h: 0,
                 has_overlay: false,
-                ghost_pass,
-                glow_pass,
-                four_pass,
+                ghost_pass: None,
+                ghost_attempted: false,
+                glow_pass: None,
+                glow_attempted: false,
+                four_pass: None,
+                four_pass_attempted: false,
             })
+        }
+
+        pub fn init_timing(&self) -> GlesInitTiming {
+            self.init_timing
+        }
+
+        unsafe fn ensure_game_shader(&mut self) -> Result<(), String> {
+            if self.game_shader.is_none() {
+                let t0 = std::time::Instant::now();
+                let shader = GameShader::new(&self.lib, &self.gl)?;
+                eprintln!(
+                    "FluxUI GPU: lazy GameShader compiled in {}ms",
+                    t0.elapsed().as_millis()
+                );
+                self.game_shader = Some(shader);
+            }
+            Ok(())
+        }
+
+        unsafe fn ensure_overlay_shader(&mut self) -> Result<(), String> {
+            if self.overlay_shader.is_none() {
+                let t0 = std::time::Instant::now();
+                let shader = OverlayShader::new(&self.lib)?;
+                eprintln!(
+                    "FluxUI GPU: lazy OverlayShader compiled in {}ms",
+                    t0.elapsed().as_millis()
+                );
+                self.overlay_shader = Some(shader);
+            }
+            Ok(())
+        }
+
+        unsafe fn ensure_ghost_pass(&mut self) {
+            if self.ghost_attempted {
+                return;
+            }
+            self.ghost_attempted = true;
+            let t0 = std::time::Instant::now();
+            match GhostPass::new(&self.lib, &self.gl) {
+                Ok(p) => {
+                    eprintln!(
+                        "FluxUI GPU: lazy GhostPass compiled in {}ms",
+                        t0.elapsed().as_millis()
+                    );
+                    self.ghost_pass = Some(p);
+                }
+                Err(e) => {
+                    eprintln!("FluxUI GPU: GhostPass init disabled ({e})");
+                }
+            }
+        }
+
+        unsafe fn ensure_glow_pass(&mut self) {
+            if self.glow_attempted {
+                return;
+            }
+            self.glow_attempted = true;
+            let t0 = std::time::Instant::now();
+            match GlowPass::new(&self.lib, &self.gl) {
+                Ok(p) => {
+                    eprintln!(
+                        "FluxUI GPU: lazy GlowPass compiled in {}ms",
+                        t0.elapsed().as_millis()
+                    );
+                    self.glow_pass = Some(p);
+                }
+                Err(e) => {
+                    eprintln!("FluxUI GPU: GlowPass init disabled ({e})");
+                }
+            }
+        }
+
+        unsafe fn ensure_four_pass(&mut self) {
+            if self.four_pass_attempted {
+                return;
+            }
+            self.four_pass_attempted = true;
+            let t0 = std::time::Instant::now();
+            match FourPass::new(&self.lib, &self.gl) {
+                Ok(p) => {
+                    eprintln!(
+                        "FluxUI GPU: lazy FourPass compiled in {}ms",
+                        t0.elapsed().as_millis()
+                    );
+                    self.four_pass = Some(p);
+                }
+                Err(e) => {
+                    eprintln!("FluxUI GPU: FourPass init disabled ({e})");
+                }
+            }
         }
 
         /// Restore a clean GLES baseline after a `HW_RENDER` core's `retro_run()` or
