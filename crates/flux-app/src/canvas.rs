@@ -1745,6 +1745,14 @@ fn load_font_mmap_unix(path: &Path) -> Option<FontArc> {
                 }
                 guard.insert(key, font.clone());
             }
+            // Trigger sequential asynchronous kernel readahead into the clean file
+            // page cache (`RssFile`, `Private_Dirty = 0`). Runs on the post-`dlopen`
+            // `Canvas::new()` thread during the ~564ms `sdl_init + win_ctx + handoff`
+            // window and eliminates the ~479 synchronous random 4KB major page faults
+            // observed on cold TF-card boot during `first_render` (`topbar`).
+            unsafe {
+                let _ = libc::madvise(ptr, len, libc::MADV_WILLNEED);
+            }
             Some(font)
         }
         Err(_) => {
