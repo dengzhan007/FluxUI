@@ -484,7 +484,6 @@ pub fn run_ui(
     let web_port = _web_handle.as_ref().map(|h| h.port);
 
     hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
-    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     led.set_effect_code(state.user_prefs.led_effect.as_u8());
     led.set_user_brightness(state.user_prefs.effective_led_brightness());
     led.set_enabled(state.user_prefs.led_enabled);
@@ -623,6 +622,11 @@ pub fn run_ui(
         dirty_frames = 1;
     }
     drop(boot_handoff);
+    hwctrl::apply_perf_profile_for_context(
+        state.user_prefs.perf_profile,
+        None,
+        hwctrl::PerfContext::Menu,
+    );
 
     let mut last_tick = Instant::now();
     let mut menu_anim_boosted = false;

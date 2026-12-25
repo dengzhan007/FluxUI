@@ -177,6 +177,13 @@ pub(crate) struct FirstRenderBreakdown {
     pub cover_ms: u64,
     pub cover_count: u32,
     pub rest_ms: u64,
+    pub decl_img_ms: u64,
+    pub decl_icon_ms: u64,
+    pub decl_text_ms: u64,
+    pub decl_keys_ms: u64,
+    pub decl_rect_ms: u64,
+    pub decl_pill_ms: u64,
+    pub overlays_ms: u64,
     pub total_ms: u64,
 }
 
@@ -198,14 +205,34 @@ pub(crate) fn emit_boot_timing_detail(
     } else {
         fr.theme_id.as_str()
     };
+    let ui_shader_tag = if sdl_timing.ui_shader_cached {
+        "hit"
+    } else {
+        "miss"
+    };
+    let decl_suffix = if fr.declarative {
+        format!(
+            " decl=(img={}ms icon={}ms text={}ms keys={}ms rect={}ms pill={}ms ov={}ms)",
+            fr.decl_img_ms,
+            fr.decl_icon_ms,
+            fr.decl_text_ms,
+            fr.decl_keys_ms,
+            fr.decl_rect_ms,
+            fr.decl_pill_ms,
+            fr.overlays_ms,
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
-        "FluxUI boot_timing_detail: sdl_open={}ms (dlopen={}ms sdl_init={}ms win_ctx={}ms gles_dlopen={}ms ui_shader={}ms ui_tex={}ms evdev={}ms gles={}) handoff_present={}ms first_render={}ms (theme={} mode={} bg={}ms topbar={}ms list={}ms stage={}ms cover={}ms/{} rest={}ms cpu_pre={} cpu_post={})",
+        "FluxUI boot_timing_detail: sdl_open={}ms (dlopen={}ms sdl_init={}ms win_ctx={}ms gles_dlopen={}ms ui_shader={}ms({}) ui_tex={}ms evdev={}ms gles={}) handoff_present={}ms first_render={}ms (theme={} mode={} bg={}ms topbar={}ms list={}ms stage={}ms cover={}ms/{} rest={}ms{decl_suffix} cpu_pre={} cpu_post={})",
         sdl_timing.total_ms,
         sdl_timing.dlopen_ms,
         sdl_timing.sdl_init_ms,
         sdl_timing.win_ctx_ms,
         sdl_timing.gles_dlopen_ms,
         sdl_timing.ui_shader_ms,
+        ui_shader_tag,
         sdl_timing.ui_tex_ms,
         sdl_timing.evdev_ms,
         sdl_timing.gles_major,
