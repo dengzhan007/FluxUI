@@ -2155,6 +2155,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
                 // Stage 2: Optional source-resolution GPU frame blending (Mix / Ghosting).
                 let blended_tex = if let Some(keep) = frame_blend.keep_factors(lcd_response) {
+                    self.ensure_ghost_pass();
                     if let Some(ghost) = self.ghost_pass.as_mut() {
                         ghost
                             .apply(&self.gl, self.game_tex_id, sw, sh, keep, reset_blend)
@@ -2175,6 +2176,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
                 // Stage 3: Main game shader (FourPass or single-pass GAME_FRAGMENT_SHADER_SRC).
                 let drew_four_pass = if filter == VideoFilter::FourPass {
+                    self.ensure_four_pass();
                     if let Some(fp) = self.four_pass.as_mut() {
                         fp.draw(
                             &self.gl,
@@ -2194,6 +2196,11 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 };
 
                 if !drew_four_pass {
+                    // Ensure GameShader BEFORE binding blended_tex to GL_TEXTURE0 because
+                    // GameShader::new binds paper_tex_id during initial upload.
+                    self.ensure_game_shader()?;
+                    let gs = self.game_shader.as_ref().expect("game shader initialized");
+
                     let eff_filter = if filter == VideoFilter::FourPass {
                         VideoFilter::Lcd3x
                     } else {
@@ -2209,62 +2216,64 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
                     if eff_filter == VideoFilter::Simpletex {
                         (self.gl.active_texture)(GL_TEXTURE1);
-                        (self.gl.bind_texture)(GL_TEXTURE_2D, self.paper_tex_id);
+                        (self.gl.bind_texture)(GL_TEXTURE_2D, gs.paper_tex_id);
                     }
                     (self.gl.active_texture)(GL_TEXTURE0);
 
-                    (self.gl.use_program)(self.game_program);
+                    (self.gl.use_program)(gs.program);
                     let verts = dest_rect_to_ndc(rect, dst_w, dst_h);
 
-                    if self.game_loc_tex >= 0 {
-                        (self.gl.uniform_1i)(self.game_loc_tex, 0);
+                    if gs.loc_tex >= 0 {
+                        (self.gl.uniform_1i)(gs.loc_tex, 0);
                     }
-                    if self.game_loc_paper >= 0 {
-                        (self.gl.uniform_1i)(self.game_loc_paper, 1);
+                    if gs.loc_paper >= 0 {
+                        (self.gl.uniform_1i)(gs.loc_paper, 1);
                     }
-                    if self.game_loc_filter >= 0 {
-                        (self.gl.uniform_1i)(self.game_loc_filter, filter_to_uniform(eff_filter));
+                    if gs.loc_filter >= 0 {
+                        (self.gl.uniform_1i)(gs.loc_filter, filter_to_uniform(eff_filter));
                     }
-                    if self.game_loc_src_size >= 0 {
-                        (self.gl.uniform_2f)(self.game_loc_src_size, src_w as f32, src_h as f32);
+                    if gs.loc_src_size >= 0 {
+                        (self.gl.uniform_2f)(gs.loc_src_size, src_w as f32, src_h as f32);
                     }
-                    if self.game_loc_dst_size >= 0 {
+                    if gs.loc_dst_size >= 0 {
                         (self.gl.uniform_2f)(
-                            self.game_loc_dst_size,
+                            gs.loc_dst_size,
                             rect.2.max(1) as f32,
                             rect.3.max(1) as f32,
                         );
                     }
-                    set_bcsh_tint_raw(&self.gl, self.game_loc_bcsh, self.game_loc_tint, color);
-                    if self.game_loc_handheld_mode >= 0 {
-                        (self.gl.uniform_1i)(self.game_loc_handheld_mode, color.handheld_mode);
+                    set_bcsh_tint_raw(&self.gl, gs.loc_bcsh, gs.loc_tint, color);
+                    if gs.loc_handheld_mode >= 0 {
+                        (self.gl.uniform_1i)(gs.loc_handheld_mode, color.handheld_mode);
                     }
-                    if self.game_loc_gb_palette >= 0 {
-                        (self.gl.uniform_1i)(self.game_loc_gb_palette, color.gb_palette);
+                    if gs.loc_gb_palette >= 0 {
+                        (self.gl.uniform_1i)(gs.loc_gb_palette, color.gb_palette);
                     }
-                    if self.game_loc_is_rgba >= 0 {
-                        (self.gl.uniform_1i)(self.game_loc_is_rgba, 0);
+                    if gs.loc_is_rgba >= 0 {
+                        (self.gl.uniform_1i)(gs.loc_is_rgba, 0);
                     }
-                    if self.game_loc_uv_max >= 0 {
-                        (self.gl.uniform_2f)(self.game_loc_uv_max, 1.0, 1.0);
+                    if gs.loc_uv_max >= 0 {
+                        (self.gl.uniform_2f)(gs.loc_uv_max, 1.0, 1.0);
                     }
-                    draw_quad_raw(&self.gl, self.game_loc_pos, self.game_loc_uv, &verts);
+                    draw_quad_raw(&self.gl, gs.loc_pos, gs.loc_uv, &verts);
                 }
             }
 
             // Stage 4: Optional bezel artwork overlay.
             let show_bezel = draw_bezel && self.has_bezel && aspect_mode != AspectMode::Full;
             if show_bezel {
+                self.ensure_overlay_shader()?;
+                let ov = self.overlay_shader.as_ref().expect("overlay shader initialized");
                 (self.gl.enable)(GL_BLEND);
                 (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                (self.gl.use_program)(self.overlay_program);
+                (self.gl.use_program)(ov.program);
                 (self.gl.active_texture)(GL_TEXTURE0);
-                if self.ov_loc_tex >= 0 {
-                    (self.gl.uniform_1i)(self.ov_loc_tex, 0);
+                if ov.loc_tex >= 0 {
+                    (self.gl.uniform_1i)(ov.loc_tex, 0);
                 }
-                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
-                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
                 (self.gl.disable)(GL_BLEND);
             }
 
@@ -2274,6 +2283,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 let has_margins =
                     rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
                 if reflective_bezel && has_margins {
+                    self.ensure_glow_pass();
                     if let Some(glow) = self.glow_pass.as_mut() {
                         let mask = if show_bezel {
                             Some(self.bezel_tex_id)
@@ -2298,16 +2308,18 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             // Stage 6: Optional HUD / live shader-panel overlay.
             let show_overlay = draw_overlay && self.has_overlay;
             if show_overlay {
+                self.ensure_overlay_shader()?;
+                let ov = self.overlay_shader.as_ref().expect("overlay shader initialized");
                 (self.gl.enable)(GL_BLEND);
                 (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                (self.gl.use_program)(self.overlay_program);
+                (self.gl.use_program)(ov.program);
                 (self.gl.active_texture)(GL_TEXTURE0);
-                if self.ov_loc_tex >= 0 {
-                    (self.gl.uniform_1i)(self.ov_loc_tex, 0);
+                if ov.loc_tex >= 0 {
+                    (self.gl.uniform_1i)(ov.loc_tex, 0);
                 }
-                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.overlay_tex_id);
-                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
                 (self.gl.disable)(GL_BLEND);
             }
 
@@ -2358,6 +2370,11 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 );
                 let mode = if want_linear { GL_LINEAR } else { GL_NEAREST };
 
+                // Ensure GameShader BEFORE binding hw.tex_id to GL_TEXTURE0 because
+                // GameShader::new binds paper_tex_id during initial upload.
+                self.ensure_game_shader()?;
+                let gs = self.game_shader.as_ref().expect("game shader initialized");
+
                 (self.gl.active_texture)(GL_TEXTURE0);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, hw.tex_id);
                 (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
@@ -2367,7 +2384,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
                 if eff_filter == VideoFilter::Simpletex {
                     (self.gl.active_texture)(GL_TEXTURE1);
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.paper_tex_id);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, gs.paper_tex_id);
                 }
                 (self.gl.active_texture)(GL_TEXTURE0);
 
@@ -2375,69 +2392,73 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 let verts =
                     dest_rect_to_ndc_uv(rect, dst_w, dst_h, u_max, v_max, hw.bottom_left_origin);
 
-                (self.gl.use_program)(self.game_program);
-                if self.game_loc_tex >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_tex, 0);
+                (self.gl.use_program)(gs.program);
+                if gs.loc_tex >= 0 {
+                    (self.gl.uniform_1i)(gs.loc_tex, 0);
                 }
-                if self.game_loc_paper >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_paper, 1);
+                if gs.loc_paper >= 0 {
+                    (self.gl.uniform_1i)(gs.loc_paper, 1);
                 }
-                if self.game_loc_filter >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_filter, filter_to_uniform(eff_filter));
+                if gs.loc_filter >= 0 {
+                    (self.gl.uniform_1i)(gs.loc_filter, filter_to_uniform(eff_filter));
                 }
-                if self.game_loc_src_size >= 0 {
-                    (self.gl.uniform_2f)(self.game_loc_src_size, fbo_w, fbo_h);
+                if gs.loc_src_size >= 0 {
+                    (self.gl.uniform_2f)(gs.loc_src_size, fbo_w, fbo_h);
                 }
-                if self.game_loc_dst_size >= 0 {
+                if gs.loc_dst_size >= 0 {
                     (self.gl.uniform_2f)(
-                        self.game_loc_dst_size,
+                        gs.loc_dst_size,
                         rect.2.max(1) as f32,
                         rect.3.max(1) as f32,
                     );
                 }
-                set_bcsh_tint_raw(&self.gl, self.game_loc_bcsh, self.game_loc_tint, color);
-                if self.game_loc_handheld_mode >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_handheld_mode, color.handheld_mode);
+                set_bcsh_tint_raw(&self.gl, gs.loc_bcsh, gs.loc_tint, color);
+                if gs.loc_handheld_mode >= 0 {
+                    (self.gl.uniform_1i)(gs.loc_handheld_mode, color.handheld_mode);
                 }
-                if self.game_loc_gb_palette >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_gb_palette, color.gb_palette);
+                if gs.loc_gb_palette >= 0 {
+                    (self.gl.uniform_1i)(gs.loc_gb_palette, color.gb_palette);
                 }
-                if self.game_loc_is_rgba >= 0 {
-                    (self.gl.uniform_1i)(self.game_loc_is_rgba, 1);
+                if gs.loc_is_rgba >= 0 {
+                    (self.gl.uniform_1i)(gs.loc_is_rgba, 1);
                 }
-                if self.game_loc_uv_max >= 0 {
-                    (self.gl.uniform_2f)(self.game_loc_uv_max, u_clamp, v_clamp);
+                if gs.loc_uv_max >= 0 {
+                    (self.gl.uniform_2f)(gs.loc_uv_max, u_clamp, v_clamp);
                 }
-                draw_quad_raw(&self.gl, self.game_loc_pos, self.game_loc_uv, &verts);
+                draw_quad_raw(&self.gl, gs.loc_pos, gs.loc_uv, &verts);
             }
 
             // Optional bezel artwork overlay.
             if draw_bezel && self.has_bezel && aspect_mode != AspectMode::Full {
+                self.ensure_overlay_shader()?;
+                let ov = self.overlay_shader.as_ref().expect("overlay shader initialized");
                 (self.gl.enable)(GL_BLEND);
                 (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                (self.gl.use_program)(self.overlay_program);
+                (self.gl.use_program)(ov.program);
                 (self.gl.active_texture)(GL_TEXTURE0);
-                if self.ov_loc_tex >= 0 {
-                    (self.gl.uniform_1i)(self.ov_loc_tex, 0);
+                if ov.loc_tex >= 0 {
+                    (self.gl.uniform_1i)(ov.loc_tex, 0);
                 }
-                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
-                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
                 (self.gl.disable)(GL_BLEND);
             }
 
             // Optional HUD / live shader panel / pause menu overlay.
             if draw_overlay && self.has_overlay {
+                self.ensure_overlay_shader()?;
+                let ov = self.overlay_shader.as_ref().expect("overlay shader initialized");
                 (self.gl.enable)(GL_BLEND);
                 (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                (self.gl.use_program)(self.overlay_program);
+                (self.gl.use_program)(ov.program);
                 (self.gl.active_texture)(GL_TEXTURE0);
-                if self.ov_loc_tex >= 0 {
-                    (self.gl.uniform_1i)(self.ov_loc_tex, 0);
+                if ov.loc_tex >= 0 {
+                    (self.gl.uniform_1i)(ov.loc_tex, 0);
                 }
-                set_bcsh_tint_raw(&self.gl, self.ov_loc_bcsh, self.ov_loc_tint, color);
+                set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.overlay_tex_id);
-                draw_quad_raw(&self.gl, self.ov_loc_pos, self.ov_loc_uv, &FULLSCREEN_VERTS);
+                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
                 (self.gl.disable)(GL_BLEND);
             }
 
