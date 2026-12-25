@@ -16,6 +16,9 @@ static LAST_APPLIED_STATE: Mutex<Option<(PerfProfile, bool)>> = Mutex::new(None)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerfContext {
+    /// Temporary full-speed boost during UI cold/warm startup (before SDL/GLES init and first
+    /// render) until the first frame / boot crossfade completes, then drops to `Menu` (`PowerSave`).
+    Boot,
     Menu,
     MenuAnim,
     /// Temporary full-speed boost during core/ROM load (`try_load_direct_core`) to accelerate
@@ -86,7 +89,7 @@ pub fn resolve_effective_perf_profile_for_game(
                 global
             }
         }
-        PerfContext::GameLoad | PerfContext::FastForward => PerfProfile::Max,
+        PerfContext::Boot | PerfContext::GameLoad | PerfContext::FastForward => PerfProfile::Max,
     }
 }
 
