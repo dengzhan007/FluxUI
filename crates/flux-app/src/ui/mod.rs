@@ -391,13 +391,24 @@ pub fn run_ui(
     let boot_handoff = boot_fx::capture_linux_fb0();
     clear_linux_fb0();
     boot_timing.mark_fb0();
-    // Overlap CPU-side Canvas font/buffer init (~269ms) and AppState catalog/theme/ROM scan (~330ms)
-    // with SDL2 dlopen + KMSDRM/GLES init + handoff_present (~1330ms) on RK3562's spare cores.
-    let canvas_handle = std::thread::spawn(Canvas::new);
-    let games_dir_bg = games_dir.clone();
-    let state_handle = std::thread::spawn(move || AppState::new(catalog, games_dir_bg));
+    // Defer Canvas::new() + AppState::new() until libSDL2 (+ 58MB libmali) finishes dlopen so
+    // dlopen gets exclusive TF-card read bandwidth (reclaiming ~325ms of SD I/O contention),
+    // while both threads still overlap SDL_Init + win_ctx + GLES init + handoff_present (~485ms).
+    let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
+    let mut state_handle: Option<std::thread::JoinHandle<AppState>> = None;
+    let mut boot_inputs = Some((catalog, games_dir.clone()));
 
-    let mut sdl_slot = Some(SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?);
+    let mut sdl_slot = Some(SdlVideo::open_with_post_dlopen_hook(
+        "FluxUI",
+        SCREEN_W as i32,
+        SCREEN_H as i32,
+        || {
+            canvas_handle = Some(std::thread::spawn(Canvas::new));
+            if let Some((cat, gdir)) = boot_inputs.take() {
+                state_handle = Some(std::thread::spawn(move || AppState::new(cat, gdir)));
+            }
+        },
+    )?);
     let handoff_present_ms = if let Some(ref handoff) = boot_handoff {
         let t_hp = Instant::now();
         let _ = sdl_slot.as_mut().unwrap().present(handoff);
@@ -406,14 +417,23 @@ pub fn run_ui(
         0
     };
     boot_timing.mark_sdl();
-    let mut canvas = canvas_handle
-        .join()
-        .map_err(|_| "FluxUI boot canvas thread panicked".to_string())?;
+    let mut canvas = match canvas_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| "FluxUI boot canvas thread panicked".to_string())?,
+        None => Canvas::new(),
+    };
     boot_timing.mark_canvas();
     let led = LedClient::from_env();
-    let mut state = state_handle
-        .join()
-        .map_err(|_| "FluxUI boot state thread panicked".to_string())?;
+    let mut state = match state_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
+        None => {
+            let (cat, gdir) = boot_inputs.take().unwrap();
+            AppState::new(cat, gdir)
+        }
+    };
     boot_timing.mark_state();
     state.apply_theme_assets(&mut canvas);
     boot_timing.mark_assets();
