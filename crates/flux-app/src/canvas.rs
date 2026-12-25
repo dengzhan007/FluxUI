@@ -360,6 +360,10 @@ impl Canvas {
     }
 
     pub fn new() -> Self {
+        Self::new_with_boot_text("")
+    }
+
+    pub fn new_with_boot_text(extra_boot_text: &str) -> Self {
         let (font, primary_path) = load_system_font(None);
         let canonical_primary = primary_path.as_deref().map(canonical_or_owned);
         let default_cjk_font = canonical_primary
@@ -378,7 +382,7 @@ impl Canvas {
             draw_alpha_mul: 255,
         };
         canvas.rebuild_fallback_fonts();
-        canvas.prewarm_boot_glyphs();
+        canvas.prewarm_boot_glyphs(extra_boot_text);
         eprintln!(
             "FluxUI fonts: primary={} fallbacks={}",
             primary_path
@@ -390,11 +394,11 @@ impl Canvas {
         canvas
     }
 
-    /// Fault in only the SFNT/CFF index tables and boot UI chrome glyphs (~4.5 MB)
-    /// into clean `RssFile` page cache during `handoff_present`, avoiding ~14.7 MB
-    /// of cold TF-card contention from full-file pre-read while keeping `topbar`
-    /// free of cold-boot page-fault stalls.
-    fn prewarm_boot_glyphs(&self) {
+    /// Fault in only the SFNT/CFF index tables, boot UI chrome glyphs, and the actual
+    /// visible first-screen game/platform glyphs (~4.5 MB) into clean `RssFile` page cache
+    /// during `handoff_present`, avoiding ~14.7 MB of cold TF-card contention from full-file
+    /// pre-read while preventing cold-boot page-fault stalls in `topbar` and `list`.
+    fn prewarm_boot_glyphs(&self, extra_boot_text: &str) {
         const BOOT_CHROME_EXTRA: &str =
             "全部最近收藏掌机卡带光盘街机移植启动返回搜索平台核心云菜单游玩时长次数运行·×…（）【】《》「」『』—–★♥●◆▶";
         let scale = PxScale::from(24.0);
@@ -420,11 +424,16 @@ impl Canvas {
                 let _ = font.outline_glyph(gid.with_scale(scale));
             }
         };
+        let mut seen = HashSet::with_capacity(256);
         for ch in ' '..='~' {
-            touch(ch);
+            if seen.insert(ch) {
+                touch(ch);
+            }
         }
-        for ch in BOOT_CHROME_EXTRA.chars() {
-            touch(ch);
+        for ch in BOOT_CHROME_EXTRA.chars().chain(extra_boot_text.chars()) {
+            if seen.insert(ch) {
+                touch(ch);
+            }
         }
     }
 
