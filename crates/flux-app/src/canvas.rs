@@ -2027,4 +2027,27 @@ mod tests {
         canvas.draw_image_round_cover_dimmed(&img, 100, 100, 120, 120, 16, 0);
         assert_eq!(canvas.pixels[160 * SCREEN_W + 160], 0xFFFF_FFFF);
     }
+
+    #[test]
+    fn load_font_file_mmap_matches_vec_and_rejects_invalid_files() {
+        let dir = std::env::temp_dir().join("fluxui_mmap_font_test");
+        let _ = fs::create_dir_all(&dir);
+        let empty = dir.join("empty.ttf");
+        let garbage = dir.join("garbage.ttf");
+        fs::write(&empty, b"").unwrap();
+        fs::write(&garbage, b"not a valid font payload").unwrap();
+        assert!(load_font_file(&empty).is_none());
+        assert!(load_font_file(&garbage).is_none());
+        let _ = fs::remove_dir_all(&dir);
+
+        if let Some(path) = resolve_existing_font_path(None) {
+            let f1 = load_font_file(&path).expect("mmap font load should succeed");
+            let f2 = load_font_file(&path).expect("cached mmap font load should succeed");
+            let raw = fs::read(&path).unwrap();
+            let vec_font = FontArc::try_from_vec(raw).unwrap();
+            assert_eq!(f1.units_per_em(), vec_font.units_per_em());
+            assert_eq!(f1.glyph_id('A'), vec_font.glyph_id('A'));
+            assert_eq!(f2.glyph_id('A'), vec_font.glyph_id('A'));
+        }
+    }
 }
