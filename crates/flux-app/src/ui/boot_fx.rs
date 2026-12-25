@@ -165,6 +165,66 @@ impl BootTiming {
     }
 }
 
+/// Per-substage timing breakdown of the initial UI frame (`first_render`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FirstRenderBreakdown {
+    pub theme_id: String,
+    pub declarative: bool,
+    pub bg_ms: u64,
+    pub topbar_ms: u64,
+    pub list_ms: u64,
+    pub stage_ms: u64,
+    pub cover_ms: u64,
+    pub cover_count: u32,
+    pub rest_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Emit a companion `FluxUI boot_timing_detail:` line with sub-stage timings for `sdl` and `first_render`.
+pub(crate) fn emit_boot_timing_detail(
+    sdl_timing: crate::sdl2::SdlOpenTiming,
+    handoff_present_ms: u64,
+    fr: &FirstRenderBreakdown,
+    cpu_pre: &(String, Option<u32>),
+    cpu_post: &(String, Option<u32>),
+) {
+    let fmt_cpu = |(gov, mhz): &(String, Option<u32>)| match mhz {
+        Some(m) => format!("{gov}@{m}MHz"),
+        None => format!("{gov}@n/a"),
+    };
+    let mode = if fr.declarative { "decl" } else { "classic" };
+    let theme = if fr.theme_id.is_empty() {
+        "none"
+    } else {
+        fr.theme_id.as_str()
+    };
+    eprintln!(
+        "FluxUI boot_timing_detail: sdl_open={}ms (dlopen={}ms sdl_init={}ms win_ctx={}ms gles_dlopen={}ms ui_shader={}ms ui_tex={}ms evdev={}ms gles={}) handoff_present={}ms first_render={}ms (theme={} mode={} bg={}ms topbar={}ms list={}ms stage={}ms cover={}ms/{} rest={}ms cpu_pre={} cpu_post={})",
+        sdl_timing.total_ms,
+        sdl_timing.dlopen_ms,
+        sdl_timing.sdl_init_ms,
+        sdl_timing.win_ctx_ms,
+        sdl_timing.gles_dlopen_ms,
+        sdl_timing.ui_shader_ms,
+        sdl_timing.ui_tex_ms,
+        sdl_timing.evdev_ms,
+        sdl_timing.gles_major,
+        handoff_present_ms,
+        fr.total_ms,
+        theme,
+        mode,
+        fr.bg_ms,
+        fr.topbar_ms,
+        fr.list_ms,
+        fr.stage_ms,
+        fr.cover_ms,
+        fr.cover_count,
+        fr.rest_ms,
+        fmt_cpu(cpu_pre),
+        fmt_cpu(cpu_post),
+    );
+}
+
 #[cfg(test)]
 mod timing_tests {
     use super::parse_proc_uptime_ms;
