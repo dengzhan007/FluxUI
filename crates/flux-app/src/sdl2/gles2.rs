@@ -3105,4 +3105,13 @@ mod tests {
         assert_eq!(LcdResponse::for_platform("gbc"), LcdResponse::Gbc);
         assert_eq!(LcdResponse::for_platform("gba"), LcdResponse::Gba);
     }
+
+    #[test]
+    fn glow_blur_dimensions_downsamples_and_clamps() {
+        assert_eq!(glow_blur_dimensions(240, 160), (120, 80));
+        assert_eq!(glow_blur_dimensions(640, 480), (120, 90));
+        assert_eq!(glow_blur_dimensions(160, 144), (80, 72));
+        assert_eq!(glow_blur_dimensions(16, 16), (16, 16));
+        assert_eq!(glow_blur_dimensions(0, 0), (16, 16));
+    }
 }
