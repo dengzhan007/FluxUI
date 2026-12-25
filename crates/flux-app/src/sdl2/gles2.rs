@@ -21,8 +21,134 @@ use flux_libretro::{AspectMode, FrameBlend, LcdResponse, VideoFilter, compute_de
 pub struct GlesInitTiming {
     pub dlopen_ms: u64,
     pub ui_shader_ms: u64,
+    pub ui_shader_cached: bool,
     pub ui_tex_ms: u64,
     pub total_ms: u64,
+}
+
+const SHADER_CACHE_MAGIC: &[u8; 8] = b"FXSB0001";
+const MAX_SHADER_BINARY_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn shader_cache_key_hash(
+    vendor: &str,
+    renderer: &str,
+    version: &str,
+    vert_src: &str,
+    frag_src: &str,
+) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for part in [vendor, renderer, version, vert_src, frag_src] {
+        for &b in part.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h ^= 0xFF;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+pub(crate) fn encode_program_binary_cache(key_hash: u64, format: u32, binary: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + binary.len());
+    out.extend_from_slice(SHADER_CACHE_MAGIC);
+    out.extend_from_slice(&key_hash.to_le_bytes());
+    out.extend_from_slice(&format.to_le_bytes());
+    out.extend_from_slice(&(binary.len() as u32).to_le_bytes());
+    out.extend_from_slice(binary);
+    out
+}
+
+pub(crate) fn decode_program_binary_cache(
+    bytes: &[u8],
+    expected_key_hash: u64,
+) -> Option<(u32, Vec<u8>)> {
+    if bytes.len() < 24 || &bytes[0..8] != SHADER_CACHE_MAGIC {
+        return None;
+    }
+    let key_hash = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if key_hash != expected_key_hash {
+        return None;
+    }
+    let format = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let len = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+    if len == 0 || len > MAX_SHADER_BINARY_BYTES || bytes.len() != 24 + len {
+        return None;
+    }
+    Some((format, bytes[24..24 + len].to_vec()))
+}
+
+pub(crate) fn shader_cache_file_path_from(
+    env_override: Option<&str>,
+    sdcard_exists: bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join("ui_shader_v1.bin"));
+        }
+    }
+    let dir = if sdcard_exists {
+        std::path::PathBuf::from("/mnt/sdcard/.fluxui/shader-cache")
+    } else {
+        std::env::temp_dir().join("fluxui-shader-cache")
+    };
+    Some(dir.join("ui_shader_v1.bin"))
+}
+
+#[cfg(unix)]
+fn shader_cache_file_path() -> Option<std::path::PathBuf> {
+    let env_val = std::env::var("FLUXUI_SHADER_CACHE_DIR").ok();
+    let sdcard_exists = std::path::Path::new("/mnt/sdcard").is_dir();
+    shader_cache_file_path_from(env_val.as_deref(), sdcard_exists)
+}
+
+#[cfg(test)]
+mod shader_cache_tests {
+    use super::*;
+
+    #[test]
+    fn program_binary_cache_roundtrips_and_validates_key_and_corruption() {
+        let key = shader_cache_key_hash("ARM", "Mali-G52", "OpenGL ES 3.2", "v", "f");
+        let other = shader_cache_key_hash("ARM", "Mali-G52", "OpenGL ES 3.2 v2", "v", "f");
+        assert_ne!(key, other);
+
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+        let encoded = encode_program_binary_cache(key, 0x9250, &payload);
+        assert_eq!(
+            decode_program_binary_cache(&encoded, key),
+            Some((0x9250, payload.clone()))
+        );
+        // Key mismatch rejected
+        assert_eq!(decode_program_binary_cache(&encoded, other), None);
+        // Bad magic rejected
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(decode_program_binary_cache(&bad_magic, key), None);
+        // Truncated rejected
+        assert_eq!(decode_program_binary_cache(&encoded[..encoded.len() - 1], key), None);
+        // Empty payload rejected
+        let empty = encode_program_binary_cache(key, 0x9250, &[]);
+        assert_eq!(decode_program_binary_cache(&empty, key), None);
+    }
+
+    #[test]
+    fn shader_cache_path_respects_env_disable_and_override() {
+        assert_eq!(shader_cache_file_path_from(Some("0"), true), None);
+        assert_eq!(shader_cache_file_path_from(Some("OFF"), true), None);
+        assert_eq!(
+            shader_cache_file_path_from(Some("/tmp/custom-cache"), false),
+            Some(std::path::PathBuf::from("/tmp/custom-cache/ui_shader_v1.bin"))
+        );
+        assert_eq!(
+            shader_cache_file_path_from(None, true),
+            Some(std::path::PathBuf::from("/mnt/sdcard/.fluxui/shader-cache/ui_shader_v1.bin"))
+        );
+    }
 }
 
 /// GPU uniform parameters for display panel BCSH, color temperature, eye-care blue-light filter,
@@ -567,6 +693,212 @@ mod unix_gles2 {
     const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8CD5;
     const GL_FRAMEBUFFER_BINDING: c_uint = 0x8CA6;
     const GL_VIEWPORT: c_uint = 0x0BA2;
+    const GL_PROGRAM_BINARY_LENGTH: c_uint = 0x8741;
+    const GL_NUM_PROGRAM_BINARY_FORMATS: c_uint = 0x87FE;
+    const GL_PROGRAM_BINARY_RETRIEVABLE_HINT: c_uint = 0x8257;
+
+    type GlProgramBinaryFn = unsafe extern "C" fn(c_uint, c_uint, *const c_void, c_int);
+    type GlGetProgramBinaryFn =
+        unsafe extern "C" fn(c_uint, c_int, *mut c_int, *mut c_uint, *mut c_void);
+    type GlProgramParameteriFn = unsafe extern "C" fn(c_uint, c_uint, c_int);
+
+    unsafe fn compile_program_with_retrievable(
+        lib: &Library,
+        vert_src: &str,
+        frag_src: &str,
+        program_parameteri: Option<GlProgramParameteriFn>,
+    ) -> Result<c_uint, String> {
+        type GlCreateProgramFn = unsafe extern "C" fn() -> c_uint;
+        type GlAttachShaderFn = unsafe extern "C" fn(c_uint, c_uint);
+        type GlLinkProgramFn = unsafe extern "C" fn(c_uint);
+        type GlGetProgramivFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_int);
+        type GlGetProgramInfoLogFn = unsafe extern "C" fn(c_uint, c_int, *mut c_int, *mut c_char);
+        type GlDeleteShaderFn = unsafe extern "C" fn(c_uint);
+
+        let create_prog: Symbol<GlCreateProgramFn> =
+            lib.get(b"glCreateProgram\0").map_err(|e| e.to_string())?;
+        let attach: Symbol<GlAttachShaderFn> =
+            lib.get(b"glAttachShader\0").map_err(|e| e.to_string())?;
+        let link: Symbol<GlLinkProgramFn> =
+            lib.get(b"glLinkProgram\0").map_err(|e| e.to_string())?;
+        let get_prog_iv: Symbol<GlGetProgramivFn> =
+            lib.get(b"glGetProgramiv\0").map_err(|e| e.to_string())?;
+        let get_prog_log: Symbol<GlGetProgramInfoLogFn> =
+            lib.get(b"glGetProgramInfoLog\0").map_err(|e| e.to_string())?;
+        let del_shader: Symbol<GlDeleteShaderFn> =
+            lib.get(b"glDeleteShader\0").map_err(|e| e.to_string())?;
+
+        let vs = compile_shader(lib, GL_VERTEX_SHADER, vert_src)?;
+        let fs = compile_shader(lib, GL_FRAGMENT_SHADER, frag_src)?;
+        let program = create_prog();
+        attach(program, vs);
+        attach(program, fs);
+        if let Some(prog_param) = program_parameteri {
+            prog_param(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, 1);
+        }
+        link(program);
+        del_shader(vs);
+        del_shader(fs);
+
+        let mut linked: c_int = 0;
+        get_prog_iv(program, GL_LINK_STATUS, &mut linked);
+        if linked == 0 {
+            let mut buf = vec![0u8; 1024];
+            let mut out_len: c_int = 0;
+            get_prog_log(
+                program,
+                buf.len() as c_int,
+                &mut out_len,
+                buf.as_mut_ptr() as *mut c_char,
+            );
+            let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]).into_owned();
+            return Err(format!("program link error: {msg}"));
+        }
+        Ok(program)
+    }
+
+    /// Load the compiled UI fullscreen shader program from persistent disk cache via
+    /// `glProgramBinary` (GLES 3.0 core or `OES_get_program_binary`), falling back cleanly
+    /// to source compilation on miss, driver/source mismatch, or corrupt cache file.
+    unsafe fn load_or_compile_ui_program(
+        lib: &Library,
+        gl: &GlFns,
+        proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+        gpu_vendor: &str,
+        gpu_renderer: &str,
+        gpu_version: &str,
+    ) -> Result<(c_uint, bool), String> {
+        type GlCreateProgramFn = unsafe extern "C" fn() -> c_uint;
+        type GlGetProgramivFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_int);
+
+        macro_rules! resolve_gl_opt {
+            ($core:literal, $oes:literal, $ty:ty) => {{
+                let mut found: Option<$ty> = lib.get::<$ty>($core).ok().map(|s| *s);
+                if found.is_none() {
+                    if let Some(gpa) = proc_addr {
+                        let p = gpa($core.as_ptr() as *const c_char);
+                        if !p.is_null() {
+                            found = Some(std::mem::transmute::<*const c_void, $ty>(p));
+                        }
+                    }
+                }
+                if found.is_none() && !$oes.is_empty() {
+                    found = lib.get::<$ty>($oes).ok().map(|s| *s);
+                    if found.is_none() {
+                        if let Some(gpa) = proc_addr {
+                            let p = gpa($oes.as_ptr() as *const c_char);
+                            if !p.is_null() {
+                                found = Some(std::mem::transmute::<*const c_void, $ty>(p));
+                            }
+                        }
+                    }
+                }
+                found
+            }};
+        }
+
+        let mut num_formats: c_int = 0;
+        (gl.get_integerv)(GL_NUM_PROGRAM_BINARY_FORMATS, &mut num_formats);
+        let gl_program_binary = resolve_gl_opt!(
+            b"glProgramBinary\0",
+            b"glProgramBinaryOES\0",
+            GlProgramBinaryFn
+        );
+        let gl_get_program_binary = resolve_gl_opt!(
+            b"glGetProgramBinary\0",
+            b"glGetProgramBinaryOES\0",
+            GlGetProgramBinaryFn
+        );
+        let gl_program_parameteri = resolve_gl_opt!(
+            b"glProgramParameteri\0",
+            b"",
+            GlProgramParameteriFn
+        );
+
+        let cache_path = if num_formats > 0
+            && gl_program_binary.is_some()
+            && gl_get_program_binary.is_some()
+        {
+            shader_cache_file_path()
+        } else {
+            None
+        };
+        let key_hash = shader_cache_key_hash(
+            gpu_vendor,
+            gpu_renderer,
+            gpu_version,
+            VERTEX_SHADER_SRC,
+            UI_FRAGMENT_SHADER_SRC,
+        );
+
+        let create_prog: Symbol<GlCreateProgramFn> =
+            lib.get(b"glCreateProgram\0").map_err(|e| e.to_string())?;
+        let get_prog_iv: Symbol<GlGetProgramivFn> =
+            lib.get(b"glGetProgramiv\0").map_err(|e| e.to_string())?;
+
+        if let (Some(path), Some(prog_bin)) = (cache_path.as_ref(), gl_program_binary) {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Some((fmt, bin)) = decode_program_binary_cache(&bytes, key_hash) {
+                    let program = create_prog();
+                    if program != 0 {
+                        prog_bin(
+                            program,
+                            fmt as c_uint,
+                            bin.as_ptr() as *const c_void,
+                            bin.len() as c_int,
+                        );
+                        let mut linked: c_int = 0;
+                        get_prog_iv(program, GL_LINK_STATUS, &mut linked);
+                        if linked != 0 {
+                            return Ok((program, true));
+                        }
+                        (gl.delete_program)(program);
+                    }
+                }
+            }
+        }
+
+        let program = compile_program_with_retrievable(
+            lib,
+            VERTEX_SHADER_SRC,
+            UI_FRAGMENT_SHADER_SRC,
+            if cache_path.is_some() {
+                gl_program_parameteri
+            } else {
+                None
+            },
+        )?;
+
+        if let (Some(path), Some(get_prog_bin)) = (cache_path.as_ref(), gl_get_program_binary) {
+            let mut bin_len: c_int = 0;
+            get_prog_iv(program, GL_PROGRAM_BINARY_LENGTH, &mut bin_len);
+            if bin_len > 0 && (bin_len as usize) <= MAX_SHADER_BINARY_BYTES {
+                let mut buf = vec![0u8; bin_len as usize];
+                let mut actual_len: c_int = 0;
+                let mut fmt: c_uint = 0;
+                get_prog_bin(
+                    program,
+                    bin_len,
+                    &mut actual_len,
+                    &mut fmt,
+                    buf.as_mut_ptr() as *mut c_void,
+                );
+                if actual_len > 0 && (actual_len as usize) <= buf.len() {
+                    buf.truncate(actual_len as usize);
+                    let encoded = encode_program_binary_cache(key_hash, fmt, &buf);
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let tmp = path.with_extension("bin.tmp");
+                    if std::fs::write(&tmp, &encoded).is_ok() {
+                        let _ = std::fs::rename(&tmp, path);
+                    }
+                }
+            }
+        }
+
+        Ok((program, false))
+    }
 
     const FULLSCREEN_VERTS: [f32; 16] = [
         -1.0, 1.0, 0.0, 0.0,
