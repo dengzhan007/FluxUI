@@ -26,6 +26,20 @@ use std::time::{Duration, Instant};
 
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 
+/// Per-substage timing breakdown for `SdlVideo::open` (in milliseconds).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SdlOpenTiming {
+    pub dlopen_ms: u64,
+    pub sdl_init_ms: u64,
+    pub win_ctx_ms: u64,
+    pub gles_dlopen_ms: u64,
+    pub ui_shader_ms: u64,
+    pub ui_tex_ms: u64,
+    pub evdev_ms: u64,
+    pub total_ms: u64,
+    pub gles_major: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GameFrameMeta {
     pub src_w: usize,
@@ -403,15 +417,18 @@ pub struct SdlVideo {
     sdl_delay: Option<unsafe extern "C" fn(u32)>,
     joysticks: Vec<*mut c_void>,
     evdevs: Vec<EvdevDevice>,
+    open_timing: SdlOpenTiming,
 }
 
 impl SdlVideo {
     pub fn open(title: &str, width: i32, height: i32) -> Result<Self, String> {
+        let open_t0 = Instant::now();
         let sdl = unsafe {
             Library::new("libSDL2-2.0.so.0")
                 .or_else(|_| Library::new("libSDL2-2.0.so"))
                 .map_err(|e| format!("failed to load libSDL2-2.0.so.0: {e}"))?
         };
+        let dlopen_ms = open_t0.elapsed().as_millis() as u64;
 
         unsafe {
             type SetHintFn = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
@@ -437,13 +454,19 @@ impl SdlVideo {
                 }
             }
 
+            let sdl_init_t0 = Instant::now();
             let init: Symbol<InitFn> = sdl
                 .get(b"SDL_Init\0")
                 .map_err(|e| format!("SDL_Init missing: {e}"))?;
-            if init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0 {
+            // Defer SDL_INIT_JOYSTICK until evdev fallback is actually needed:
+            // on handheld hardware evdev handles all input directly, avoiding
+            // SDL joystick udev/sysfs probing during boot.
+            if init(SDL_INIT_VIDEO) != 0 {
                 return Err(format!("SDL_Init failed: {}", Self::get_error(&sdl)));
             }
+            let sdl_init_ms = sdl_init_t0.elapsed().as_millis() as u64;
 
+            let win_ctx_t0 = Instant::now();
             if let Ok(show_cursor) = sdl.get::<ShowCursorFn>(b"SDL_ShowCursor\0") {
                 show_cursor(0);
             }
@@ -535,6 +558,8 @@ impl SdlVideo {
                 get_size(window, &mut win_w, &mut win_h);
             }
 
+            let win_ctx_ms = win_ctx_t0.elapsed().as_millis() as u64;
+
             let gles = Gles2Pipeline::new(
                 width,
                 height,
@@ -543,10 +568,15 @@ impl SdlVideo {
                 active_gles_major,
                 Some(gl_get_proc_address),
             )?;
+            let gles_timing = gles.init_timing();
 
+            let evdev_t0 = Instant::now();
             let evdevs = EvdevDevice::open_all();
             let mut joysticks = Vec::new();
             if evdevs.is_empty() {
+                if let Ok(init_sub) = sdl.get::<InitFn>(b"SDL_InitSubSystem\0") {
+                    let _ = init_sub(SDL_INIT_JOYSTICK);
+                }
                 if let (Ok(num_joy), Ok(open_joy)) = (
                     sdl.get::<NumJoysticksFn>(b"SDL_NumJoysticks\0"),
                     sdl.get::<JoystickOpenFn>(b"SDL_JoystickOpen\0"),
@@ -560,6 +590,7 @@ impl SdlVideo {
                     }
                 }
             }
+            let evdev_ms = evdev_t0.elapsed().as_millis() as u64;
 
             type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
             type GlMakeCurrentFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
@@ -602,8 +633,23 @@ impl SdlVideo {
                 sdl_delay,
                 joysticks,
                 evdevs,
+                open_timing: SdlOpenTiming {
+                    dlopen_ms,
+                    sdl_init_ms,
+                    win_ctx_ms,
+                    gles_dlopen_ms: gles_timing.dlopen_ms,
+                    ui_shader_ms: gles_timing.ui_shader_ms,
+                    ui_tex_ms: gles_timing.ui_tex_ms,
+                    evdev_ms,
+                    total_ms: open_t0.elapsed().as_millis() as u64,
+                    gles_major: active_gles_major,
+                },
             })
         }
+    }
+
+    pub fn open_timing(&self) -> SdlOpenTiming {
+        self.open_timing
     }
 
     unsafe fn get_error(sdl: &Library) -> String {
