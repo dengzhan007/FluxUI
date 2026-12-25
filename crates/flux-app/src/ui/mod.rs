@@ -493,20 +493,17 @@ pub fn run_ui(
     audio_enabled: bool,
 ) -> Result<(), String> {
     let mut boot_timing = boot_fx::BootTiming::start_run_ui();
+    // Spawn AppState::new() immediately before fb0 capture/clear (~66-78ms of pure RAM copy with
+    // zero TF-card I/O) and libSDL2/libmali dlopen (~735-745ms) so ROM/config loading finishes
+    // well before `handoff_present`, avoiding the +42-71ms CPU/I/O contention seen when it ran
+    // concurrently with `handoff_present`.
+    let state_games_dir = games_dir.clone();
+    let state_handle = std::thread::spawn(move || AppState::new(catalog, state_games_dir));
     let boot_handoff = boot_fx::capture_linux_fb0();
     clear_linux_fb0();
     boot_timing.mark_fb0();
-    // Two-stage I/O stagger after libSDL2 (+ 58MB libmali) finishes dlopen:
-    // 1. Spawn AppState::new() right after dlopen so it overlaps SDL_Init + win_ctx + ui_shader
-    //    (~255ms) without competing against the 19.2MB sequential font pre-read.
-    // 2. When boot_handoff is present (Pocket AIS cold boot), defer Canvas::new() until
-    //    SdlVideo::open_with_post_dlopen_hook returns, overlapping the 19.2MB font pre-read
-    //    (~340ms) with the I/O-idle KMSDRM handoff_present window (~340ms) so win_ctx (~92ms),
-    //    ui_shader (~5ms), and AppState::new (~2ms) avoid ~130-150ms of TF-card queue contention.
     let defer_canvas_to_handoff = boot_handoff.is_some();
     let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
-    let mut state_handle: Option<std::thread::JoinHandle<AppState>> = None;
-    let mut boot_inputs = Some((catalog, games_dir.clone()));
 
     let mut sdl_slot = Some(SdlVideo::open_with_post_dlopen_hook(
         "FluxUI",
@@ -516,17 +513,11 @@ pub fn run_ui(
             if !defer_canvas_to_handoff {
                 canvas_handle = Some(std::thread::spawn(Canvas::new));
             }
-            if let Some((cat, gdir)) = boot_inputs.take() {
-                state_handle = Some(std::thread::spawn(move || AppState::new(cat, gdir)));
-            }
         },
     )?);
     if defer_canvas_to_handoff {
-        // Do not join `state_handle` before `handoff_present`: on cold TF-card boot,
-        // `AppState::new()` takes ~150-165ms longer than `sdl_open`, so joining it here
-        // stalls `handoff_present` serially. Instead, read the ~100-byte cached first-screen
-        // glyph set inside the canvas worker thread so both `AppState::new()` and glyph
-        // prewarming overlap with the KMSDRM `handoff_present` window.
+        // Overlap the cached first-screen glyph prewarm (~4.5MB font pages) with the KMSDRM
+        // `handoff_present` window without blocking the main thread on `state_handle`.
         canvas_handle = Some(std::thread::spawn(|| {
             let boot_text = load_cached_boot_prewarm_text();
             Canvas::new_with_boot_text(&boot_text)
@@ -548,15 +539,9 @@ pub fn run_ui(
     };
     boot_timing.mark_canvas();
     let led = LedClient::from_env();
-    let mut state = match state_handle {
-        Some(h) => h
-            .join()
-            .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
-        None => {
-            let (cat, gdir) = boot_inputs.take().unwrap();
-            AppState::new(cat, gdir)
-        }
-    };
+    let mut state = state_handle
+        .join()
+        .map_err(|_| "FluxUI boot state thread panicked".to_string())?;
     boot_timing.mark_state();
     state.apply_theme_assets(&mut canvas);
     boot_timing.mark_assets();
