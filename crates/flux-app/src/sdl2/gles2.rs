@@ -16,6 +16,15 @@
 
 use flux_libretro::{AspectMode, FrameBlend, LcdResponse, VideoFilter, compute_dest_rect};
 
+/// Per-substage initialization timing breakdown for `Gles2Pipeline::new` (in milliseconds).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlesInitTiming {
+    pub dlopen_ms: u64,
+    pub ui_shader_ms: u64,
+    pub ui_tex_ms: u64,
+    pub total_ms: u64,
+}
+
 /// GPU uniform parameters for display panel BCSH, color temperature, eye-care blue-light filter,
 /// handheld LCD color correction, and monochrome GB 4-shade palette.
 #[derive(Debug, Clone, Copy, PartialEq)]
