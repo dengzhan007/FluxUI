@@ -53,7 +53,7 @@ jobs:
           LS_SHA256="caf750c24ba0cad5a05de0ff2d612c66c8b2ab438edb1ba61f9b85028d5ed536"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          curl -fsSL -o "$TMP_DIR/linksave.tar.gz" "$LS_URL"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$TMP_DIR/linksave.tar.gz" "$LS_URL"
           echo "${LS_SHA256}  $TMP_DIR/linksave.tar.gz" | sha256sum -c -
           tar -xzf "$TMP_DIR/linksave.tar.gz" -C "$TMP_DIR"
           LS_BIN="$(find "$TMP_DIR" -maxdepth 3 -type f -name 'linksave' | head -n 1)"
@@ -64,13 +64,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/fonts
-          curl -fsSL -o target/fonts/NotoSansCJKsc-Regular.otf \
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o target/fonts/NotoSansCJKsc-Regular.otf \
             "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf"
-          curl -fsSL -o target/fonts/NotoSansSymbols2-Regular.ttf \
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o target/fonts/NotoSansSymbols2-Regular.ttf \
             "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf"
-          curl -fsSL -o target/fonts/NotoEmoji-Regular.ttf \
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o target/fonts/NotoEmoji-Regular.ttf \
             "https://raw.githubusercontent.com/google/fonts/main/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf"
-          curl -fsSL -o target/fonts/OFL-Noto.txt \
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o target/fonts/OFL-Noto.txt \
             "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/LICENSE"
           for f in target/fonts/NotoSansCJKsc-Regular.otf target/fonts/NotoSansSymbols2-Regular.ttf target/fonts/NotoEmoji-Regular.ttf; do
             test -s "$f"
