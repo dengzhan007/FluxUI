@@ -952,7 +952,11 @@ mod unix_gles2 {
     type GlDrawArraysFn = unsafe extern "C" fn(c_uint, c_int, c_int);
     type GlEnableFn = unsafe extern "C" fn(c_uint);
     type GlDisableFn = unsafe extern "C" fn(c_uint);
+    const GL_CONSTANT_ALPHA: c_uint = 0x8003;
+    const GL_ONE_MINUS_CONSTANT_ALPHA: c_uint = 0x8004;
+
     type GlBlendFuncFn = unsafe extern "C" fn(c_uint, c_uint);
+    type GlBlendColorFn = unsafe extern "C" fn(f32, f32, f32, f32);
     type GlColorMaskFn = unsafe extern "C" fn(u8, u8, u8, u8);
     type GlBlendEquationFn = unsafe extern "C" fn(c_uint);
     type GlBindBufferFn = unsafe extern "C" fn(c_uint, c_uint);
@@ -991,6 +995,7 @@ mod unix_gles2 {
         enable: GlEnableFn,
         disable: GlDisableFn,
         blend_func: GlBlendFuncFn,
+        blend_color: Option<GlBlendColorFn>,
         color_mask: GlColorMaskFn,
         blend_equation: Option<GlBlendEquationFn>,
         bind_buffer: Option<GlBindBufferFn>,
@@ -1049,6 +1054,10 @@ mod unix_gles2 {
                 enable: load_sym!(b"glEnable\0", GlEnableFn),
                 disable: load_sym!(b"glDisable\0", GlDisableFn),
                 blend_func: load_sym!(b"glBlendFunc\0", GlBlendFuncFn),
+                blend_color: lib
+                    .get::<GlBlendColorFn>(b"glBlendColor\0")
+                    .ok()
+                    .map(|s| *s),
                 color_mask: load_sym!(b"glColorMask\0", GlColorMaskFn),
                 blend_equation: lib
                     .get::<GlBlendEquationFn>(b"glBlendEquation\0")
