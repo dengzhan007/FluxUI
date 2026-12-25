@@ -1,0 +1,257 @@
+//! Seamless boot-to-UI crossfade handoff.
+//!
+//! Captures the final Linux `/dev/fb0` frame (whether pure black, a static bootlogo,
+//! or the last frame of a boot animation) before KMSDRM takeover, holds it while
+//! FluxUI finishes initializing, and crossfades smoothly into the first rendered UI frame.
+
+use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
+use crate::sdl2::SdlVideo;
+use flux_mod::AnimationSpeed;
+use std::time::Instant;
+
+/// Duration (in ms) of the boot-to-UI crossfade transition for each `AnimationSpeed`.
+pub(crate) fn boot_crossfade_duration_ms(anim_speed: AnimationSpeed) -> u32 {
+    match anim_speed {
+        AnimationSpeed::Off => 0,
+        AnimationSpeed::Fast => 200,
+        AnimationSpeed::Full => 320,
+    }
+}
+
+/// Fast exact division by 255 for `v` in `0..=65025` (matches `Canvas::div255`).
+#[inline(always)]
+fn div255(v: u32) -> u32 {
+    (v + 1 + (v >> 8)) >> 8
+}
+
+/// Decode little-endian 32bpp XRGB8888 (`[B, G, R, X]`) `/dev/fb0` bytes into
+/// FluxUI's `0xFFRRGGBB` pixel buffer (`SCREEN_W × SCREEN_H`).
+///
+/// Handles arbitrary row stride and resamples with nearest-neighbor if the fb0
+/// resolution differs from `SCREEN_W × SCREEN_H`.
+pub(crate) fn decode_fb0_xrgb8888_bytes(
+    bytes: &[u8],
+    fb_w: usize,
+    fb_h: usize,
+    stride_bytes: usize,
+) -> Option<Vec<u32>> {
+    if fb_w == 0 || fb_h == 0 || stride_bytes < fb_w.checked_mul(4)? {
+        return None;
+    }
+    let needed = stride_bytes.checked_mul(fb_h)?;
+    if bytes.len() < needed {
+        return None;
+    }
+
+    let mut out = vec![0xFF00_0000u32; SCREEN_W * SCREEN_H];
+    if fb_w == SCREEN_W && fb_h == SCREEN_H {
+        for y in 0..SCREEN_H {
+            let row_off = y * stride_bytes;
+            let dst_row = &mut out[y * SCREEN_W..(y + 1) * SCREEN_W];
+            for (x, px) in dst_row.iter_mut().enumerate() {
+                let off = row_off + x * 4;
+                let b = bytes[off] as u32;
+                let g = bytes[off + 1] as u32;
+                let r = bytes[off + 2] as u32;
+                *px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    } else {
+        for y in 0..SCREEN_H {
+            let sy = y * fb_h / SCREEN_H;
+            let row_off = sy * stride_bytes;
+            let dst_row = &mut out[y * SCREEN_W..(y + 1) * SCREEN_W];
+            for (x, px) in dst_row.iter_mut().enumerate() {
+                let sx = x * fb_w / SCREEN_W;
+                let off = row_off + sx * 4;
+                let b = bytes[off] as u32;
+                let g = bytes[off + 1] as u32;
+                let r = bytes[off + 2] as u32;
+                *px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Snapshot `/dev/fb0` on Linux before clearing fb0 and opening KMSDRM.
+/// Returns `None` on non-Linux hosts or if `/dev/fb0` is unavailable / non-32bpp.
+pub(crate) fn capture_linux_fb0() -> Option<Vec<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+
+        if let Ok(bpp_str) = std::fs::read_to_string("/sys/class/graphics/fb0/bits_per_pixel") {
+            if bpp_str.trim().parse::<u32>().ok() != Some(32) {
+                return None;
+            }
+        }
+
+        let (fb_w, fb_h) = std::fs::read_to_string("/sys/class/graphics/fb0/virtual_size")
+            .ok()
+            .and_then(|s| {
+                let mut parts = s.trim().split(',');
+                let w = parts.next()?.parse::<usize>().ok()?;
+                let h = parts.next()?.parse::<usize>().ok()?;
+                Some((w, h))
+            })
+            .unwrap_or((SCREEN_W, SCREEN_H));
+
+        let stride_bytes = std::fs::read_to_string("/sys/class/graphics/fb0/stride")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(fb_w.saturating_mul(4));
+
+        if fb_w == 0
+            || fb_h == 0
+            || fb_w > 4096
+            || fb_h > 4096
+            || stride_bytes < fb_w.saturating_mul(4)
+            || stride_bytes > 16384
+        {
+            return None;
+        }
+
+        let total = stride_bytes.checked_mul(fb_h)?;
+        let mut f = std::fs::File::open("/dev/fb0").ok()?;
+        let mut buf = vec![0u8; total];
+        f.read_exact(&mut buf).ok()?;
+        decode_fb0_xrgb8888_bytes(&buf, fb_w, fb_h, stride_bytes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Linearly blend `from` -> `to` into `dst` with integer `alpha` in `0..=255`.
+pub(crate) fn blend_boot_crossfade_pixels(dst: &mut [u32], from: &[u32], to: &[u32], alpha: u32) {
+    let a = alpha.min(255);
+    if a == 0 {
+        dst.copy_from_slice(from);
+        return;
+    }
+    if a == 255 {
+        dst.copy_from_slice(to);
+        return;
+    }
+    let inv = 255 - a;
+    for (d, (&f, &t)) in dst.iter_mut().zip(from.iter().zip(to.iter())) {
+        let fr = (f >> 16) & 0xFF;
+        let fg = (f >> 8) & 0xFF;
+        let fb = f & 0xFF;
+        let tr = (t >> 16) & 0xFF;
+        let tg = (t >> 8) & 0xFF;
+        let tb = t & 0xFF;
+        let r = div255(fr * inv + tr * a);
+        let g = div255(fg * inv + tg * a);
+        let b = div255(fb * inv + tb * a);
+        *d = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    }
+}
+
+/// Play a 60 FPS ease-out cubic crossfade from `from_pixels` (or pure black if `None`)
+/// into the currently rendered `canvas.pixels`.
+pub(crate) fn play_boot_handoff_crossfade(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    from_pixels: Option<&[u32]>,
+    anim_speed: AnimationSpeed,
+) {
+    let duration_ms = boot_crossfade_duration_ms(anim_speed);
+    if duration_ms == 0 {
+        return;
+    }
+    let target = canvas.pixels.clone();
+    let black_fallback: Vec<u32>;
+    let from: &[u32] = match from_pixels {
+        Some(buf) if buf.len() == target.len() => buf,
+        _ => {
+            black_fallback = vec![0xFF00_0000u32; target.len()];
+            &black_fallback
+        }
+    };
+
+    let mut elapsed_ms = 0.0f32;
+    let mut last_frame = Instant::now();
+    loop {
+        let frame_t0 = Instant::now();
+        let dt_ms = frame_t0
+            .duration_since(last_frame)
+            .as_secs_f32()
+            .mul_add(1000.0, 0.0)
+            .clamp(0.0, 33.4);
+        last_frame = frame_t0;
+        elapsed_ms += dt_ms;
+        let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let alpha = (eased * 255.0).round() as u32;
+        blend_boot_crossfade_pixels(&mut canvas.pixels, from, &target, alpha);
+        let _ = sdl.present(&canvas.pixels);
+        if progress >= 1.0 {
+            break;
+        }
+        let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+        if elapsed_us < 16_600 {
+            std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        blend_boot_crossfade_pixels, boot_crossfade_duration_ms, decode_fb0_xrgb8888_bytes,
+    };
+    use crate::canvas::{SCREEN_H, SCREEN_W};
+    use flux_mod::AnimationSpeed;
+
+    #[test]
+    fn boot_crossfade_duration_tracks_animation_speed() {
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Off), 0);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 200);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 320);
+    }
+
+    #[test]
+    fn blend_boot_crossfade_pixels_interpolates_endpoints_and_midpoint() {
+        let from = [0xFF00_0000, 0xFF10_2030];
+        let to = [0xFFFF_FFFF, 0xFF90_A0B0];
+        let mut dst = [0u32; 2];
+
+        blend_boot_crossfade_pixels(&mut dst, &from, &to, 0);
+        assert_eq!(dst, from);
+
+        blend_boot_crossfade_pixels(&mut dst, &from, &to, 255);
+        assert_eq!(dst, to);
+
+        blend_boot_crossfade_pixels(&mut dst, &from, &to, 128);
+        assert_eq!(dst[0], 0xFF80_8080);
+        assert_eq!(dst[1], 0xFF50_6070);
+    }
+
+    #[test]
+    fn decode_fb0_xrgb8888_bytes_converts_bgrx_and_rejects_short_buffers() {
+        // 2x2 BGRX buffer with 4-byte extra padding per row (stride = 12)
+        let mut raw = vec![0u8; 24];
+        // Top-left (0, 0): R=0x12, G=0x34, B=0x56
+        raw[0] = 0x56;
+        raw[1] = 0x34;
+        raw[2] = 0x12;
+        raw[3] = 0x00;
+        // Bottom-right (1, 1): R=0xAA, G=0xBB, B=0xCC
+        raw[12 + 4] = 0xCC;
+        raw[12 + 5] = 0xBB;
+        raw[12 + 6] = 0xAA;
+        raw[12 + 7] = 0x77;
+
+        let decoded = decode_fb0_xrgb8888_bytes(&raw, 2, 2, 12).expect("valid 2x2 fb0");
+        assert_eq!(decoded.len(), SCREEN_W * SCREEN_H);
+        assert_eq!(decoded[0], 0xFF12_3456);
+        assert_eq!(decoded[SCREEN_W * SCREEN_H - 1], 0xFFAA_BBCC);
+
+        assert!(decode_fb0_xrgb8888_bytes(&raw[..10], 2, 2, 12).is_none());
+        assert!(decode_fb0_xrgb8888_bytes(&raw, 0, 2, 12).is_none());
+        assert!(decode_fb0_xrgb8888_bytes(&raw, 2, 2, 4).is_none());
+    }
+}

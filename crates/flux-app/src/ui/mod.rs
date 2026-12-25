@@ -1,6 +1,7 @@
 //! FluxUI event loop, double-buffered KMSDRM scheduling, emulator handoff,
 //! and headless `--dump-frame` PNG snapshot exporter.
 
+pub mod boot_fx;
 pub mod controls;
 pub mod default_wallpaper;
 pub mod details;
@@ -386,8 +387,12 @@ pub fn run_ui(
     games_dir: PathBuf,
     audio_enabled: bool,
 ) -> Result<(), String> {
+    let boot_handoff = boot_fx::capture_linux_fb0();
     clear_linux_fb0();
     let mut sdl_slot = Some(SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?);
+    if let Some(ref handoff) = boot_handoff {
+        let _ = sdl_slot.as_mut().unwrap().present(handoff);
+    }
     let mut canvas = Canvas::new();
     let led = LedClient::from_env();
     let mut state = AppState::new(catalog, games_dir.clone());
@@ -570,6 +575,18 @@ pub fn run_ui(
     } else {
         spawn_emmc_hook_probe(&mut emmc_hook_probe_rx);
     }
+
+    if !did_fast_resume && boot_fx::boot_crossfade_duration_ms(state.effective_anim_speed()) > 0 {
+        render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
+        boot_fx::play_boot_handoff_crossfade(
+            sdl_slot.as_mut().unwrap(),
+            &mut canvas,
+            boot_handoff.as_deref(),
+            state.effective_anim_speed(),
+        );
+        dirty_frames = 1;
+    }
+    drop(boot_handoff);
 
     let mut last_tick = Instant::now();
     let mut menu_anim_boosted = false;
