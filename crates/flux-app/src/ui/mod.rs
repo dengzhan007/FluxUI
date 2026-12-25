@@ -643,6 +643,7 @@ pub fn run_ui(
             if state.wifi_saved_idx >= saved_total {
                 state.wifi_saved_idx = saved_total.saturating_sub(1);
             }
+            sys.refresh_now();
             dirty_frames = dirty_frames.max(2);
         }
 

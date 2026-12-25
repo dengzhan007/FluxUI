@@ -11,10 +11,22 @@ pub const BASEOS_REBOOT_BIN: &str = "/usr/sbin/baseos-reboot";
 pub const BASEOS_POWEROFF_BIN: &str = "/usr/sbin/baseos-poweroff";
 pub const BASEOS_USB_NEXT_BOOT_FLAG: &str = "/data/usb-storage-next-boot";
 
+/// Three-state Wi-Fi status for the status bar:
+/// - `Off`: radio disabled, rfkill-blocked, or no `wlan*` interface brought up (`IFF_UP` == 0).
+/// - `Disconnected`: Wi-Fi radio is enabled and interface is up, but not connected to an AP.
+/// - `Connected`: Wi-Fi radio is enabled and link is up (`operstate == "up"` or `carrier == "1"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiStatus {
+    Off,
+    Disconnected,
+    Connected,
+}
+
 pub struct SystemStatus {
     pub time_str: String,
     pub battery_pct: Option<u8>,
     pub charging: bool,
+    pub wifi_enabled: bool,
     pub wifi_up: bool,
     pub lan_ip: Option<String>,
     last_refresh: Instant,
@@ -26,11 +38,12 @@ impl SystemStatus {
             time_str: String::new(),
             battery_pct: None,
             charging: false,
+            wifi_enabled: false,
             wifi_up: false,
             lan_ip: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
         };
-        s.refresh_if_needed();
+        s.refresh_now();
         s
     }
 
@@ -40,9 +53,20 @@ impl SystemStatus {
             time_str: "09:41".to_string(),
             battery_pct: Some(86),
             charging: false,
+            wifi_enabled: true,
             wifi_up: true,
             lan_ip: Some("192.168.1.88".to_string()),
             last_refresh: Instant::now(),
+        }
+    }
+
+    pub fn wifi_status(&self) -> WifiStatus {
+        if self.wifi_up {
+            WifiStatus::Connected
+        } else if self.wifi_enabled {
+            WifiStatus::Disconnected
+        } else {
+            WifiStatus::Off
         }
     }
 
@@ -50,9 +74,16 @@ impl SystemStatus {
         if self.last_refresh.elapsed() < Duration::from_secs(2) {
             return false;
         }
+        self.refresh_now()
+    }
+
+    /// Immediately refresh status fields from sysfs, bypassing the 2-second throttle.
+    pub fn refresh_now(&mut self) -> bool {
         self.last_refresh = Instant::now();
         let prev_time = self.time_str.clone();
         let prev_bat = self.battery_pct;
+        let prev_chg = self.charging;
+        let prev_wifi_enabled = self.wifi_enabled;
         let prev_wifi = self.wifi_up;
         let prev_lan_ip = self.lan_ip.clone();
 
@@ -60,11 +91,15 @@ impl SystemStatus {
         let (pct, chg) = read_battery();
         self.battery_pct = pct;
         self.charging = chg;
-        self.wifi_up = read_wifi_up();
+        let (wifi_enabled, wifi_up) = read_wifi_state();
+        self.wifi_enabled = wifi_enabled;
+        self.wifi_up = wifi_up;
         self.lan_ip = read_live_lan_ip(self.wifi_up);
 
         prev_time != self.time_str
             || prev_bat != self.battery_pct
+            || prev_chg != self.charging
+            || prev_wifi_enabled != self.wifi_enabled
             || prev_wifi != self.wifi_up
             || prev_lan_ip != self.lan_ip
     }
@@ -113,15 +148,14 @@ fn read_battery() -> (Option<u8>, bool) {
     (None, false)
 }
 
-fn is_net_iface_up(iface: &str) -> bool {
-    let state = format!("/sys/class/net/{iface}/operstate");
-    if let Ok(raw) = fs::read_to_string(&state) {
+fn is_net_iface_up_in(net_root: &Path, iface: &str) -> bool {
+    let dir = net_root.join(iface);
+    if let Ok(raw) = fs::read_to_string(dir.join("operstate")) {
         if raw.trim() == "up" {
             return true;
         }
     }
-    let carrier = format!("/sys/class/net/{iface}/carrier");
-    if let Ok(raw) = fs::read_to_string(&carrier) {
+    if let Ok(raw) = fs::read_to_string(dir.join("carrier")) {
         if raw.trim() == "1" {
             return true;
         }
@@ -129,13 +163,76 @@ fn is_net_iface_up(iface: &str) -> bool {
     false
 }
 
-fn read_wifi_up() -> bool {
-    for iface in ["wlan0", "wlan1", "wlp1s0"] {
-        if is_net_iface_up(iface) {
+fn is_net_iface_up(iface: &str) -> bool {
+    is_net_iface_up_in(Path::new("/sys/class/net"), iface)
+}
+
+fn is_wlan_rfkill_blocked_in(rfkill_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(rfkill_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(kind) = fs::read_to_string(dir.join("type")) else {
+            continue;
+        };
+        if kind.trim() != "wlan" {
+            continue;
+        }
+        let soft = fs::read_to_string(dir.join("soft"))
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        let hard = fs::read_to_string(dir.join("hard"))
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        if soft || hard {
             return true;
         }
     }
     false
+}
+
+fn is_wireless_iface_name(name: &str) -> bool {
+    name.starts_with("wlan") || name.starts_with("wlp")
+}
+
+/// Probe `(wifi_enabled, wifi_up)` purely from sysfs (`net_root` + `rfkill_root`).
+pub(crate) fn probe_wifi_state_in(net_root: &Path, rfkill_root: &Path) -> (bool, bool) {
+    if is_wlan_rfkill_blocked_in(rfkill_root) {
+        return (false, false);
+    }
+
+    let mut ifaces: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(net_root) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if is_wireless_iface_name(name) {
+                    ifaces.push(name.to_string());
+                }
+            }
+        }
+    } else {
+        ifaces.extend(["wlan0", "wlan1", "wlp1s0"].into_iter().map(str::to_string));
+    }
+
+    let mut any_enabled = false;
+    for iface in &ifaces {
+        if is_net_iface_up_in(net_root, iface) {
+            return (true, true);
+        }
+        let flags_path = net_root.join(iface).join("flags");
+        if let Ok(raw) = fs::read_to_string(&flags_path) {
+            if super::network::parse_iface_flags_up(&raw) {
+                any_enabled = true;
+            }
+        }
+    }
+
+    (any_enabled, false)
+}
+
+fn read_wifi_state() -> (bool, bool) {
+    probe_wifi_state_in(Path::new("/sys/class/net"), Path::new("/sys/class/rfkill"))
 }
 
 fn has_active_wired_or_usb_net() -> bool {
@@ -295,6 +392,63 @@ pub fn request_usb_storage_next_boot() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_wifi_state_distinguishes_off_disconnected_and_connected() {
+        let base = std::env::temp_dir().join(format!(
+            "fluxui-wifi-state-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let net_root = base.join("net");
+        let rfkill_root = base.join("rfkill");
+        fs::create_dir_all(&net_root).unwrap();
+        fs::create_dir_all(&rfkill_root).unwrap();
+
+        // 1. No wireless interface -> Off
+        assert_eq!(probe_wifi_state_in(&net_root, &rfkill_root), (false, false));
+
+        // 2. wlan0 exists but administratively down (IFF_UP == 0) -> Off
+        let wlan0 = net_root.join("wlan0");
+        fs::create_dir_all(&wlan0).unwrap();
+        fs::write(wlan0.join("flags"), "0x1002\n").unwrap();
+        fs::write(wlan0.join("operstate"), "down\n").unwrap();
+        fs::write(wlan0.join("carrier"), "0\n").unwrap();
+        assert_eq!(probe_wifi_state_in(&net_root, &rfkill_root), (false, false));
+
+        // 3. wlan0 IFF_UP == 1, unblocked, not associated -> Disconnected
+        fs::write(wlan0.join("flags"), "0x1003\n").unwrap();
+        fs::write(wlan0.join("operstate"), "dormant\n").unwrap();
+        let rf0 = rfkill_root.join("rfkill0");
+        fs::create_dir_all(&rf0).unwrap();
+        fs::write(rf0.join("type"), "wlan\n").unwrap();
+        fs::write(rf0.join("soft"), "0\n").unwrap();
+        fs::write(rf0.join("hard"), "0\n").unwrap();
+        assert_eq!(probe_wifi_state_in(&net_root, &rfkill_root), (true, false));
+
+        // 4. wlan0 connected (operstate == "up") -> Connected
+        fs::write(wlan0.join("operstate"), "up\n").unwrap();
+        assert_eq!(probe_wifi_state_in(&net_root, &rfkill_root), (true, true));
+
+        // 5. rfkill soft-blocked overrides everything -> Off
+        fs::write(rf0.join("soft"), "1\n").unwrap();
+        assert_eq!(probe_wifi_state_in(&net_root, &rfkill_root), (false, false));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn system_status_wifi_status_maps_all_three_states() {
+        let mut sys = SystemStatus::snapshot_mock();
+        assert_eq!(sys.wifi_status(), WifiStatus::Connected);
+
+        sys.wifi_up = false;
+        sys.wifi_enabled = true;
+        assert_eq!(sys.wifi_status(), WifiStatus::Disconnected);
+
+        sys.wifi_enabled = false;
+        assert_eq!(sys.wifi_status(), WifiStatus::Off);
+    }
 
     #[test]
     fn rk817_perceptual_volume_curve_is_monotonic_and_audible_at_20_pct() {

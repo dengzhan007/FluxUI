@@ -15,7 +15,7 @@ use super::state::{
     CloudSyncStage, DiscSelectState, EmmcHookModalState, EmmcHookStatus, NetworkPage,
     SearchFocus, SearchModalState, StartQuickModalState, visible_window,
 };
-use super::sysinfo::SystemStatus;
+use super::sysinfo::{SystemStatus, WifiStatus};
 use crate::canvas::{
     Canvas, DecodedImage, SCREEN_H, SCREEN_W, blend_pixel, parse_hex_color, with_alpha,
 };
@@ -2194,12 +2194,14 @@ fn render_layout_status_bar(
     }
 
     if rx - 22 >= x {
-        let wifi_col = if sys.wifi_up {
-            pal.accent
-        } else {
-            with_alpha(pal.txt_subtle, 105)
-        };
-        draw_wifi_icon(canvas, rx - 11, cy + 8, 1.0, wifi_col, sys.wifi_up);
+        draw_status_bar_wifi_icon(
+            canvas,
+            rx - 11,
+            cy + 8,
+            pal.accent,
+            pal.txt_subtle,
+            sys.wifi_status(),
+        );
     }
 }
 
@@ -3675,18 +3677,36 @@ fn render_status_cluster(
         rx -= 16;
     }
 
-    let wifi_col = if sys.wifi_up {
-        accent
-    } else {
-        with_alpha(txt_subtle, 105)
-    };
-    draw_wifi_icon(canvas, rx - 11, 35, 1.0, wifi_col, sys.wifi_up);
+    draw_status_bar_wifi_icon(canvas, rx - 11, 35, accent, txt_subtle, sys.wifi_status());
     let _ = (state, badge_bg);
 }
 
 /// Crisp anti-aliased fan-shaped Wi-Fi icon (bottom dot + 3 concentric 90° upward arcs).
 /// `cx` is horizontal center; `bottom_y` is the baseline near the bottom of the dot.
 /// When `connected == false`, draws a subtle diagonal slash across the muted fan.
+/// Render the status bar Wi-Fi icon using the 3-state model:
+/// - `WifiStatus::Off`: draw nothing.
+/// - `WifiStatus::Disconnected`: draw muted Wi-Fi fan with diagonal slash.
+/// - `WifiStatus::Connected`: draw normal accent Wi-Fi signal icon.
+fn draw_status_bar_wifi_icon(
+    canvas: &mut Canvas,
+    cx: i32,
+    bottom_y: i32,
+    accent: u32,
+    txt_subtle: u32,
+    status: WifiStatus,
+) {
+    match status {
+        WifiStatus::Off => {}
+        WifiStatus::Disconnected => {
+            draw_wifi_icon(canvas, cx, bottom_y, 1.0, with_alpha(txt_subtle, 150), false);
+        }
+        WifiStatus::Connected => {
+            draw_wifi_icon(canvas, cx, bottom_y, 1.0, accent, true);
+        }
+    }
+}
+
 fn draw_wifi_icon(
     canvas: &mut Canvas,
     cx: i32,
@@ -5918,6 +5938,146 @@ mod tests {
         assert!(!state.bg_cache_get(0, 2, 0, 0, &mut buf));
         assert!(state.bg_cache_get(0, 1, 0, 0, &mut buf));
         assert!(state.bg_cache_get(0, 7, 0, 0, &mut buf));
+    }
+
+    #[test]
+    fn status_bar_wifi_icon_hides_when_off_slashes_when_disconnected_and_lights_when_connected() {
+        let catalog = PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
+            .expect("valid platforms.toml");
+        let state = AppState::new_for_snapshot(catalog);
+        let theme = state.theme().clone();
+        let pal = LayoutPalette {
+            bg_top: 0xFF0D_1016,
+            bg_bot: 0xFF08_0A0E,
+            surface: 0xFF1B_212E,
+            card_bg: 0xFF13_1720,
+            txt_main: 0xFFF4_F6FA,
+            txt_subtle: 0xFF9B_A5B7,
+            badge_bg: 0xFF23_2A39,
+            divider: 0xFF26_2E3F,
+            accent: 0xFF38_BDF8,
+            platform_color: 0xFF22_C55E,
+            hairline: 0x1AFF_FFFF,
+        };
+        let status_el = LayoutElement {
+            kind: ElementKind::StatusBar,
+            rect: LayoutRect::new(720, 8, 280, 40),
+            ..LayoutElement::default()
+        };
+
+        let make_sys = |enabled: bool, up: bool| {
+            let mut s = SystemStatus::snapshot_mock();
+            s.time_str.clear();
+            s.battery_pct = None;
+            s.wifi_enabled = enabled;
+            s.wifi_up = up;
+            s
+        };
+
+        // Classic status cluster
+        let mut c_off = Canvas::new();
+        c_off.pixels.fill(0xFF00_0000);
+        render_status_cluster(
+            &mut c_off,
+            &theme,
+            &state,
+            &make_sys(false, false),
+            pal.badge_bg,
+            pal.txt_main,
+            pal.txt_subtle,
+            pal.accent,
+        );
+        assert!(
+            c_off.pixels.iter().all(|&p| p == 0xFF00_0000),
+            "classic status bar must draw nothing when Wi-Fi is Off"
+        );
+
+        let mut c_disc = Canvas::new();
+        c_disc.pixels.fill(0xFF00_0000);
+        render_status_cluster(
+            &mut c_disc,
+            &theme,
+            &state,
+            &make_sys(true, false),
+            pal.badge_bg,
+            pal.txt_main,
+            pal.txt_subtle,
+            pal.accent,
+        );
+        assert!(
+            c_disc.pixels.iter().any(|&p| p != 0xFF00_0000),
+            "classic status bar must draw slashed Wi-Fi icon when enabled but disconnected"
+        );
+
+        let mut c_conn = Canvas::new();
+        c_conn.pixels.fill(0xFF00_0000);
+        render_status_cluster(
+            &mut c_conn,
+            &theme,
+            &state,
+            &make_sys(true, true),
+            pal.badge_bg,
+            pal.txt_main,
+            pal.txt_subtle,
+            pal.accent,
+        );
+        assert!(
+            c_conn.pixels.iter().any(|&p| p != 0xFF00_0000),
+            "classic status bar must draw signal Wi-Fi icon when connected"
+        );
+        assert_ne!(
+            c_disc.pixels, c_conn.pixels,
+            "disconnected and connected status bar Wi-Fi icons must differ"
+        );
+
+        // Declarative layout status bar
+        let mut l_off = Canvas::new();
+        l_off.pixels.fill(0xFF00_0000);
+        render_layout_status_bar(
+            &mut l_off,
+            &theme,
+            &make_sys(false, false),
+            &status_el,
+            &pal,
+            720,
+            8,
+            280,
+            40,
+        );
+        assert!(
+            l_off.pixels.iter().all(|&p| p == 0xFF00_0000),
+            "declarative status bar must draw nothing when Wi-Fi is Off"
+        );
+
+        let mut l_disc = Canvas::new();
+        l_disc.pixels.fill(0xFF00_0000);
+        render_layout_status_bar(
+            &mut l_disc,
+            &theme,
+            &make_sys(true, false),
+            &status_el,
+            &pal,
+            720,
+            8,
+            280,
+            40,
+        );
+        let mut l_conn = Canvas::new();
+        l_conn.pixels.fill(0xFF00_0000);
+        render_layout_status_bar(
+            &mut l_conn,
+            &theme,
+            &make_sys(true, true),
+            &status_el,
+            &pal,
+            720,
+            8,
+            280,
+            40,
+        );
+        assert!(l_disc.pixels.iter().any(|&p| p != 0xFF00_0000));
+        assert!(l_conn.pixels.iter().any(|&p| p != 0xFF00_0000));
+        assert_ne!(l_disc.pixels, l_conn.pixels);
     }
 
     #[test]
