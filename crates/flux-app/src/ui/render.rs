@@ -265,7 +265,7 @@ fn render_frame_with_net_inner(
         }
 
         // 3. Main Two-Column Layout (y = 66..698)
-        let t_list = timing.as_ref().map(|_| Instant::now());
+        let mut t_list = timing.as_ref().map(|_| Instant::now());
         let ratio = theme.list_ratio.clamp(0.46, 0.56);
         let base_left_x = 32;
         let left_w = ((SCREEN_W as f32 - 92.0) * ratio) as i32;
@@ -499,7 +499,12 @@ fn render_frame_with_net_inner(
                 }
             }
 
+            if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_list.take()) {
+                t.list_ms += t0.elapsed().as_millis() as u64;
+            }
+
             if theme.show_media_stage {
+                let t_stage = timing.as_ref().map(|_| Instant::now());
                 match browse_items.get(state.game_idx).cloned() {
                     Some(BrowseItem::Folder {
                         name,
@@ -568,11 +573,15 @@ fn render_frame_with_net_inner(
                         let stage_w = right_w;
                         let stage_h = 424;
 
-                        let cover_ptr = game
-                            .cover_path
-                            .as_ref()
-                            .and_then(|p| state.get_cover(p))
-                            .map(|img| img as *const DecodedImage);
+                        let cover_ptr = game.cover_path.as_ref().and_then(|p| {
+                            let t_cov = timing.as_ref().map(|_| Instant::now());
+                            let img = state.get_cover(p).map(|img| img as *const DecodedImage);
+                            if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_cov) {
+                                t.cover_ms += t0.elapsed().as_millis() as u64;
+                                t.cover_count += 1;
+                            }
+                            img
+                        });
 
                         if let Some(ptr) = cover_ptr {
                             let img = unsafe { &*ptr };
@@ -822,6 +831,9 @@ fn render_frame_with_net_inner(
                     }
                     None => {}
                 }
+                if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_stage) {
+                    t.stage_ms += t0.elapsed().as_millis() as u64;
+                }
             }
         } else {
             canvas.draw_text(left_x, content_y + 32, theme.scaled_font(36), page_txt_main, left_w, "准备好装入游戏");
@@ -868,6 +880,11 @@ fn render_frame_with_net_inner(
             canvas.draw_text(cx + 28, cy + 226, card_info_sz, page_txt_subtle, cw - 56, "evdev 全按键 · UART1 摇杆灯");
             canvas.draw_text(cx + 28, cy + 264, card_info_sz, accent, cw - 56, "支持 Web 强调色与平台壁纸");
         }
+
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_list.take()) {
+            t.list_ms += t0.elapsed().as_millis() as u64;
+        }
+        let t_rest = timing.as_ref().map(|_| Instant::now());
 
         // 4. Bottom Physical Keycap Bar (left) + Fixed-Width Suspended Game Pill (bottom-right)
         if theme.show_key_hints {
@@ -932,8 +949,12 @@ fn render_frame_with_net_inner(
                 &susp.game_title,
             );
         }
+        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_rest) {
+            t.rest_ms += t0.elapsed().as_millis() as u64;
+        }
     }
 
+    let t_overlays = timing.as_ref().map(|_| Instant::now());
     // Shared toast notification (visible over both classic and declarative layouts)
     if let Some((msg, _)) = &state.status_msg {
         let toast_sz = theme.scaled_font(20);
@@ -1297,6 +1318,13 @@ fn render_frame_with_net_inner(
             accent,
         );
         canvas.reset_draw_transform();
+    }
+
+    if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_overlays) {
+        t.rest_ms += t0.elapsed().as_millis() as u64;
+    }
+    if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_total) {
+        t.total_ms = t0.elapsed().as_millis() as u64;
     }
 }
 
