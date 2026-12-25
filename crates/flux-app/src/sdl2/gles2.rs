@@ -2586,18 +2586,19 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             draw_overlay: bool,
             color: DisplayColorUniforms,
         ) -> Result<(), String> {
-            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
-            (self.gl.disable)(GL_BLEND);
-            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
-            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
-
             let dst_w = self.win_w.max(1) as usize;
             let dst_h = self.win_h.max(1) as usize;
             let mut active_tex: Option<c_uint> = None;
             let mut active_rect: Option<(usize, usize, usize, usize)> = None;
             let mut sw_i32: i32 = 0;
             let mut sh_i32: i32 = 0;
+            let mut glow_ready = false;
+            let mut four_pass_tex: Option<c_uint> = None;
 
+            // Phase A: Execute ALL off-screen FBO passes (GhostPass, GlowPass blur,
+            // FourPass passes 0..3) BEFORE binding/clearing FBO 0. On Mali-G52 TBDR
+            // this guarantees FBO 0 is resolved in a single uninterrupted render pass
+            // with zero mid-frame tile-store/tile-load round-trips to DRAM.
             if src_w > 0 && src_h > 0 && src_pixels.len() >= src_w * src_h {
                 let sw = src_w as i32;
                 let sh = src_h as i32;
@@ -2635,7 +2636,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     );
                 }
 
-                // Stage 2: Optional source-resolution GPU frame blending (Mix / Ghosting).
+                // Stage 1: Optional source-resolution GPU frame blending (Mix / Ghosting).
                 let blended_tex = if let Some(keep) = frame_blend.keep_factors(lcd_response) {
                     self.ensure_ghost_pass();
                     if let Some(ghost) = self.ghost_pass.as_mut() {
@@ -2656,28 +2657,46 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 active_tex = Some(blended_tex);
                 active_rect = Some(rect);
 
-                // Stage 3: Main game shader (FourPass or single-pass GAME_FRAGMENT_SHADER_SRC).
-                let drew_four_pass = if filter == VideoFilter::FourPass {
+                // Stage 2: Optional downsampled 3x3 glow blur FBO (prepared off-screen).
+                let has_margins =
+                    rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
+                if reflective_bezel && has_margins {
+                    self.ensure_glow_pass();
+                    if let Some(glow) = self.glow_pass.as_mut() {
+                        glow_ready = glow.prepare_blur(&self.gl, blended_tex, sw, sh);
+                    }
+                }
+
+                // Stage 3: Optional FourPass off-screen passes 0..3.
+                if filter == VideoFilter::FourPass {
                     self.ensure_four_pass();
                     if let Some(fp) = self.four_pass.as_mut() {
-                        fp.draw(
-                            &self.gl,
-                            blended_tex,
-                            sw,
-                            sh,
-                            rect,
-                            self.win_w,
-                            self.win_h,
-                            color,
-                        )
-                    } else {
-                        false
+                        four_pass_tex = fp.prepare_offscreen(&self.gl, blended_tex, sw, sh);
                     }
-                } else {
-                    false
-                };
+                }
+            }
 
-                if !drew_four_pass {
+            // Phase B: Bind and clear FBO 0 ONCE, then draw game -> bezel -> glow -> overlay
+            // in a single uninterrupted TBDR render pass.
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            (self.gl.disable)(GL_BLEND);
+            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            if let (Some(blended_tex), Some(rect)) = (active_tex, active_rect) {
+                if let (Some(fp_tex), Some(fp)) = (four_pass_tex, self.four_pass.as_ref()) {
+                    fp.draw_final(
+                        &self.gl,
+                        fp_tex,
+                        sw_i32,
+                        sh_i32,
+                        rect,
+                        self.win_w,
+                        self.win_h,
+                        color,
+                    );
+                } else {
                     // Ensure GameShader BEFORE binding blended_tex to GL_TEXTURE0 because
                     // GameShader::new binds paper_tex_id during initial upload.
                     self.ensure_game_shader()?;
@@ -2759,31 +2778,16 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 (self.gl.disable)(GL_BLEND);
             }
 
-            // Stage 5: Optional 2-pass screen glow (drawn AFTER bezel so glow spills through
-            // transparent bezel holes or open margins, BEFORE HUD/shader-panel overlay).
-            if let (Some(src_tex), Some(rect)) = (active_tex, active_rect) {
-                let has_margins =
-                    rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
-                if reflective_bezel && has_margins {
-                    self.ensure_glow_pass();
-                    if let Some(glow) = self.glow_pass.as_mut() {
-                        let mask = if show_bezel {
-                            Some(self.bezel_tex_id)
-                        } else {
-                            None
-                        };
-                        glow.draw(
-                            &self.gl,
-                            src_tex,
-                            sw_i32,
-                            sh_i32,
-                            rect,
-                            self.win_w,
-                            self.win_h,
-                            mask,
-                            color,
-                        );
-                    }
+            // Stage 5: Optional screen glow reflection (uses pre-blurred FBO from Phase A,
+            // drawn AFTER bezel with zero FBO switch).
+            if glow_ready {
+                if let (Some(rect), Some(glow)) = (active_rect, self.glow_pass.as_ref()) {
+                    let mask = if show_bezel {
+                        Some(self.bezel_tex_id)
+                    } else {
+                        None
+                    };
+                    glow.draw_reflect(&self.gl, rect, self.win_w, self.win_h, mask, color);
                 }
             }
 
