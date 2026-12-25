@@ -391,6 +391,12 @@ pub fn run_ui(
     let boot_handoff = boot_fx::capture_linux_fb0();
     clear_linux_fb0();
     boot_timing.mark_fb0();
+    // Overlap CPU-side Canvas font/buffer init (~269ms) and AppState catalog/theme/ROM scan (~330ms)
+    // with SDL2 dlopen + KMSDRM/GLES init + handoff_present (~1330ms) on RK3562's spare cores.
+    let canvas_handle = std::thread::spawn(Canvas::new);
+    let games_dir_bg = games_dir.clone();
+    let state_handle = std::thread::spawn(move || AppState::new(catalog, games_dir_bg));
+
     let mut sdl_slot = Some(SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?);
     let handoff_present_ms = if let Some(ref handoff) = boot_handoff {
         let t_hp = Instant::now();
@@ -400,10 +406,14 @@ pub fn run_ui(
         0
     };
     boot_timing.mark_sdl();
-    let mut canvas = Canvas::new();
+    let mut canvas = canvas_handle
+        .join()
+        .map_err(|_| "FluxUI boot canvas thread panicked".to_string())?;
     boot_timing.mark_canvas();
     let led = LedClient::from_env();
-    let mut state = AppState::new(catalog, games_dir.clone());
+    let mut state = state_handle
+        .join()
+        .map_err(|_| "FluxUI boot state thread panicked".to_string())?;
     boot_timing.mark_state();
     state.apply_theme_assets(&mut canvas);
     boot_timing.mark_assets();
