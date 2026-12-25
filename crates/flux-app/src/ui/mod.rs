@@ -662,6 +662,7 @@ pub fn run_ui(
         dirty_frames = 1;
     }
     drop(boot_handoff);
+    canvas.spawn_background_font_preread();
     hwctrl::apply_perf_profile_for_context(
         state.user_prefs.perf_profile,
         None,
