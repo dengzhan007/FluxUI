@@ -1274,7 +1274,9 @@ mod unix_gles2 {
             ok
         }
 
-        /// Blend `input_tex` against the previous frame and return the blended texture ID.
+        /// Blend `input_tex` against the previous frame into an off-screen ping-pong FBO
+        /// before FBO 0 is bound, and return the blended texture ID. Clears the FBO before
+        /// drawing so Mali-G52 TBDR skips DRAM tile-load.
         unsafe fn apply(
             &mut self,
             gl: &GlFns,
@@ -1298,14 +1300,11 @@ mod unix_gles2 {
                 input_tex
             };
 
-            let mut prev_fb: c_int = 0;
-            let mut prev_vp = [0 as c_int; 4];
-            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
-            (gl.get_integerv)(GL_VIEWPORT, prev_vp.as_mut_ptr());
-
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[write_idx]);
             (gl.viewport)(0, 0, w, h);
             (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
             (gl.use_program)(self.program);
 
             (gl.active_texture)(GL_TEXTURE0);
@@ -1318,6 +1317,8 @@ mod unix_gles2 {
 
             (gl.active_texture)(GL_TEXTURE1);
             (gl.bind_texture)(GL_TEXTURE_2D, prev_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             if self.loc_prev >= 0 {
                 (gl.uniform_1i)(self.loc_prev, 1);
             }
@@ -1328,8 +1329,6 @@ mod unix_gles2 {
             draw_quad_raw(gl, self.loc_pos, self.loc_uv, &FBO_COPY_VERTS);
 
             (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
-            (gl.viewport)(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
 
             self.read_idx = write_idx;
             self.primed = true;
