@@ -1308,6 +1308,10 @@ impl SdlVideo {
         0
     }
 
+    pub fn open_timing(&self) -> SdlOpenTiming {
+        SdlOpenTiming::default()
+    }
+
     pub fn hw_render_host(&self) -> flux_libretro::HwRenderHost {
         flux_libretro::HwRenderHost {
             active_gles_major: 0,
