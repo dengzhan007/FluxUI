@@ -431,6 +431,61 @@ fn collect_boot_prewarm_text(state: &AppState) -> String {
     out
 }
 
+const DEFAULT_BOOT_GLYPHS_CACHE_PATH: &str = "/mnt/sdcard/.fluxui/boot_glyphs.txt";
+const MAX_BOOT_GLYPHS_CACHE_BYTES: usize = 8 * 1024;
+
+fn boot_glyphs_cache_path() -> PathBuf {
+    std::env::var_os("FLUXUI_BOOT_GLYPHS_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BOOT_GLYPHS_CACHE_PATH))
+}
+
+fn load_boot_prewarm_text_from_path(path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    if raw.len() <= MAX_BOOT_GLYPHS_CACHE_BYTES {
+        raw
+    } else {
+        raw.chars().take(MAX_BOOT_GLYPHS_CACHE_BYTES / 4).collect()
+    }
+}
+
+fn load_cached_boot_prewarm_text() -> String {
+    load_boot_prewarm_text_from_path(&boot_glyphs_cache_path())
+}
+
+fn save_boot_prewarm_text_to_path(path: &Path, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if std::fs::read_to_string(path).is_ok_and(|existing| existing == text) {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn spawn_save_cached_boot_prewarm_text(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    let path = boot_glyphs_cache_path();
+    let _ = std::thread::Builder::new()
+        .name("flux-glyph-cache".to_string())
+        .spawn(move || {
+            save_boot_prewarm_text_to_path(&path, &text);
+        });
+}
+
 pub fn run_ui(
     catalog: PlatformCatalog,
     base_platforms_path: PathBuf,
@@ -466,23 +521,14 @@ pub fn run_ui(
             }
         },
     )?);
-    let mut state_ready: Option<AppState> = None;
     if defer_canvas_to_handoff {
-        // AppState::new() started right after dlopen and finishes well within sdl_open (~2ms join);
-        // join it now so Canvas::prewarm_boot_glyphs() also faults the exact visible first-screen
-        // game titles and platform names during handoff_present instead of stalling first_render.
-        let state_now = match state_handle.take() {
-            Some(h) => h
-                .join()
-                .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
-            None => {
-                let (cat, gdir) = boot_inputs.take().unwrap();
-                AppState::new(cat, gdir)
-            }
-        };
-        let boot_text = collect_boot_prewarm_text(&state_now);
-        state_ready = Some(state_now);
-        canvas_handle = Some(std::thread::spawn(move || {
+        // Do not join `state_handle` before `handoff_present`: on cold TF-card boot,
+        // `AppState::new()` takes ~150-165ms longer than `sdl_open`, so joining it here
+        // stalls `handoff_present` serially. Instead, read the ~100-byte cached first-screen
+        // glyph set inside the canvas worker thread so both `AppState::new()` and glyph
+        // prewarming overlap with the KMSDRM `handoff_present` window.
+        canvas_handle = Some(std::thread::spawn(|| {
+            let boot_text = load_cached_boot_prewarm_text();
             Canvas::new_with_boot_text(&boot_text)
         }));
     }
@@ -502,17 +548,14 @@ pub fn run_ui(
     };
     boot_timing.mark_canvas();
     let led = LedClient::from_env();
-    let mut state = match state_ready {
-        Some(s) => s,
-        None => match state_handle {
-            Some(h) => h
-                .join()
-                .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
-            None => {
-                let (cat, gdir) = boot_inputs.take().unwrap();
-                AppState::new(cat, gdir)
-            }
-        },
+    let mut state = match state_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| "FluxUI boot state thread panicked".to_string())?,
+        None => {
+            let (cat, gdir) = boot_inputs.take().unwrap();
+            AppState::new(cat, gdir)
+        }
     };
     boot_timing.mark_state();
     state.apply_theme_assets(&mut canvas);
@@ -732,6 +775,7 @@ pub fn run_ui(
         dirty_frames = 1;
     }
     drop(boot_handoff);
+    spawn_save_cached_boot_prewarm_text(collect_boot_prewarm_text(&state));
     canvas.spawn_background_font_preread();
     hwctrl::apply_perf_profile_for_context(
         state.user_prefs.perf_profile,
