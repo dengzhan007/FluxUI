@@ -26,6 +26,15 @@ pub struct GlesInitTiming {
     pub total_ms: u64,
 }
 
+/// Downsampled blur FBO dimensions for `GlowPass`: half source resolution clamped to
+/// `[16..=120] x [16..=90]`. Cuts 3x3 box-blur texel fetches 4x-16x on Mali-G52 while
+/// producing a wider, smoother edge-spill glow.
+pub(crate) fn glow_blur_dimensions(src_w: i32, src_h: i32) -> (i32, i32) {
+    let w = (src_w.max(1) / 2).clamp(16, 120);
+    let h = (src_h.max(1) / 2).clamp(16, 90);
+    (w, h)
+}
+
 const SHADER_CACHE_MAGIC: &[u8; 8] = b"FXSB0001";
 const MAX_SHADER_BINARY_BYTES: usize = 4 * 1024 * 1024;
 
