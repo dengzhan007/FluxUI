@@ -301,6 +301,23 @@ pub(crate) fn decode_fb0_xrgb8888_bytes(
         return None;
     }
 
+    // Fast path on little-endian targets: native 32bpp XRGB8888 ([B, G, R, X])
+    // already matches `0xXXRRGGBB` as `u32`; bulk `memcpy` + alpha mask avoids
+    // 3 MB pre-zeroing and per-byte shifts on write-combined framebuffer reads.
+    #[cfg(target_endian = "little")]
+    if fb_w == SCREEN_W && fb_h == SCREEN_H && stride_bytes == SCREEN_W * 4 {
+        let count = SCREEN_W * SCREEN_H;
+        let mut out = Vec::<u32>::with_capacity(count);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, needed);
+            out.set_len(count);
+        }
+        for px in &mut out {
+            *px |= 0xFF00_0000;
+        }
+        return Some(out);
+    }
+
     let mut out = vec![0xFF00_0000u32; SCREEN_W * SCREEN_H];
     if fb_w == SCREEN_W && fb_h == SCREEN_H {
         for y in 0..SCREEN_H {
@@ -338,6 +355,7 @@ pub(crate) fn capture_linux_fb0() -> Option<Vec<u32>> {
     #[cfg(target_os = "linux")]
     {
         use std::io::Read;
+        use std::os::unix::io::AsRawFd;
 
         if let Ok(bpp_str) = std::fs::read_to_string("/sys/class/graphics/fb0/bits_per_pixel") {
             if bpp_str.trim().parse::<u32>().ok() != Some(32) {
@@ -372,6 +390,28 @@ pub(crate) fn capture_linux_fb0() -> Option<Vec<u32>> {
 
         let total = stride_bytes.checked_mul(fb_h)?;
         let mut f = std::fs::File::open("/dev/fb0").ok()?;
+
+        // Prefer read-only `mmap` over `read()` so we skip the intermediate 3 MB
+        // kernel `fb_read` buffer and let libc `memcpy` use wide NEON loads on ARM64.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped != libc::MAP_FAILED {
+            let slice = unsafe { std::slice::from_raw_parts(mapped as *const u8, total) };
+            let decoded = decode_fb0_xrgb8888_bytes(slice, fb_w, fb_h, stride_bytes);
+            unsafe {
+                let _ = libc::munmap(mapped, total);
+            }
+            return decoded;
+        }
+
         let mut buf = vec![0u8; total];
         f.read_exact(&mut buf).ok()?;
         decode_fb0_xrgb8888_bytes(&buf, fb_w, fb_h, stride_bytes)
@@ -516,5 +556,28 @@ mod tests {
         assert!(decode_fb0_xrgb8888_bytes(&raw[..10], 2, 2, 12).is_none());
         assert!(decode_fb0_xrgb8888_bytes(&raw, 0, 2, 12).is_none());
         assert!(decode_fb0_xrgb8888_bytes(&raw, 2, 2, 4).is_none());
+    }
+
+    #[test]
+    fn decode_fb0_xrgb8888_bytes_fast_path_matches_full_canvas() {
+        let stride = SCREEN_W * 4;
+        let mut raw = vec![0u8; stride * SCREEN_H];
+        // First pixel: B=0x56, G=0x34, R=0x12, X=0x00 -> 0xFF12_3456
+        raw[0] = 0x56;
+        raw[1] = 0x34;
+        raw[2] = 0x12;
+        raw[3] = 0x00;
+        // Last pixel: B=0xCC, G=0xBB, R=0xAA, X=0x77 -> 0xFFAA_BBCC
+        let last = (SCREEN_W * SCREEN_H - 1) * 4;
+        raw[last] = 0xCC;
+        raw[last + 1] = 0xBB;
+        raw[last + 2] = 0xAA;
+        raw[last + 3] = 0x77;
+
+        let decoded =
+            decode_fb0_xrgb8888_bytes(&raw, SCREEN_W, SCREEN_H, stride).expect("valid full fb0");
+        assert_eq!(decoded.len(), SCREEN_W * SCREEN_H);
+        assert_eq!(decoded[0], 0xFF12_3456);
+        assert_eq!(decoded[SCREEN_W * SCREEN_H - 1], 0xFFAA_BBCC);
     }
 }
