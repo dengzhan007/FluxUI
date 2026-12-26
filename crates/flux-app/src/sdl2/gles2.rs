@@ -222,9 +222,10 @@ pub(crate) fn decode_program_binary_cache(
     Some((format, bytes[24..24 + len].to_vec()))
 }
 
-pub(crate) fn shader_cache_file_path_from(
+pub(crate) fn shader_cache_named_file_path_from(
     env_override: Option<&str>,
     sdcard_exists: bool,
+    filename: &str,
 ) -> Option<std::path::PathBuf> {
     if let Some(raw) = env_override {
         let trimmed = raw.trim();
@@ -232,7 +233,7 @@ pub(crate) fn shader_cache_file_path_from(
             return None;
         }
         if !trimmed.is_empty() {
-            return Some(std::path::PathBuf::from(trimmed).join("ui_shader_v1.bin"));
+            return Some(std::path::PathBuf::from(trimmed).join(filename));
         }
     }
     let dir = if sdcard_exists {
@@ -240,14 +241,21 @@ pub(crate) fn shader_cache_file_path_from(
     } else {
         std::env::temp_dir().join("fluxui-shader-cache")
     };
-    Some(dir.join("ui_shader_v1.bin"))
+    Some(dir.join(filename))
+}
+
+pub(crate) fn shader_cache_file_path_from(
+    env_override: Option<&str>,
+    sdcard_exists: bool,
+) -> Option<std::path::PathBuf> {
+    shader_cache_named_file_path_from(env_override, sdcard_exists, "ui_shader_v1.bin")
 }
 
 #[cfg(unix)]
-fn shader_cache_file_path() -> Option<std::path::PathBuf> {
+fn shader_cache_named_file_path(filename: &str) -> Option<std::path::PathBuf> {
     let env_val = std::env::var("FLUXUI_SHADER_CACHE_DIR").ok();
     let sdcard_exists = std::path::Path::new("/mnt/sdcard").is_dir();
-    shader_cache_file_path_from(env_val.as_deref(), sdcard_exists)
+    shader_cache_named_file_path_from(env_val.as_deref(), sdcard_exists, filename)
 }
 
 #[cfg(test)]
@@ -290,6 +298,12 @@ mod shader_cache_tests {
         assert_eq!(
             shader_cache_file_path_from(None, true),
             Some(std::path::PathBuf::from("/mnt/sdcard/.fluxui/shader-cache/ui_shader_v1.bin"))
+        );
+        assert_eq!(
+            shader_cache_named_file_path_from(None, true, "game_shader_v1.bin"),
+            Some(std::path::PathBuf::from(
+                "/mnt/sdcard/.fluxui/shader-cache/game_shader_v1.bin"
+            ))
         );
     }
 }
@@ -927,16 +941,20 @@ mod unix_gles2 {
         Ok(program)
     }
 
-    /// Load the compiled UI fullscreen shader program from persistent disk cache via
-    /// `glProgramBinary` (GLES 3.0 core or `OES_get_program_binary`), falling back cleanly
-    /// to source compilation on miss, driver/source mismatch, or corrupt cache file.
-    unsafe fn load_or_compile_ui_program(
+    /// Load a compiled shader program from persistent disk cache via `glProgramBinary`
+    /// (GLES 3.0 core or `OES_get_program_binary`), falling back cleanly to source
+    /// compilation on miss, driver/source mismatch, or corrupt cache file.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn load_or_compile_cached_program(
         lib: &Library,
         gl: &GlFns,
         proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
         gpu_vendor: &str,
         gpu_renderer: &str,
         gpu_version: &str,
+        vert_src: &str,
+        frag_src: &str,
+        cache_filename: &str,
     ) -> Result<(c_uint, bool), String> {
         type GlCreateProgramFn = unsafe extern "C" fn() -> c_uint;
         type GlGetProgramivFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_int);
@@ -989,7 +1007,7 @@ mod unix_gles2 {
             && gl_program_binary.is_some()
             && gl_get_program_binary.is_some()
         {
-            shader_cache_file_path()
+            shader_cache_named_file_path(cache_filename)
         } else {
             None
         };
@@ -997,8 +1015,8 @@ mod unix_gles2 {
             gpu_vendor,
             gpu_renderer,
             gpu_version,
-            VERTEX_SHADER_SRC,
-            UI_FRAGMENT_SHADER_SRC,
+            vert_src,
+            frag_src,
         );
 
         let create_prog: Symbol<GlCreateProgramFn> =
@@ -1030,8 +1048,8 @@ mod unix_gles2 {
 
         let program = compile_program_with_retrievable(
             lib,
-            VERTEX_SHADER_SRC,
-            UI_FRAGMENT_SHADER_SRC,
+            vert_src,
+            frag_src,
             if cache_path.is_some() {
                 gl_program_parameteri
             } else {
@@ -2171,7 +2189,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
     }
 
     impl GameShader {
-        unsafe fn new(lib: &Library, gl: &GlFns) -> Result<Self, String> {
+        unsafe fn new(
+            lib: &Library,
+            gl: &GlFns,
+            proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+            gpu_vendor: &str,
+            gpu_renderer: &str,
+            gpu_version: &str,
+        ) -> Result<(Self, bool), String> {
             type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             let get_attrib: Symbol<GlGetAttribLocFn> =
@@ -2179,7 +2204,17 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
 
-            let program = compile_program(lib, VERTEX_SHADER_SRC, GAME_FRAGMENT_SHADER_SRC)?;
+            let (program, cached) = load_or_compile_cached_program(
+                lib,
+                gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
+                VERTEX_SHADER_SRC,
+                GAME_FRAGMENT_SHADER_SRC,
+                "game_shader_v1.bin",
+            )?;
             let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
             let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
             let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
@@ -2215,23 +2250,26 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 paper_rgba.as_ptr() as *const c_void,
             );
 
-            Ok(Self {
-                program,
-                loc_pos,
-                loc_uv,
-                loc_tex,
-                loc_paper,
-                loc_filter,
-                loc_src_size,
-                loc_dst_size,
-                loc_bcsh,
-                loc_tint,
-                loc_handheld_mode,
-                loc_gb_palette,
-                loc_is_rgba,
-                loc_uv_max,
-                paper_tex_id,
-            })
+            Ok((
+                Self {
+                    program,
+                    loc_pos,
+                    loc_uv,
+                    loc_tex,
+                    loc_paper,
+                    loc_filter,
+                    loc_src_size,
+                    loc_dst_size,
+                    loc_bcsh,
+                    loc_tint,
+                    loc_handheld_mode,
+                    loc_gb_palette,
+                    loc_is_rgba,
+                    loc_uv_max,
+                    paper_tex_id,
+                },
+                cached,
+            ))
         }
 
         unsafe fn destroy(&self, gl: &GlFns) {
@@ -2285,6 +2323,10 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
     pub struct Gles2Pipeline {
         lib: Library,
         gl: GlFns,
+        proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+        gpu_vendor: String,
+        gpu_renderer: String,
+        gpu_version: String,
         init_timing: GlesInitTiming,
         // UI full-canvas pipeline (ping-pong textures avoid Mali-G52 upload stalls)
         tex_ids: [c_uint; 2],
@@ -2388,13 +2430,16 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
 
-            let (program, ui_shader_cached) = load_or_compile_ui_program(
+            let (program, ui_shader_cached) = load_or_compile_cached_program(
                 &lib,
                 &gl,
                 proc_addr,
                 &gpu_vendor,
                 &gpu_renderer,
                 &gpu_version,
+                VERTEX_SHADER_SRC,
+                UI_FRAGMENT_SHADER_SRC,
+                "ui_shader_v1.bin",
             )?;
             let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
             let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
@@ -2455,6 +2500,10 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             Ok(Self {
                 lib,
                 gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
                 init_timing: GlesInitTiming {
                     dlopen_ms,
                     ui_shader_ms,
@@ -2504,10 +2553,18 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         unsafe fn ensure_game_shader(&mut self) -> Result<(), String> {
             if self.game_shader.is_none() {
                 let t0 = std::time::Instant::now();
-                let shader = GameShader::new(&self.lib, &self.gl)?;
+                let (shader, cached) = GameShader::new(
+                    &self.lib,
+                    &self.gl,
+                    self.proc_addr,
+                    &self.gpu_vendor,
+                    &self.gpu_renderer,
+                    &self.gpu_version,
+                )?;
                 eprintln!(
-                    "FluxUI GPU: lazy GameShader compiled in {}ms",
-                    t0.elapsed().as_millis()
+                    "FluxUI GPU: lazy GameShader loaded in {}ms (cache={})",
+                    t0.elapsed().as_millis(),
+                    if cached { "hit" } else { "miss" }
                 );
                 self.game_shader = Some(shader);
             }
