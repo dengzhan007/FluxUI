@@ -176,10 +176,12 @@ pub(crate) fn play_custom_boot_animation(
     audio_slot: &mut Option<flux_audio::AudioEngine>,
     audio_enabled: bool,
 ) -> Option<Vec<u32>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let (clip_dir, manifest, skippable) =
         flux_web::bios_pack::load_active_boot_anim_with_options(games_dir)?;
-    let fps = manifest.fps.clamp(5, 30) as u64;
-    let frame_budget_us = 1_000_000 / fps;
+    let fps = manifest.fps.clamp(5, 60) as u64;
     let frame_count = manifest.frame_count.max(1) as usize;
 
     let audio_pcm: Option<Vec<i16>> = if audio_enabled {
@@ -191,27 +193,113 @@ pub(crate) fn play_custom_boot_animation(
         None
     };
 
+    let bin_path = clip_dir.join(flux_web::bios_pack::BOOT_ANIM_BIN_FILENAME);
+    let is_bin = bin_path.is_file();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize, Vec<u32>)>(4);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let clip_dir_bg = clip_dir.clone();
+    let total_bg = manifest.frame_count as usize;
+
+    let decoder_handle = std::thread::spawn(move || {
+        if let Some(mut reader) = flux_web::bios_pack::BootAnimBinReader::open(&bin_path) {
+            let (sw, sh) = reader.dimensions();
+            let count = reader.frame_count().min(total_bg.max(1));
+            let mut scratch = Vec::new();
+            for idx in 0..count {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut pixels = Vec::with_capacity(sw * sh);
+                if !reader.read_frame_argb(idx, &mut scratch, &mut pixels) {
+                    break;
+                }
+                if tx.send((idx, sw, sh, pixels)).is_err() {
+                    break;
+                }
+            }
+            return;
+        }
+        for idx in 0..total_bg {
+            if stop_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            let frame_path = clip_dir_bg.join(format!("frame_{idx:04}.png"));
+            let Ok(png_bytes) = std::fs::read(&frame_path) else {
+                break;
+            };
+            let Some((sw, sh, pixels)) = decode_png_native_argb(&png_bytes) else {
+                continue;
+            };
+            if tx.send((idx, sw, sh, pixels)).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait for frame 0 to be decoded before starting audio & wall-clock pacing so
+    // frame 0 and audio.wav launch in sync while frames 1..4 pre-buffer in parallel.
+    let first_decoded = rx.recv().ok();
+    let Some(first_item) = first_decoded else {
+        stop_flag.store(true, Ordering::Relaxed);
+        drop(rx);
+        let _ = decoder_handle.join();
+        return None;
+    };
+
     let mut audio_started = false;
-    if audio_pcm.is_some() {
-        let engine = audio_slot.get_or_insert_with(|| flux_audio::AudioEngine::open_best_effort(true));
-        engine.begin_game_stream();
+    if let Some(pcm) = audio_pcm {
+        let engine =
+            audio_slot.get_or_insert_with(|| flux_audio::AudioEngine::open_best_effort(true));
+        engine.play_pcm_clip(pcm);
         audio_started = true;
     }
 
     let ui_color = sdl.ui_color();
+    let anim_t0 = Instant::now();
     let mut last_frame: Option<(usize, usize, Vec<u32>)> = None;
-    let mut pcm_cursor: usize = 0;
     let mut skipped = false;
+    let mut shown: usize = 0;
+    let mut dropped: usize = 0;
 
-    for idx in 0..manifest.frame_count {
-        let frame_t0 = Instant::now();
-        let frame_path = clip_dir.join(format!("frame_{idx:04}.png"));
-        let Ok(png_bytes) = std::fs::read(&frame_path) else {
+    let mut next_item = Some(first_item);
+    while let Some((idx, sw, sh, pixels)) = next_item {
+        let actions = sdl.poll_actions(axis_state);
+        if skippable && !actions.is_empty() {
+            skipped = true;
             break;
-        };
-        let Some((sw, sh, pixels)) = decode_png_native_argb(&png_bytes) else {
+        }
+
+        let due_us = (idx as u64 * 1_000_000) / fps;
+        let next_due_us = ((idx as u64 + 1) * 1_000_000) / fps;
+        let elapsed_us = anim_t0.elapsed().as_micros() as u64;
+
+        // Drop stale intermediate frames if display fell behind wall-clock so video
+        // stays locked to the hardware-clocked audio stream.
+        if idx > 0 && idx + 1 < frame_count && elapsed_us >= next_due_us {
+            dropped += 1;
+            last_frame = Some((sw, sh, pixels));
+            next_item = rx.recv().ok();
             continue;
-        };
+        }
+
+        while anim_t0.elapsed().as_micros() as u64 < due_us {
+            let actions = sdl.poll_actions(axis_state);
+            if skippable && !actions.is_empty() {
+                skipped = true;
+                break;
+            }
+            let remain_us = due_us.saturating_sub(anim_t0.elapsed().as_micros() as u64);
+            if remain_us > 500 {
+                std::thread::sleep(std::time::Duration::from_micros(remain_us.min(4_000)));
+            } else {
+                break;
+            }
+        }
+        if skipped {
+            break;
+        }
+
         let aspect = (sw as f32) / (sh as f32);
         let _ = sdl.present_game_frame(
             &pixels,
@@ -222,82 +310,51 @@ pub(crate) fn play_custom_boot_animation(
             flux_libretro::VideoFilter::None,
             flux_libretro::FrameBlend::Off,
             flux_libretro::LcdResponse::Gba,
-            idx == 0,
+            shown == 0,
             false,
             false,
             false,
             ui_color,
         );
+        shown += 1;
         last_frame = Some((sw, sh, pixels));
-
-        // Target PCM sample index at the end of this video frame (aligned to stereo pairs).
-        let target_pcm_end = if let Some(ref pcm) = audio_pcm {
-            let total_stereo_frames = pcm.len() / 2;
-            (((idx as usize + 1) * total_stereo_frames) / frame_count) * 2
-        } else {
-            0
-        };
-
-        // Feed audio in <= 2048-sample chunks (~23 ms) and poll input every ~16 ms
-        // so both audio pacing and button-skip responsiveness stay tight.
-        loop {
-            let actions = sdl.poll_actions(axis_state);
-            if skippable && !actions.is_empty() {
-                skipped = true;
-                break;
-            }
-            if audio_started {
-                if let (Some(pcm), Some(engine)) = (audio_pcm.as_ref(), audio_slot.as_mut()) {
-                    if pcm_cursor < target_pcm_end {
-                        let next_end = (pcm_cursor + 2048).min(target_pcm_end);
-                        engine.push_pcm_i16(&pcm[pcm_cursor..next_end]);
-                        pcm_cursor = next_end;
-                    }
-                }
-            }
-            let elapsed_us = frame_t0.elapsed().as_micros() as u64;
-            if elapsed_us >= frame_budget_us {
-                break;
-            }
-            let remain_us = frame_budget_us - elapsed_us;
-            std::thread::sleep(std::time::Duration::from_micros(remain_us.min(16_000)));
-        }
-
-        if skipped {
-            break;
-        }
+        next_item = rx.recv().ok();
     }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(rx);
+    let _ = decoder_handle.join();
+
+    let video_elapsed_ms = anim_t0.elapsed().as_millis() as u64;
+    let actual_fps = if video_elapsed_ms > 0 {
+        (shown as f64 * 1000.0) / (video_elapsed_ms as f64)
+    } else {
+        fps as f64
+    };
+    eprintln!(
+        "FluxUI boot_anim: id={} target={}fps frames={}/{} dropped={} elapsed={}ms actual_fps={:.1} fmt={} skipped={}",
+        manifest.id,
+        fps,
+        shown,
+        frame_count,
+        dropped,
+        video_elapsed_ms,
+        actual_fps,
+        if is_bin { "bin" } else { "png" },
+        skipped,
+    );
 
     if audio_started {
         if let Some(engine) = audio_slot.as_mut() {
             if !skipped {
-                if let Some(pcm) = audio_pcm.as_ref() {
-                    let flush_t0 = Instant::now();
-                    while pcm_cursor < pcm.len() && flush_t0.elapsed().as_millis() < 400 {
-                        let actions = sdl.poll_actions(axis_state);
-                        if skippable && !actions.is_empty() {
-                            skipped = true;
-                            break;
-                        }
-                        if engine.pending_pcm_samples() <= 4096 {
-                            let next_end = (pcm_cursor + 2048).min(pcm.len());
-                            engine.push_pcm_i16(&pcm[pcm_cursor..next_end]);
-                            pcm_cursor = next_end;
-                        } else {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
+                let drain_t0 = Instant::now();
+                while engine.is_pcm_clip_playing() && drain_t0.elapsed().as_millis() < 1500 {
+                    let actions = sdl.poll_actions(axis_state);
+                    if skippable && !actions.is_empty() {
+                        skipped = true;
+                        break;
                     }
-                }
-                if !skipped {
-                    let drain_t0 = Instant::now();
-                    while engine.pending_pcm_samples() > 0 && drain_t0.elapsed().as_millis() < 600 {
-                        let actions = sdl.poll_actions(axis_state);
-                        if skippable && !actions.is_empty() {
-                            skipped = true;
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 if !skipped {
                     let tail_t0 = Instant::now();
