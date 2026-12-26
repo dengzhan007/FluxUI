@@ -30,7 +30,7 @@ pub const MAX_BOOT_ANIM_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_W: usize = 512;
 pub const MAX_BOOT_ANIM_H: usize = 384;
-pub const MAX_BOOT_ANIM_FRAMES: usize = 480;
+pub const MAX_BOOT_ANIM_FRAMES: usize = 960;
 pub const DEFAULT_BOOT_ANIM_FPS: u8 = 60;
 pub const MAX_BOOT_ANIM_FPS: u8 = 60;
 pub const BOOT_ANIM_BIN_FILENAME: &str = "frames.bin";
@@ -1189,7 +1189,7 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         .fps
         .unwrap_or(DEFAULT_BOOT_ANIM_FPS)
         .clamp(10, MAX_BOOT_ANIM_FPS);
-    let duration_secs = req.duration_secs.unwrap_or(4.5).clamp(1.5, 8.0);
+    let duration_secs = req.duration_secs.unwrap_or(4.5).clamp(1.5, 16.0);
     let target_frames = ((duration_secs * target_fps as f32).round() as usize)
         .clamp(15, MAX_BOOT_ANIM_FRAMES);
     let stride = ((core_fps / target_fps as f64).round() as usize).max(1);

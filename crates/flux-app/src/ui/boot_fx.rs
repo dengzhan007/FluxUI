@@ -170,7 +170,6 @@ pub(crate) fn decode_pcm_wav_44100_stereo(bytes: &[u8]) -> Option<Vec<i16>> {
 ///   can crossfade seamlessly into the FluxUI home screen.
 pub(crate) fn play_custom_boot_animation(
     sdl: &mut SdlVideo,
-    canvas: &mut Canvas,
     games_dir: &Path,
     axis_state: &mut (i8, i8),
     audio_slot: &mut Option<flux_audio::AudioEngine>,
@@ -344,30 +343,12 @@ pub(crate) fn play_custom_boot_animation(
         skipped,
     );
 
-    if audio_started {
+    // When skipped, mute boot-animation audio immediately. When played to completion,
+    // keep the remaining PCM clip tail running uninterrupted across the UI crossfade;
+    // `AudioEngine`'s `pcm_clip_auto_release` will smoothly fade in UI BGM the instant
+    // the boot clip finishes its final sample.
+    if audio_started && skipped {
         if let Some(engine) = audio_slot.as_mut() {
-            if !skipped {
-                let drain_t0 = Instant::now();
-                while engine.is_pcm_clip_playing() && drain_t0.elapsed().as_millis() < 1500 {
-                    let actions = sdl.poll_actions(axis_state);
-                    if skippable && !actions.is_empty() {
-                        skipped = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                if !skipped {
-                    let tail_t0 = Instant::now();
-                    while tail_t0.elapsed().as_millis() < 140 {
-                        let actions = sdl.poll_actions(axis_state);
-                        if skippable && !actions.is_empty() {
-                            skipped = true;
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-            }
             engine.end_game_stream();
         }
     }
@@ -377,8 +358,9 @@ pub(crate) fn play_custom_boot_animation(
     sdl.drain_inputs(axis_state, if skipped { 400 } else { 0 });
 
     if let Some((sw, sh, pixels)) = last_frame {
-        if blit_argb_fit_to_canvas(&pixels, sw, sh, &mut canvas.pixels) {
-            return Some(canvas.pixels.clone());
+        let mut out = vec![0xFF00_0000u32; SCREEN_W * SCREEN_H];
+        if blit_argb_fit_to_canvas(&pixels, sw, sh, &mut out) {
+            return Some(out);
         }
     }
     None

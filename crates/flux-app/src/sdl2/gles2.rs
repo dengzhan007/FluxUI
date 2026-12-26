@@ -305,6 +305,18 @@ mod shader_cache_tests {
                 "/mnt/sdcard/.fluxui/shader-cache/game_shader_v1.bin"
             ))
         );
+        assert_eq!(
+            shader_cache_named_file_path_from(None, true, "glow_blur_v1.bin"),
+            Some(std::path::PathBuf::from(
+                "/mnt/sdcard/.fluxui/shader-cache/glow_blur_v1.bin"
+            ))
+        );
+        assert_eq!(
+            shader_cache_named_file_path_from(None, true, "glow_reflect_v1.bin"),
+            Some(std::path::PathBuf::from(
+                "/mnt/sdcard/.fluxui/shader-cache/glow_reflect_v1.bin"
+            ))
+        );
     }
 }
 
@@ -1576,7 +1588,14 @@ mod unix_gles2 {
     }
 
     impl GlowPass {
-        unsafe fn new(lib: &Library, gl: &GlFns) -> Result<Self, String> {
+        unsafe fn new(
+            lib: &Library,
+            gl: &GlFns,
+            proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+            gpu_vendor: &str,
+            gpu_renderer: &str,
+            gpu_version: &str,
+        ) -> Result<(Self, bool), String> {
             type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             let get_attrib: Symbol<GlGetAttribLocFn> =
@@ -1584,15 +1603,39 @@ mod unix_gles2 {
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
 
-            let blur_program =
-                compile_program(lib, VERTEX_SHADER_SRC, GLOW_BLUR_FRAGMENT_SHADER_SRC)?;
+            let (blur_program, blur_cached) = load_or_compile_cached_program(
+                lib,
+                gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
+                VERTEX_SHADER_SRC,
+                GLOW_BLUR_FRAGMENT_SHADER_SRC,
+                "glow_blur_v1.bin",
+            )?;
             let blur_loc_pos = get_attrib(blur_program, b"a_pos\0".as_ptr() as *const c_char);
             let blur_loc_uv = get_attrib(blur_program, b"a_uv\0".as_ptr() as *const c_char);
             let blur_loc_tex = get_unif(blur_program, b"u_tex\0".as_ptr() as *const c_char);
             let blur_loc_texel = get_unif(blur_program, b"u_texel\0".as_ptr() as *const c_char);
 
-            let reflect_program =
-                compile_program(lib, VERTEX_SHADER_SRC, GLOW_REFLECT_FRAGMENT_SHADER_SRC)?;
+            let (reflect_program, reflect_cached) = match load_or_compile_cached_program(
+                lib,
+                gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
+                VERTEX_SHADER_SRC,
+                GLOW_REFLECT_FRAGMENT_SHADER_SRC,
+                "glow_reflect_v1.bin",
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    (gl.delete_program)(blur_program);
+                    return Err(e);
+                }
+            };
             let ref_loc_pos = get_attrib(reflect_program, b"a_pos\0".as_ptr() as *const c_char);
             let ref_loc_uv = get_attrib(reflect_program, b"a_uv\0".as_ptr() as *const c_char);
             let ref_loc_tex = get_unif(reflect_program, b"u_tex\0".as_ptr() as *const c_char);
@@ -1636,29 +1679,32 @@ mod unix_gles2 {
                 transparent_px.as_ptr() as *const c_void,
             );
 
-            Ok(Self {
-                blur_program,
-                blur_loc_pos,
-                blur_loc_uv,
-                blur_loc_tex,
-                blur_loc_texel,
-                reflect_program,
-                ref_loc_pos,
-                ref_loc_uv,
-                ref_loc_tex,
-                ref_loc_mask,
-                ref_loc_win,
-                ref_loc_canvas,
-                ref_loc_margin,
-                ref_loc_gain,
-                ref_loc_bcsh,
-                ref_loc_tint,
-                blur_fbo,
-                blur_tex,
-                open_mask_tex,
-                w: 0,
-                h: 0,
-            })
+            Ok((
+                Self {
+                    blur_program,
+                    blur_loc_pos,
+                    blur_loc_uv,
+                    blur_loc_tex,
+                    blur_loc_texel,
+                    reflect_program,
+                    ref_loc_pos,
+                    ref_loc_uv,
+                    ref_loc_tex,
+                    ref_loc_mask,
+                    ref_loc_win,
+                    ref_loc_canvas,
+                    ref_loc_margin,
+                    ref_loc_gain,
+                    ref_loc_bcsh,
+                    ref_loc_tint,
+                    blur_fbo,
+                    blur_tex,
+                    open_mask_tex,
+                    w: 0,
+                    h: 0,
+                },
+                blur_cached && reflect_cached,
+            ))
         }
 
         unsafe fn ensure_size(&mut self, gl: &GlFns, w: i32, h: i32) -> bool {
@@ -2666,11 +2712,19 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             }
             self.glow_attempted = true;
             let t0 = std::time::Instant::now();
-            match GlowPass::new(&self.lib, &self.gl) {
-                Ok(p) => {
+            match GlowPass::new(
+                &self.lib,
+                &self.gl,
+                self.proc_addr,
+                &self.gpu_vendor,
+                &self.gpu_renderer,
+                &self.gpu_version,
+            ) {
+                Ok((p, cached)) => {
                     eprintln!(
-                        "FluxUI GPU: lazy GlowPass compiled in {}ms",
-                        t0.elapsed().as_millis()
+                        "FluxUI GPU: lazy GlowPass loaded in {}ms (cache={})",
+                        t0.elapsed().as_millis(),
+                        if cached { "hit" } else { "miss" }
                     );
                     self.glow_pass = Some(p);
                 }
