@@ -738,14 +738,10 @@ pub fn run_ui(
 
     boot_timing.mark_sys_web();
     if !did_fast_resume {
-        let custom_boot_last = boot_fx::play_custom_boot_animation(
-            sdl_slot.as_mut().unwrap(),
-            &mut canvas,
-            &state.games_dir,
-            &mut axis_state,
-            &mut audio_slot,
-            audio_enabled,
-        );
+        // Pre-render the first UI frame before playing any custom BIOS boot animation so the
+        // boot-anim -> UI crossfade starts on the very next vblank after the final animation
+        // frame (0ms white-screen hold, while any remaining boot-anim audio finishes naturally
+        // and hands off to BGM fade-in via `pcm_clip_auto_release`).
         let cpu_pre = hwctrl::read_cpu_freq_info();
         let mut fr_breakdown = boot_fx::FirstRenderBreakdown::default();
         render_frame_with_net_timed(
@@ -757,6 +753,13 @@ pub fn run_ui(
         );
         let cpu_post = hwctrl::read_cpu_freq_info();
         boot_timing.mark_first_render();
+        let custom_boot_last = boot_fx::play_custom_boot_animation(
+            sdl_slot.as_mut().unwrap(),
+            &state.games_dir,
+            &mut axis_state,
+            &mut audio_slot,
+            audio_enabled,
+        );
         if boot_fx::boot_crossfade_duration_ms(state.effective_anim_speed()) > 0 {
             boot_fx::play_boot_handoff_crossfade(
                 sdl_slot.as_mut().unwrap(),
