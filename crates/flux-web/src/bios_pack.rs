@@ -1,0 +1,1332 @@
+//! Pocket AIS (RK3562) Multi-Platform BIOS Archive Unpacker & Boot Animation Manager.
+//!
+//! Strictly gated to Pocket AIS (RK3562) hosts (or offline test override via
+//! `FLUXUI_BOOT_ANIM_DIR` / `FLUXUI_POCKET_AIS_MODE=1`). Never writes to internal
+//! eMMC `/dev/mmcblk0`; all BIOS files and boot-animation clips reside on the TF card.
+
+use crate::WebServerContext;
+use crate::charge_anim::{FitMode, compose_rgb_canvas, decode_any_image_argb};
+use flux_core::{
+    BiosSpec, PLATFORM_BIOS_CATALOG, PlatformCatalog, bios_core_options_for_platform,
+    discover_boot_anim_bios_files, inspect_all_bios, inspect_platform_bios, is_safe_bios_rel_path,
+    normalize_bios_platform_id, prepare_effective_system_dir, resolve_bios_dir_from_games,
+    scan_platform,
+};
+use flux_libretro::{JoypadState, LibretroCore, LoadError, resolve_core_path};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Method, Request, Response, StatusCode};
+
+pub const MAX_BIOS_PACK_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_BIOS_PACK_ENTRIES: usize = 2048;
+pub const MAX_SINGLE_BIOS_BYTES: u64 = 64 * 1024 * 1024;
+
+pub const MAX_BOOT_ANIM_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BOOT_ANIM_W: usize = 512;
+pub const MAX_BOOT_ANIM_H: usize = 384;
+pub const MAX_BOOT_ANIM_FRAMES: usize = 180;
+pub const DEFAULT_BOOT_ANIM_FPS: u8 = 20;
+
+/// Returns `true` when the host is Pocket AIS (RK3562) or when an explicit test/dev
+/// override env var (`FLUXUI_BOOT_ANIM_DIR` or `FLUXUI_POCKET_AIS_MODE=1`) is set.
+pub fn is_bios_pack_available() -> bool {
+    if std::env::var("FLUXUI_POCKET_AIS_MODE").is_ok_and(|v| v.trim() == "1") {
+        return true;
+    }
+    if std::env::var_os("FLUXUI_BOOT_ANIM_DIR").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    crate::charge_anim::is_pocket_ais_host()
+}
+
+/// Resolve the TF-card directory that stores recorded/imported FluxUI boot animations.
+pub fn resolve_boot_anim_dir(games_dir: &Path) -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("FLUXUI_BOOT_ANIM_DIR") {
+        if !env_dir.is_empty() {
+            return PathBuf::from(env_dir);
+        }
+    }
+    games_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|sd| sd.join(".fluxui").join("boot_anim"))
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.fluxui/boot_anim"))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multi-Platform BIOS Archive Unpacker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BiosUnpackItem {
+    pub archive_entry: String,
+    pub target_rel_path: String,
+    pub platform_id: String,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BiosUnpackReport {
+    pub installed: Vec<BiosUnpackItem>,
+    pub updated: Vec<BiosUnpackItem>,
+    pub skipped: Vec<BiosUnpackItem>,
+    pub invalid: Vec<BiosUnpackItem>,
+    pub unrecognized: Vec<String>,
+    pub unrecognized_total: usize,
+    pub platforms_ready: Vec<String>,
+}
+
+fn match_bios_catalog_entry(archive_name: &str) -> Option<(&'static str, &'static BiosSpec, &'static str)> {
+    let normalized = archive_name.replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Ignore macOS resource forks and hidden metadata files.
+    for seg in trimmed.split('/') {
+        if seg.eq_ignore_ascii_case("__MACOSX") || seg.starts_with('.') {
+            return None;
+        }
+    }
+    let file_name = Path::new(trimmed).file_name()?.to_str()?;
+
+    for def in PLATFORM_BIOS_CATALOG {
+        for spec in def.specs {
+            for &cand in spec.filenames {
+                let cand_base = Path::new(cand)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(cand);
+                if file_name.eq_ignore_ascii_case(cand_base) {
+                    // Canonical target: if the spec's primary filename lives in a subdir
+                    // (e.g. `dc/dc_boot.bin`), place it in that subdir automatically.
+                    let primary = spec.filenames.first().copied().unwrap_or(cand);
+                    let target = if primary.contains('/') && !cand.contains('/') {
+                        primary
+                    } else {
+                        cand
+                    };
+                    return Some((def.platform_id, spec, target));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn bios_size_valid(size: u64, spec: &BiosSpec) -> Result<(), String> {
+    if size == 0 {
+        return Err("文件为空 (0 B)".to_string());
+    }
+    if !spec.expected_sizes.is_empty() {
+        if spec.expected_sizes.contains(&size) {
+            Ok(())
+        } else {
+            let exp = spec
+                .expected_sizes
+                .iter()
+                .map(|b| format!("{b} B"))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            Err(format!("大小不符（实际 {size} B，期望 {exp}）"))
+        }
+    } else if size >= spec.min_bytes {
+        Ok(())
+    } else {
+        Err(format!(
+            "文件过小（实际 {size} B，期望 ≥{} B）",
+            spec.min_bytes
+        ))
+    }
+}
+
+fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "invalid destination path".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.tmp");
+    let tmp = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    {
+        let mut f = File::create(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+        let _ = f.sync_all();
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换文件 {fname} 失败: {e}"));
+    }
+    Ok(())
+}
+
+/// Unpack a multi-platform BIOS `.zip` archive into `bios_dir`, automatically
+/// matching canonical filenames across all 15 platforms in `PLATFORM_BIOS_CATALOG`,
+/// validating byte sizes, and routing Dreamcast/NAOMI files into `dc/`.
+pub fn unpack_bios_zip_into(
+    zip_bytes: &[u8],
+    bios_dir: &Path,
+    overwrite: bool,
+) -> Result<BiosUnpackReport, String> {
+    if zip_bytes.is_empty() {
+        return Err("上传的 BIOS 压缩包为空".to_string());
+    }
+    if zip_bytes.len() > MAX_BIOS_PACK_BYTES {
+        return Err("BIOS 压缩包超过 128 MiB 限制".to_string());
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("无法解析 ZIP 压缩包: {e}"))?;
+    if archive.len() > MAX_BIOS_PACK_ENTRIES {
+        return Err(format!(
+            "压缩包内文件数 ({}) 超过安全上限 ({MAX_BIOS_PACK_ENTRIES})",
+            archive.len()
+        ));
+    }
+
+    fs::create_dir_all(bios_dir).map_err(|e| format!("创建 Bios 目录失败: {e}"))?;
+
+    let mut installed = Vec::new();
+    let mut updated = Vec::new();
+    let mut skipped = Vec::new();
+    let mut invalid = Vec::new();
+    let mut unrecognized = Vec::new();
+    let mut unrecognized_total = 0usize;
+
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取压缩包条目 #{idx} 失败: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().to_string();
+        let norm_name = raw_name.replace('\\', "/");
+        if norm_name
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("__MACOSX") || seg.starts_with('.'))
+        {
+            continue;
+        }
+
+        let Some((platform_id, spec, target_rel)) = match_bios_catalog_entry(&norm_name) else {
+            unrecognized_total += 1;
+            if unrecognized.len() < 50 {
+                unrecognized.push(norm_name);
+            }
+            continue;
+        };
+
+        if !is_safe_bios_rel_path(target_rel) {
+            continue;
+        }
+
+        if entry.size() > MAX_SINGLE_BIOS_BYTES {
+            invalid.push(BiosUnpackItem {
+                archive_entry: norm_name,
+                target_rel_path: target_rel.to_string(),
+                platform_id: platform_id.to_string(),
+                size_bytes: entry.size(),
+                reason: Some("单文件超过 64 MiB 安全上限".to_string()),
+            });
+            continue;
+        }
+
+        let mut payload = Vec::new();
+        entry
+            .take(MAX_SINGLE_BIOS_BYTES + 1)
+            .read_to_end(&mut payload)
+            .map_err(|e| format!("解压 {norm_name} 失败: {e}"))?;
+        let actual_size = payload.len() as u64;
+
+        if let Err(reason) = bios_size_valid(actual_size, spec) {
+            invalid.push(BiosUnpackItem {
+                archive_entry: norm_name,
+                target_rel_path: target_rel.to_string(),
+                platform_id: platform_id.to_string(),
+                size_bytes: actual_size,
+                reason: Some(reason),
+            });
+            continue;
+        }
+
+        let dest = bios_dir.join(target_rel);
+        let existed = dest.is_file();
+        if existed && !overwrite {
+            let existing_size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            if bios_size_valid(existing_size, spec).is_ok() {
+                skipped.push(BiosUnpackItem {
+                    archive_entry: norm_name,
+                    target_rel_path: target_rel.to_string(),
+                    platform_id: platform_id.to_string(),
+                    size_bytes: actual_size,
+                    reason: Some("已存在有效 BIOS，保持不变".to_string()),
+                });
+                continue;
+            }
+        }
+
+        atomic_write_bytes(&dest, &payload)?;
+        let item = BiosUnpackItem {
+            archive_entry: norm_name,
+            target_rel_path: target_rel.to_string(),
+            platform_id: platform_id.to_string(),
+            size_bytes: actual_size,
+            reason: None,
+        };
+        if existed {
+            updated.push(item);
+        } else {
+            installed.push(item);
+        }
+    }
+
+    let platforms_ready = inspect_all_bios(bios_dir)
+        .into_iter()
+        .filter(|r| r.status == "ok")
+        .map(|r| r.platform_id)
+        .collect();
+
+    Ok(BiosUnpackReport {
+        installed,
+        updated,
+        skipped,
+        invalid,
+        unrecognized,
+        unrecognized_total,
+        platforms_ready,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Boot Animation Library & Cold-Boot Playback Loader
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootAnimManifest {
+    pub id: String,
+    pub name: String,
+    pub platform_id: String,
+    pub fps: u8,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub duration_ms: u32,
+    pub source: String,
+    pub created_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ActiveBootAnimFile {
+    active_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordablePlatformInfo {
+    pub platform_id: String,
+    pub platform_name: String,
+    pub has_bios: bool,
+    pub boot_candidates: Vec<String>,
+    pub has_rom: bool,
+    pub core_found: bool,
+    pub core_name: Option<String>,
+    pub hw_render_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BootAnimStatusResponse {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub boot_anim_dir: Option<String>,
+    pub active_id: Option<String>,
+    pub clips: Vec<BootAnimManifest>,
+    pub recordable_platforms: Vec<RecordablePlatformInfo>,
+}
+
+pub fn is_safe_clip_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn sanitize_clip_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if matches!(c, '_' | '-' | ' ') && !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= 36 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "clip".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_active_id_in(boot_anim_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(boot_anim_dir.join("active.json")).ok()?;
+    let parsed: ActiveBootAnimFile = serde_json::from_str(&raw).ok()?;
+    let id = parsed.active_id?.trim().to_string();
+    if is_safe_clip_id(&id) && boot_anim_dir.join(&id).join("manifest.json").is_file() {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn write_active_id_in(boot_anim_dir: &Path, active_id: Option<&str>) -> Result<(), String> {
+    fs::create_dir_all(boot_anim_dir).map_err(|e| format!("创建开机动画目录失败: {e}"))?;
+    if let Some(id) = active_id {
+        if !is_safe_clip_id(id) || !boot_anim_dir.join(id).join("manifest.json").is_file() {
+            return Err(format!("开机动画片段不存在: {id}"));
+        }
+    }
+    let payload = ActiveBootAnimFile {
+        active_id: active_id.map(str::to_string),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| format!("序列化失败: {e}"))?;
+    atomic_write_bytes(&boot_anim_dir.join("active.json"), &bytes)
+}
+
+pub fn list_clips_in(boot_anim_dir: &Path) -> Vec<BootAnimManifest> {
+    let Ok(entries) = fs::read_dir(boot_anim_dir) else {
+        return Vec::new();
+    };
+    let mut clips = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let manifest_path = path.join("manifest.json");
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        if let Ok(m) = serde_json::from_str::<BootAnimManifest>(&raw) {
+            if is_safe_clip_id(&m.id) && m.frame_count > 0 {
+                clips.push(m);
+            }
+        }
+    }
+    clips.sort_by(|a, b| {
+        b.created_unix
+            .cmp(&a.created_unix)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    clips
+}
+
+/// Fast O(1) lookup used by `flux-app` on cold boot.
+/// Returns `None` immediately if no custom boot animation is active.
+pub fn load_active_boot_anim_frames_dir(games_dir: &Path) -> Option<(PathBuf, BootAnimManifest)> {
+    let dir = resolve_boot_anim_dir(games_dir);
+    let active_id = read_active_id_in(&dir)?;
+    let clip_dir = dir.join(&active_id);
+    let raw = fs::read_to_string(clip_dir.join("manifest.json")).ok()?;
+    let manifest: BootAnimManifest = serde_json::from_str(&raw).ok()?;
+    if manifest.frame_count == 0 || !clip_dir.join("frame_0000.png").is_file() {
+        return None;
+    }
+    Some((clip_dir, manifest))
+}
+
+fn encode_rgb_png(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| format!("PNG 编码头失败: {e}"))?;
+        writer
+            .write_image_data(rgb)
+            .map_err(|e| format!("PNG 写入像素失败: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn compute_normalized_dims(sw: usize, sh: usize) -> (usize, usize) {
+    if sw == 0 || sh == 0 {
+        return (320, 240);
+    }
+    if sw <= MAX_BOOT_ANIM_W && sh <= MAX_BOOT_ANIM_H {
+        return (sw, sh);
+    }
+    let scale = (MAX_BOOT_ANIM_W as f32 / sw as f32).min(MAX_BOOT_ANIM_H as f32 / sh as f32);
+    let dw = ((sw as f32 * scale).round() as usize).clamp(16, MAX_BOOT_ANIM_W);
+    let dh = ((sh as f32 * scale).round() as usize).clamp(16, MAX_BOOT_ANIM_H);
+    (dw, dh)
+}
+
+fn save_clip_frames_in(
+    boot_anim_dir: &Path,
+    name: &str,
+    platform_id: &str,
+    fps: u8,
+    width: usize,
+    height: usize,
+    source: &str,
+    png_frames: &[Vec<u8>],
+    activate: bool,
+) -> Result<BootAnimManifest, String> {
+    if png_frames.is_empty() {
+        return Err("没有可保存的有效动画帧".to_string());
+    }
+    let fps_clamped = fps.clamp(5, 30);
+    let ts = now_unix_secs();
+    let pid_clean = sanitize_clip_id(platform_id);
+    let id = format!("{pid_clean}_{ts}");
+    let clip_dir = boot_anim_dir.join(&id);
+    fs::create_dir_all(&clip_dir).map_err(|e| format!("创建片段目录失败: {e}"))?;
+
+    for (idx, png_bytes) in png_frames.iter().enumerate() {
+        let frame_path = clip_dir.join(format!("frame_{idx:04}.png"));
+        if let Err(e) = fs::write(&frame_path, png_bytes) {
+            let _ = fs::remove_dir_all(&clip_dir);
+            return Err(format!("写入第 {idx} 帧失败: {e}"));
+        }
+    }
+
+    let frame_count = png_frames.len() as u32;
+    let duration_ms = ((frame_count as u64 * 1000) / fps_clamped as u64) as u32;
+    let display_name = if name.trim().is_empty() {
+        format!("{} 开机动画", platform_id.to_ascii_uppercase())
+    } else {
+        name.trim().chars().take(48).collect()
+    };
+    let manifest = BootAnimManifest {
+        id: id.clone(),
+        name: display_name,
+        platform_id: normalize_bios_platform_id(platform_id),
+        fps: fps_clamped,
+        width: width as u32,
+        height: height as u32,
+        frame_count,
+        duration_ms,
+        source: source.to_string(),
+        created_unix: ts,
+    };
+    let manifest_bytes =
+        serde_json::to_vec_pretty(&manifest).map_err(|e| format!("序列化 manifest 失败: {e}"))?;
+    if let Err(e) = atomic_write_bytes(&clip_dir.join("manifest.json"), &manifest_bytes) {
+        let _ = fs::remove_dir_all(&clip_dir);
+        return Err(e);
+    }
+
+    if activate {
+        write_active_id_in(boot_anim_dir, Some(&id))?;
+    }
+    Ok(manifest)
+}
+
+/// Import a `.zip` frame pack (PNG/JPEG/BMP images, e.g. extracted by the Web UI
+/// browser video recorder or user-supplied image sequence) into `boot_anim_dir`.
+pub fn import_boot_anim_zip_in(
+    boot_anim_dir: &Path,
+    zip_bytes: &[u8],
+    name: &str,
+    platform_id: &str,
+    fps: u8,
+    fit: FitMode,
+    activate: bool,
+) -> Result<BootAnimManifest, String> {
+    if zip_bytes.is_empty() {
+        return Err("上传的帧包为空".to_string());
+    }
+    if zip_bytes.len() > MAX_BOOT_ANIM_IMPORT_BYTES {
+        return Err("开机动画帧包超过 64 MiB 限制".to_string());
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("无法解析帧包 ZIP: {e}"))?;
+
+    let mut image_entries: Vec<(String, usize)> = Vec::new();
+    for idx in 0..archive.len() {
+        let Ok(entry) = archive.by_index(idx) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        if raw_name
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("__MACOSX") || seg.starts_with('.'))
+        {
+            continue;
+        }
+        let lower = raw_name.to_ascii_lowercase();
+        if lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".bmp")
+        {
+            image_entries.push((raw_name, idx));
+        }
+    }
+    image_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if image_entries.is_empty() {
+        return Err("帧包中未找到 PNG / JPEG / BMP 图片帧".to_string());
+    }
+    if image_entries.len() > MAX_BOOT_ANIM_FRAMES {
+        image_entries.truncate(MAX_BOOT_ANIM_FRAMES);
+    }
+
+    let mut target_dims: Option<(usize, usize)> = None;
+    let mut encoded_frames = Vec::with_capacity(image_entries.len());
+
+    for (entry_name, idx) in image_entries {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取帧 {entry_name} 失败: {e}"))?;
+        if entry.size() > 16 * 1024 * 1024 {
+            return Err(format!("单帧 {entry_name} 超过 16 MiB 限制"));
+        }
+        let mut raw = Vec::new();
+        entry
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("解压帧 {entry_name} 失败: {e}"))?;
+        let (sw, sh, argb) = decode_any_image_argb(&raw)
+            .ok_or_else(|| format!("无法解码帧图片: {entry_name}"))?;
+        let (dw, dh) = *target_dims.get_or_insert_with(|| compute_normalized_dims(sw, sh));
+        let rgb = compose_rgb_canvas(&argb, sw, sh, dw, dh, fit);
+        let png_bytes = encode_rgb_png(&rgb, dw as u32, dh as u32)?;
+        encoded_frames.push(png_bytes);
+    }
+
+    let (dw, dh) = target_dims.unwrap_or((320, 240));
+    let plat = if platform_id.trim().is_empty() {
+        "custom"
+    } else {
+        platform_id.trim()
+    };
+    save_clip_frames_in(
+        boot_anim_dir,
+        name,
+        plat,
+        fps,
+        dw,
+        dh,
+        "web_import",
+        &encoded_frames,
+        activate,
+    )
+}
+
+pub fn delete_clip_in(boot_anim_dir: &Path, id: &str) -> Result<(), String> {
+    if !is_safe_clip_id(id) {
+        return Err("非法的开机动画 ID".to_string());
+    }
+    let clip_dir = boot_anim_dir.join(id);
+    if !clip_dir.is_dir() {
+        return Err(format!("开机动画片段不存在: {id}"));
+    }
+    if read_active_id_in(boot_anim_dir).as_deref() == Some(id) {
+        let _ = write_active_id_in(boot_anim_dir, None);
+    }
+    fs::remove_dir_all(&clip_dir).map_err(|e| format!("删除开机动画片段失败: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// 3. On-Device Libretro BIOS Boot Animation Recorder
+// ---------------------------------------------------------------------------
+
+fn is_hw_render_core(core_name: &str) -> bool {
+    let lower = core_name.to_ascii_lowercase();
+    lower.contains("flycast")
+        || lower.contains("yabasanshiro")
+        || lower.contains("mupen64plus_next")
+        || lower.contains("parallel_n64")
+        || lower.contains("ppsspp")
+}
+
+fn load_catalog_for_ctx(ctx: &WebServerContext) -> Option<PlatformCatalog> {
+    let mut overlays = vec![ctx.platforms_overlay_dir.clone()];
+    overlays.extend(ctx.mods_roots.clone());
+    PlatformCatalog::load_with_overlays(&ctx.base_platforms_path, &overlays).ok()
+}
+
+fn list_recordable_platforms(ctx: &WebServerContext) -> Vec<RecordablePlatformInfo> {
+    let bios_dir = resolve_bios_dir_from_games(&ctx.games_dir);
+    let catalog = load_catalog_for_ctx(ctx);
+    let mut out = Vec::new();
+
+    for def in PLATFORM_BIOS_CATALOG {
+        if !def.specs.iter().any(|s| s.supports_boot_anim) {
+            continue;
+        }
+        let report = inspect_platform_bios(&bios_dir, def.platform_id);
+        let candidates = discover_boot_anim_bios_files(&bios_dir, def.platform_id);
+        let plat_def = catalog.as_ref().and_then(|cat| {
+            cat.platforms
+                .iter()
+                .find(|p| normalize_bios_platform_id(&p.id) == def.platform_id)
+        });
+        let (has_rom, core_found, core_name, hw_render_only) = match plat_def {
+            Some(p) => {
+                let has_rom = scan_platform(&ctx.games_dir, p)
+                    .map(|g| !g.is_empty())
+                    .unwrap_or(false);
+                let core_found = resolve_core_path(&p.core).is_some();
+                let hw_only = is_hw_render_core(&p.core);
+                (has_rom, core_found, Some(p.core.clone()), hw_only)
+            }
+            None => (false, false, None, false),
+        };
+
+        out.push(RecordablePlatformInfo {
+            platform_id: def.platform_id.to_string(),
+            platform_name: def.platform_name.to_string(),
+            has_bios: report.has_boot_anim_bios,
+            boot_candidates: candidates,
+            has_rom,
+            core_found,
+            core_name,
+            hw_render_only,
+        });
+    }
+    out
+}
+
+fn is_frame_mostly_black(pixels: &[u32]) -> bool {
+    if pixels.is_empty() {
+        return true;
+    }
+    let step = (pixels.len() / 256).max(1);
+    for &px in pixels.iter().step_by(step) {
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        if r > 8 || g > 8 || b > 8 {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordBiosReq {
+    platform_id: String,
+    #[serde(default)]
+    bios_file: Option<String>,
+    #[serde(default)]
+    duration_secs: Option<f32>,
+    #[serde(default)]
+    fps: Option<u8>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    activate: bool,
+}
+
+fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<BootAnimManifest, String> {
+    let pid = normalize_bios_platform_id(&req.platform_id);
+    let bios_dir = resolve_bios_dir_from_games(&ctx.games_dir);
+    let report = inspect_platform_bios(&bios_dir, &pid);
+    if !report.supports_boot_anim {
+        return Err(format!("平台 {pid} 不支持 BIOS 开机动画录制"));
+    }
+    if !report.has_boot_anim_bios {
+        return Err(format!(
+            "未检测到 {} 有效的开机动画 BIOS，请先上传或解包 BIOS",
+            report.platform_name
+        ));
+    }
+
+    let catalog = load_catalog_for_ctx(ctx)
+        .ok_or_else(|| "无法加载平台目录配置 (platforms.toml)".to_string())?;
+    let plat_def = catalog
+        .platforms
+        .iter()
+        .find(|p| normalize_bios_platform_id(&p.id) == pid)
+        .ok_or_else(|| format!("平台配置中未找到 {pid}"))?;
+
+    if is_hw_render_core(&plat_def.core) {
+        return Err(format!(
+            "{} 核心 ({}) 依赖 3D 硬件渲染上下文，不支持后台离线录制；请使用「视频/帧包导入」功能导入该平台开机动画",
+            report.platform_name, plat_def.core
+        ));
+    }
+
+    let core_path = resolve_core_path(&plat_def.core)
+        .ok_or_else(|| format!("未找到 {} 对应的 libretro 核心 ({})", report.platform_name, plat_def.core))?;
+
+    let games = scan_platform(&ctx.games_dir, plat_def).unwrap_or_default();
+    let rom_path = games
+        .first()
+        .map(|g| g.rom_path.clone())
+        .ok_or_else(|| {
+            format!(
+                "{} 目录 ({}) 暂无可用 ROM（libretro 核心需要至少 1 个 ROM 来触发原机 BIOS 开机动画）",
+                report.platform_name, plat_def.rom_dir
+            )
+        })?;
+
+    let effective_sys_dir =
+        prepare_effective_system_dir(&bios_dir, &pid, req.bios_file.as_deref());
+    let core_opts = bios_core_options_for_platform(&pid, &plat_def.core, true);
+    let tmp_save_dir = std::env::temp_dir().join(format!("fluxui_bios_rec_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_save_dir);
+
+    let mut core = match LibretroCore::load_with_hw_scale_and_opts(
+        &core_path,
+        &rom_path,
+        &effective_sys_dir,
+        &tmp_save_dir,
+        None,
+        1,
+        &core_opts,
+    ) {
+        Ok(c) => c,
+        Err(LoadError::CoreBusy) => {
+            let _ = fs::remove_dir_all(&tmp_save_dir);
+            return Err("当前掌机正在运行游戏，请先退出游戏后再录制 BIOS 开机动画".to_string());
+        }
+        Err(LoadError::HwRenderUnsupported) => {
+            let _ = fs::remove_dir_all(&tmp_save_dir);
+            return Err("该平台核心需要 3D 硬件上下文，不支持后台录制；请改用「视频/帧包导入」".to_string());
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_save_dir);
+            return Err(format!("加载核心失败: {e}"));
+        }
+    };
+
+    let core_fps = core.fps().clamp(30.0, 65.0);
+    let target_fps = req.fps.unwrap_or(DEFAULT_BOOT_ANIM_FPS).clamp(10, 30);
+    let duration_secs = req.duration_secs.unwrap_or(4.0).clamp(1.5, 8.0);
+    let target_frames = ((duration_secs * target_fps as f32).round() as usize)
+        .clamp(15, MAX_BOOT_ANIM_FRAMES);
+    let stride = ((core_fps / target_fps as f64).round() as usize).max(1);
+    let idle_input = JoypadState::default();
+
+    // Advance up to 90 frames to skip initial black power-on lead-in.
+    let mut first_visible = false;
+    for _ in 0..90 {
+        core.run_frame(&idle_input);
+        let (fw, fh) = core.frame_size();
+        if fw > 0 && fh > 0 && !is_frame_mostly_black(core.frame_pixels()) {
+            first_visible = true;
+            break;
+        }
+    }
+
+    let mut target_dims: Option<(usize, usize)> = None;
+    let mut encoded_frames = Vec::with_capacity(target_frames);
+
+    for i in 0..target_frames {
+        if i > 0 || !first_visible {
+            for _ in 0..stride {
+                core.run_frame(&idle_input);
+            }
+        }
+        let (fw, fh) = core.frame_size();
+        let pixels = core.frame_pixels();
+        if fw == 0 || fh == 0 || pixels.len() < fw * fh {
+            continue;
+        }
+        let (dw, dh) = *target_dims.get_or_insert_with(|| compute_normalized_dims(fw, fh));
+        let rgb = compose_rgb_canvas(pixels, fw, fh, dw, dh, FitMode::Contain);
+        let png_bytes = encode_rgb_png(&rgb, dw as u32, dh as u32)?;
+        encoded_frames.push(png_bytes);
+    }
+
+    drop(core);
+    let _ = fs::remove_dir_all(&tmp_save_dir);
+
+    if encoded_frames.is_empty() {
+        return Err("录制未捕获到有效视频帧，请确认 BIOS 与 ROM 有效".to_string());
+    }
+
+    let (dw, dh) = target_dims.unwrap_or((320, 240));
+    let clip_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} 原机 BIOS", report.platform_name));
+
+    let boot_anim_dir = resolve_boot_anim_dir(&ctx.games_dir);
+    save_clip_frames_in(
+        &boot_anim_dir,
+        &clip_name,
+        &pid,
+        target_fps,
+        dw,
+        dh,
+        "libretro_bios",
+        &encoded_frames,
+        req.activate,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. HTTP Route Dispatcher (`/api/bios/unpack` & `/api/bios/boot-anim*`)
+// ---------------------------------------------------------------------------
+
+fn json_resp(status: u16, value: serde_json::Value) -> Response<Cursor<Vec<u8>>> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(h);
+    }
+    resp
+}
+
+fn err_resp(status: u16, msg: &str) -> Response<Cursor<Vec<u8>>> {
+    json_resp(status, json!({ "ok": false, "error": msg }))
+}
+
+fn url_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(raw_url: &str, key: &str) -> Option<String> {
+    let query = raw_url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode_simple(&v.replace('+', " ")));
+            }
+        }
+    }
+    None
+}
+
+fn header_param(req: &Request, name: &'static str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| url_decode_simple(h.value.as_str()))
+}
+
+fn build_status(ctx: &WebServerContext) -> BootAnimStatusResponse {
+    if !is_bios_pack_available() {
+        return BootAnimStatusResponse {
+            available: false,
+            reason: Some("多平台 BIOS 解包与开机动画录制仅支持 Pocket AIS (RK3562)".to_string()),
+            boot_anim_dir: None,
+            active_id: None,
+            clips: Vec::new(),
+            recordable_platforms: Vec::new(),
+        };
+    }
+    let dir = resolve_boot_anim_dir(&ctx.games_dir);
+    BootAnimStatusResponse {
+        available: true,
+        reason: None,
+        boot_anim_dir: Some(dir.to_string_lossy().into_owned()),
+        active_id: read_active_id_in(&dir),
+        clips: list_clips_in(&dir),
+        recordable_platforms: list_recordable_platforms(ctx),
+    }
+}
+
+pub(crate) fn handle_bios_pack_request(
+    mut req: Request,
+    ctx: &WebServerContext,
+    raw_url: &str,
+    path: &str,
+) {
+    let method = req.method().clone();
+    let resp = match (method, path) {
+        (Method::Get, "/api/bios/boot-anim") => {
+            let st = build_status(ctx);
+            json_resp(200, serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Post, "/api/bios/unpack") => {
+            if !is_bios_pack_available() {
+                err_resp(403, "多平台 BIOS 压缩包解包仅支持 Pocket AIS (RK3562)")
+            } else {
+                let overwrite = query_param(raw_url, "overwrite")
+                    .or_else(|| header_param(&req, "X-Overwrite"))
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+                let mut buf = Vec::new();
+                match req
+                    .as_reader()
+                    .take((MAX_BIOS_PACK_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                {
+                    Err(e) => err_resp(400, &format!("读取压缩包失败: {e}")),
+                    Ok(_) if buf.len() > MAX_BIOS_PACK_BYTES => {
+                        err_resp(413, "BIOS 压缩包超过 128 MiB 限制")
+                    }
+                    Ok(_) => {
+                        let bios_dir = resolve_bios_dir_from_games(&ctx.games_dir);
+                        match unpack_bios_zip_into(&buf, &bios_dir, overwrite) {
+                            Ok(report) => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_resp(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "bios_dir": bios_dir.to_string_lossy(),
+                                        "report": report,
+                                    }),
+                                )
+                            }
+                            Err(e) => err_resp(400, &e),
+                        }
+                    }
+                }
+            }
+        }
+        (Method::Get, "/api/bios/boot-anim/frame") => {
+            if !is_bios_pack_available() {
+                err_resp(403, "仅支持 Pocket AIS (RK3562)")
+            } else {
+                let id = query_param(raw_url, "id").unwrap_or_default();
+                let index: usize = query_param(raw_url, "index")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if !is_safe_clip_id(&id) || index >= MAX_BOOT_ANIM_FRAMES {
+                    err_resp(400, "非法的片段 ID 或帧序号")
+                } else {
+                    let frame_path = resolve_boot_anim_dir(&ctx.games_dir)
+                        .join(&id)
+                        .join(format!("frame_{index:04}.png"));
+                    match fs::read(&frame_path) {
+                        Ok(bytes) => {
+                            let mut r =
+                                Response::from_data(bytes).with_status_code(StatusCode(200));
+                            if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
+                                r.add_header(h);
+                            }
+                            if let Ok(h) =
+                                Header::from_bytes("Cache-Control", "public, max-age=3600")
+                            {
+                                r.add_header(h);
+                            }
+                            r
+                        }
+                        Err(_) => err_resp(404, "动画帧不存在"),
+                    }
+                }
+            }
+        }
+        (Method::Post, "/api/bios/boot-anim/record") => {
+            if !is_bios_pack_available() {
+                err_resp(403, "BIOS 开机动画录制仅支持 Pocket AIS (RK3562)")
+            } else {
+                let mut body = Vec::new();
+                let _ = req.as_reader().take(64 * 1024).read_to_end(&mut body);
+                match serde_json::from_slice::<RecordBiosReq>(&body) {
+                    Err(e) => err_resp(400, &format!("无效的录制参数: {e}")),
+                    Ok(rec_req) => match record_bios_boot_anim(ctx, &rec_req) {
+                        Ok(clip) => {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            let status = build_status(ctx);
+                            json_resp(
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "clip": clip,
+                                    "status": status,
+                                }),
+                            )
+                        }
+                        Err(e) => err_resp(400, &e),
+                    },
+                }
+            }
+        }
+        (Method::Post, "/api/bios/boot-anim/import") => {
+            if !is_bios_pack_available() {
+                err_resp(403, "开机动画导入仅支持 Pocket AIS (RK3562)")
+            } else {
+                let name = header_param(&req, "X-Clip-Name")
+                    .or_else(|| query_param(raw_url, "name"))
+                    .unwrap_or_default();
+                let platform_id = header_param(&req, "X-Platform-Id")
+                    .or_else(|| query_param(raw_url, "platform_id"))
+                    .unwrap_or_else(|| "custom".to_string());
+                let fps: u8 = header_param(&req, "X-Fps")
+                    .or_else(|| query_param(raw_url, "fps"))
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(DEFAULT_BOOT_ANIM_FPS);
+                let fit = FitMode::parse(
+                    header_param(&req, "X-Fit-Mode")
+                        .or_else(|| query_param(raw_url, "fit"))
+                        .as_deref(),
+                );
+                let activate = header_param(&req, "X-Activate")
+                    .or_else(|| query_param(raw_url, "activate"))
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+
+                let mut buf = Vec::new();
+                match req
+                    .as_reader()
+                    .take((MAX_BOOT_ANIM_IMPORT_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                {
+                    Err(e) => err_resp(400, &format!("读取帧包失败: {e}")),
+                    Ok(_) if buf.len() > MAX_BOOT_ANIM_IMPORT_BYTES => {
+                        err_resp(413, "开机动画帧包超过 64 MiB 限制")
+                    }
+                    Ok(_) => {
+                        let dir = resolve_boot_anim_dir(&ctx.games_dir);
+                        match import_boot_anim_zip_in(
+                            &dir,
+                            &buf,
+                            &name,
+                            &platform_id,
+                            fps,
+                            fit,
+                            activate,
+                        ) {
+                            Ok(clip) => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                let status = build_status(ctx);
+                                json_resp(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "clip": clip,
+                                        "status": status,
+                                    }),
+                                )
+                            }
+                            Err(e) => err_resp(400, &e),
+                        }
+                    }
+                }
+            }
+        }
+        (Method::Post, "/api/bios/boot-anim/activate") => {
+            if !is_bios_pack_available() {
+                err_resp(403, "仅支持 Pocket AIS (RK3562)")
+            } else {
+                #[derive(Default, Deserialize)]
+                struct ActivateReq {
+                    id: Option<String>,
+                }
+                let mut body = Vec::new();
+                let _ = req.as_reader().take(16 * 1024).read_to_end(&mut body);
+                let parsed: ActivateReq = if body.is_empty() {
+                    ActivateReq::default()
+                } else {
+                    match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = req.respond(err_resp(400, &format!("无效的 JSON 参数: {e}")));
+                            return;
+                        }
+                    }
+                };
+                let target = parsed
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let dir = resolve_boot_anim_dir(&ctx.games_dir);
+                match write_active_id_in(&dir, target) {
+                    Ok(()) => {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        let status = build_status(ctx);
+                        json_resp(200, json!({ "ok": true, "status": status }))
+                    }
+                    Err(e) => err_resp(400, &e),
+                }
+            }
+        }
+        (Method::Delete, "/api/bios/boot-anim") => {
+            if !is_bios_pack_available() {
+                err_resp(403, "仅支持 Pocket AIS (RK3562)")
+            } else {
+                let id = query_param(raw_url, "id").unwrap_or_default();
+                let dir = resolve_boot_anim_dir(&ctx.games_dir);
+                match delete_clip_in(&dir, &id) {
+                    Ok(()) => {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        let status = build_status(ctx);
+                        json_resp(200, json!({ "ok": true, "deleted": id, "status": status }))
+                    }
+                    Err(e) => err_resp(400, &e),
+                }
+            }
+        }
+        _ => err_resp(404, "unknown bios boot-anim endpoint"),
+    };
+    let _ = req.respond(resp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for &(name, data) in entries {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn make_solid_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for _ in 0..(w * h) {
+            data.extend_from_slice(&rgb);
+        }
+        encode_rgb_png(&data, w, h).unwrap()
+    }
+
+    #[test]
+    fn unpack_bios_zip_routes_multi_platform_validates_sizes_and_respects_overwrite() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_bios_unpack_{nanos}"));
+        let bios_dir = root.join("Bios");
+        fs::create_dir_all(&bios_dir).unwrap();
+
+        // Pre-seed a valid gba_bios.bin (byte 0 = 0xAA) and a corrupt 0-byte ps1 BIOS
+        let mut orig_gba = vec![0xAAu8; 16_384];
+        fs::write(bios_dir.join("gba_bios.bin"), &orig_gba).unwrap();
+        fs::write(bios_dir.join("scph5501.bin"), b"").unwrap();
+
+        let new_gba = vec![0xBBu8; 16_384];
+        let new_ps1 = vec![0x11u8; 524_288];
+        let dc_boot = vec![0x22u8; 2_097_152];
+        let bad_segacd = vec![0x33u8; 1024]; // wrong size, expected 131_072
+
+        let zip_bytes = make_zip(&[
+            ("Nested/GBA/GBA_BIOS.BIN", &new_gba),
+            ("PS1/scph5501.bin", &new_ps1),
+            ("Dreamcast/dc_boot.bin", &dc_boot),
+            ("bios_CD_U.bin", &bad_segacd),
+            ("__MACOSX/._gba_bios.bin", b"junk"),
+            ("readme.txt", b"hello"),
+        ]);
+
+        // Pass 1: overwrite = false -> valid gba skipped, corrupt ps1 repaired/updated, dc_boot routed to dc/dc_boot.bin
+        let rep = unpack_bios_zip_into(&zip_bytes, &bios_dir, false).unwrap();
+        assert_eq!(rep.installed.len(), 1);
+        assert_eq!(rep.installed[0].target_rel_path, "dc/dc_boot.bin");
+        assert_eq!(rep.updated.len(), 1);
+        assert_eq!(rep.updated[0].target_rel_path, "scph5501.bin");
+        assert_eq!(rep.skipped.len(), 1);
+        assert_eq!(rep.skipped[0].target_rel_path, "gba_bios.bin");
+        assert_eq!(rep.invalid.len(), 1);
+        assert_eq!(rep.invalid[0].platform_id, "segacd");
+        assert_eq!(rep.unrecognized, vec!["readme.txt".to_string()]);
+        assert!(bios_dir.join("dc/dc_boot.bin").is_file());
+        assert_eq!(fs::read(bios_dir.join("gba_bios.bin")).unwrap()[0], 0xAA);
+        assert_eq!(fs::read(bios_dir.join("scph5501.bin")).unwrap()[0], 0x11);
+
+        // Pass 2: overwrite = true -> replaces valid gba_bios.bin
+        let rep2 = unpack_bios_zip_into(&zip_bytes, &bios_dir, true).unwrap();
+        assert!(rep2.skipped.is_empty());
+        assert!(rep2.updated.iter().any(|i| i.target_rel_path == "gba_bios.bin"));
+        orig_gba[0] = 0xBB;
+        assert_eq!(fs::read(bios_dir.join("gba_bios.bin")).unwrap()[0], orig_gba[0]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_activate_and_delete_boot_anim_clip_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_boot_anim_{nanos}"));
+        let games_dir = root.join("Games");
+        let boot_anim_dir = root.join(".fluxui").join("boot_anim");
+        fs::create_dir_all(&games_dir).unwrap();
+
+        let f0 = make_solid_png(640, 480, [255, 0, 0]);
+        let f1 = make_solid_png(640, 480, [0, 255, 0]);
+        let f2 = make_solid_png(640, 480, [0, 0, 255]);
+        let zip_bytes = make_zip(&[
+            ("frame_0002.png", &f2),
+            ("frame_0000.png", &f0),
+            ("frame_0001.png", &f1),
+        ]);
+
+        let manifest = import_boot_anim_zip_in(
+            &boot_anim_dir,
+            &zip_bytes,
+            "PS1 Boot",
+            "ps1",
+            24,
+            FitMode::Contain,
+            true,
+        )
+        .unwrap();
+        assert_eq!(manifest.frame_count, 3);
+        assert_eq!(manifest.fps, 24);
+        assert_eq!((manifest.width, manifest.height), (512, 384));
+        assert_eq!(read_active_id_in(&boot_anim_dir).as_deref(), Some(manifest.id.as_str()));
+
+        let clips = list_clips_in(&boot_anim_dir);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].name, "PS1 Boot");
+
+        // Deactivate then re-activate
+        write_active_id_in(&boot_anim_dir, None).unwrap();
+        assert_eq!(read_active_id_in(&boot_anim_dir), None);
+        write_active_id_in(&boot_anim_dir, Some(&manifest.id)).unwrap();
+        assert_eq!(read_active_id_in(&boot_anim_dir).as_deref(), Some(manifest.id.as_str()));
+
+        // Delete clears active_id and removes folder
+        delete_clip_in(&boot_anim_dir, &manifest.id).unwrap();
+        assert_eq!(read_active_id_in(&boot_anim_dir), None);
+        assert!(list_clips_in(&boot_anim_dir).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
