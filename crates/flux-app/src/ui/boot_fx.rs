@@ -13,24 +13,17 @@ use std::time::Instant;
 
 static PROCESS_START: OnceLock<(Instant, Option<u64>)> = OnceLock::new();
 
-/// Decode a PNG boot-animation frame and blit it aspect-fitted onto a `SCREEN_W × SCREEN_H`
-/// pure `#000000` ARGB canvas buffer (`0xFFRRGGBB`).
-pub(crate) fn decode_png_fit_to_canvas(png_bytes: &[u8], dst: &mut [u32]) -> bool {
-    if dst.len() != SCREEN_W * SCREEN_H {
-        return false;
-    }
+/// Decode a PNG boot-animation frame at its native resolution into `0xFFRRGGBB` ARGB pixels
+/// (zero CPU upscaling; Mali-G52 GLES2 scales it to 1024×768 on the GPU).
+pub(crate) fn decode_png_native_argb(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-    let Ok(mut reader) = decoder.read_info() else {
-        return false;
-    };
+    let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
-    let Ok(info) = reader.next_frame(&mut buf) else {
-        return false;
-    };
+    let info = reader.next_frame(&mut buf).ok()?;
     let sw = info.width as usize;
     let sh = info.height as usize;
-    if sw == 0 || sh == 0 {
-        return false;
+    if sw == 0 || sh == 0 || sw > 2048 || sh > 2048 {
+        return None;
     }
     let bytes = &buf[..info.buffer_size()];
     let bpp = match info.color_type {
@@ -38,12 +31,48 @@ pub(crate) fn decode_png_fit_to_canvas(png_bytes: &[u8], dst: &mut [u32]) -> boo
         png::ColorType::Rgba => 4usize,
         png::ColorType::Grayscale => 1usize,
         png::ColorType::GrayscaleAlpha => 2usize,
-        _ => return false,
+        _ => return None,
     };
-    if bytes.len() < sw * sh * bpp {
-        return false;
+    let count = sw.checked_mul(sh)?;
+    if bytes.len() < count.checked_mul(bpp)? {
+        return None;
     }
 
+    let mut out = Vec::with_capacity(count);
+    match bpp {
+        3 => {
+            for px in bytes[..count * 3].chunks_exact(3) {
+                out.push(0xFF00_0000 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32);
+            }
+        }
+        4 => {
+            for px in bytes[..count * 4].chunks_exact(4) {
+                out.push(0xFF00_0000 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32);
+            }
+        }
+        1 => {
+            for &v in &bytes[..count] {
+                let g = v as u32;
+                out.push(0xFF00_0000 | (g << 16) | (g << 8) | g);
+            }
+        }
+        2 => {
+            for px in bytes[..count * 2].chunks_exact(2) {
+                let g = px[0] as u32;
+                out.push(0xFF00_0000 | (g << 16) | (g << 8) | g);
+            }
+        }
+        _ => return None,
+    }
+    Some((sw, sh, out))
+}
+
+/// Aspect-fit an ARGB pixel buffer onto the `SCREEN_W × SCREEN_H` pure `#000000` canvas
+/// (used once on the final frame for `play_boot_handoff_crossfade`).
+pub(crate) fn blit_argb_fit_to_canvas(src: &[u32], sw: usize, sh: usize, dst: &mut [u32]) -> bool {
+    if dst.len() != SCREEN_W * SCREEN_H || sw == 0 || sh == 0 || src.len() < sw * sh {
+        return false;
+    }
     dst.fill(0xFF00_0000);
     let scale = (SCREEN_W as f32 / sw as f32).min(SCREEN_H as f32 / sh as f32);
     let rw = ((sw as f32 * scale).round() as usize).clamp(1, SCREEN_W);
@@ -53,30 +82,90 @@ pub(crate) fn decode_png_fit_to_canvas(png_bytes: &[u8], dst: &mut [u32]) -> boo
 
     for iy in 0..rh {
         let sy = iy * sh / rh;
+        let src_row = &src[sy * sw..(sy + 1) * sw];
         let dst_row = &mut dst[(oy + iy) * SCREEN_W + ox..(oy + iy) * SCREEN_W + ox + rw];
-        let src_row_off = sy * sw * bpp;
         for (ix, px) in dst_row.iter_mut().enumerate() {
             let sx = ix * sw / rw;
-            let off = src_row_off + sx * bpp;
-            let (r, g, b) = match bpp {
-                3 => (bytes[off] as u32, bytes[off + 1] as u32, bytes[off + 2] as u32),
-                4 => (bytes[off] as u32, bytes[off + 1] as u32, bytes[off + 2] as u32),
-                1 | 2 => {
-                    let v = bytes[off] as u32;
-                    (v, v, v)
-                }
-                _ => (0, 0, 0),
-            };
-            *px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            *px = src_row[sx] | 0xFF00_0000;
         }
     }
     true
 }
 
+/// Decode a standard 16-bit PCM RIFF/WAVE file at 44.1 kHz into interleaved stereo `i16` samples.
+pub(crate) fn decode_pcm_wav_44100_stereo(bytes: &[u8]) -> Option<Vec<i16>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut audio_format: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if pos.checked_add(size)? > bytes.len() {
+            break;
+        }
+        if id == b"fmt " && size >= 16 {
+            audio_format = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+        } else if id == b"data" {
+            data_slice = Some(&bytes[pos..pos + size]);
+        }
+        pos += size + (size & 1);
+    }
+
+    if audio_format != 1 || bits_per_sample != 16 || sample_rate != 44_100 {
+        return None;
+    }
+    let raw = data_slice?;
+    match channels {
+        2 => {
+            let frames = raw.len() / 4;
+            let mut out = Vec::with_capacity(frames * 2);
+            for ch in raw[..frames * 4].chunks_exact(2) {
+                out.push(i16::from_le_bytes([ch[0], ch[1]]));
+            }
+            Some(out)
+        }
+        1 => {
+            let frames = raw.len() / 2;
+            let mut out = Vec::with_capacity(frames * 2);
+            for ch in raw[..frames * 2].chunks_exact(2) {
+                let s = i16::from_le_bytes([ch[0], ch[1]]);
+                out.push(s);
+                out.push(s);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Play the active Pocket AIS custom BIOS boot animation (if configured on TF card).
 ///
-/// - Fast O(1) no-op (~0.1 ms stat check) when no custom boot animation is active.
-/// - Pressing any button immediately skips playback.
+/// - Fast O(1) no-op (~0.1 ms stat check, zero ALSA open) when no custom boot animation is active.
+/// - Decodes PNGs at native resolution and presents via GLES2 hardware scaling (`present_game_frame`).
+/// - Optionally streams `audio.wav` (44.1 kHz stereo PCM) through `AudioEngine` with instant mute on skip.
+/// - Pressing any button immediately skips playback and drains all queued inputs so skip presses
+///   never leak into the main UI loop.
 /// - Returns the last displayed `SCREEN_W × SCREEN_H` frame so `play_boot_handoff_crossfade`
 ///   can crossfade seamlessly into the FluxUI home screen.
 pub(crate) fn play_custom_boot_animation(
@@ -84,11 +173,34 @@ pub(crate) fn play_custom_boot_animation(
     canvas: &mut Canvas,
     games_dir: &Path,
     axis_state: &mut (i8, i8),
+    audio_slot: &mut Option<flux_audio::AudioEngine>,
+    audio_enabled: bool,
 ) -> Option<Vec<u32>> {
     let (clip_dir, manifest) = flux_web::bios_pack::load_active_boot_anim_frames_dir(games_dir)?;
     let fps = manifest.fps.clamp(5, 30) as u64;
     let frame_budget_us = 1_000_000 / fps;
-    let mut played_any = false;
+    let frame_count = manifest.frame_count.max(1) as usize;
+
+    let audio_pcm: Option<Vec<i16>> = if audio_enabled {
+        std::fs::read(clip_dir.join("audio.wav"))
+            .ok()
+            .and_then(|raw| decode_pcm_wav_44100_stereo(&raw))
+            .filter(|pcm| !pcm.is_empty())
+    } else {
+        None
+    };
+
+    let mut audio_started = false;
+    if audio_pcm.is_some() {
+        let engine = audio_slot.get_or_insert_with(|| flux_audio::AudioEngine::open_best_effort(true));
+        engine.begin_game_stream();
+        audio_started = true;
+    }
+
+    let ui_color = sdl.ui_color();
+    let mut last_frame: Option<(usize, usize, Vec<u32>)> = None;
+    let mut pcm_cursor: usize = 0;
+    let mut skipped = false;
 
     for idx in 0..manifest.frame_count {
         let frame_t0 = Instant::now();
@@ -96,27 +208,80 @@ pub(crate) fn play_custom_boot_animation(
         let Ok(png_bytes) = std::fs::read(&frame_path) else {
             break;
         };
-        if !decode_png_fit_to_canvas(&png_bytes, &mut canvas.pixels) {
+        let Some((sw, sh, pixels)) = decode_png_native_argb(&png_bytes) else {
             continue;
-        }
-        let _ = sdl.present(&canvas.pixels);
-        played_any = true;
+        };
+        let aspect = (sw as f32) / (sh as f32);
+        let _ = sdl.present_game_frame(
+            &pixels,
+            sw,
+            sh,
+            aspect,
+            flux_libretro::AspectMode::AspectFit,
+            flux_libretro::VideoFilter::None,
+            flux_libretro::FrameBlend::Off,
+            flux_libretro::LcdResponse::Gba,
+            idx == 0,
+            false,
+            false,
+            false,
+            ui_color,
+        );
+        last_frame = Some((sw, sh, pixels));
 
-        // Allow instant skip on any button press.
-        if !sdl.poll_actions(axis_state).is_empty() {
+        // Target PCM sample index at the end of this video frame (aligned to stereo pairs).
+        let target_pcm_end = if let Some(ref pcm) = audio_pcm {
+            let total_stereo_frames = pcm.len() / 2;
+            (((idx as usize + 1) * total_stereo_frames) / frame_count) * 2
+        } else {
+            0
+        };
+
+        // Feed audio in <= 2048-sample chunks (~23 ms) and poll input every ~16 ms
+        // so both audio pacing and button-skip responsiveness stay tight.
+        loop {
+            if !sdl.poll_actions(axis_state).is_empty() {
+                skipped = true;
+                break;
+            }
+            if audio_started {
+                if let (Some(pcm), Some(engine)) = (audio_pcm.as_ref(), audio_slot.as_mut()) {
+                    if pcm_cursor < target_pcm_end {
+                        let next_end = (pcm_cursor + 2048).min(target_pcm_end);
+                        engine.push_pcm_i16(&pcm[pcm_cursor..next_end]);
+                        pcm_cursor = next_end;
+                    }
+                }
+            }
+            let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+            if elapsed_us >= frame_budget_us {
+                break;
+            }
+            let remain_us = frame_budget_us - elapsed_us;
+            std::thread::sleep(std::time::Duration::from_micros(remain_us.min(16_000)));
+        }
+
+        if skipped {
             break;
         }
-        let elapsed_us = frame_t0.elapsed().as_micros() as u64;
-        if elapsed_us < frame_budget_us {
-            std::thread::sleep(std::time::Duration::from_micros(frame_budget_us - elapsed_us));
+    }
+
+    if audio_started {
+        if let Some(engine) = audio_slot.as_mut() {
+            engine.end_game_stream();
         }
     }
 
-    if played_any {
-        Some(canvas.pixels.clone())
-    } else {
-        None
+    // Drain any queued button events (and wait for A release when skipped) so presses
+    // during boot-animation skip never leak into the main UI loop and auto-launch a game.
+    sdl.drain_inputs(axis_state, if skipped { 400 } else { 0 });
+
+    if let Some((sw, sh, pixels)) = last_frame {
+        if blit_argb_fit_to_canvas(&pixels, sw, sh, &mut canvas.pixels) {
+            return Some(canvas.pixels.clone());
+        }
     }
+    None
 }
 
 /// Parse the first floating-point seconds column from `/proc/uptime` into milliseconds.
