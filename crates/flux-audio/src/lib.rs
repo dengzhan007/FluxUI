@@ -66,6 +66,8 @@ pub(crate) struct MixerState {
     pcm_read: usize,
     pcm_write: usize,
     pcm_len: usize,
+    pcm_clip: Option<Vec<i16>>,
+    pcm_clip_pos: usize,
     pcm_active: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     pcm_last_l: f32,
@@ -93,6 +95,8 @@ impl MixerState {
             pcm_read: 0,
             pcm_write: 0,
             pcm_len: 0,
+            pcm_clip: None,
+            pcm_clip_pos: 0,
             pcm_active: false,
             pcm_last_l: 0.0,
             pcm_last_r: 0.0,
@@ -108,6 +112,8 @@ impl MixerState {
         self.pcm_read = 0;
         self.pcm_write = 0;
         self.pcm_len = 0;
+        self.pcm_clip = None;
+        self.pcm_clip_pos = 0;
         self.pcm_last_l = 0.0;
         self.pcm_last_r = 0.0;
     }
@@ -138,6 +144,16 @@ impl MixerState {
     #[cfg_attr(not(unix), allow(dead_code))]
     #[inline]
     fn pop_pcm_frame(&mut self) -> Option<(i16, i16)> {
+        if let Some(clip) = self.pcm_clip.as_ref() {
+            if self.pcm_clip_pos + 2 <= clip.len() {
+                let l = clip[self.pcm_clip_pos];
+                let r = clip[self.pcm_clip_pos + 1];
+                self.pcm_clip_pos += 2;
+                return Some((l, r));
+            }
+            self.pcm_clip = None;
+            self.pcm_clip_pos = 0;
+        }
         if self.pcm_len < 2 {
             return None;
         }
