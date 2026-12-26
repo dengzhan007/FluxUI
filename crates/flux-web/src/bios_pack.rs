@@ -30,8 +30,8 @@ pub const MAX_BOOT_ANIM_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_W: usize = 512;
 pub const MAX_BOOT_ANIM_H: usize = 384;
-pub const MAX_BOOT_ANIM_FRAMES: usize = 180;
-pub const DEFAULT_BOOT_ANIM_FPS: u8 = 20;
+pub const MAX_BOOT_ANIM_FRAMES: usize = 240;
+pub const DEFAULT_BOOT_ANIM_FPS: u8 = 30;
 
 /// Returns `true` when the host is Pocket AIS (RK3562) or when an explicit test/dev
 /// override env var (`FLUXUI_BOOT_ANIM_DIR` or `FLUXUI_POCKET_AIS_MODE=1`) is set.
@@ -331,6 +331,8 @@ pub struct BootAnimManifest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ActiveBootAnimFile {
     active_id: Option<String>,
+    #[serde(default)]
+    skippable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -352,6 +354,7 @@ pub struct BootAnimStatusResponse {
     pub reason: Option<String>,
     pub boot_anim_dir: Option<String>,
     pub active_id: Option<String>,
+    pub skippable: bool,
     pub clips: Vec<BootAnimManifest>,
     pub recordable_platforms: Vec<RecordablePlatformInfo>,
 }
@@ -392,18 +395,29 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn read_active_id_in(boot_anim_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(boot_anim_dir.join("active.json")).ok()?;
-    let parsed: ActiveBootAnimFile = serde_json::from_str(&raw).ok()?;
-    let id = parsed.active_id?.trim().to_string();
-    if is_safe_clip_id(&id) && boot_anim_dir.join(&id).join("manifest.json").is_file() {
-        Some(id)
-    } else {
-        None
-    }
+fn read_active_config_in(boot_anim_dir: &Path) -> ActiveBootAnimFile {
+    let Ok(raw) = fs::read_to_string(boot_anim_dir.join("active.json")) else {
+        return ActiveBootAnimFile::default();
+    };
+    let Ok(mut parsed) = serde_json::from_str::<ActiveBootAnimFile>(&raw) else {
+        return ActiveBootAnimFile::default();
+    };
+    parsed.active_id = parsed
+        .active_id
+        .map(|s| s.trim().to_string())
+        .filter(|id| is_safe_clip_id(id) && boot_anim_dir.join(id).join("manifest.json").is_file());
+    parsed
 }
 
-fn write_active_id_in(boot_anim_dir: &Path, active_id: Option<&str>) -> Result<(), String> {
+fn read_active_id_in(boot_anim_dir: &Path) -> Option<String> {
+    read_active_config_in(boot_anim_dir).active_id
+}
+
+fn write_active_config_in(
+    boot_anim_dir: &Path,
+    active_id: Option<&str>,
+    skippable: bool,
+) -> Result<(), String> {
     fs::create_dir_all(boot_anim_dir).map_err(|e| format!("创建开机动画目录失败: {e}"))?;
     if let Some(id) = active_id {
         if !is_safe_clip_id(id) || !boot_anim_dir.join(id).join("manifest.json").is_file() {
@@ -412,9 +426,20 @@ fn write_active_id_in(boot_anim_dir: &Path, active_id: Option<&str>) -> Result<(
     }
     let payload = ActiveBootAnimFile {
         active_id: active_id.map(str::to_string),
+        skippable,
     };
     let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| format!("序列化失败: {e}"))?;
     atomic_write_bytes(&boot_anim_dir.join("active.json"), &bytes)
+}
+
+fn write_active_id_in(boot_anim_dir: &Path, active_id: Option<&str>) -> Result<(), String> {
+    let existing = read_active_config_in(boot_anim_dir);
+    write_active_config_in(boot_anim_dir, active_id, existing.skippable)
+}
+
+fn write_skippable_in(boot_anim_dir: &Path, skippable: bool) -> Result<(), String> {
+    let existing = read_active_config_in(boot_anim_dir);
+    write_active_config_in(boot_anim_dir, existing.active_id.as_deref(), skippable)
 }
 
 pub fn list_clips_in(boot_anim_dir: &Path) -> Vec<BootAnimManifest> {
@@ -446,16 +471,26 @@ pub fn list_clips_in(boot_anim_dir: &Path) -> Vec<BootAnimManifest> {
 }
 
 /// Fast O(1) lookup used by `flux-app` on cold boot.
-/// Returns `None` immediately if no custom boot animation is active.
-pub fn load_active_boot_anim_frames_dir(games_dir: &Path) -> Option<(PathBuf, BootAnimManifest)> {
+/// Returns `(clip_dir, manifest, skippable)` or `None` if no custom boot animation is active.
+pub fn load_active_boot_anim_with_options(
+    games_dir: &Path,
+) -> Option<(PathBuf, BootAnimManifest, bool)> {
     let dir = resolve_boot_anim_dir(games_dir);
-    let active_id = read_active_id_in(&dir)?;
+    let cfg = read_active_config_in(&dir);
+    let active_id = cfg.active_id?;
     let clip_dir = dir.join(&active_id);
     let raw = fs::read_to_string(clip_dir.join("manifest.json")).ok()?;
     let manifest: BootAnimManifest = serde_json::from_str(&raw).ok()?;
     if manifest.frame_count == 0 || !clip_dir.join("frame_0000.png").is_file() {
         return None;
     }
+    Some((clip_dir, manifest, cfg.skippable))
+}
+
+/// Fast O(1) lookup used by `flux-app` on cold boot.
+/// Returns `None` immediately if no custom boot animation is active.
+pub fn load_active_boot_anim_frames_dir(games_dir: &Path) -> Option<(PathBuf, BootAnimManifest)> {
+    let (clip_dir, manifest, _) = load_active_boot_anim_with_options(games_dir)?;
     Some((clip_dir, manifest))
 }
 
@@ -897,7 +932,7 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
 
     let core_fps = core.fps().clamp(30.0, 65.0);
     let target_fps = req.fps.unwrap_or(DEFAULT_BOOT_ANIM_FPS).clamp(10, 30);
-    let duration_secs = req.duration_secs.unwrap_or(4.0).clamp(1.5, 8.0);
+    let duration_secs = req.duration_secs.unwrap_or(4.5).clamp(1.5, 8.0);
     let target_frames = ((duration_secs * target_fps as f32).round() as usize)
         .clamp(15, MAX_BOOT_ANIM_FRAMES);
     let stride = ((core_fps / target_fps as f64).round() as usize).max(1);
@@ -1037,16 +1072,19 @@ fn build_status(ctx: &WebServerContext) -> BootAnimStatusResponse {
             reason: Some("多平台 BIOS 解包与开机动画录制仅支持 Pocket AIS (RK3562)".to_string()),
             boot_anim_dir: None,
             active_id: None,
+            skippable: false,
             clips: Vec::new(),
             recordable_platforms: Vec::new(),
         };
     }
     let dir = resolve_boot_anim_dir(&ctx.games_dir);
+    let cfg = read_active_config_in(&dir);
     BootAnimStatusResponse {
         available: true,
         reason: None,
         boot_anim_dir: Some(dir.to_string_lossy().into_owned()),
-        active_id: read_active_id_in(&dir),
+        active_id: cfg.active_id,
+        skippable: cfg.skippable,
         clips: list_clips_in(&dir),
         recordable_platforms: list_recordable_platforms(ctx),
     }
@@ -1229,6 +1267,8 @@ pub(crate) fn handle_bios_pack_request(
                 #[derive(Default, Deserialize)]
                 struct ActivateReq {
                     id: Option<String>,
+                    #[serde(default)]
+                    skippable: Option<bool>,
                 }
                 let mut body = Vec::new();
                 let _ = req.as_reader().take(16 * 1024).read_to_end(&mut body);
@@ -1249,13 +1289,43 @@ pub(crate) fn handle_bios_pack_request(
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let dir = resolve_boot_anim_dir(&ctx.games_dir);
-                match write_active_id_in(&dir, target) {
+                let write_res = match parsed.skippable {
+                    Some(skippable) => write_active_config_in(&dir, target, skippable),
+                    None => write_active_id_in(&dir, target),
+                };
+                match write_res {
                     Ok(()) => {
                         ctx.reload_seq.fetch_add(1, Ordering::Release);
                         let status = build_status(ctx);
                         json_resp(200, json!({ "ok": true, "status": status }))
                     }
                     Err(e) => err_resp(400, &e),
+                }
+            }
+        }
+        (Method::Post, "/api/bios/boot-anim/config") => {
+            if !is_bios_pack_available() {
+                err_resp(403, "仅支持 Pocket AIS (RK3562)")
+            } else {
+                #[derive(Deserialize)]
+                struct ConfigReq {
+                    skippable: bool,
+                }
+                let mut body = Vec::new();
+                let _ = req.as_reader().take(16 * 1024).read_to_end(&mut body);
+                match serde_json::from_slice::<ConfigReq>(&body) {
+                    Err(e) => err_resp(400, &format!("无效的 JSON 参数: {e}")),
+                    Ok(parsed) => {
+                        let dir = resolve_boot_anim_dir(&ctx.games_dir);
+                        match write_skippable_in(&dir, parsed.skippable) {
+                            Ok(()) => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                let status = build_status(ctx);
+                                json_resp(200, json!({ "ok": true, "status": status }))
+                            }
+                            Err(e) => err_resp(400, &e),
+                        }
+                    }
                 }
             }
         }
@@ -1395,16 +1465,24 @@ mod tests {
         assert_eq!(manifest.fps, 24);
         assert_eq!((manifest.width, manifest.height), (512, 384));
         assert_eq!(read_active_id_in(&boot_anim_dir).as_deref(), Some(manifest.id.as_str()));
+        assert!(!read_active_config_in(&boot_anim_dir).skippable);
 
         let clips = list_clips_in(&boot_anim_dir);
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].name, "PS1 Boot");
 
-        // Deactivate then re-activate
+        // Enable skippable and verify it persists across activate/deactivate
+        write_skippable_in(&boot_anim_dir, true).unwrap();
+        assert!(read_active_config_in(&boot_anim_dir).skippable);
+        assert_eq!(read_active_id_in(&boot_anim_dir).as_deref(), Some(manifest.id.as_str()));
+
+        // Deactivate then re-activate preserves skippable
         write_active_id_in(&boot_anim_dir, None).unwrap();
         assert_eq!(read_active_id_in(&boot_anim_dir), None);
+        assert!(read_active_config_in(&boot_anim_dir).skippable);
         write_active_id_in(&boot_anim_dir, Some(&manifest.id)).unwrap();
         assert_eq!(read_active_id_in(&boot_anim_dir).as_deref(), Some(manifest.id.as_str()));
+        assert!(read_active_config_in(&boot_anim_dir).skippable);
 
         // Delete clears active_id and removes folder
         delete_clip_in(&boot_anim_dir, &manifest.id).unwrap();
