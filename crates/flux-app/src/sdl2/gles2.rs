@@ -122,10 +122,10 @@ pub(crate) fn compute_bezel_transparent_interior(
     h: usize,
 ) -> Option<(usize, usize, usize, usize)> {
     let hole = flux_libretro::detect_bezel_transparent_hole(pixels, w, h)?;
-    let ix = hole.0.saturating_add(1);
-    let iy = hole.1.saturating_add(1);
-    let iw = hole.2.saturating_sub(2);
-    let ih = hole.3.saturating_sub(2);
+    let ix = hole.x.saturating_add(1);
+    let iy = hole.y.saturating_add(1);
+    let iw = hole.w.saturating_sub(2);
+    let ih = hole.h.saturating_sub(2);
     if iw < 32 || ih < 32 || ix + iw > w || iy + ih > h {
         return None;
     }
