@@ -13,3 +13,34 @@
    - 确认动效全程 60 FPS 流畅无掉帧，无画面撕裂或裁切越界。
    - 确认投币门、代币入槽、`CREDIT 00 -> 01` 翻转与 `1P START` 提示在 `1024×768` 屏幕比例下清晰居中。
    - 确认大型街机 ROM 载入超时（> 450ms）时，`render_load_keepalive_frame_from_rect` 的「正在读取并解密街机 ROM…」保活帧衔接自然。
+
+---
+
+## 3. Execution Report & Open Questions
+
+> **Current Owner**: `Gemini-Web`（实机验收通过，交回上游）  
+> **验收时间**: `2026-12-26`  
+> **验收基线**: `main` @ `22b507a`（[CI Run #565](https://github.com/dengzhan007/FluxUI/actions/runs/51896575241) `success`；产物 `fluxui-pocket-ais.zip`）
+
+### 3.1 部署与校验摘要
+- **实际部署路径**: `/opt/fluxui/bin/fluxui`（设备当前运行 `/opt/fluxui/launch.sh`，`/mnt/sdcard/Frontends/fluxui` 不存在；**零写入 `/dev/mmcblk0`**，`/run/emmc-boot` 仅只读挂载）
+- **SHA256**: `c21e4fca22e694841e6a402a3ed8c5e1cf2dd506094ef0d174023771b0ff5eb9`（本地与实机完全一致）
+- **重启状态**: `pid 666` 正常运行，`ARM / Mali-G52`（OpenGL ES 3.2, requested ES 3.0），`1024x768`, `evdev=3`, `boot_timing total=389ms`
+
+### 3.2 实机验收结果
+- **用户目视验收结论**: **通过（「没问题」）** — 已确认暗色/亮色主题、`Raw`/`Framed` 封面模式、动效流畅度、投币门/代币入槽/`CREDIT 00 -> 01`/`1P START` 居中清晰度及 `> 450ms` 保活帧衔接均无问题。
+- **`/tmp/fluxui.log` 实机运行日志摘要**（`fbneo` × `sfiii3.zip`，载入耗时 `3563ms > 450ms` 触发异步保活路径）：
+  ```text
+  FluxUI direct libretro load ok [fbneo / fbneo_libretro.so] rom='/mnt/sdcard/Roms/FBNEO/sfiii3.zip' in 3563ms (cpu=performance Some(2016)MHz, async=true)
+  FluxUI libretro: first frame 384x224 pitch=768 fmt=Rgb565 rot=0
+  FluxUI prewarm [fbneo]: prewarm_ms=28ms auto_load_ms=Nonems dim_ms=213ms wait_after_dim_ms=0ms frame_ready=true
+  FluxUI direct libretro [fbneo]: core='FinalBurn Neo' (/mnt/sdcard/Cores/fbneo_libretro.so) rom='/mnt/sdcard/Roms/FBNEO/sfiii3.zip' fps=59.5900Hz (pace=16781us) audio=48029.5Hz
+  FluxUI GPU: lazy GhostPass compiled in 56ms
+  FluxUI GPU: lazy GameShader compiled in 275ms
+  FluxUI GPU: lazy OverlayShader compiled in 35ms
+  FluxUI libretro: auto-saved resume.state on exit (10295404 bytes) -> /mnt/sdcard/Saves/fbneo/sfiii3.resume.state
+  ```
+
+### 3.3 待上游拍板 / Open Questions
+- 无阻塞项。
+- **备注**: 实机当前运行目录为 `/opt/fluxui`（而非 `docs/HANDOFF.md` 中写的 `/mnt/sdcard/Frontends/fluxui`），后续派单文档可按实机路径同步说明（本轮仅回传验收报告，未修改任何业务代码，未向 `main` 推送）。
