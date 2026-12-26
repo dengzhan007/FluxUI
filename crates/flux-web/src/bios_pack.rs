@@ -27,6 +27,7 @@ pub const MAX_BIOS_PACK_ENTRIES: usize = 2048;
 pub const MAX_SINGLE_BIOS_BYTES: u64 = 64 * 1024 * 1024;
 
 pub const MAX_BOOT_ANIM_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BOOT_ANIM_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_W: usize = 512;
 pub const MAX_BOOT_ANIM_H: usize = 384;
 pub const MAX_BOOT_ANIM_FRAMES: usize = 180;
@@ -323,6 +324,8 @@ pub struct BootAnimManifest {
     pub duration_ms: u32,
     pub source: String,
     pub created_unix: u64,
+    #[serde(default)]
+    pub has_audio: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -486,6 +489,36 @@ fn compute_normalized_dims(sw: usize, sh: usize) -> (usize, usize) {
     (dw, dh)
 }
 
+/// Encode interleaved 44.1 kHz 16-bit stereo PCM samples into a standard RIFF/WAVE file.
+pub fn encode_stereo_wav_44100(samples: &[i16]) -> Vec<u8> {
+    let stereo_samples = samples.len() & !1;
+    let data_bytes = (stereo_samples * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let mut out = Vec::with_capacity(44 + stereo_samples * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&44_100u32.to_le_bytes());
+    out.extend_from_slice(&(44_100u32 * 4).to_le_bytes()); // byte rate
+    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in &samples[..stereo_samples] {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+fn has_non_silent_pcm(samples: &[i16]) -> bool {
+    samples.iter().any(|&s| s.unsigned_abs() > 8)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn save_clip_frames_in(
     boot_anim_dir: &Path,
     name: &str,
@@ -495,6 +528,7 @@ fn save_clip_frames_in(
     height: usize,
     source: &str,
     png_frames: &[Vec<u8>],
+    audio_wav: Option<&[u8]>,
     activate: bool,
 ) -> Result<BootAnimManifest, String> {
     if png_frames.is_empty() {
@@ -515,6 +549,16 @@ fn save_clip_frames_in(
         }
     }
 
+    let has_audio = if let Some(wav) = audio_wav.filter(|b| !b.is_empty()) {
+        if let Err(e) = fs::write(clip_dir.join("audio.wav"), wav) {
+            let _ = fs::remove_dir_all(&clip_dir);
+            return Err(format!("写入开机动画音频失败: {e}"));
+        }
+        true
+    } else {
+        false
+    };
+
     let frame_count = png_frames.len() as u32;
     let duration_ms = ((frame_count as u64 * 1000) / fps_clamped as u64) as u32;
     let display_name = if name.trim().is_empty() {
@@ -533,6 +577,7 @@ fn save_clip_frames_in(
         duration_ms,
         source: source.to_string(),
         created_unix: ts,
+        has_audio,
     };
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).map_err(|e| format!("序列化 manifest 失败: {e}"))?;
@@ -568,6 +613,7 @@ pub fn import_boot_anim_zip_in(
         .map_err(|e| format!("无法解析帧包 ZIP: {e}"))?;
 
     let mut image_entries: Vec<(String, usize)> = Vec::new();
+    let mut audio_entry_idx: Option<usize> = None;
     for idx in 0..archive.len() {
         let Ok(entry) = archive.by_index(idx) else {
             continue;
@@ -589,6 +635,8 @@ pub fn import_boot_anim_zip_in(
             || lower.ends_with(".bmp")
         {
             image_entries.push((raw_name, idx));
+        } else if lower.ends_with(".wav") && audio_entry_idx.is_none() {
+            audio_entry_idx = Some(idx);
         }
     }
     image_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -623,6 +671,33 @@ pub fn import_boot_anim_zip_in(
         encoded_frames.push(png_bytes);
     }
 
+    let audio_wav = if let Some(aidx) = audio_entry_idx {
+        if let Ok(entry) = archive.by_index(aidx) {
+            if entry.size() <= MAX_BOOT_ANIM_AUDIO_BYTES as u64 {
+                let mut raw = Vec::new();
+                if entry
+                    .take((MAX_BOOT_ANIM_AUDIO_BYTES + 1) as u64)
+                    .read_to_end(&mut raw)
+                    .is_ok()
+                    && raw.len() >= 44
+                    && raw.len() <= MAX_BOOT_ANIM_AUDIO_BYTES
+                    && &raw[0..4] == b"RIFF"
+                    && &raw[8..12] == b"WAVE"
+                {
+                    Some(raw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (dw, dh) = target_dims.unwrap_or((320, 240));
     let plat = if platform_id.trim().is_empty() {
         "custom"
@@ -638,6 +713,7 @@ pub fn import_boot_anim_zip_in(
         dh,
         "web_import",
         &encoded_frames,
+        audio_wav.as_deref(),
         activate,
     )
 }
@@ -828,12 +904,14 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
     let idle_input = JoypadState::default();
 
     // Advance up to 90 frames to skip initial black power-on lead-in.
+    let mut pcm_44100: Vec<i16> = Vec::with_capacity(target_frames * stride * 1500);
     let mut first_visible = false;
     for _ in 0..90 {
         core.run_frame(&idle_input);
         let (fw, fh) = core.frame_size();
         if fw > 0 && fh > 0 && !is_frame_mostly_black(core.frame_pixels()) {
             first_visible = true;
+            pcm_44100.extend_from_slice(core.audio_samples_44100());
             break;
         }
     }
@@ -845,6 +923,7 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         if i > 0 || !first_visible {
             for _ in 0..stride {
                 core.run_frame(&idle_input);
+                pcm_44100.extend_from_slice(core.audio_samples_44100());
             }
         }
         let (fw, fh) = core.frame_size();
@@ -865,6 +944,12 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         return Err("录制未捕获到有效视频帧，请确认 BIOS 与 ROM 有效".to_string());
     }
 
+    let audio_wav = if has_non_silent_pcm(&pcm_44100) {
+        Some(encode_stereo_wav_44100(&pcm_44100))
+    } else {
+        None
+    };
+
     let (dw, dh) = target_dims.unwrap_or((320, 240));
     let clip_name = req
         .name
@@ -884,6 +969,7 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         dh,
         "libretro_bios",
         &encoded_frames,
+        audio_wav.as_deref(),
         req.activate,
     )
 }
