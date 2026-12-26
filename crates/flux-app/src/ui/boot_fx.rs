@@ -283,7 +283,7 @@ pub(crate) fn play_custom_boot_animation(
             continue;
         }
 
-        while anim_t0.elapsed().as_micros() as u64 < due_us {
+        while (anim_t0.elapsed().as_micros() as u64) < due_us {
             let actions = sdl.poll_actions(axis_state);
             if skippable && !actions.is_empty() {
                 skipped = true;
