@@ -97,11 +97,19 @@ fn main() -> ExitCode {
         && smoke_core.is_none()
         && bench_hw.is_none();
     if is_ui_launch {
-        ui::hwctrl::apply_perf_profile_for_context(
-            flux_mod::PerfProfile::Auto,
-            None,
-            ui::hwctrl::PerfContext::Boot,
-        );
+        // Run Boot DVFS boost (CPU + GPU + DMC sysfs OPP/PLL transitions, ~40-65 ms)
+        // on a background thread so `ui::run_ui()` enters immediately without stalling
+        // `pre_ui`. `hwctrl::LAST_APPLIED_STATE` serializes this against later `Menu`
+        // down-clocking after `first_render` + crossfade.
+        let _ = std::thread::Builder::new()
+            .name("boot-dvfs".to_string())
+            .spawn(|| {
+                ui::hwctrl::apply_perf_profile_for_context(
+                    flux_mod::PerfProfile::Auto,
+                    None,
+                    ui::hwctrl::PerfContext::Boot,
+                );
+            });
         if let Err(err) = ui::run_ui(platforms_path, games_dir, !no_audio) {
             eprintln!("FluxUI UI error: {err}");
             return ExitCode::from(1);
