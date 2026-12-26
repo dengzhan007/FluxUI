@@ -933,4 +933,61 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn pcm_clip_streams_full_buffer_without_ring_truncation() {
+        let mut mixer = MixerState::new();
+        let clip_samples = MAX_GAME_PCM_LATENCY_SAMPLES + 4096;
+        let clip: Vec<i16> = (0..clip_samples)
+            .map(|i| if i % 2 == 0 { 8000 } else { -8000 })
+            .collect();
+        mixer.pcm_active = true;
+        mixer.pcm_clip = Some(clip);
+        mixer.pcm_clip_pos = 0;
+
+        let mut total_nonzero = 0usize;
+        let mut out = vec![0i16; 2048];
+        for _ in 0..8 {
+            mixer.render_interleaved_s16(&mut out);
+            total_nonzero += out.iter().filter(|&&s| s.abs() > 1000).count();
+        }
+        assert!(total_nonzero >= clip_samples);
+        assert!(mixer.pcm_clip.is_none());
+    }
+}
+
+impl AudioEngine {
+    /// Play a full in-memory 44.1 kHz stereo `i16` PCM clip directly from the audio callback
+    /// without ring-buffer throttling (eliminates underrun during boot animation playback).
+    pub fn play_pcm_clip(&mut self, mut samples: Vec<i16>) {
+        let valid = samples.len() & !1;
+        if !self.enabled || self.is_muted() || valid == 0 {
+            return;
+        }
+        samples.truncate(valid);
+        let just_opened = self.ensure_backend();
+        if let Ok(mut guard) = self.mixer.lock() {
+            if just_opened {
+                guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
+            }
+            guard.clear_pcm();
+            guard.pcm_active = true;
+            guard.pcm_clip = Some(samples);
+            guard.pcm_clip_pos = 0;
+            self.last_activity = Some(Instant::now());
+        }
+    }
+
+    /// Returns `true` while an in-memory PCM clip started via `play_pcm_clip` still has
+    /// unconsumed samples waiting for the audio callback.
+    pub fn is_pcm_clip_playing(&self) -> bool {
+        self.mixer
+            .lock()
+            .map(|g| {
+                g.pcm_clip
+                    .as_ref()
+                    .is_some_and(|c| g.pcm_clip_pos + 2 <= c.len())
+            })
+            .unwrap_or(false)
+    }
 }
