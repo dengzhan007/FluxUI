@@ -159,10 +159,69 @@ pub(crate) fn decode_pcm_wav_44100_stereo(bytes: &[u8]) -> Option<Vec<i16>> {
     }
 }
 
+/// Returns `true` when `pixels` (`0xFFRRGGBB`) is nearly solid white or nearly solid black
+/// (allowing up to 0.1% outlier pixels for minor video/JPEG compression noise).
+///
+/// Used to trim trailing solid-white or solid-black frames at the end of any boot animation
+/// (e.g., GBA's pure-white `(255, 251, 255)` end screen, or PS1/Sega CD/GBC's pure-black
+/// fade-out) so the boot-to-UI crossfade begins right where the first trailing blank frame
+/// would start instead of flashing solid white or black.
+pub(crate) fn is_frame_nearly_solid_white_or_black(pixels: &[u32]) -> bool {
+    if pixels.is_empty() {
+        return true;
+    }
+    let max_outliers = pixels.len() / 1000;
+    let mut non_white = 0usize;
+    let mut non_black = 0usize;
+    for &px in pixels {
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        if r < 240 || g < 240 || b < 240 {
+            non_white += 1;
+        }
+        if r > 14 || g > 14 || b > 14 {
+            non_black += 1;
+        }
+        if non_white > max_outliers && non_black > max_outliers {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scan backwards from `total_frames - 1` and trim trailing solid-white / solid-black frames.
+///
+/// - Stops at the first frame that is not blank (or fails to decode).
+/// - If every frame is blank (or `total_frames == 0`), returns `total_frames` unchanged
+///   so an entire clip is never dropped.
+pub(crate) fn trimmed_boot_anim_frame_count<F>(total_frames: usize, mut is_blank_frame: F) -> usize
+where
+    F: FnMut(usize) -> Option<bool>,
+{
+    if total_frames == 0 {
+        return 0;
+    }
+    let mut effective = total_frames;
+    while effective > 0 {
+        match is_blank_frame(effective - 1) {
+            Some(true) => effective -= 1,
+            _ => break,
+        }
+    }
+    if effective == 0 {
+        total_frames
+    } else {
+        effective
+    }
+}
+
 /// Play the active Pocket AIS custom BIOS boot animation (if configured on TF card).
 ///
 /// - Fast O(1) no-op (~0.1 ms stat check, zero ALSA open) when no custom boot animation is active.
-/// - Decodes PNGs at native resolution and presents via GLES2 hardware scaling (`present_game_frame`).
+/// - Decodes PNGs or `FXBA0001` frames at native resolution and presents via GLES2 hardware scaling (`present_game_frame`).
+/// - Automatically trims trailing solid-white / solid-black frames so `play_boot_handoff_crossfade`
+///   starts blending directly into the pre-rendered UI right where the first trailing blank frame begins.
 /// - Optionally streams `audio.wav` (44.1 kHz stereo PCM) through `AudioEngine` with instant mute on skip.
 /// - Pressing any button immediately skips playback and drains all queued inputs so skip presses
 ///   never leak into the main UI loop.
@@ -176,7 +235,7 @@ pub(crate) fn play_custom_boot_animation(
     audio_enabled: bool,
 ) -> Option<Vec<u32>> {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let (clip_dir, manifest, skippable) =
         flux_web::bios_pack::load_active_boot_anim_with_options(games_dir)?;
@@ -197,14 +256,25 @@ pub(crate) fn play_custom_boot_animation(
     let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize, Vec<u32>)>(4);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_flag);
+    let effective_frames = Arc::new(AtomicUsize::new(frame_count));
+    let effective_bg = Arc::clone(&effective_frames);
     let clip_dir_bg = clip_dir.clone();
     let total_bg = manifest.frame_count as usize;
 
     let decoder_handle = std::thread::spawn(move || {
         if let Some(mut reader) = flux_web::bios_pack::BootAnimBinReader::open(&bin_path) {
             let (sw, sh) = reader.dimensions();
-            let count = reader.frame_count().min(total_bg.max(1));
+            let total_available = reader.frame_count().min(total_bg.max(1));
             let mut scratch = Vec::new();
+            let mut probe_pixels = Vec::with_capacity(sw * sh);
+            let count = trimmed_boot_anim_frame_count(total_available, |idx| {
+                if reader.read_frame_argb(idx, &mut scratch, &mut probe_pixels) {
+                    Some(is_frame_nearly_solid_white_or_black(&probe_pixels))
+                } else {
+                    None
+                }
+            });
+            effective_bg.store(count, Ordering::Release);
             for idx in 0..count {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
@@ -219,7 +289,14 @@ pub(crate) fn play_custom_boot_animation(
             }
             return;
         }
-        for idx in 0..total_bg {
+        let count = trimmed_boot_anim_frame_count(total_bg, |idx| {
+            let frame_path = clip_dir_bg.join(format!("frame_{idx:04}.png"));
+            let png_bytes = std::fs::read(&frame_path).ok()?;
+            let (_, _, pixels) = decode_png_native_argb(&png_bytes)?;
+            Some(is_frame_nearly_solid_white_or_black(&pixels))
+        });
+        effective_bg.store(count, Ordering::Release);
+        for idx in 0..count {
             if stop_bg.load(Ordering::Relaxed) {
                 break;
             }
@@ -245,6 +322,8 @@ pub(crate) fn play_custom_boot_animation(
         let _ = decoder_handle.join();
         return None;
     };
+    let effective_frame_count = effective_frames.load(Ordering::Acquire).max(1);
+    let trimmed_frames = frame_count.saturating_sub(effective_frame_count);
 
     let mut audio_started = false;
     if let Some(pcm) = audio_pcm {
@@ -275,7 +354,7 @@ pub(crate) fn play_custom_boot_animation(
 
         // Drop stale intermediate frames if display fell behind wall-clock so video
         // stays locked to the hardware-clocked audio stream.
-        if idx > 0 && idx + 1 < frame_count && elapsed_us >= next_due_us {
+        if idx > 0 && idx + 1 < effective_frame_count && elapsed_us >= next_due_us {
             dropped += 1;
             last_frame = Some((sw, sh, pixels));
             next_item = rx.recv().ok();
@@ -331,11 +410,12 @@ pub(crate) fn play_custom_boot_animation(
         fps as f64
     };
     eprintln!(
-        "FluxUI boot_anim: id={} target={}fps frames={}/{} dropped={} elapsed={}ms actual_fps={:.1} fmt={} skipped={}",
+        "FluxUI boot_anim: id={} target={}fps frames={}/{} trimmed={} dropped={} elapsed={}ms actual_fps={:.1} fmt={} skipped={}",
         manifest.id,
         fps,
         shown,
         frame_count,
+        trimmed_frames,
         dropped,
         video_elapsed_ms,
         actual_fps,
@@ -364,6 +444,63 @@ pub(crate) fn play_custom_boot_animation(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod blank_trim_tests {
+    use super::{is_frame_nearly_solid_white_or_black, trimmed_boot_anim_frame_count};
+
+    #[test]
+    fn blank_detector_matches_solid_white_black_and_rejects_logo_frames() {
+        // GBA BIOS pure-white clear frame (255, 251, 255)
+        let gba_white = vec![0xFFFF_FBFFu32; 240 * 160];
+        assert!(is_frame_nearly_solid_white_or_black(&gba_white));
+
+        // PS1 / Sega CD pure-black fade-out frame
+        let black = vec![0xFF00_0000u32; 320 * 240];
+        assert!(is_frame_nearly_solid_white_or_black(&black));
+
+        // Minor compression noise (0.05% outlier pixels) still counts as blank
+        let mut noisy_black = vec![0xFF05_0505u32; 2000];
+        noisy_black[0] = 0xFF80_8080;
+        assert!(is_frame_nearly_solid_white_or_black(&noisy_black));
+
+        // GBA-style logo on white background (2% blue logo pixels) must NOT match
+        let mut gba_logo = vec![0xFFFF_FBFFu32; 1000];
+        for px in gba_logo.iter_mut().take(20) {
+            *px = 0xFF18_38A8;
+        }
+        assert!(!is_frame_nearly_solid_white_or_black(&gba_logo));
+
+        // PS1-style logo on black background (2% orange/red logo pixels) must NOT match
+        let mut ps1_logo = vec![0xFF00_0000u32; 1000];
+        for px in ps1_logo.iter_mut().take(20) {
+            *px = 0xFFE8_6010;
+        }
+        assert!(!is_frame_nearly_solid_white_or_black(&ps1_logo));
+    }
+
+    #[test]
+    fn trimmed_boot_anim_frame_count_trims_trailing_blanks_only() {
+        // Trailing white frames (GBA)
+        let gba = [false, false, false, true, true, true];
+        assert_eq!(trimmed_boot_anim_frame_count(gba.len(), |i| Some(gba[i])), 3);
+
+        // Leading black + content + trailing black (PS1 / Sega CD)
+        let ps1 = [true, true, false, false, true, true, true];
+        assert_eq!(trimmed_boot_anim_frame_count(ps1.len(), |i| Some(ps1[i])), 4);
+
+        // No trailing blank frames -> unchanged
+        let none = [true, false, false];
+        assert_eq!(trimmed_boot_anim_frame_count(none.len(), |i| Some(none[i])), 3);
+
+        // All blank frames -> fallback to full count so clip is never dropped
+        let all_blank = [true, true, true];
+        assert_eq!(
+            trimmed_boot_anim_frame_count(all_blank.len(), |i| Some(all_blank[i])),
+            3
+        );
+    }
 }
 
 /// Parse the first floating-point seconds column from `/proc/uptime` into milliseconds.
