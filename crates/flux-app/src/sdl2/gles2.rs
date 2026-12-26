@@ -305,6 +305,18 @@ mod shader_cache_tests {
                 "/mnt/sdcard/.fluxui/shader-cache/game_shader_v1.bin"
             ))
         );
+        assert_eq!(
+            shader_cache_named_file_path_from(None, true, "glow_blur_v1.bin"),
+            Some(std::path::PathBuf::from(
+                "/mnt/sdcard/.fluxui/shader-cache/glow_blur_v1.bin"
+            ))
+        );
+        assert_eq!(
+            shader_cache_named_file_path_from(None, true, "glow_reflect_v1.bin"),
+            Some(std::path::PathBuf::from(
+                "/mnt/sdcard/.fluxui/shader-cache/glow_reflect_v1.bin"
+            ))
+        );
     }
 }
 
