@@ -1814,4 +1814,31 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn encode_rgb565_falls_back_to_raw_unless_rle_saves_25_percent_and_reuses_decode_buf() {
+        // Semi-noisy pattern where RLE saves <25% -> must choose raw codec=0
+        let mut semi_noisy = Vec::with_capacity(640);
+        for i in 0..640u16 {
+            semi_noisy.push(if i % 5 == 0 { i } else { i.wrapping_mul(37) });
+        }
+        let (codec_raw, raw_blob) = encode_rgb565_frame(&semi_noisy);
+        assert_eq!(codec_raw, 0);
+
+        // Compressible pattern (long runs) -> must choose RLE codec=1
+        let mut compressible = vec![0xF800u16; 320];
+        compressible.extend(std::iter::repeat_n(0x07E0u16, 320));
+        let (codec_rle, rle_blob) = encode_rgb565_frame(&compressible);
+        assert_eq!(codec_rle, 1);
+
+        // Reuse a single pre-filled decode buffer across raw and RLE decodes
+        let mut out = vec![0xDEAD_BEEFu32; 640];
+        assert!(decode_rgb565_frame_to_argb(codec_rle, &rle_blob, 640, &mut out));
+        assert_eq!(out[0], rgb565_to_argb(0xF800));
+        assert_eq!(out[639], rgb565_to_argb(0x07E0));
+
+        assert!(decode_rgb565_frame_to_argb(codec_raw, &raw_blob, 640, &mut out));
+        assert_eq!(out[0], rgb565_to_argb(semi_noisy[0]));
+        assert_eq!(out[639], rgb565_to_argb(semi_noisy[639]));
+    }
 }
