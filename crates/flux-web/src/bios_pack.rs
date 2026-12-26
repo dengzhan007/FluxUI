@@ -16,7 +16,7 @@ use flux_libretro::{JoypadState, LibretroCore, LoadError, resolve_core_path};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,9 +59,11 @@ pub fn rgb888_to_rgb565(rgb: &[u8]) -> Vec<u16> {
 }
 
 /// Encode an RGB565 frame using PackBits RLE (`codec = 1`), falling back to raw
-/// little-endian RGB565 (`codec = 0`) if RLE does not save bytes.
+/// little-endian RGB565 (`codec = 0`) unless RLE saves at least 25% of raw size
+/// (avoiding branch-heavy RLE decode on high-entropy frames).
 pub fn encode_rgb565_frame(pixels: &[u16]) -> (u8, Vec<u8>) {
     let raw_len = pixels.len() * 2;
+    let rle_limit = (raw_len * 3) / 4;
     let mut rle = Vec::with_capacity(raw_len.min(65_536));
     let mut i = 0usize;
     while i < pixels.len() {
@@ -88,7 +90,7 @@ pub fn encode_rgb565_frame(pixels: &[u16]) -> (u8, Vec<u8>) {
                 rle.extend_from_slice(&px.to_le_bytes());
             }
         }
-        if rle.len() >= raw_len {
+        if rle.len() >= rle_limit {
             let mut raw = Vec::with_capacity(raw_len);
             for &px in pixels {
                 raw.extend_from_slice(&px.to_le_bytes());
@@ -107,46 +109,52 @@ pub fn decode_rgb565_frame_to_argb(
     pixel_count: usize,
     out: &mut Vec<u32>,
 ) -> bool {
-    out.clear();
-    out.reserve(pixel_count);
+    // Pre-size `out` once (O(1) no-op when reusing a recycled frame buffer) and write
+    // directly into slices to eliminate per-pixel `Vec::push` capacity/len checks.
+    out.resize(pixel_count, 0);
+    let dst = &mut out[..pixel_count];
     match codec {
         0 => {
             if data.len() < pixel_count * 2 {
                 return false;
             }
-            for ch in data[..pixel_count * 2].chunks_exact(2) {
-                let px = u16::from_le_bytes([ch[0], ch[1]]);
-                out.push(rgb565_to_argb(px));
+            for (slot, ch) in dst.iter_mut().zip(data[..pixel_count * 2].chunks_exact(2)) {
+                *slot = rgb565_to_argb(u16::from_le_bytes([ch[0], ch[1]]));
             }
             true
         }
         1 => {
             let mut pos = 0usize;
-            while pos < data.len() && out.len() < pixel_count {
+            let mut written = 0usize;
+            while pos < data.len() && written < pixel_count {
                 let ctrl = data[pos];
                 pos += 1;
                 if ctrl < 128 {
                     let count = (ctrl as usize) + 1;
                     let need = count * 2;
-                    if pos + need > data.len() || out.len() + count > pixel_count {
+                    if pos + need > data.len() || written + count > pixel_count {
                         return false;
                     }
-                    for ch in data[pos..pos + need].chunks_exact(2) {
-                        let px = u16::from_le_bytes([ch[0], ch[1]]);
-                        out.push(rgb565_to_argb(px));
+                    for (slot, ch) in dst[written..written + count]
+                        .iter_mut()
+                        .zip(data[pos..pos + need].chunks_exact(2))
+                    {
+                        *slot = rgb565_to_argb(u16::from_le_bytes([ch[0], ch[1]]));
                     }
+                    written += count;
                     pos += need;
                 } else {
                     let count = 257usize - (ctrl as usize);
-                    if pos + 2 > data.len() || out.len() + count > pixel_count {
+                    if pos + 2 > data.len() || written + count > pixel_count {
                         return false;
                     }
-                    let px = u16::from_le_bytes([data[pos], data[pos + 1]]);
+                    let argb = rgb565_to_argb(u16::from_le_bytes([data[pos], data[pos + 1]]));
                     pos += 2;
-                    out.resize(out.len() + count, rgb565_to_argb(px));
+                    dst[written..written + count].fill(argb);
+                    written += count;
                 }
             }
-            out.len() == pixel_count
+            written == pixel_count
         }
         _ => false,
     }
@@ -183,9 +191,11 @@ fn write_boot_anim_bin(
     Ok(())
 }
 
+const BOOT_ANIM_READER_BUF_BYTES: usize = 512 * 1024;
+
 /// Fast sequential & random-access reader for `FXBA0001` (`frames.bin`) boot animations.
 pub struct BootAnimBinReader {
-    file: File,
+    file: BufReader<File>,
     width: usize,
     height: usize,
     entries: Vec<(u64, u32, u8)>,
@@ -194,7 +204,7 @@ pub struct BootAnimBinReader {
 
 impl BootAnimBinReader {
     pub fn open(path: &Path) -> Option<Self> {
-        let mut file = File::open(path).ok()?;
+        let mut file = BufReader::with_capacity(BOOT_ANIM_READER_BUF_BYTES, File::open(path).ok()?);
         let mut hdr = [0u8; 24];
         file.read_exact(&mut hdr).ok()?;
         if &hdr[0..8] != BOOT_ANIM_BIN_MAGIC {
