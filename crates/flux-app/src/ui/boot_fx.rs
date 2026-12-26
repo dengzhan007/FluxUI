@@ -88,20 +88,107 @@ pub(crate) fn boot_anim_display_aspect(platform_id: &str, sw: usize, sh: usize) 
     }
 }
 
-/// Aspect-fit an ARGB pixel buffer onto the `SCREEN_W × SCREEN_H` pure `#000000` canvas
-/// using an explicit display aspect ratio `display_aspect` (matches `present_game_frame`
-/// geometry so the final crossfade handoff frame never jumps).
-pub(crate) fn blit_argb_fit_to_canvas_with_aspect(
+/// Sample the perimeter of an ARGB frame to detect a uniform dominant border color
+/// (e.g., GBA / GB / GBC white BIOS backdrop) so native-aspect handheld animations
+/// seamlessly extend their backdrop across letterbox/pillarbox margins without stretching.
+/// Falls back to pure black (`0xFF00_0000`) when borders are non-uniform (< 70% agreement).
+pub(crate) fn boot_anim_letterbox_fill_color(pixels: &[u32], sw: usize, sh: usize) -> u32 {
+    if sw == 0 || sh == 0 || pixels.len() < sw.saturating_mul(sh) {
+        return 0xFF00_0000;
+    }
+    let mut samples = [0u32; 128];
+    let mut n = 0usize;
+    let x_step = (sw / 32).max(1);
+    let y_step = (sh / 32).max(1);
+    let bot_row = (sh - 1) * sw;
+    for x in (0..sw).step_by(x_step) {
+        if n < samples.len() {
+            samples[n] = pixels[x];
+            n += 1;
+        }
+        if n < samples.len() {
+            samples[n] = pixels[bot_row + x];
+            n += 1;
+        }
+    }
+    for y in (0..sh).step_by(y_step) {
+        let row = y * sw;
+        if n < samples.len() {
+            samples[n] = pixels[row];
+            n += 1;
+        }
+        if n < samples.len() {
+            samples[n] = pixels[row + sw - 1];
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0xFF00_0000;
+    }
+
+    // Boyer-Moore majority vote on 5-bit quantized RGB buckets (O(N), zero heap allocation).
+    let quant = |px: u32| -> u32 {
+        (((px >> 19) & 0x1F) << 10) | (((px >> 11) & 0x1F) << 5) | ((px >> 3) & 0x1F)
+    };
+    let mut cand_q = 0u32;
+    let mut cand_px = 0xFF00_0000u32;
+    let mut votes = 0usize;
+    for &px in &samples[..n] {
+        let q = quant(px);
+        if votes == 0 {
+            cand_q = q;
+            cand_px = px;
+            votes = 1;
+        } else if q == cand_q {
+            votes += 1;
+        } else {
+            votes -= 1;
+        }
+    }
+
+    let cr = ((cand_px >> 16) & 0xFF) as i32;
+    let cg = ((cand_px >> 8) & 0xFF) as i32;
+    let cb = (cand_px & 0xFF) as i32;
+    let mut matched = 0usize;
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    for &px in &samples[..n] {
+        let r = ((px >> 16) & 0xFF) as i32;
+        let g = ((px >> 8) & 0xFF) as i32;
+        let b = (px & 0xFF) as i32;
+        if (r - cr).abs() <= 16 && (g - cg).abs() <= 16 && (b - cb).abs() <= 16 {
+            matched += 1;
+            sum_r += r as u64;
+            sum_g += g as u64;
+            sum_b += b as u64;
+        }
+    }
+    if matched * 100 >= n * 70 {
+        let r = (sum_r / matched as u64) as u32;
+        let g = (sum_g / matched as u64) as u32;
+        let b = (sum_b / matched as u64) as u32;
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    } else {
+        0xFF00_0000
+    }
+}
+
+/// Aspect-fit an ARGB pixel buffer onto the `SCREEN_W × SCREEN_H` canvas filled with
+/// `bg_argb` using an explicit display aspect ratio `display_aspect` (matches
+/// `present_game_frame_with_bg` geometry so the final crossfade handoff never jumps).
+pub(crate) fn blit_argb_fit_to_canvas_with_aspect_and_bg(
     src: &[u32],
     sw: usize,
     sh: usize,
     display_aspect: f32,
+    bg_argb: u32,
     dst: &mut [u32],
 ) -> bool {
     if dst.len() != SCREEN_W * SCREEN_H || sw == 0 || sh == 0 || src.len() < sw * sh {
         return false;
     }
-    dst.fill(0xFF00_0000);
+    dst.fill(bg_argb | 0xFF00_0000);
     let (ox, oy, rw, rh) = flux_libretro::compute_dest_rect(
         sw,
         sh,
@@ -124,6 +211,20 @@ pub(crate) fn blit_argb_fit_to_canvas_with_aspect(
         }
     }
     true
+}
+
+/// Aspect-fit an ARGB pixel buffer onto the `SCREEN_W × SCREEN_H` pure `#000000` canvas
+/// using an explicit display aspect ratio `display_aspect` (matches `present_game_frame`
+/// geometry so the final crossfade handoff frame never jumps).
+#[allow(dead_code)]
+pub(crate) fn blit_argb_fit_to_canvas_with_aspect(
+    src: &[u32],
+    sw: usize,
+    sh: usize,
+    display_aspect: f32,
+    dst: &mut [u32],
+) -> bool {
+    blit_argb_fit_to_canvas_with_aspect_and_bg(src, sw, sh, display_aspect, 0xFF00_0000, dst)
 }
 
 /// Aspect-fit an ARGB pixel buffer onto the `SCREEN_W × SCREEN_H` pure `#000000` canvas
@@ -299,47 +400,86 @@ pub(crate) fn play_custom_boot_animation(
 
     let bin_path = clip_dir.join(flux_web::bios_pack::BOOT_ANIM_BIN_FILENAME);
     let is_bin = bin_path.is_file();
-    // 12-frame (~200ms) pre-buffer absorbs TF-card SDIO bursts, while `recycle_tx/rx`
+    // 32-frame (~533ms) decoded pre-buffer + dedicated 240-frame (~4s) sequential I/O
+    // pre-reader thread absorb cold-boot TF-card SDIO contention, while `recycle_tx/rx`
     // reuses frame `Vec<u32>` allocations to avoid per-frame 280+ KB `mmap`/`munmap` churn.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize, Vec<u32>)>(12);
-    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u32>>(12);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize, Vec<u32>)>(32);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u32>>(32);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_flag);
     let effective_frames = Arc::new(AtomicUsize::new(frame_count));
     let effective_bg = Arc::clone(&effective_frames);
     let clip_dir_bg = clip_dir.clone();
     let total_bg = manifest.frame_count as usize;
+    let precomputed_effective = manifest.effective_frame_count;
 
     let decoder_handle = std::thread::spawn(move || {
         if let Some(mut reader) = flux_web::bios_pack::BootAnimBinReader::open(&bin_path) {
             let (sw, sh) = reader.dimensions();
+            let pixel_count = sw.saturating_mul(sh);
             let total_available = reader.frame_count().min(total_bg.max(1));
-            let mut scratch = Vec::new();
-            let mut probe_pixels = Vec::with_capacity(sw * sh);
-            let count = trimmed_boot_anim_frame_count(total_available, |idx| {
-                if reader.read_frame_argb(idx, &mut scratch, &mut probe_pixels) {
-                    Some(is_frame_nearly_solid_white_or_black(&probe_pixels))
-                } else {
-                    None
+            let mut seed_buf: Option<Vec<u32>> = None;
+            let count = if let Some(pre) = precomputed_effective.filter(|&n| n > 0) {
+                (pre as usize).min(total_available)
+            } else {
+                let mut scratch = Vec::new();
+                let mut probe_pixels = Vec::with_capacity(pixel_count);
+                let c = trimmed_boot_anim_frame_count(total_available, |idx| {
+                    if reader.read_frame_argb(idx, &mut scratch, &mut probe_pixels) {
+                        Some(is_frame_nearly_solid_white_or_black(&probe_pixels))
+                    } else {
+                        None
+                    }
+                });
+                seed_buf = Some(probe_pixels);
+                c
+            };
+            effective_bg.store(count, Ordering::Release);
+
+            // Dedicated sequential I/O pre-reader thread keeps up to 240 compressed frames
+            // (~4s at 60 FPS) queued ahead of CPU decoding so SDIO stalls never starve `rx`.
+            let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<(usize, u8, Vec<u8>)>(240);
+            let (raw_recycle_tx, raw_recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(240);
+            let stop_io = Arc::clone(&stop_bg);
+            let io_handle = std::thread::spawn(move || {
+                for idx in 0..count {
+                    if stop_io.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut raw_buf = raw_recycle_rx.try_recv().unwrap_or_default();
+                    let Some(codec) = reader.read_frame_raw(idx, &mut raw_buf) else {
+                        break;
+                    };
+                    if raw_tx.send((idx, codec, raw_buf)).is_err() {
+                        break;
+                    }
                 }
             });
-            effective_bg.store(count, Ordering::Release);
-            let mut seed_buf = Some(probe_pixels);
-            for idx in 0..count {
+
+            while let Ok((idx, codec, raw_buf)) = raw_rx.recv() {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
                 let mut pixels = seed_buf
                     .take()
                     .or_else(|| recycle_rx.try_recv().ok())
-                    .unwrap_or_else(|| Vec::with_capacity(sw * sh));
-                if !reader.read_frame_argb(idx, &mut scratch, &mut pixels) {
+                    .unwrap_or_else(|| Vec::with_capacity(pixel_count));
+                let ok = flux_web::bios_pack::decode_rgb565_frame_to_argb(
+                    codec,
+                    &raw_buf,
+                    pixel_count,
+                    &mut pixels,
+                );
+                let _ = raw_recycle_tx.try_send(raw_buf);
+                if !ok {
                     break;
                 }
                 if tx.send((idx, sw, sh, pixels)).is_err() {
                     break;
                 }
             }
+            drop(raw_rx);
+            let _ = io_handle.join();
             return;
         }
         let count = trimmed_boot_anim_frame_count(total_bg, |idx| {
@@ -444,8 +584,9 @@ pub(crate) fn play_custom_boot_animation(
         }
 
         let aspect = boot_anim_display_aspect(&manifest.platform_id, sw, sh);
+        let bg_argb = boot_anim_letterbox_fill_color(&pixels, sw, sh);
         let t_present = Instant::now();
-        let _ = sdl.present_game_frame(
+        let _ = sdl.present_game_frame_with_bg(
             &pixels,
             sw,
             sh,
@@ -459,6 +600,7 @@ pub(crate) fn play_custom_boot_animation(
             false,
             false,
             ui_color,
+            bg_argb,
         );
         let present_us = t_present.elapsed().as_micros() as u64;
         present_us_total = present_us_total.saturating_add(present_us);
@@ -518,7 +660,8 @@ pub(crate) fn play_custom_boot_animation(
     if let Some((sw, sh, pixels)) = last_frame {
         let mut out = vec![0xFF00_0000u32; SCREEN_W * SCREEN_H];
         let aspect = boot_anim_display_aspect(&manifest.platform_id, sw, sh);
-        if blit_argb_fit_to_canvas_with_aspect(&pixels, sw, sh, aspect, &mut out) {
+        let bg_argb = boot_anim_letterbox_fill_color(&pixels, sw, sh);
+        if blit_argb_fit_to_canvas_with_aspect_and_bg(&pixels, sw, sh, aspect, bg_argb, &mut out) {
             return Some(out);
         }
     }
@@ -528,7 +671,8 @@ pub(crate) fn play_custom_boot_animation(
 #[cfg(test)]
 mod blank_trim_tests {
     use super::{
-        blit_argb_fit_to_canvas_with_aspect, boot_anim_display_aspect,
+        blit_argb_fit_to_canvas_with_aspect, blit_argb_fit_to_canvas_with_aspect_and_bg,
+        boot_anim_display_aspect, boot_anim_letterbox_fill_color,
         is_frame_nearly_solid_white_or_black, trimmed_boot_anim_frame_count,
     };
     use crate::canvas::{SCREEN_H, SCREEN_W};
@@ -549,6 +693,41 @@ mod blank_trim_tests {
         assert_eq!(dst[0], 0xFF11_2233);
         assert_eq!(dst[SCREEN_W - 1], 0xFF11_2233);
         assert_eq!(dst[SCREEN_W * SCREEN_H - 1], 0xFF11_2233);
+    }
+
+    #[test]
+    fn letterbox_fill_color_matches_uniform_gba_white_and_falls_back_to_black_on_busy_edges() {
+        // GBA 240x160 white backdrop with centered blue logo -> seamless white letterbox bars
+        let mut gba = vec![0xFFFF_FBFFu32; 240 * 160];
+        for y in 60..100 {
+            for x in 40..200 {
+                gba[y * 240 + x] = 0xFF18_38A8;
+            }
+        }
+        let bg = boot_anim_letterbox_fill_color(&gba, 240, 160);
+        assert_eq!(bg, 0xFFFF_FBFF);
+
+        let mut dst = vec![0u32; SCREEN_W * SCREEN_H];
+        let aspect = boot_anim_display_aspect("gba", 240, 160);
+        assert!(blit_argb_fit_to_canvas_with_aspect_and_bg(
+            &gba, 240, 160, aspect, bg, &mut dst
+        ));
+        // Top & bottom letterbox margins filled with GBA backdrop white; center logo preserved
+        assert_eq!(dst[0], 0xFFFF_FBFF);
+        assert_eq!(dst[SCREEN_W * SCREEN_H - 1], 0xFFFF_FBFF);
+        assert_eq!(dst[(SCREEN_H / 2) * SCREEN_W + (SCREEN_W / 2)], 0xFF18_38A8);
+
+        // Non-uniform multi-color edges -> safe black fallback
+        let mut busy = vec![0xFF00_0000u32; 64 * 64];
+        for (i, px) in busy.iter_mut().enumerate() {
+            *px = match i % 4 {
+                0 => 0xFFFF_0000,
+                1 => 0xFF00_FF00,
+                2 => 0xFF00_00FF,
+                _ => 0xFFFF_FF00,
+            };
+        }
+        assert_eq!(boot_anim_letterbox_fill_color(&busy, 64, 64), 0xFF00_0000);
     }
 
     #[test]
