@@ -730,7 +730,10 @@ pub fn load_active_boot_anim_with_options(
     let clip_dir = dir.join(&active_id);
     let raw = fs::read_to_string(clip_dir.join("manifest.json")).ok()?;
     let manifest: BootAnimManifest = serde_json::from_str(&raw).ok()?;
-    if manifest.frame_count == 0 || !clip_dir.join("frame_0000.png").is_file() {
+    if manifest.frame_count == 0
+        || (!clip_dir.join(BOOT_ANIM_BIN_FILENAME).is_file()
+            && !clip_dir.join("frame_0000.png").is_file())
+    {
         return None;
     }
     Some((clip_dir, manifest, cfg.skippable))
@@ -811,26 +814,28 @@ fn save_clip_frames_in(
     width: usize,
     height: usize,
     source: &str,
-    png_frames: &[Vec<u8>],
+    frames: &[(u8, Vec<u8>)],
     audio_wav: Option<&[u8]>,
     activate: bool,
 ) -> Result<BootAnimManifest, String> {
-    if png_frames.is_empty() {
+    if frames.is_empty() {
         return Err("没有可保存的有效动画帧".to_string());
     }
-    let fps_clamped = fps.clamp(5, 30);
+    let fps_clamped = fps.clamp(5, MAX_BOOT_ANIM_FPS);
     let ts = now_unix_secs();
     let pid_clean = sanitize_clip_id(platform_id);
     let id = format!("{pid_clean}_{ts}");
     let clip_dir = boot_anim_dir.join(&id);
     fs::create_dir_all(&clip_dir).map_err(|e| format!("创建片段目录失败: {e}"))?;
 
-    for (idx, png_bytes) in png_frames.iter().enumerate() {
-        let frame_path = clip_dir.join(format!("frame_{idx:04}.png"));
-        if let Err(e) = fs::write(&frame_path, png_bytes) {
-            let _ = fs::remove_dir_all(&clip_dir);
-            return Err(format!("写入第 {idx} 帧失败: {e}"));
-        }
+    if let Err(e) = write_boot_anim_bin(
+        &clip_dir.join(BOOT_ANIM_BIN_FILENAME),
+        width as u32,
+        height as u32,
+        frames,
+    ) {
+        let _ = fs::remove_dir_all(&clip_dir);
+        return Err(e);
     }
 
     let has_audio = if let Some(wav) = audio_wav.filter(|b| !b.is_empty()) {
@@ -843,7 +848,7 @@ fn save_clip_frames_in(
         false
     };
 
-    let frame_count = png_frames.len() as u32;
+    let frame_count = frames.len() as u32;
     let duration_ms = ((frame_count as u64 * 1000) / fps_clamped as u64) as u32;
     let display_name = if name.trim().is_empty() {
         format!("{} 开机动画", platform_id.to_ascii_uppercase())
@@ -951,8 +956,8 @@ pub fn import_boot_anim_zip_in(
             .ok_or_else(|| format!("无法解码帧图片: {entry_name}"))?;
         let (dw, dh) = *target_dims.get_or_insert_with(|| compute_normalized_dims(sw, sh));
         let rgb = compose_rgb_canvas(&argb, sw, sh, dw, dh, fit);
-        let png_bytes = encode_rgb_png(&rgb, dw as u32, dh as u32)?;
-        encoded_frames.push(png_bytes);
+        let rgb565 = rgb888_to_rgb565(&rgb);
+        encoded_frames.push(encode_rgb565_frame(&rgb565));
     }
 
     let audio_wav = if let Some(aidx) = audio_entry_idx {
@@ -1180,7 +1185,10 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
     };
 
     let core_fps = core.fps().clamp(30.0, 65.0);
-    let target_fps = req.fps.unwrap_or(DEFAULT_BOOT_ANIM_FPS).clamp(10, 30);
+    let target_fps = req
+        .fps
+        .unwrap_or(DEFAULT_BOOT_ANIM_FPS)
+        .clamp(10, MAX_BOOT_ANIM_FPS);
     let duration_secs = req.duration_secs.unwrap_or(4.5).clamp(1.5, 8.0);
     let target_frames = ((duration_secs * target_fps as f32).round() as usize)
         .clamp(15, MAX_BOOT_ANIM_FRAMES);
@@ -1217,8 +1225,8 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         }
         let (dw, dh) = *target_dims.get_or_insert_with(|| compute_normalized_dims(fw, fh));
         let rgb = compose_rgb_canvas(pixels, fw, fh, dw, dh, FitMode::Contain);
-        let png_bytes = encode_rgb_png(&rgb, dw as u32, dh as u32)?;
-        encoded_frames.push(png_bytes);
+        let rgb565 = rgb888_to_rgb565(&rgb);
+        encoded_frames.push(encode_rgb565_frame(&rgb565));
     }
 
     drop(core);
@@ -1399,11 +1407,15 @@ pub(crate) fn handle_bios_pack_request(
                 if !is_safe_clip_id(&id) || index >= MAX_BOOT_ANIM_FRAMES {
                     err_resp(400, "非法的片段 ID 或帧序号")
                 } else {
-                    let frame_path = resolve_boot_anim_dir(&ctx.games_dir)
-                        .join(&id)
-                        .join(format!("frame_{index:04}.png"));
-                    match fs::read(&frame_path) {
-                        Ok(bytes) => {
+                    let clip_dir = resolve_boot_anim_dir(&ctx.games_dir).join(&id);
+                    let bin_path = clip_dir.join(BOOT_ANIM_BIN_FILENAME);
+                    let png_opt = if bin_path.is_file() {
+                        BootAnimBinReader::open(&bin_path).and_then(|mut r| r.read_frame_png(index))
+                    } else {
+                        fs::read(clip_dir.join(format!("frame_{index:04}.png"))).ok()
+                    };
+                    match png_opt {
+                        Some(bytes) => {
                             let mut r =
                                 Response::from_data(bytes).with_status_code(StatusCode(200));
                             if let Ok(h) = Header::from_bytes("Content-Type", "image/png") {
@@ -1416,7 +1428,7 @@ pub(crate) fn handle_bios_pack_request(
                             }
                             r
                         }
-                        Err(_) => err_resp(404, "动画帧不存在"),
+                        None => err_resp(404, "动画帧不存在"),
                     }
                 }
             }
@@ -1737,6 +1749,58 @@ mod tests {
         delete_clip_in(&boot_anim_dir, &manifest.id).unwrap();
         assert_eq!(read_active_id_in(&boot_anim_dir), None);
         assert!(list_clips_in(&boot_anim_dir).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fxba_bin_container_roundtrips_rle_raw_and_60fps_import() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_fxba_bin_{nanos}"));
+        let boot_anim_dir = root.join(".fluxui").join("boot_anim");
+        fs::create_dir_all(&boot_anim_dir).unwrap();
+
+        // Frame 0: solid white (compresses heavily with RLE codec=1)
+        let f0 = make_solid_png(240, 160, [248, 252, 248]);
+        // Frame 1: pseudo-random checkerboard (triggers raw codec=0 fallback)
+        let mut noisy = Vec::with_capacity(240 * 160 * 3);
+        for i in 0..(240 * 160) {
+            let v = ((i * 73 + 19) & 0xFF) as u8;
+            noisy.extend_from_slice(&[v, v.wrapping_mul(3), v.wrapping_mul(7)]);
+        }
+        let f1 = encode_rgb_png(&noisy, 240, 160).unwrap();
+        let zip_bytes = make_zip(&[("frame_0000.png", &f0), ("frame_0001.png", &f1)]);
+
+        let manifest = import_boot_anim_zip_in(
+            &boot_anim_dir,
+            &zip_bytes,
+            "GBA 60FPS",
+            "gba",
+            60,
+            FitMode::Contain,
+            true,
+        )
+        .unwrap();
+        assert_eq!(manifest.fps, 60);
+        assert_eq!(manifest.frame_count, 2);
+
+        let bin_path = boot_anim_dir.join(&manifest.id).join(BOOT_ANIM_BIN_FILENAME);
+        assert!(bin_path.is_file());
+        let mut reader = BootAnimBinReader::open(&bin_path).expect("open FXBA0001");
+        assert_eq!(reader.dimensions(), (240, 160));
+        assert_eq!(reader.frame_count(), 2);
+
+        let mut scratch = Vec::new();
+        let mut argb = Vec::new();
+        assert!(reader.read_frame_argb(0, &mut scratch, &mut argb));
+        assert_eq!(argb.len(), 240 * 160);
+        assert_eq!(argb[0], 0xFFFF_FFFF);
+        assert!(reader.read_frame_argb(1, &mut scratch, &mut argb));
+        assert_eq!(argb.len(), 240 * 160);
+        assert!(reader.read_frame_png(0).is_some_and(|b| b.starts_with(b"\x89PNG")));
 
         let _ = fs::remove_dir_all(&root);
     }
