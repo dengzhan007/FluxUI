@@ -253,7 +253,10 @@ pub(crate) fn play_custom_boot_animation(
 
     let bin_path = clip_dir.join(flux_web::bios_pack::BOOT_ANIM_BIN_FILENAME);
     let is_bin = bin_path.is_file();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize, Vec<u32>)>(4);
+    // 12-frame (~200ms) pre-buffer absorbs TF-card SDIO bursts, while `recycle_tx/rx`
+    // reuses frame `Vec<u32>` allocations to avoid per-frame 280+ KB `mmap`/`munmap` churn.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize, Vec<u32>)>(12);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u32>>(12);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_flag);
     let effective_frames = Arc::new(AtomicUsize::new(frame_count));
@@ -275,11 +278,15 @@ pub(crate) fn play_custom_boot_animation(
                 }
             });
             effective_bg.store(count, Ordering::Release);
+            let mut seed_buf = Some(probe_pixels);
             for idx in 0..count {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut pixels = Vec::with_capacity(sw * sh);
+                let mut pixels = seed_buf
+                    .take()
+                    .or_else(|| recycle_rx.try_recv().ok())
+                    .unwrap_or_else(|| Vec::with_capacity(sw * sh));
                 if !reader.read_frame_argb(idx, &mut scratch, &mut pixels) {
                     break;
                 }
@@ -356,7 +363,9 @@ pub(crate) fn play_custom_boot_animation(
         // stays locked to the hardware-clocked audio stream.
         if idx > 0 && idx + 1 < effective_frame_count && elapsed_us >= next_due_us {
             dropped += 1;
-            last_frame = Some((sw, sh, pixels));
+            if let Some((_, _, old_pixels)) = last_frame.replace((sw, sh, pixels)) {
+                let _ = recycle_tx.try_send(old_pixels);
+            }
             next_item = rx.recv().ok();
             continue;
         }
@@ -395,7 +404,9 @@ pub(crate) fn play_custom_boot_animation(
             ui_color,
         );
         shown += 1;
-        last_frame = Some((sw, sh, pixels));
+        if let Some((_, _, old_pixels)) = last_frame.replace((sw, sh, pixels)) {
+            let _ = recycle_tx.try_send(old_pixels);
+        }
         next_item = rx.recv().ok();
     }
 
