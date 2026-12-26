@@ -177,7 +177,7 @@ pub(crate) fn is_frame_nearly_solid_white_or_black(pixels: &[u32]) -> bool {
         let r = (px >> 16) & 0xFF;
         let g = (px >> 8) & 0xFF;
         let b = px & 0xFF;
-        if r < 240 || g < 240 || b < 240 {
+        if r < 232 || g < 232 || b < 232 {
             non_white += 1;
         }
         if r > 14 || g > 14 || b > 14 {
@@ -455,6 +455,14 @@ mod blank_trim_tests {
         // GBA BIOS pure-white clear frame (255, 251, 255)
         let gba_white = vec![0xFFFF_FBFFu32; 240 * 160];
         assert!(is_frame_nearly_solid_white_or_black(&gba_white));
+
+        // GBA BIOS near-white fade frames f247..f248 (239, 235, 255) count as blank
+        let gba_near_white = vec![0xFFEF_EBFFu32; 240 * 160];
+        assert!(is_frame_nearly_solid_white_or_black(&gba_near_white));
+
+        // GBA BIOS earlier fade frames f245..f246 (222, 219, 255) must NOT be trimmed
+        let gba_fading = vec![0xFFDE_DBFFu32; 240 * 160];
+        assert!(!is_frame_nearly_solid_white_or_black(&gba_fading));
 
         // PS1 / Sega CD pure-black fade-out frame
         let black = vec![0xFF00_0000u32; 320 * 240];
@@ -758,12 +766,22 @@ mod timing_tests {
     }
 }
 
-/// Duration (in ms) of the boot-to-UI crossfade transition for each `AnimationSpeed`.
+/// Duration (in ms) of the cold-boot `fb0`-to-UI crossfade transition for each `AnimationSpeed`.
 pub(crate) fn boot_crossfade_duration_ms(anim_speed: AnimationSpeed) -> u32 {
     match anim_speed {
         AnimationSpeed::Off => 0,
         AnimationSpeed::Fast => 100,
         AnimationSpeed::Full => 160,
+    }
+}
+
+/// Duration (in ms) of the custom boot-animation-to-UI crossfade transition for each `AnimationSpeed`.
+/// Longer than the cold-boot `fb0` handoff so the final animation frame dissolves gently into the UI.
+pub(crate) fn boot_anim_crossfade_duration_ms(anim_speed: AnimationSpeed) -> u32 {
+    match anim_speed {
+        AnimationSpeed::Off => 0,
+        AnimationSpeed::Fast => 240,
+        AnimationSpeed::Full => 420,
     }
 }
 
@@ -939,15 +957,24 @@ pub(crate) fn blend_boot_crossfade_pixels(dst: &mut [u32], from: &[u32], to: &[u
     }
 }
 
-/// Play a 60 FPS ease-out cubic crossfade from `from_pixels` (or pure black if `None`)
+/// Play a 60 FPS crossfade from `from_pixels` (or pure black if `None`)
 /// into the currently rendered `canvas.pixels`.
+///
+/// When `from_boot_anim` is `true`, uses `boot_anim_crossfade_duration_ms` with
+/// `smoothstep` easing for a gentle dissolve from the final boot-animation frame;
+/// otherwise uses the snappier `boot_crossfade_duration_ms` with ease-out cubic.
 pub(crate) fn play_boot_handoff_crossfade(
     sdl: &mut SdlVideo,
     canvas: &mut Canvas,
     from_pixels: Option<&[u32]>,
     anim_speed: AnimationSpeed,
+    from_boot_anim: bool,
 ) {
-    let duration_ms = boot_crossfade_duration_ms(anim_speed);
+    let duration_ms = if from_boot_anim {
+        boot_anim_crossfade_duration_ms(anim_speed)
+    } else {
+        boot_crossfade_duration_ms(anim_speed)
+    };
     if duration_ms == 0 {
         return;
     }
@@ -961,7 +988,10 @@ pub(crate) fn play_boot_handoff_crossfade(
         }
     };
 
-    if matches!(sdl.present_boot_crossfade(from, &target, duration_ms), Ok(true)) {
+    if matches!(
+        sdl.present_boot_crossfade(from, &target, duration_ms, from_boot_anim),
+        Ok(true)
+    ) {
         canvas.pixels.copy_from_slice(&target);
         return;
     }
@@ -978,7 +1008,11 @@ pub(crate) fn play_boot_handoff_crossfade(
         last_frame = frame_t0;
         elapsed_ms += dt_ms;
         let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - progress).powi(3);
+        let eased = if from_boot_anim {
+            progress * progress * (3.0 - 2.0 * progress)
+        } else {
+            1.0 - (1.0 - progress).powi(3)
+        };
         let alpha = (eased * 255.0).round() as u32;
         blend_boot_crossfade_pixels(&mut canvas.pixels, from, &target, alpha);
         let _ = sdl.present(&canvas.pixels);
@@ -995,7 +1029,8 @@ pub(crate) fn play_boot_handoff_crossfade(
 #[cfg(test)]
 mod tests {
     use super::{
-        blend_boot_crossfade_pixels, boot_crossfade_duration_ms, decode_fb0_xrgb8888_bytes,
+        blend_boot_crossfade_pixels, boot_anim_crossfade_duration_ms, boot_crossfade_duration_ms,
+        decode_fb0_xrgb8888_bytes,
     };
     use crate::canvas::{SCREEN_H, SCREEN_W};
     use flux_mod::AnimationSpeed;
@@ -1005,6 +1040,9 @@ mod tests {
         assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Off), 0);
         assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 100);
         assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 160);
+        assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Off), 0);
+        assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Fast), 240);
+        assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Full), 420);
     }
 
     #[test]

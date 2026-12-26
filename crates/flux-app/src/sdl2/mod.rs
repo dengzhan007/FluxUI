@@ -887,6 +887,7 @@ impl SdlVideo {
         from: &[u32],
         to: &[u32],
         duration_ms: u32,
+        smoothstep: bool,
     ) -> Result<bool, String> {
         if duration_ms == 0 {
             return Ok(true);
@@ -913,7 +914,11 @@ impl SdlVideo {
             last_frame = frame_t0;
             elapsed_ms += dt_ms;
             let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
-            let eased = 1.0 - (1.0 - progress).powi(3);
+            let eased = if smoothstep {
+                progress * progress * (3.0 - 2.0 * progress)
+            } else {
+                1.0 - (1.0 - progress).powi(3)
+            };
             unsafe {
                 target.gles.draw_crossfade_step(eased, self.ui_color);
                 (target.swap_window)(target.window);
@@ -1477,6 +1482,7 @@ impl SdlVideo {
         _from: &[u32],
         _to: &[u32],
         _duration_ms: u32,
+        _smoothstep: bool,
     ) -> Result<bool, String> {
         Ok(false)
     }

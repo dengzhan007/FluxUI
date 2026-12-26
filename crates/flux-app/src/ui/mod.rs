@@ -760,12 +760,19 @@ pub fn run_ui(
             &mut audio_slot,
             audio_enabled,
         );
-        if boot_fx::boot_crossfade_duration_ms(state.effective_anim_speed()) > 0 {
+        let from_boot_anim = custom_boot_last.is_some();
+        let crossfade_ms = if from_boot_anim {
+            boot_fx::boot_anim_crossfade_duration_ms(state.effective_anim_speed())
+        } else {
+            boot_fx::boot_crossfade_duration_ms(state.effective_anim_speed())
+        };
+        if crossfade_ms > 0 {
             boot_fx::play_boot_handoff_crossfade(
                 sdl_slot.as_mut().unwrap(),
                 &mut canvas,
                 custom_boot_last.as_deref().or(boot_handoff.as_deref()),
                 state.effective_anim_speed(),
+                from_boot_anim,
             );
             boot_timing.mark_crossfade();
         } else {
