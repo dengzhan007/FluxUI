@@ -409,7 +409,7 @@
     const btn = document.getElementById('bios-rec-start-btn');
     const platform_id = document.getElementById('bios-rec-platform')?.value || '';
     const duration_secs = parseFloat(document.getElementById('bios-rec-dur')?.value || '4.5');
-    const fps = parseInt(document.getElementById('bios-rec-fps')?.value || '30', 10);
+    const fps = parseInt(document.getElementById('bios-rec-fps')?.value || '60', 10);
     const name = document.getElementById('bios-rec-name')?.value || '';
     const activate = !!document.getElementById('bios-rec-activate')?.checked;
     if (!platform_id) return;
@@ -460,7 +460,7 @@
     const maxStart = Math.max(0, (video.duration || 0) - 0.5);
     const t0 = Math.min(Math.max(0, startSec), maxStart);
     const actualDur = Math.min(Math.max(0.5, durSec), Math.max(0.5, (video.duration || durSec) - t0));
-    const totalFrames = Math.min(240, Math.max(2, Math.round(actualDur * fps)));
+    const totalFrames = Math.min(480, Math.max(2, Math.round(actualDur * fps)));
     const zipEntries = [];
 
     for (let i = 0; i < totalFrames; i++) {
@@ -492,7 +492,7 @@
       showMsg(msg, '请先选择一个 MP4/WebM 视频、ZIP 帧包或多张图片。', true);
       return;
     }
-    const fps = parseInt(document.getElementById('boot-anim-import-fps')?.value || '30', 10);
+    const fps = parseInt(document.getElementById('boot-anim-import-fps')?.value || '60', 10);
     const startSec = parseFloat(document.getElementById('boot-anim-import-start')?.value || '0');
     const durSec = parseFloat(document.getElementById('boot-anim-import-dur')?.value || '4.5');
     const name = document.getElementById('boot-anim-import-name')?.value || files[0].name.replace(/\.[^.]+$/, '');
@@ -511,7 +511,7 @@
         showMsg(msg, `正在打包 ${files.length} 张图片帧...`, false);
         const sorted = files.sort((a, b) => a.name.localeCompare(b.name));
         const entries = [];
-        for (let i = 0; i < Math.min(240, sorted.length); i++) {
+        for (let i = 0; i < Math.min(480, sorted.length); i++) {
           const ext = (sorted[i].name.split('.').pop() || 'png').toLowerCase();
           entries.push({
             name: `frame_${String(i).padStart(4, '0')}.${ext}`,
@@ -590,7 +590,7 @@
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
               <select id="bios-rec-platform" style="grid-column:1 / -1;"></select>
               <label style="font-size:12px;">时长(秒) <input id="bios-rec-dur" type="number" min="1.5" max="8" step="0.5" value="4.5" style="width:100%;"></label>
-              <label style="font-size:12px;">帧率(FPS) <select id="bios-rec-fps" style="width:100%;"><option value="15">15 FPS</option><option value="20">20 FPS</option><option value="24">24 FPS</option><option value="30" selected>30 FPS</option></select></label>
+              <label style="font-size:12px;">帧率(FPS) <select id="bios-rec-fps" style="width:100%;"><option value="15">15 FPS</option><option value="20">20 FPS</option><option value="24">24 FPS</option><option value="30">30 FPS</option><option value="60" selected>60 FPS</option></select></label>
               <input id="bios-rec-name" type="text" placeholder="片段名称（可选，如 PS1 经典开机）" style="grid-column:1 / -1;">
             </div>
             <div id="bios-rec-hint" class="muted" style="font-size:12px;margin:6px 0;"></div>
@@ -608,7 +608,7 @@
               <input id="boot-anim-import-files" type="file" multiple accept="video/mp4,video/webm,image/png,image/jpeg,image/bmp,.zip" style="grid-column:1 / -1;">
               <label style="font-size:12px;">起点(秒) <input id="boot-anim-import-start" type="number" min="0" step="0.5" value="0" style="width:100%;"></label>
               <label style="font-size:12px;">截取时长(秒) <input id="boot-anim-import-dur" type="number" min="0.5" max="8" step="0.5" value="4.5" style="width:100%;"></label>
-              <label style="font-size:12px;">帧率(FPS) <input id="boot-anim-import-fps" type="number" min="10" max="30" value="30" style="width:100%;"></label>
+              <label style="font-size:12px;">帧率(FPS) <input id="boot-anim-import-fps" type="number" min="10" max="60" value="60" style="width:100%;"></label>
               <input id="boot-anim-import-name" type="text" placeholder="片段名称（可选）" style="grid-column:1 / -1;">
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:8px;">
