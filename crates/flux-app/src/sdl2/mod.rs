@@ -862,6 +862,10 @@ impl SdlVideo {
         self.ui_color = color;
     }
 
+    pub fn ui_color(&self) -> DisplayColorUniforms {
+        self.ui_color
+    }
+
     pub fn present(&self, argb: &[u32]) -> Result<(), String> {
         let target = self
             .gl_target
@@ -1021,6 +1025,26 @@ impl SdlVideo {
 
     pub fn is_a_held(&self) -> bool {
         self.evdevs.iter().any(EvdevDevice::a_held)
+    }
+
+    /// Drain all pending evdev / SDL input events and optionally wait (up to
+    /// `wait_release_ms`) for the confirm button (`A`) to be released so presses
+    /// queued during boot-animation skip or game-exit transitions never leak into
+    /// the main UI loop.
+    pub fn drain_inputs(&mut self, axis_state: &mut (i8, i8), wait_release_ms: u64) {
+        for _ in 0..8 {
+            if self.poll_actions(axis_state).is_empty() {
+                break;
+            }
+        }
+        if wait_release_ms > 0 && self.is_a_held() {
+            let deadline = Instant::now() + Duration::from_millis(wait_release_ms);
+            while self.is_a_held() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(16));
+                let _ = self.poll_actions(axis_state);
+            }
+        }
+        let _ = self.poll_actions(axis_state);
     }
 
     pub fn y_hold_progress(&self) -> f32 {
@@ -1440,6 +1464,10 @@ impl SdlVideo {
 
     pub fn set_display_color(&mut self, _color: DisplayColorUniforms) {}
 
+    pub fn ui_color(&self) -> DisplayColorUniforms {
+        DisplayColorUniforms::default()
+    }
+
     pub fn present(&self, _argb: &[u32]) -> Result<(), String> {
         Ok(())
     }
@@ -1491,6 +1519,8 @@ impl SdlVideo {
     pub fn is_a_held(&self) -> bool {
         false
     }
+
+    pub fn drain_inputs(&mut self, _axis_state: &mut (i8, i8), _wait_release_ms: u64) {}
 
     pub fn y_hold_progress(&self) -> f32 {
         0.0
