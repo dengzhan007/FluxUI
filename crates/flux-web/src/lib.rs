@@ -1,5 +1,6 @@
 //! Embedded LAN Web management server (`tiny_http`) & LinkSave configuration.
 
+pub mod charge_anim;
 pub mod collection;
 pub mod fan;
 pub mod ftp;
@@ -49,6 +50,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const ACCENT_PANEL_HTML: &str = include_str!("assets/accent_panel.html");
+const CHARGE_ANIM_PANEL_HTML: &str = include_str!("assets/charge_anim_panel.html");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROM_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB streaming limit
@@ -56,15 +58,19 @@ const MAX_CORE_UPLOAD_BYTES: usize = 256 * 1024 * 1024; // 256 MiB per-core / zi
 
 fn serve_index_html() -> String {
     if let Some(pos) = INDEX_HTML.rfind("</body>") {
-        let mut out = String::with_capacity(INDEX_HTML.len() + ACCENT_PANEL_HTML.len() + 2);
+        let mut out = String::with_capacity(
+            INDEX_HTML.len() + ACCENT_PANEL_HTML.len() + CHARGE_ANIM_PANEL_HTML.len() + 4,
+        );
         out.push_str(&INDEX_HTML[..pos]);
         out.push('\n');
         out.push_str(ACCENT_PANEL_HTML);
         out.push('\n');
+        out.push_str(CHARGE_ANIM_PANEL_HTML);
+        out.push('\n');
         out.push_str(&INDEX_HTML[pos..]);
         out
     } else {
-        format!("{INDEX_HTML}\n{ACCENT_PANEL_HTML}")
+        format!("{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}")
     }
 }
 
@@ -392,7 +398,7 @@ fn read_body_limited(req: &mut Request, limit: usize) -> Result<Vec<u8>, &'stati
     Ok(buf)
 }
 
-fn decode_image_rgb_argb(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+pub(crate) fn decode_image_rgb_argb(bytes: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         let mut reader = decoder.read_info().ok()?;
@@ -1244,6 +1250,10 @@ fn handle_request(
     let raw_url = req.url().to_string();
     let path = raw_url.split('?').next().unwrap_or("/");
 
+    if path == "/api/ops/charge-anim" || path.starts_with("/api/ops/charge-anim/") {
+        charge_anim::handle_charge_anim_request(req, &raw_url, path);
+        return;
+    }
     if path.starts_with("/api/ops/") {
         ops::handle_ops_request(req, ctx, &raw_url, path);
         return;
