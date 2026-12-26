@@ -693,9 +693,7 @@ fn list_recordable_platforms(ctx: &WebServerContext) -> Vec<RecordablePlatformIn
         });
         let (has_rom, core_found, core_name, hw_render_only) = match plat_def {
             Some(p) => {
-                let has_rom = scan_platform(&ctx.games_dir, p)
-                    .map(|g| !g.is_empty())
-                    .unwrap_or(false);
+                let has_rom = !scan_platform(p, &ctx.games_dir).is_empty();
                 let core_found = resolve_core_path(&p.core).is_some();
                 let hw_only = is_hw_render_core(&p.core);
                 (has_rom, core_found, Some(p.core.clone()), hw_only)
@@ -780,7 +778,7 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
     let core_path = resolve_core_path(&plat_def.core)
         .ok_or_else(|| format!("未找到 {} 对应的 libretro 核心 ({})", report.platform_name, plat_def.core))?;
 
-    let games = scan_platform(&ctx.games_dir, plat_def).unwrap_or_default();
+    let games = scan_platform(plat_def, &ctx.games_dir);
     let rom_path = games
         .first()
         .map(|g| g.rom_path.clone())
