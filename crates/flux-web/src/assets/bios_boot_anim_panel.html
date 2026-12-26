@@ -1,0 +1,642 @@
+<style>
+  .bios-pack-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .boot-clip-card {
+    background: var(--bg-soft, rgba(255, 255, 255, 0.04));
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .boot-clip-card.is-active {
+    border-color: var(--accent, #38bdf8);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+  }
+  .boot-clip-thumb {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    background: #000;
+    border-radius: 6px;
+    object-fit: contain;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .boot-stage-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: flex-start;
+    margin-top: 10px;
+  }
+  .boot-stage-canvas {
+    width: 280px;
+    height: 210px;
+    background: #000;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    object-fit: contain;
+  }
+  .bios-unpack-drop {
+    border: 1.5px dashed var(--border, rgba(255, 255, 255, 0.22));
+    border-radius: 10px;
+    padding: 14px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .bios-unpack-drop:hover,
+  .bios-unpack-drop.dragover {
+    border-color: var(--accent, #38bdf8);
+    background: rgba(56, 189, 248, 0.07);
+  }
+  .bios-stat-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .bios-stat-pill {
+    font-size: 12px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .bios-stat-pill.ok { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+  .bios-stat-pill.warn { background: rgba(250, 204, 21, 0.18); color: #fde047; }
+  .bios-stat-pill.err { background: rgba(248, 113, 113, 0.18); color: #fca5a5; }
+</style>
+<script>
+(function () {
+  let bootAnimState = null;
+  let previewTimer = null;
+  let previewClip = null;
+  let previewIdx = 0;
+
+  function esc(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  function showMsg(el, text, isErr) {
+    if (!el) return;
+    el.textContent = text;
+    el.style.color = isErr ? '#f87171' : '#86efac';
+  }
+
+  // Minimal store-only ZIP builder for browser-captured JPEG/PNG frames (zero external deps)
+  function buildStoredZip(files) {
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[i] = c >>> 0;
+    }
+    function crc32(bytes) {
+      let c = 0xffffffff;
+      for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    }
+    const enc = new TextEncoder();
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+
+    for (const f of files) {
+      const nameBytes = enc.encode(f.name);
+      const data = f.bytes;
+      const crc = crc32(data);
+
+      const lh = new Uint8Array(30 + nameBytes.length);
+      const lv = new DataView(lh.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0, true);
+      lv.setUint16(8, 0, true); // stored
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, data.length, true);
+      lv.setUint32(22, data.length, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lh.set(nameBytes, 30);
+      localParts.push(lh, data);
+
+      const ch = new Uint8Array(46 + nameBytes.length);
+      const cv = new DataView(ch.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, data.length, true);
+      cv.setUint32(24, data.length, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint32(42, offset, true);
+      ch.set(nameBytes, 46);
+      centralParts.push(ch);
+
+      offset += lh.length + data.length;
+    }
+
+    let centralSize = 0;
+    for (const p of centralParts) centralSize += p.length;
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, files.length, true);
+    ev.setUint16(10, files.length, true);
+    ev.setUint32(12, centralSize, true);
+    ev.setUint32(16, offset, true);
+
+    return new Blob([...localParts, ...centralParts, eocd], { type: 'application/zip' });
+  }
+
+  function stopPreview() {
+    if (previewTimer) {
+      clearInterval(previewTimer);
+      previewTimer = null;
+    }
+  }
+
+  function startPreview(clip) {
+    stopPreview();
+    previewClip = clip;
+    previewIdx = 0;
+    const img = document.getElementById('boot-anim-preview-img');
+    const info = document.getElementById('boot-anim-preview-info');
+    if (!img || !clip || !clip.frame_count) return;
+    const updateFrame = () => {
+      img.src = `/api/bios/boot-anim/frame?id=${encodeURIComponent(clip.id)}&index=${previewIdx}`;
+      if (info) {
+        info.textContent = `${clip.name} · ${clip.width}×${clip.height} · ${clip.fps} FPS · 帧 ${previewIdx + 1}/${clip.frame_count}`;
+      }
+      previewIdx = (previewIdx + 1) % clip.frame_count;
+    };
+    updateFrame();
+    const interval = Math.max(33, Math.round(1000 / (clip.fps || 20)));
+    previewTimer = setInterval(updateFrame, interval);
+  }
+
+  function renderBootAnimState() {
+    if (!bootAnimState) return;
+    const sel = document.getElementById('bios-rec-platform');
+    const hint = document.getElementById('bios-rec-hint');
+    if (sel) {
+      const prev = sel.value;
+      sel.innerHTML = '';
+      for (const p of bootAnimState.recordable_platforms || []) {
+        const opt = document.createElement('option');
+        opt.value = p.platform_id;
+        const badges = [];
+        badges.push(p.has_bios ? 'BIOS就绪' : '缺BIOS');
+        if (p.hw_render_only) badges.push('需视频导入');
+        else if (!p.core_found) badges.push('缺核心');
+        else if (!p.has_rom) badges.push('缺ROM');
+        else badges.push('可直录');
+        opt.textContent = `${p.platform_name} [${badges.join(' / ')}]`;
+        sel.appendChild(opt);
+      }
+      if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+      updateRecHint();
+    }
+
+    const activeBanner = document.getElementById('boot-anim-active-banner');
+    const clips = bootAnimState.clips || [];
+    const activeClip = clips.find(c => c.id === bootAnimState.active_id);
+    if (activeBanner) {
+      if (activeClip) {
+        activeBanner.innerHTML = `当前 FluxUI 开机动画：<strong>${esc(activeClip.name)}</strong>（${activeClip.frame_count} 帧 · ${activeClip.fps} FPS · ${(activeClip.duration_ms / 1000).toFixed(1)}s） <button class="btn sm secondary" id="boot-anim-disable-btn" style="margin-left:8px;">停用自定义开机动画</button>`;
+        const disBtn = document.getElementById('boot-anim-disable-btn');
+        if (disBtn) disBtn.onclick = () => activateClip(null);
+      } else {
+        activeBanner.textContent = '当前未启用自定义开机动画（冷启动将直接淡入 FluxUI 主界面，零额外延迟）。';
+      }
+    }
+
+    const listEl = document.getElementById('boot-anim-clip-list');
+    if (listEl) {
+      if (!clips.length) {
+        listEl.innerHTML = '<div class="muted" style="font-size:13px;">尚无已保存的开机动画片段。可在上方录制原机 BIOS 动画或从本地视频/图片序列导入。</div>';
+      } else {
+        listEl.innerHTML = clips.map(c => {
+          const isAct = c.id === bootAnimState.active_id;
+          const midIdx = Math.floor(c.frame_count / 2);
+          return `<div class="boot-clip-card ${isAct ? 'is-active' : ''}">
+            <img class="boot-clip-thumb" src="/api/bios/boot-anim/frame?id=${encodeURIComponent(c.id)}&index=${midIdx}" alt="${esc(c.name)}">
+            <div style="font-weight:600;font-size:13px;">${esc(c.name)} ${isAct ? '<span class="bios-stat-pill ok">生效中</span>' : ''}</div>
+            <div class="muted" style="font-size:12px;">${esc(c.platform_id.toUpperCase())} · ${c.width}×${c.height} · ${c.fps}fps · ${(c.duration_ms / 1000).toFixed(1)}s</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
+              <button class="btn sm secondary" data-ba-preview="${esc(c.id)}">预览</button>
+              <button class="btn sm primary" data-ba-activate="${esc(c.id)}">${isAct ? '已设为开机' : '设为开机'}</button>
+              <button class="btn sm danger" data-ba-delete="${esc(c.id)}">删除</button>
+            </div>
+          </div>`;
+        }).join('');
+        listEl.querySelectorAll('[data-ba-preview]').forEach(btn => {
+          btn.onclick = () => {
+            const c = clips.find(x => x.id === btn.dataset.baPreview);
+            if (c) startPreview(c);
+          };
+        });
+        listEl.querySelectorAll('[data-ba-activate]').forEach(btn => {
+          btn.onclick = () => activateClip(btn.dataset.baActivate);
+        });
+        listEl.querySelectorAll('[data-ba-delete]').forEach(btn => {
+          btn.onclick = () => deleteClip(btn.dataset.baDelete);
+        });
+      }
+    }
+
+    if (activeClip && (!previewClip || previewClip.id !== activeClip.id)) {
+      startPreview(activeClip);
+    } else if (!clips.length) {
+      stopPreview();
+    }
+    if (hint) updateRecHint();
+  }
+
+  function updateRecHint() {
+    const sel = document.getElementById('bios-rec-platform');
+    const hint = document.getElementById('bios-rec-hint');
+    const btn = document.getElementById('bios-rec-start-btn');
+    if (!sel || !hint || !bootAnimState) return;
+    const p = (bootAnimState.recordable_platforms || []).find(x => x.platform_id === sel.value);
+    if (!p) return;
+    if (!p.has_bios) {
+      hint.textContent = `未检测到 ${p.platform_name} 有效 BIOS，请先在上方一键解包或上传 BIOS。`;
+      if (btn) btn.disabled = true;
+    } else if (p.hw_render_only) {
+      hint.textContent = `${p.platform_name} (${p.core_name || 'HW'}) 需 3D 上下文，不支持后台直录，请使用右侧「视频 / 图片导入」。`;
+      if (btn) btn.disabled = true;
+    } else if (!p.core_found) {
+      hint.textContent = `未检测到 ${p.platform_name} 核心 (${p.core_name || '未知'})。`;
+      if (btn) btn.disabled = true;
+    } else if (!p.has_rom) {
+      hint.textContent = `${p.platform_name} 目录暂无 ROM（核心需要至少 1 个 ROM 触发原机 BIOS 开机动画）。`;
+      if (btn) btn.disabled = true;
+    } else {
+      hint.textContent = `已就绪：将使用 ${p.core_name} + ${p.boot_candidates[0] || '默认 BIOS'} 离线录制原机开机画面。`;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function refreshBootAnim() {
+    try {
+      const r = await fetch('/api/bios/boot-anim');
+      if (!r.ok) return null;
+      const data = await r.json();
+      bootAnimState = data;
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function activateClip(id) {
+    const msg = document.getElementById('boot-anim-status-msg');
+    try {
+      const r = await fetch('/api/bios/boot-anim/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '设置失败');
+      bootAnimState = d.status;
+      renderBootAnimState();
+      showMsg(msg, id ? '已设为 FluxUI 开机动画，下次冷启动生效（按任意键可跳过）。' : '已停用自定义开机动画。', false);
+    } catch (e) {
+      showMsg(msg, e.message || String(e), true);
+    }
+  }
+
+  async function deleteClip(id) {
+    if (!confirm('确定删除该开机动画片段吗？')) return;
+    const msg = document.getElementById('boot-anim-status-msg');
+    try {
+      const r = await fetch(`/api/bios/boot-anim?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '删除失败');
+      bootAnimState = d.status;
+      renderBootAnimState();
+      showMsg(msg, '已删除开机动画片段。', false);
+    } catch (e) {
+      showMsg(msg, e.message || String(e), true);
+    }
+  }
+
+  async function handleUnpackZip(file) {
+    const msg = document.getElementById('bios-unpack-msg');
+    const summary = document.getElementById('bios-unpack-summary');
+    const overwrite = !!document.getElementById('bios-unpack-overwrite')?.checked;
+    if (!file) return;
+    showMsg(msg, `正在上传并自动解包 ${file.name} (${(file.size / 1048576).toFixed(2)} MB)...`, false);
+    if (summary) summary.innerHTML = '';
+    try {
+      const r = await fetch(`/api/bios/unpack?overwrite=${overwrite ? '1' : '0'}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '解包失败');
+      const rep = d.report;
+      showMsg(msg, `解包完成：新增 ${rep.installed.length} 个，更新 ${rep.updated.length} 个，跳过 ${rep.skipped.length} 个。`, false);
+      if (summary) {
+        const pills = [
+          `<span class="bios-stat-pill ok">新增 ${rep.installed.length}</span>`,
+          `<span class="bios-stat-pill ok">更新 ${rep.updated.length}</span>`,
+          `<span class="bios-stat-pill">跳过 ${rep.skipped.length}</span>`,
+          rep.invalid.length ? `<span class="bios-stat-pill err">大小异常 ${rep.invalid.length}</span>` : '',
+          rep.unrecognized_total ? `<span class="bios-stat-pill warn">未识别 ${rep.unrecognized_total}</span>` : '',
+        ].filter(Boolean).join('');
+        let details = '';
+        if (rep.installed.length || rep.updated.length) {
+          const items = [...rep.installed, ...rep.updated]
+            .map(x => `${x.platform_id.toUpperCase()}: ${x.target_rel_path}`)
+            .join(' · ');
+          details += `<div class="muted" style="font-size:12px;margin-top:6px;">已写入：${esc(items)}</div>`;
+        }
+        if (rep.invalid.length) {
+          const bads = rep.invalid.map(x => `${x.archive_entry} (${x.reason || '异常'})`).join('；');
+          details += `<div style="color:#fca5a5;font-size:12px;margin-top:4px;">已拦截异常文件：${esc(bads)}</div>`;
+        }
+        summary.innerHTML = `<div class="bios-stat-pills">${pills}</div>${details}`;
+      }
+      if (typeof window.loadBiosStatus === 'function') window.loadBiosStatus();
+      await refreshBootAnim();
+      renderBootAnimState();
+    } catch (e) {
+      showMsg(msg, e.message || String(e), true);
+    }
+  }
+
+  async function handleRecordBios() {
+    const msg = document.getElementById('boot-anim-status-msg');
+    const btn = document.getElementById('bios-rec-start-btn');
+    const platform_id = document.getElementById('bios-rec-platform')?.value || '';
+    const duration_secs = parseFloat(document.getElementById('bios-rec-dur')?.value || '4');
+    const fps = parseInt(document.getElementById('bios-rec-fps')?.value || '20', 10);
+    const name = document.getElementById('bios-rec-name')?.value || '';
+    const activate = !!document.getElementById('bios-rec-activate')?.checked;
+    if (!platform_id) return;
+
+    if (btn) btn.disabled = true;
+    showMsg(msg, `正在后台运行 ${platform_id.toUpperCase()} 原机 BIOS 并录制 ${duration_secs}s @ ${fps}fps，请稍候...`, false);
+    try {
+      const r = await fetch('/api/bios/boot-anim/record', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform_id, duration_secs, fps, name, activate }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '录制失败');
+      bootAnimState = d.status;
+      renderBootAnimState();
+      if (d.clip) startPreview(d.clip);
+      showMsg(msg, `录制成功：${d.clip.name}（${d.clip.frame_count} 帧）${activate ? '，并已设为开机动画' : ''}。`, false);
+    } catch (e) {
+      showMsg(msg, e.message || String(e), true);
+    } finally {
+      updateRecHint();
+    }
+  }
+
+  async function extractVideoToZip(videoFile, startSec, durSec, fps, onProgress) {
+    const url = URL.createObjectURL(videoFile);
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.src = url;
+    await new Promise((resolve, reject) => {
+      video.onloadedmetadata = resolve;
+      video.onerror = () => reject(new Error('无法解码该视频文件，请使用 MP4 / WebM 格式'));
+    });
+
+    const vw = video.videoWidth || 512;
+    const vh = video.videoHeight || 384;
+    const scale = Math.min(512 / vw, 384 / vh, 1);
+    const cw = Math.max(16, Math.round(vw * scale));
+    const ch = Math.max(16, Math.round(vh * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx2d = canvas.getContext('2d');
+
+    const maxStart = Math.max(0, (video.duration || 0) - 0.5);
+    const t0 = Math.min(Math.max(0, startSec), maxStart);
+    const actualDur = Math.min(Math.max(0.5, durSec), Math.max(0.5, (video.duration || durSec) - t0));
+    const totalFrames = Math.min(180, Math.max(2, Math.round(actualDur * fps)));
+    const zipEntries = [];
+
+    for (let i = 0; i < totalFrames; i++) {
+      const targetT = t0 + i / fps;
+      video.currentTime = Math.min(targetT, video.duration || targetT);
+      await new Promise(resolve => {
+        const done = () => { video.onseeked = null; resolve(); };
+        video.onseeked = done;
+        setTimeout(done, 350);
+      });
+      ctx2d.fillStyle = '#000';
+      ctx2d.fillRect(0, 0, cw, ch);
+      ctx2d.drawImage(video, 0, 0, cw, ch);
+      const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.88));
+      const arr = new Uint8Array(await blob.arrayBuffer());
+      zipEntries.push({ name: `frame_${String(i).padStart(4, '0')}.jpg`, bytes: arr });
+      if (onProgress) onProgress(i + 1, totalFrames);
+    }
+
+    URL.revokeObjectURL(url);
+    return buildStoredZip(zipEntries);
+  }
+
+  async function handleImportMedia() {
+    const fileInput = document.getElementById('boot-anim-import-files');
+    const msg = document.getElementById('boot-anim-status-msg');
+    const files = Array.from(fileInput?.files || []);
+    if (!files.length) {
+      showMsg(msg, '请先选择一个 MP4/WebM 视频、ZIP 帧包或多张图片。', true);
+      return;
+    }
+    const fps = parseInt(document.getElementById('boot-anim-import-fps')?.value || '20', 10);
+    const startSec = parseFloat(document.getElementById('boot-anim-import-start')?.value || '0');
+    const durSec = parseFloat(document.getElementById('boot-anim-import-dur')?.value || '4');
+    const name = document.getElementById('boot-anim-import-name')?.value || files[0].name.replace(/\.[^.]+$/, '');
+    const activate = !!document.getElementById('boot-anim-import-activate')?.checked;
+
+    try {
+      let zipBlob;
+      if (files.length === 1 && /\.zip$/i.test(files[0].name)) {
+        zipBlob = files[0];
+      } else if (files.length === 1 && (files[0].type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(files[0].name))) {
+        showMsg(msg, '正在浏览器端提取视频帧...', false);
+        zipBlob = await extractVideoToZip(files[0], startSec, durSec, fps, (cur, tot) => {
+          showMsg(msg, `正在提取视频帧 ${cur}/${tot}...`, false);
+        });
+      } else {
+        showMsg(msg, `正在打包 ${files.length} 张图片帧...`, false);
+        const sorted = files.sort((a, b) => a.name.localeCompare(b.name));
+        const entries = [];
+        for (let i = 0; i < Math.min(180, sorted.length); i++) {
+          const ext = (sorted[i].name.split('.').pop() || 'png').toLowerCase();
+          entries.push({
+            name: `frame_${String(i).padStart(4, '0')}.${ext}`,
+            bytes: new Uint8Array(await sorted[i].arrayBuffer()),
+          });
+        }
+        zipBlob = buildStoredZip(entries);
+      }
+
+      showMsg(msg, `正在上传帧包 (${(zipBlob.size / 1048576).toFixed(2)} MB) 到 Pocket AIS...`, false);
+      const r = await fetch(`/api/bios/boot-anim/import?fps=${fps}&activate=${activate ? '1' : '0'}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Clip-Name': encodeURIComponent(name),
+          'X-Platform-Id': 'custom',
+          'X-Fps': String(fps),
+          'X-Activate': activate ? '1' : '0',
+        },
+        body: zipBlob,
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '导入失败');
+      bootAnimState = d.status;
+      renderBootAnimState();
+      if (d.clip) startPreview(d.clip);
+      showMsg(msg, `导入成功：${d.clip.name}（${d.clip.frame_count} 帧）${activate ? '，并已设为开机动画' : ''}。`, false);
+    } catch (e) {
+      showMsg(msg, e.message || String(e), true);
+    }
+  }
+
+  function mountCards() {
+    const container = document.getElementById('sub-lib-bios');
+    if (!container || document.getElementById('bios-unpack-card')) return;
+
+    const unpackCard = document.createElement('div');
+    unpackCard.className = 'card';
+    unpackCard.id = 'bios-unpack-card';
+    unpackCard.innerHTML = `
+      <div class="card-title">多平台 BIOS 压缩包一键解包 <span class="bios-stat-pill ok">Pocket AIS</span></div>
+      <div class="muted" style="font-size:13px;margin-bottom:10px;">
+        上传包含多个平台 BIOS 的 <code>.zip</code> 压缩包（如 RetroArch BIOS 合集包，最大 128 MB），系统将自动按 15 平台清单识别文件名、校验字节大小并归档（Dreamcast / NAOMI 自动放入 <code>dc/</code> 子目录）。
+      </div>
+      <div class="bios-unpack-drop" id="bios-unpack-drop">
+        <div style="font-weight:600;margin-bottom:4px;">点击或拖拽 BIOS 合集 <code>.zip</code> 到此处</div>
+        <div class="muted" style="font-size:12px;">自动跳过无关文件与大小异常的损坏 BIOS，安全写入 TF 卡 <code>Bios/</code></div>
+        <input type="file" id="bios-unpack-input" accept=".zip" style="display:none;">
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:10px;">
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="bios-unpack-overwrite"> 覆盖已存在的有效 BIOS（损坏/空文件始终自动修复）
+        </label>
+        <div id="bios-unpack-msg" style="font-size:13px;"></div>
+      </div>
+      <div id="bios-unpack-summary"></div>
+    `;
+
+    const bootAnimCard = document.createElement('div');
+    bootAnimCard.className = 'card';
+    bootAnimCard.id = 'bios-boot-anim-card';
+    bootAnimCard.innerHTML = `
+      <div class="card-title">BIOS 开机动画录制与设置 <span class="bios-stat-pill ok">Pocket AIS</span></div>
+      <div id="boot-anim-active-banner" class="muted" style="font-size:13px;margin-bottom:12px;"></div>
+      <div class="boot-stage-wrap">
+        <div style="flex:0 0 auto;">
+          <img id="boot-anim-preview-img" class="boot-stage-canvas" alt="开机动画预览">
+          <div id="boot-anim-preview-info" class="muted" style="font-size:12px;margin-top:6px;max-width:280px;">选择下方片段可实时循环预览</div>
+        </div>
+        <div style="flex:1 1 280px;display:flex;flex-direction:column;gap:12px;">
+          <div style="padding:10px;border:1px solid rgba(255,255,255,0.1);border-radius:8px;">
+            <div style="font-weight:600;font-size:13px;margin-bottom:8px;">方式一：原机 BIOS 一键录制（PS1 / GBA / GB / GBC / Sega CD / FDS / NDS）</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <select id="bios-rec-platform" style="grid-column:1 / -1;"></select>
+              <label style="font-size:12px;">时长(秒) <input id="bios-rec-dur" type="number" min="1.5" max="8" step="0.5" value="4" style="width:100%;"></label>
+              <label style="font-size:12px;">帧率(FPS) <select id="bios-rec-fps" style="width:100%;"><option value="15">15 FPS</option><option value="20" selected>20 FPS</option><option value="24">24 FPS</option><option value="30">30 FPS</option></select></label>
+              <input id="bios-rec-name" type="text" placeholder="片段名称（可选，如 PS1 经典开机）" style="grid-column:1 / -1;">
+            </div>
+            <div id="bios-rec-hint" class="muted" style="font-size:12px;margin:6px 0;"></div>
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+              <label style="font-size:12px;display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="bios-rec-activate" checked> 录制后立即设为开机动画
+              </label>
+              <button class="btn sm primary" id="bios-rec-start-btn">开始录制原机 BIOS</button>
+            </div>
+          </div>
+
+          <div style="padding:10px;border:1px solid rgba(255,255,255,0.1);border-radius:8px;">
+            <div style="font-weight:600;font-size:13px;margin-bottom:8px;">方式二：本地视频 (MP4/WebM) / 图片序列 / ZIP 帧包导入（支持 Dreamcast / Saturn 等全部平台）</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+              <input id="boot-anim-import-files" type="file" multiple accept="video/mp4,video/webm,image/png,image/jpeg,image/bmp,.zip" style="grid-column:1 / -1;">
+              <label style="font-size:12px;">起点(秒) <input id="boot-anim-import-start" type="number" min="0" step="0.5" value="0" style="width:100%;"></label>
+              <label style="font-size:12px;">截取时长(秒) <input id="boot-anim-import-dur" type="number" min="0.5" max="8" step="0.5" value="4" style="width:100%;"></label>
+              <label style="font-size:12px;">帧率(FPS) <input id="boot-anim-import-fps" type="number" min="10" max="30" value="20" style="width:100%;"></label>
+              <input id="boot-anim-import-name" type="text" placeholder="片段名称（可选）" style="grid-column:1 / -1;">
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:8px;">
+              <label style="font-size:12px;display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="boot-anim-import-activate" checked> 导入后立即设为开机动画
+              </label>
+              <button class="btn sm primary" id="boot-anim-import-btn">提取并上传开机动画</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="boot-anim-status-msg" style="font-size:13px;margin-top:10px;"></div>
+      <div style="font-weight:600;font-size:13px;margin-top:14px;">已保存的开机动画库</div>
+      <div id="boot-anim-clip-list" class="bios-pack-grid"></div>
+    `;
+
+    // Insert right after the first card (global toggle) inside #sub-lib-bios
+    const firstCard = container.querySelector('.card');
+    if (firstCard && firstCard.nextSibling) {
+      container.insertBefore(unpackCard, firstCard.nextSibling);
+      container.insertBefore(bootAnimCard, unpackCard.nextSibling);
+    } else {
+      container.appendChild(unpackCard);
+      container.appendChild(bootAnimCard);
+    }
+
+    const drop = document.getElementById('bios-unpack-drop');
+    const input = document.getElementById('bios-unpack-input');
+    drop.onclick = () => input.click();
+    input.onchange = () => {
+      if (input.files && input.files[0]) handleUnpackZip(input.files[0]);
+      input.value = '';
+    };
+    drop.ondragover = e => { e.preventDefault(); drop.classList.add('dragover'); };
+    drop.ondragleave = () => drop.classList.remove('dragover');
+    drop.ondrop = e => {
+      e.preventDefault();
+      drop.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        handleUnpackZip(e.dataTransfer.files[0]);
+      }
+    };
+
+    document.getElementById('bios-rec-platform').onchange = updateRecHint;
+    document.getElementById('bios-rec-start-btn').onclick = handleRecordBios;
+    document.getElementById('boot-anim-import-btn').onclick = handleImportMedia;
+  }
+
+  async function init() {
+    const data = await refreshBootAnim();
+    if (!data || !data.available) return;
+    mountCards();
+    renderBootAnimState();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+</script>

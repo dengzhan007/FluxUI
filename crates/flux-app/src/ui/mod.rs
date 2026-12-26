@@ -710,6 +710,12 @@ pub fn run_ui(
 
     boot_timing.mark_sys_web();
     if !did_fast_resume {
+        let custom_boot_last = boot_fx::play_custom_boot_animation(
+            sdl_slot.as_mut().unwrap(),
+            &mut canvas,
+            &state.games_dir,
+            &mut axis_state,
+        );
         let cpu_pre = hwctrl::read_cpu_freq_info();
         let mut fr_breakdown = boot_fx::FirstRenderBreakdown::default();
         render_frame_with_net_timed(
@@ -725,7 +731,7 @@ pub fn run_ui(
             boot_fx::play_boot_handoff_crossfade(
                 sdl_slot.as_mut().unwrap(),
                 &mut canvas,
-                boot_handoff.as_deref(),
+                custom_boot_last.as_deref().or(boot_handoff.as_deref()),
                 state.effective_anim_speed(),
             );
             boot_timing.mark_crossfade();

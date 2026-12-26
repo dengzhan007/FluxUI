@@ -7,10 +7,117 @@
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::SdlVideo;
 use flux_mod::AnimationSpeed;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 static PROCESS_START: OnceLock<(Instant, Option<u64>)> = OnceLock::new();
+
+/// Decode a PNG boot-animation frame and blit it aspect-fitted onto a `SCREEN_W × SCREEN_H`
+/// pure `#000000` ARGB canvas buffer (`0xFFRRGGBB`).
+pub(crate) fn decode_png_fit_to_canvas(png_bytes: &[u8], dst: &mut [u32]) -> bool {
+    if dst.len() != SCREEN_W * SCREEN_H {
+        return false;
+    }
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let Ok(mut reader) = decoder.read_info() else {
+        return false;
+    };
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let Ok(info) = reader.next_frame(&mut buf) else {
+        return false;
+    };
+    let sw = info.width as usize;
+    let sh = info.height as usize;
+    if sw == 0 || sh == 0 {
+        return false;
+    }
+    let bytes = &buf[..info.buffer_size()];
+    let bpp = match info.color_type {
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Grayscale => 1usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        _ => return false,
+    };
+    if bytes.len() < sw * sh * bpp {
+        return false;
+    }
+
+    dst.fill(0xFF00_0000);
+    let scale = (SCREEN_W as f32 / sw as f32).min(SCREEN_H as f32 / sh as f32);
+    let rw = ((sw as f32 * scale).round() as usize).clamp(1, SCREEN_W);
+    let rh = ((sh as f32 * scale).round() as usize).clamp(1, SCREEN_H);
+    let ox = (SCREEN_W - rw) / 2;
+    let oy = (SCREEN_H - rh) / 2;
+
+    for iy in 0..rh {
+        let sy = iy * sh / rh;
+        let dst_row = &mut dst[(oy + iy) * SCREEN_W + ox..(oy + iy) * SCREEN_W + ox + rw];
+        let src_row_off = sy * sw * bpp;
+        for (ix, px) in dst_row.iter_mut().enumerate() {
+            let sx = ix * sw / rw;
+            let off = src_row_off + sx * bpp;
+            let (r, g, b) = match bpp {
+                3 => (bytes[off] as u32, bytes[off + 1] as u32, bytes[off + 2] as u32),
+                4 => (bytes[off] as u32, bytes[off + 1] as u32, bytes[off + 2] as u32),
+                1 | 2 => {
+                    let v = bytes[off] as u32;
+                    (v, v, v)
+                }
+                _ => (0, 0, 0),
+            };
+            *px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+    true
+}
+
+/// Play the active Pocket AIS custom BIOS boot animation (if configured on TF card).
+///
+/// - Fast O(1) no-op (~0.1 ms stat check) when no custom boot animation is active.
+/// - Pressing any button immediately skips playback.
+/// - Returns the last displayed `SCREEN_W × SCREEN_H` frame so `play_boot_handoff_crossfade`
+///   can crossfade seamlessly into the FluxUI home screen.
+pub(crate) fn play_custom_boot_animation(
+    sdl: &mut SdlVideo,
+    canvas: &mut Canvas,
+    games_dir: &Path,
+    axis_state: &mut (i8, i8),
+) -> Option<Vec<u32>> {
+    let (clip_dir, manifest) = flux_web::bios_pack::load_active_boot_anim_frames_dir(games_dir)?;
+    let fps = manifest.fps.clamp(5, 30) as u64;
+    let frame_budget_us = 1_000_000 / fps;
+    let mut played_any = false;
+
+    for idx in 0..manifest.frame_count {
+        let frame_t0 = Instant::now();
+        let frame_path = clip_dir.join(format!("frame_{idx:04}.png"));
+        let Ok(png_bytes) = std::fs::read(&frame_path) else {
+            break;
+        };
+        if !decode_png_fit_to_canvas(&png_bytes, &mut canvas.pixels) {
+            continue;
+        }
+        let _ = sdl.present(&canvas.pixels);
+        played_any = true;
+
+        // Allow instant skip on any button press.
+        if !sdl.poll_actions(axis_state).is_empty() {
+            break;
+        }
+        let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+        if elapsed_us < frame_budget_us {
+            std::thread::sleep(std::time::Duration::from_micros(frame_budget_us - elapsed_us));
+        }
+    }
+
+    if played_any {
+        Some(canvas.pixels.clone())
+    } else {
+        None
+    }
+}
 
 /// Parse the first floating-point seconds column from `/proc/uptime` into milliseconds.
 pub(crate) fn parse_proc_uptime_ms(raw: &str) -> Option<u64> {
