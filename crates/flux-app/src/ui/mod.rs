@@ -715,6 +715,8 @@ pub fn run_ui(
             &mut canvas,
             &state.games_dir,
             &mut axis_state,
+            &mut audio_slot,
+            audio_enabled,
         );
         let cpu_pre = hwctrl::read_cpu_freq_info();
         let mut fr_breakdown = boot_fx::FirstRenderBreakdown::default();
@@ -752,11 +754,17 @@ pub fn run_ui(
     drop(boot_handoff);
     // Defer ALSA audio open (~13ms) and HTTP Web UI server spawn (~5-6ms) until right after the
     // first UI frame / boot crossfade is visible so they never sit on the cold-boot critical path.
-    let mut audio = audio_slot.unwrap_or_else(|| {
-        let mut a = AudioEngine::open_best_effort(audio_enabled);
-        sync_theme_bgm(&state, &mut a);
-        a
-    });
+    let mut audio = match audio_slot {
+        Some(mut a) => {
+            sync_theme_bgm(&state, &mut a);
+            a
+        }
+        None => {
+            let mut a = AudioEngine::open_best_effort(audio_enabled);
+            sync_theme_bgm(&state, &mut a);
+            a
+        }
+    };
     let web_cfg = WebConfig::default();
     let _web_handle = if web_cfg.enabled {
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
@@ -4340,6 +4348,7 @@ fn launch_game_now_opts(
             true,
         );
     }
+    sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 400);
     Ok(false)
 }
 
@@ -4553,6 +4562,7 @@ fn finish_ingame_return(
             true,
         );
     }
+    sdl.drain_inputs(axis_state, 400);
     if bench_fps {
         eprintln!(
             "FluxUI perf: finish_ingame_return total={:.2}ms (stats={stats_ms:.2}ms drop={drop_ms:.2}ms perf_menu={perf_ms:.2}ms exit_anim={:.2}ms)",
