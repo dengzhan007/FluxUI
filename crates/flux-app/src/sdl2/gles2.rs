@@ -2427,11 +2427,12 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         height: i32,
         win_w: i32,
         win_h: i32,
-        // Native game texture + lazily compiled GPU shader pipeline
-        game_tex_id: c_uint,
+        // Ping-pong native game textures (avoids Mali-G52 single-texture upload stalls)
+        // + lazily compiled GPU shader pipeline
+        game_tex_ids: [c_uint; 2],
+        game_tex_idx: usize,
+        game_tex_dims: [(i32, i32); 2],
         game_shader: Option<GameShader>,
-        game_w: i32,
-        game_h: i32,
         // Alpha-blended bezel & overlay pipeline (lazily compiled)
         overlay_shader: Option<OverlayShader>,
         bezel_tex_id: c_uint,
@@ -2535,12 +2536,13 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let ui_shader_ms = t_ui_shader.elapsed().as_millis() as u64;
 
             let t_ui_tex = std::time::Instant::now();
-            let mut tex_ids = [0 as c_uint; 5];
-            (gl.gen_textures)(5, tex_ids.as_mut_ptr());
+            let mut tex_ids = [0 as c_uint; 6];
+            (gl.gen_textures)(6, tex_ids.as_mut_ptr());
             let [
                 ui_tex_0,
                 ui_tex_1,
-                game_tex_id,
+                game_tex_0,
+                game_tex_1,
                 bezel_tex_id,
                 overlay_tex_id,
             ] = tex_ids;
@@ -2565,12 +2567,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 );
             }
 
-            // Native game texture
-            (gl.bind_texture)(GL_TEXTURE_2D, game_tex_id);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            // Ping-pong native game textures
+            for &tid in &[game_tex_0, game_tex_1] {
+                (gl.bind_texture)(GL_TEXTURE_2D, tid);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
 
             // Bezel & overlay textures
             for &tid in &[bezel_tex_id, overlay_tex_id] {
@@ -2609,10 +2613,10 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 height,
                 win_w,
                 win_h,
-                game_tex_id,
+                game_tex_ids: [game_tex_0, game_tex_1],
+                game_tex_idx: 0,
+                game_tex_dims: [(0, 0), (0, 0)],
                 game_shader: None,
-                game_w: 0,
-                game_h: 0,
                 overlay_shader: None,
                 bezel_tex_id,
                 bezel_w: 0,
@@ -3061,10 +3065,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 sw_i32 = sw;
                 sh_i32 = sh;
 
-                (self.gl.active_texture)(GL_TEXTURE0);
-                (self.gl.bind_texture)(GL_TEXTURE_2D, self.game_tex_id);
+                let gidx = self.game_tex_idx;
+                self.game_tex_idx = gidx ^ 1;
+                let game_tex_id = self.game_tex_ids[gidx];
 
-                if self.game_w != sw || self.game_h != sh {
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, game_tex_id);
+
+                if self.game_tex_dims[gidx] != (sw, sh) {
                     (self.gl.tex_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -3076,8 +3084,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                         GL_UNSIGNED_BYTE,
                         src_pixels.as_ptr() as *const c_void,
                     );
-                    self.game_w = sw;
-                    self.game_h = sh;
+                    self.game_tex_dims[gidx] = (sw, sh);
                 } else {
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
@@ -3097,16 +3104,16 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     self.ensure_ghost_pass();
                     if let Some(ghost) = self.ghost_pass.as_mut() {
                         ghost
-                            .apply(&self.gl, self.game_tex_id, sw, sh, keep, reset_blend)
-                            .unwrap_or(self.game_tex_id)
+                            .apply(&self.gl, game_tex_id, sw, sh, keep, reset_blend)
+                            .unwrap_or(game_tex_id)
                     } else {
-                        self.game_tex_id
+                        game_tex_id
                     }
                 } else {
                     if let Some(ghost) = self.ghost_pass.as_mut() {
                         ghost.primed = false;
                     }
-                    self.game_tex_id
+                    game_tex_id
                 };
 
                 let rect = compute_dest_rect(src_w, src_h, aspect_ratio, dst_w, dst_h, aspect_mode);
@@ -3430,11 +3437,12 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 let texs = [
                     self.tex_ids[0],
                     self.tex_ids[1],
-                    self.game_tex_id,
+                    self.game_tex_ids[0],
+                    self.game_tex_ids[1],
                     self.bezel_tex_id,
                     self.overlay_tex_id,
                 ];
-                (self.gl.delete_textures)(5, texs.as_ptr());
+                (self.gl.delete_textures)(6, texs.as_ptr());
             }
         }
     }

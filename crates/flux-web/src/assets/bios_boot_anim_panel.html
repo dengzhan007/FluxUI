@@ -269,9 +269,15 @@
     const sel = document.getElementById('bios-rec-platform');
     const hint = document.getElementById('bios-rec-hint');
     const btn = document.getElementById('bios-rec-start-btn');
+    const durInput = document.getElementById('bios-rec-dur');
     if (!sel || !hint || !bootAnimState) return;
     const p = (bootAnimState.recordable_platforms || []).find(x => x.platform_id === sel.value);
     if (!p) return;
+    const recDur = p.recommended_duration_secs || 4.5;
+    if (durInput && sel.dataset.lastPlatform !== p.platform_id) {
+      durInput.value = String(recDur);
+      sel.dataset.lastPlatform = p.platform_id;
+    }
     if (!p.has_bios) {
       hint.textContent = `未检测到 ${p.platform_name} 有效 BIOS，请先在上方一键解包或上传 BIOS。`;
       if (btn) btn.disabled = true;
@@ -285,7 +291,7 @@
       hint.textContent = `${p.platform_name} 目录暂无 ROM（核心需要至少 1 个 ROM 触发原机 BIOS 开机动画）。`;
       if (btn) btn.disabled = true;
     } else {
-      hint.textContent = `已就绪：将使用 ${p.core_name} + ${p.boot_candidates[0] || '默认 BIOS'} 离线录制原机开机画面。`;
+      hint.textContent = `已就绪：将使用 ${p.core_name} + ${p.boot_candidates[0] || '默认 BIOS'} 离线录制原机开机画面（推荐时长 ${recDur}s）。`;
       if (btn) btn.disabled = false;
     }
   }
