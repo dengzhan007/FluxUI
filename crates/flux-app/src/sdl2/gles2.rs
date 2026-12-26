@@ -1379,7 +1379,14 @@ mod unix_gles2 {
     }
 
     impl GhostPass {
-        unsafe fn new(lib: &Library, gl: &GlFns) -> Result<Self, String> {
+        unsafe fn new(
+            lib: &Library,
+            gl: &GlFns,
+            proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+            gpu_vendor: &str,
+            gpu_renderer: &str,
+            gpu_version: &str,
+        ) -> Result<(Self, bool), String> {
             type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             let get_attrib: Symbol<GlGetAttribLocFn> =
@@ -1387,7 +1394,17 @@ mod unix_gles2 {
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
 
-            let program = compile_program(lib, VERTEX_SHADER_SRC, GHOST_FRAGMENT_SHADER_SRC)?;
+            let (program, cached) = load_or_compile_cached_program(
+                lib,
+                gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
+                VERTEX_SHADER_SRC,
+                GHOST_FRAGMENT_SHADER_SRC,
+                "ghost_pass_v1.bin",
+            )?;
             let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
             let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
             let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
@@ -1405,20 +1422,23 @@ mod unix_gles2 {
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             }
-            Ok(Self {
-                program,
-                loc_pos,
-                loc_uv,
-                loc_tex,
-                loc_prev,
-                loc_keep,
-                fbos,
-                texs,
-                w: 0,
-                h: 0,
-                read_idx: 0,
-                primed: false,
-            })
+            Ok((
+                Self {
+                    program,
+                    loc_pos,
+                    loc_uv,
+                    loc_tex,
+                    loc_prev,
+                    loc_keep,
+                    fbos,
+                    texs,
+                    w: 0,
+                    h: 0,
+                    read_idx: 0,
+                    primed: false,
+                },
+                cached,
+            ))
         }
 
         unsafe fn ensure_size(&mut self, gl: &GlFns, w: i32, h: i32) -> bool {
@@ -2290,7 +2310,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
     }
 
     impl OverlayShader {
-        unsafe fn new(lib: &Library) -> Result<Self, String> {
+        unsafe fn new(
+            lib: &Library,
+            gl: &GlFns,
+            proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+            gpu_vendor: &str,
+            gpu_renderer: &str,
+            gpu_version: &str,
+        ) -> Result<(Self, bool), String> {
             type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
             let get_attrib: Symbol<GlGetAttribLocFn> =
@@ -2298,21 +2325,34 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
 
-            let program = compile_program(lib, VERTEX_SHADER_SRC, OVERLAY_FRAGMENT_SHADER_SRC)?;
+            let (program, cached) = load_or_compile_cached_program(
+                lib,
+                gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
+                VERTEX_SHADER_SRC,
+                OVERLAY_FRAGMENT_SHADER_SRC,
+                "overlay_shader_v1.bin",
+            )?;
             let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
             let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
             let loc_tex = get_unif(program, b"u_tex\0".as_ptr() as *const c_char);
             let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
             let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
 
-            Ok(Self {
-                program,
-                loc_pos,
-                loc_uv,
-                loc_tex,
-                loc_bcsh,
-                loc_tint,
-            })
+            Ok((
+                Self {
+                    program,
+                    loc_pos,
+                    loc_uv,
+                    loc_tex,
+                    loc_bcsh,
+                    loc_tint,
+                },
+                cached,
+            ))
         }
 
         unsafe fn destroy(&self, gl: &GlFns) {
@@ -2574,10 +2614,18 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         unsafe fn ensure_overlay_shader(&mut self) -> Result<(), String> {
             if self.overlay_shader.is_none() {
                 let t0 = std::time::Instant::now();
-                let shader = OverlayShader::new(&self.lib)?;
+                let (shader, cached) = OverlayShader::new(
+                    &self.lib,
+                    &self.gl,
+                    self.proc_addr,
+                    &self.gpu_vendor,
+                    &self.gpu_renderer,
+                    &self.gpu_version,
+                )?;
                 eprintln!(
-                    "FluxUI GPU: lazy OverlayShader compiled in {}ms",
-                    t0.elapsed().as_millis()
+                    "FluxUI GPU: lazy OverlayShader loaded in {}ms (cache={})",
+                    t0.elapsed().as_millis(),
+                    if cached { "hit" } else { "miss" }
                 );
                 self.overlay_shader = Some(shader);
             }
@@ -2590,11 +2638,19 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             }
             self.ghost_attempted = true;
             let t0 = std::time::Instant::now();
-            match GhostPass::new(&self.lib, &self.gl) {
-                Ok(p) => {
+            match GhostPass::new(
+                &self.lib,
+                &self.gl,
+                self.proc_addr,
+                &self.gpu_vendor,
+                &self.gpu_renderer,
+                &self.gpu_version,
+            ) {
+                Ok((p, cached)) => {
                     eprintln!(
-                        "FluxUI GPU: lazy GhostPass compiled in {}ms",
-                        t0.elapsed().as_millis()
+                        "FluxUI GPU: lazy GhostPass loaded in {}ms (cache={})",
+                        t0.elapsed().as_millis(),
+                        if cached { "hit" } else { "miss" }
                     );
                     self.ghost_pass = Some(p);
                 }
