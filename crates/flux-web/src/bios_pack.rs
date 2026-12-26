@@ -30,7 +30,7 @@ pub const MAX_BOOT_ANIM_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_W: usize = 512;
 pub const MAX_BOOT_ANIM_H: usize = 384;
-pub const MAX_BOOT_ANIM_FRAMES: usize = 960;
+pub const MAX_BOOT_ANIM_FRAMES: usize = 1440;
 pub const DEFAULT_BOOT_ANIM_FPS: u8 = 60;
 pub const MAX_BOOT_ANIM_FPS: u8 = 60;
 pub const BOOT_ANIM_BIN_FILENAME: &str = "frames.bin";
@@ -59,11 +59,11 @@ pub fn rgb888_to_rgb565(rgb: &[u8]) -> Vec<u16> {
 }
 
 /// Encode an RGB565 frame using PackBits RLE (`codec = 1`), falling back to raw
-/// little-endian RGB565 (`codec = 0`) unless RLE saves at least 25% of raw size
-/// (avoiding branch-heavy RLE decode on high-entropy frames).
+/// little-endian RGB565 (`codec = 0`) unless RLE saves at least 40% of raw size
+/// (avoiding branch-heavy RLE decode on high-entropy frames like Sega CD).
 pub fn encode_rgb565_frame(pixels: &[u16]) -> (u8, Vec<u8>) {
     let raw_len = pixels.len() * 2;
-    let rle_limit = (raw_len * 3) / 4;
+    let rle_limit = (raw_len * 3) / 5;
     let mut rle = Vec::with_capacity(raw_len.min(65_536));
     let mut i = 0usize;
     while i < pixels.len() {
@@ -249,30 +249,34 @@ impl BootAnimBinReader {
         self.entries.len()
     }
 
+    /// Read raw encoded frame bytes (without CPU RGB565->ARGB decoding) and return its codec.
+    /// Allows callers to decouple sequential TF-card I/O from CPU decoding across threads.
+    pub fn read_frame_raw(&mut self, idx: usize, out: &mut Vec<u8>) -> Option<u8> {
+        let &(off, len, codec) = self.entries.get(idx)?;
+        let pixel_count = self.width.saturating_mul(self.height);
+        if (len as usize) > pixel_count.saturating_mul(2).saturating_add(1024) {
+            return None;
+        }
+        if self.cur_offset != off {
+            std::io::Seek::seek(&mut self.file, std::io::SeekFrom::Start(off)).ok()?;
+            self.cur_offset = off;
+        }
+        out.resize(len as usize, 0);
+        self.file.read_exact(out).ok()?;
+        self.cur_offset = off.saturating_add(len as u64);
+        Some(codec)
+    }
+
     pub fn read_frame_argb(
         &mut self,
         idx: usize,
         scratch: &mut Vec<u8>,
         out: &mut Vec<u32>,
     ) -> bool {
-        let Some(&(off, len, codec)) = self.entries.get(idx) else {
+        let Some(codec) = self.read_frame_raw(idx, scratch) else {
             return false;
         };
         let pixel_count = self.width.saturating_mul(self.height);
-        if (len as usize) > pixel_count.saturating_mul(2).saturating_add(1024) {
-            return false;
-        }
-        if self.cur_offset != off {
-            if std::io::Seek::seek(&mut self.file, std::io::SeekFrom::Start(off)).is_err() {
-                return false;
-            }
-            self.cur_offset = off;
-        }
-        scratch.resize(len as usize, 0);
-        if self.file.read_exact(scratch).is_err() {
-            return false;
-        }
-        self.cur_offset = off.saturating_add(len as u64);
         decode_rgb565_frame_to_argb(codec, scratch, pixel_count, out)
     }
 
@@ -290,6 +294,200 @@ impl BootAnimBinReader {
         }
         encode_rgb_png(&rgb, self.width as u32, self.height as u32).ok()
     }
+}
+
+/// Decode a single `FXBA0001` RGB565 frame (`codec = 0` raw, `codec = 1` PackBits RLE)
+/// back into `u16` RGB565 pixels (used for post-capture overscan cropping).
+fn decode_rgb565_frame_to_u16(
+    codec: u8,
+    data: &[u8],
+    pixel_count: usize,
+    out: &mut Vec<u16>,
+) -> bool {
+    out.resize(pixel_count, 0);
+    let dst = &mut out[..pixel_count];
+    match codec {
+        0 => {
+            if data.len() < pixel_count * 2 {
+                return false;
+            }
+            for (slot, ch) in dst.iter_mut().zip(data[..pixel_count * 2].chunks_exact(2)) {
+                *slot = u16::from_le_bytes([ch[0], ch[1]]);
+            }
+            true
+        }
+        1 => {
+            let mut pos = 0usize;
+            let mut written = 0usize;
+            while pos < data.len() && written < pixel_count {
+                let ctrl = data[pos];
+                pos += 1;
+                if ctrl < 128 {
+                    let count = (ctrl as usize) + 1;
+                    let need = count * 2;
+                    if pos + need > data.len() || written + count > pixel_count {
+                        return false;
+                    }
+                    for (slot, ch) in dst[written..written + count]
+                        .iter_mut()
+                        .zip(data[pos..pos + need].chunks_exact(2))
+                    {
+                        *slot = u16::from_le_bytes([ch[0], ch[1]]);
+                    }
+                    written += count;
+                    pos += need;
+                } else {
+                    let count = 257usize - (ctrl as usize);
+                    if pos + 2 > data.len() || written + count > pixel_count {
+                        return false;
+                    }
+                    let px = u16::from_le_bytes([data[pos], data[pos + 1]]);
+                    pos += 2;
+                    dst[written..written + count].fill(px);
+                    written += count;
+                }
+            }
+            written == pixel_count
+        }
+        _ => false,
+    }
+}
+
+/// Expand `(min_x, min_y, max_x, max_y)` to include every non-black pixel in an RGB565 frame
+/// (ignoring dark compression/overscan noise with 8-bit RGB <= 12).
+fn expand_non_black_bbox_rgb565(
+    pixels: &[u16],
+    w: usize,
+    h: usize,
+    bbox: &mut (usize, usize, usize, usize),
+) {
+    if pixels.len() < w.saturating_mul(h) {
+        return;
+    }
+    for y in 0..h {
+        let row = &pixels[y * w..(y + 1) * w];
+        for (x, &px) in row.iter().enumerate() {
+            if ((px >> 11) & 0x1F) > 1 || ((px >> 5) & 0x3F) > 3 || (px & 0x1F) > 1 {
+                if x < bbox.0 {
+                    bbox.0 = x;
+                }
+                if y < bbox.1 {
+                    bbox.1 = y;
+                }
+                if x > bbox.2 {
+                    bbox.2 = x;
+                }
+                if y > bbox.3 {
+                    bbox.3 = y;
+                }
+            }
+        }
+    }
+}
+
+/// Compute a safe common-overscan crop rectangle `(x, y, cw, ch)` from the union
+/// non-black bounding box across all recorded frames.
+///
+/// Only crops when at least 4 pixels of pure-black overscan are trimmed on X or Y
+/// (e.g. `pcsx_rearmed` PS1 `256×240` with 49 px vertical overscan -> `256×191`)
+/// and guards against over-cropping dark scenes (`cw >= w/2 && ch >= h/2`).
+pub fn compute_common_overscan_crop(
+    w: usize,
+    h: usize,
+    bbox: (usize, usize, usize, usize),
+) -> Option<(usize, usize, usize, usize)> {
+    let (min_x, min_y, max_x, max_y) = bbox;
+    if min_x > max_x || min_y > max_y || max_x >= w || max_y >= h {
+        return None;
+    }
+    let cw = max_x - min_x + 1;
+    let ch = max_y - min_y + 1;
+    let trimmed_x = w.saturating_sub(cw);
+    let trimmed_y = h.saturating_sub(ch);
+    if (trimmed_x < 4 && trimmed_y < 4)
+        || cw < 64
+        || ch < 64
+        || cw.saturating_mul(2) < w
+        || ch.saturating_mul(2) < h
+    {
+        return None;
+    }
+    Some((min_x, min_y, cw, ch))
+}
+
+fn crop_encoded_rgb565_frames(
+    frames: &[(u8, Vec<u8>)],
+    src_w: usize,
+    src_h: usize,
+    crop: (usize, usize, usize, usize),
+) -> Vec<(u8, Vec<u8>)> {
+    let (cx, cy, cw, ch) = crop;
+    let src_pixels = src_w.saturating_mul(src_h);
+    let mut full = Vec::with_capacity(src_pixels);
+    let mut sub = Vec::with_capacity(cw.saturating_mul(ch));
+    let mut out = Vec::with_capacity(frames.len());
+    for (codec, blob) in frames {
+        if !decode_rgb565_frame_to_u16(*codec, blob, src_pixels, &mut full) {
+            out.push((*codec, blob.clone()));
+            continue;
+        }
+        sub.clear();
+        for y in cy..(cy + ch) {
+            let row_start = y * src_w + cx;
+            sub.extend_from_slice(&full[row_start..row_start + cw]);
+        }
+        out.push(encode_rgb565_frame(&sub));
+    }
+    out
+}
+
+fn is_argb_frame_nearly_solid_white_or_black(pixels: &[u32]) -> bool {
+    if pixels.is_empty() {
+        return true;
+    }
+    let max_outliers = pixels.len() / 1000;
+    let mut non_white = 0usize;
+    let mut non_black = 0usize;
+    for &px in pixels {
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        if r < 232 || g < 232 || b < 232 {
+            non_white += 1;
+        }
+        if r > 14 || g > 14 || b > 14 {
+            non_black += 1;
+        }
+        if non_white > max_outliers && non_black > max_outliers {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pre-compute the playable frame count after trimming trailing solid-white /
+/// solid-black frames so cold-boot playback starts sequentially with zero tail-seek.
+pub fn compute_effective_frame_count_encoded(
+    frames: &[(u8, Vec<u8>)],
+    pixel_count: usize,
+) -> usize {
+    let total = frames.len();
+    if total == 0 || pixel_count == 0 {
+        return total;
+    }
+    let mut buf = Vec::with_capacity(pixel_count);
+    let mut effective = total;
+    while effective > 0 {
+        let (codec, ref blob) = frames[effective - 1];
+        if decode_rgb565_frame_to_argb(codec, blob, pixel_count, &mut buf)
+            && is_argb_frame_nearly_solid_white_or_black(&buf)
+        {
+            effective -= 1;
+        } else {
+            break;
+        }
+    }
+    if effective == 0 { total } else { effective }
 }
 
 /// Returns `true` when the host is Pocket AIS (RK3562) or when an explicit test/dev
@@ -580,6 +778,10 @@ pub struct BootAnimManifest {
     pub width: u32,
     pub height: u32,
     pub frame_count: u32,
+    /// Pre-computed playable frame count after trimming trailing solid-white /
+    /// solid-black frames, avoiding a cold-boot seek to the tail of `frames.bin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_frame_count: Option<u32>,
     pub duration_ms: u32,
     pub source: String,
     pub created_unix: u64,
@@ -595,12 +797,12 @@ struct ActiveBootAnimFile {
 }
 
 /// Recommended default BIOS boot-animation recording duration (in seconds) per
-/// platform so longer native console jingles (PS1 ~15.5s, Sega CD ~15.0s) are not
+/// platform so longer native console jingles (PS1 ~15.5s, Sega CD ~20.0s) are not
 /// truncated by the handheld 4.5s default.
 pub fn recommended_boot_anim_duration_secs(platform_id: &str) -> f32 {
     match normalize_bios_platform_id(platform_id).as_str() {
         "ps1" => 15.5,
-        "segacd" => 15.0,
+        "segacd" => 20.0,
         "ss" | "saturn" | "dc" => 12.0,
         "fds" => 8.0,
         "nds" => 6.0,
@@ -874,6 +1076,8 @@ fn save_clip_frames_in(
     };
 
     let frame_count = frames.len() as u32;
+    let effective_frame_count =
+        Some(compute_effective_frame_count_encoded(frames, width.saturating_mul(height)) as u32);
     let duration_ms = ((frame_count as u64 * 1000) / fps_clamped as u64) as u32;
     let display_name = if name.trim().is_empty() {
         format!("{} 开机动画", platform_id.to_ascii_uppercase())
@@ -888,6 +1092,7 @@ fn save_clip_frames_in(
         width: width as u32,
         height: height as u32,
         frame_count,
+        effective_frame_count,
         duration_ms,
         source: source.to_string(),
         created_unix: ts,
@@ -1218,7 +1423,7 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
     let duration_secs = req
         .duration_secs
         .unwrap_or_else(|| recommended_boot_anim_duration_secs(&pid))
-        .clamp(1.5, 16.0);
+        .clamp(1.5, 24.0);
     let target_frames = ((duration_secs * target_fps as f32).round() as usize)
         .clamp(15, MAX_BOOT_ANIM_FRAMES);
     let stride = ((core_fps / target_fps as f64).round() as usize).max(1);
@@ -1238,6 +1443,7 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
     }
 
     let mut target_dims: Option<(usize, usize)> = None;
+    let mut overscan_bbox: Option<(usize, usize, usize, usize)> = None;
     let mut encoded_frames = Vec::with_capacity(target_frames);
 
     for i in 0..target_frames {
@@ -1255,6 +1461,8 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         let (dw, dh) = *target_dims.get_or_insert_with(|| compute_normalized_dims(fw, fh));
         let rgb = compose_rgb_canvas(pixels, fw, fh, dw, dh, FitMode::Contain);
         let rgb565 = rgb888_to_rgb565(&rgb);
+        let bbox = overscan_bbox.get_or_insert((dw, dh, 0, 0));
+        expand_non_black_bbox_rgb565(&rgb565, dw, dh, bbox);
         encoded_frames.push(encode_rgb565_frame(&rgb565));
     }
 
@@ -1265,13 +1473,21 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         return Err("录制未捕获到有效视频帧，请确认 BIOS 与 ROM 有效".to_string());
     }
 
+    let (mut dw, mut dh) = target_dims.unwrap_or((320, 240));
+    if let Some(bbox) = overscan_bbox {
+        if let Some(crop) = compute_common_overscan_crop(dw, dh, bbox) {
+            encoded_frames = crop_encoded_rgb565_frames(&encoded_frames, dw, dh, crop);
+            dw = crop.2;
+            dh = crop.3;
+        }
+    }
+
     let audio_wav = if has_non_silent_pcm(&pcm_44100) {
         Some(encode_stereo_wav_44100(&pcm_44100))
     } else {
         None
     };
 
-    let (dw, dh) = target_dims.unwrap_or((320, 240));
     let clip_name = req
         .name
         .as_deref()
@@ -1835,8 +2051,8 @@ mod tests {
     }
 
     #[test]
-    fn encode_rgb565_falls_back_to_raw_unless_rle_saves_25_percent_and_reuses_decode_buf() {
-        // Semi-noisy pattern where RLE saves <25% -> must choose raw codec=0
+    fn encode_rgb565_falls_back_to_raw_unless_rle_saves_40_percent_and_reuses_decode_buf() {
+        // Semi-noisy pattern where RLE saves <40% -> must choose raw codec=0
         let mut semi_noisy = Vec::with_capacity(640);
         for i in 0..640u16 {
             semi_noisy.push(if i % 5 == 0 { i } else { i.wrapping_mul(37) });
@@ -1865,12 +2081,65 @@ mod tests {
     fn recommended_boot_anim_duration_matches_platform_jingles() {
         assert!((recommended_boot_anim_duration_secs("ps1") - 15.5).abs() < 1e-5);
         assert!((recommended_boot_anim_duration_secs("PSX") - 15.5).abs() < 1e-5);
-        assert!((recommended_boot_anim_duration_secs("segacd") - 15.0).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("segacd") - 20.0).abs() < 1e-5);
         assert!((recommended_boot_anim_duration_secs("saturn") - 12.0).abs() < 1e-5);
         assert!((recommended_boot_anim_duration_secs("dc") - 12.0).abs() < 1e-5);
         assert!((recommended_boot_anim_duration_secs("fds") - 8.0).abs() < 1e-5);
         assert!((recommended_boot_anim_duration_secs("nds") - 6.0).abs() < 1e-5);
         assert!((recommended_boot_anim_duration_secs("gba") - 4.5).abs() < 1e-5);
         assert!((recommended_boot_anim_duration_secs("gbc") - 4.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn overscan_crop_trims_ps1_black_bars_and_preserves_gba_full_frame() {
+        // PS1 256x240 with top_blk=24, bot_blk=25 -> active y=[24..214] -> 256x191
+        let mut ps1_frame = vec![0u16; 256 * 240];
+        for y in 24..=214 {
+            for x in 0..256 {
+                ps1_frame[y * 256 + x] = 0xFFFF;
+            }
+        }
+        let mut bbox = (256, 240, 0, 0);
+        expand_non_black_bbox_rgb565(&ps1_frame, 256, 240, &mut bbox);
+        let crop = compute_common_overscan_crop(256, 240, bbox).expect("ps1 crop");
+        assert_eq!(crop, (0, 24, 256, 191));
+
+        let encoded = vec![encode_rgb565_frame(&ps1_frame)];
+        let cropped = crop_encoded_rgb565_frames(&encoded, 256, 240, crop);
+        let mut decoded = Vec::new();
+        assert!(decode_rgb565_frame_to_argb(
+            cropped[0].0,
+            &cropped[0].1,
+            256 * 191,
+            &mut decoded
+        ));
+        assert_eq!(decoded[0], 0xFFFF_FFFF);
+        assert_eq!(decoded[256 * 191 - 1], 0xFFFF_FFFF);
+
+        // GBA 240x160 full white -> no crop
+        let gba_frame = vec![0xFFFFu16; 240 * 160];
+        let mut gba_bbox = (240, 160, 0, 0);
+        expand_non_black_bbox_rgb565(&gba_frame, 240, 160, &mut gba_bbox);
+        assert_eq!(compute_common_overscan_crop(240, 160, gba_bbox), None);
+
+        // All-black clip -> no crop
+        assert_eq!(compute_common_overscan_crop(256, 240, (256, 240, 0, 0)), None);
+    }
+
+    #[test]
+    fn compute_effective_frame_count_encoded_trims_trailing_blanks() {
+        let mut logo = vec![0xFFFFu16; 100];
+        for px in logo.iter_mut().take(10) {
+            *px = 0x001F;
+        }
+        let white = vec![0xFFFFu16; 100];
+        let black = vec![0x0000u16; 100];
+        let frames = vec![
+            encode_rgb565_frame(&black),
+            encode_rgb565_frame(&logo),
+            encode_rgb565_frame(&white),
+            encode_rgb565_frame(&black),
+        ];
+        assert_eq!(compute_effective_frame_count_encoded(&frames, 100), 2);
     }
 }

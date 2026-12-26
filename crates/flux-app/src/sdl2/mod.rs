@@ -1003,12 +1003,48 @@ impl SdlVideo {
         draw_overlay: bool,
         color: DisplayColorUniforms,
     ) -> Result<(), String> {
+        self.present_game_frame_with_bg(
+            src_pixels,
+            src_w,
+            src_h,
+            aspect_ratio,
+            aspect_mode,
+            filter,
+            frame_blend,
+            lcd_response,
+            reset_blend,
+            draw_bezel,
+            reflective_bezel,
+            draw_overlay,
+            color,
+            0xFF00_0000,
+        )
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn present_game_frame_with_bg(
+        &mut self,
+        src_pixels: &[u32],
+        src_w: usize,
+        src_h: usize,
+        aspect_ratio: f32,
+        aspect_mode: flux_libretro::AspectMode,
+        filter: flux_libretro::VideoFilter,
+        frame_blend: flux_libretro::FrameBlend,
+        lcd_response: flux_libretro::LcdResponse,
+        reset_blend: bool,
+        draw_bezel: bool,
+        reflective_bezel: bool,
+        draw_overlay: bool,
+        color: DisplayColorUniforms,
+        bg_argb: u32,
+    ) -> Result<(), String> {
         let target = self
             .gl_target
             .as_mut()
             .ok_or_else(|| "GL render target is currently detached".to_string())?;
         unsafe {
-            target.gles.draw_game_frame(
+            target.gles.draw_game_frame_with_bg(
                 src_pixels,
                 src_w,
                 src_h,
@@ -1022,6 +1058,7 @@ impl SdlVideo {
                 reflective_bezel,
                 draw_overlay,
                 color,
+                bg_argb,
             )?;
             (target.swap_window)(target.window);
         }
@@ -1518,6 +1555,27 @@ impl SdlVideo {
         _reflective_bezel: bool,
         _draw_overlay: bool,
         _color: DisplayColorUniforms,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_game_frame_with_bg(
+        &mut self,
+        _src_pixels: &[u32],
+        _src_w: usize,
+        _src_h: usize,
+        _aspect_ratio: f32,
+        _aspect_mode: flux_libretro::AspectMode,
+        _filter: flux_libretro::VideoFilter,
+        _frame_blend: flux_libretro::FrameBlend,
+        _lcd_response: flux_libretro::LcdResponse,
+        _reset_blend: bool,
+        _draw_bezel: bool,
+        _reflective_bezel: bool,
+        _draw_overlay: bool,
+        _color: DisplayColorUniforms,
+        _bg_argb: u32,
     ) -> Result<(), String> {
         Ok(())
     }

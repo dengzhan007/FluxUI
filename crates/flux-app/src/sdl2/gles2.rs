@@ -357,6 +357,41 @@ impl DisplayColorUniforms {
     }
 }
 
+/// Apply the same BCSH + color-temperature tint transform as `GAME_FRAGMENT_SHADER_SRC`
+/// to a single `0xFFRRGGBB` background fill color so letterbox/pillarbox margins match
+/// the rendered frame seamlessly even when eye-care or color calibration is active.
+pub(crate) fn apply_bcsh_tint_argb(argb: u32, color: DisplayColorUniforms) -> [f32; 3] {
+    let mut r = ((argb >> 16) & 0xFF) as f32 / 255.0;
+    let mut g = ((argb >> 8) & 0xFF) as f32 / 255.0;
+    let mut b = (argb & 0xFF) as f32 / 255.0;
+    r = (r - 0.5) * color.bcsh[1] + 0.5 + color.bcsh[0];
+    g = (g - 0.5) * color.bcsh[1] + 0.5 + color.bcsh[0];
+    b = (b - 0.5) * color.bcsh[1] + 0.5 + color.bcsh[0];
+    let luma = r * 0.299 + g * 0.587 + b * 0.114;
+    let sat = color.bcsh[2];
+    r = luma + (r - luma) * sat;
+    g = luma + (g - luma) * sat;
+    b = luma + (b - luma) * sat;
+    let angle = color.bcsh[3];
+    if angle.abs() > 0.001 {
+        let ca = angle.cos();
+        let sa = angle.sin();
+        let k = 0.577_350_27f32;
+        let dot = k * (r + g + b);
+        let nr = r * ca + (k * b - k * g) * sa + k * dot * (1.0 - ca);
+        let ng = g * ca + (k * r - k * b) * sa + k * dot * (1.0 - ca);
+        let nb = b * ca + (k * g - k * r) * sa + k * dot * (1.0 - ca);
+        r = nr;
+        g = ng;
+        b = nb;
+    }
+    [
+        (r * color.tint[0]).clamp(0.0, 1.0),
+        (g * color.tint[1]).clamp(0.0, 1.0),
+        (b * color.tint[2]).clamp(0.0, 1.0),
+    ]
+}
+
 pub const VERTEX_SHADER_SRC: &str = "\
 attribute vec2 a_pos;\n\
 attribute vec2 a_uv;\n\
@@ -3046,6 +3081,42 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             draw_overlay: bool,
             color: DisplayColorUniforms,
         ) -> Result<(), String> {
+            self.draw_game_frame_with_bg(
+                src_pixels,
+                src_w,
+                src_h,
+                aspect_ratio,
+                aspect_mode,
+                filter,
+                frame_blend,
+                lcd_response,
+                reset_blend,
+                draw_bezel,
+                reflective_bezel,
+                draw_overlay,
+                color,
+                0xFF00_0000,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn draw_game_frame_with_bg(
+            &mut self,
+            src_pixels: &[u32],
+            src_w: usize,
+            src_h: usize,
+            aspect_ratio: f32,
+            aspect_mode: AspectMode,
+            filter: VideoFilter,
+            frame_blend: FrameBlend,
+            lcd_response: LcdResponse,
+            reset_blend: bool,
+            draw_bezel: bool,
+            reflective_bezel: bool,
+            draw_overlay: bool,
+            color: DisplayColorUniforms,
+            bg_argb: u32,
+        ) -> Result<(), String> {
             let dst_w = self.win_w.max(1) as usize;
             let dst_h = self.win_h.max(1) as usize;
             let mut active_tex: Option<c_uint> = None;
@@ -3144,7 +3215,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
             (self.gl.viewport)(0, 0, self.win_w, self.win_h);
             (self.gl.disable)(GL_BLEND);
-            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            let bg = apply_bcsh_tint_argb(bg_argb, color);
+            (self.gl.clear_color)(bg[0], bg[1], bg[2], 1.0);
             (self.gl.clear)(GL_COLOR_BUFFER_BIT);
 
             if let (Some(blended_tex), Some(rect)) = (active_tex, active_rect) {
