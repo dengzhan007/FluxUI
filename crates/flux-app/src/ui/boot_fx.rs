@@ -67,18 +67,52 @@ pub(crate) fn decode_png_native_argb(png_bytes: &[u8]) -> Option<(usize, usize, 
     Some((sw, sh, out))
 }
 
+/// Resolve the display aspect ratio (DAR) for a boot-animation clip.
+/// Home consoles (PS1, Sega CD, Saturn, Dreamcast, SNES, NES, FDS, etc.) use CRT `4:3`
+/// DAR so non-square-pixel frames like PS1 `256×240` fill `1024×768` (`4:3`) fullscreen,
+/// while handhelds (GBA, GB, GBC, NDS, etc.) preserve their native square-pixel ratio.
+pub(crate) fn boot_anim_display_aspect(platform_id: &str, sw: usize, sh: usize) -> f32 {
+    let pid = platform_id.trim().to_ascii_lowercase();
+    match pid.as_str() {
+        "ps1" | "psx" | "segacd" | "md" | "genesis" | "snes" | "sfc" | "nes" | "fc" | "fds"
+        | "pce" | "tg16" | "saturn" | "ss" | "dc" | "dreamcast" | "n64" | "ms" | "sms"
+        | "neogeo" | "arcade" | "fbneo" | "mame" | "coleco" | "atari2600" | "atari7800"
+        | "3do" => 4.0 / 3.0,
+        _ => {
+            if sh == 0 {
+                4.0 / 3.0
+            } else {
+                (sw as f32) / (sh as f32)
+            }
+        }
+    }
+}
+
 /// Aspect-fit an ARGB pixel buffer onto the `SCREEN_W × SCREEN_H` pure `#000000` canvas
-/// (used once on the final frame for `play_boot_handoff_crossfade`).
-pub(crate) fn blit_argb_fit_to_canvas(src: &[u32], sw: usize, sh: usize, dst: &mut [u32]) -> bool {
+/// using an explicit display aspect ratio `display_aspect` (matches `present_game_frame`
+/// geometry so the final crossfade handoff frame never jumps).
+pub(crate) fn blit_argb_fit_to_canvas_with_aspect(
+    src: &[u32],
+    sw: usize,
+    sh: usize,
+    display_aspect: f32,
+    dst: &mut [u32],
+) -> bool {
     if dst.len() != SCREEN_W * SCREEN_H || sw == 0 || sh == 0 || src.len() < sw * sh {
         return false;
     }
     dst.fill(0xFF00_0000);
-    let scale = (SCREEN_W as f32 / sw as f32).min(SCREEN_H as f32 / sh as f32);
-    let rw = ((sw as f32 * scale).round() as usize).clamp(1, SCREEN_W);
-    let rh = ((sh as f32 * scale).round() as usize).clamp(1, SCREEN_H);
-    let ox = (SCREEN_W - rw) / 2;
-    let oy = (SCREEN_H - rh) / 2;
+    let (ox, oy, rw, rh) = flux_libretro::compute_dest_rect(
+        sw,
+        sh,
+        display_aspect,
+        SCREEN_W,
+        SCREEN_H,
+        flux_libretro::AspectMode::AspectFit,
+    );
+    if rw == 0 || rh == 0 || ox + rw > SCREEN_W || oy + rh > SCREEN_H {
+        return false;
+    }
 
     for iy in 0..rh {
         let sy = iy * sh / rh;
@@ -90,6 +124,18 @@ pub(crate) fn blit_argb_fit_to_canvas(src: &[u32], sw: usize, sh: usize, dst: &m
         }
     }
     true
+}
+
+/// Aspect-fit an ARGB pixel buffer onto the `SCREEN_W × SCREEN_H` pure `#000000` canvas
+/// using its native pixel aspect ratio (`sw / sh`).
+#[allow(dead_code)]
+pub(crate) fn blit_argb_fit_to_canvas(src: &[u32], sw: usize, sh: usize, dst: &mut [u32]) -> bool {
+    let aspect = if sh == 0 {
+        4.0 / 3.0
+    } else {
+        (sw as f32) / (sh as f32)
+    };
+    blit_argb_fit_to_canvas_with_aspect(src, sw, sh, aspect, dst)
 }
 
 /// Decode a standard 16-bit PCM RIFF/WAVE file at 44.1 kHz into interleaved stereo `i16` samples.
@@ -346,6 +392,9 @@ pub(crate) fn play_custom_boot_animation(
     let mut skipped = false;
     let mut shown: usize = 0;
     let mut dropped: usize = 0;
+    let mut recv_us_total: u64 = 0;
+    let mut present_us_total: u64 = 0;
+    let mut max_present_us: u64 = 0;
 
     let mut next_item = Some(first_item);
     while let Some((idx, sw, sh, pixels)) = next_item {
@@ -366,19 +415,26 @@ pub(crate) fn play_custom_boot_animation(
             if let Some((_, _, old_pixels)) = last_frame.replace((sw, sh, pixels)) {
                 let _ = recycle_tx.try_send(old_pixels);
             }
+            let t_recv = Instant::now();
             next_item = rx.recv().ok();
+            recv_us_total = recv_us_total.saturating_add(t_recv.elapsed().as_micros() as u64);
             continue;
         }
 
-        while (anim_t0.elapsed().as_micros() as u64) < due_us {
+        // Leave a 4 ms pre-vblank submission margin so GL texture upload + draw +
+        // `SDL_GL_SwapWindow` submit cleanly before the VSync edge instead of sleeping
+        // past VSync and dropping the next 60 FPS frame.
+        while (anim_t0.elapsed().as_micros() as u64).saturating_add(4_000) < due_us {
             let actions = sdl.poll_actions(axis_state);
             if skippable && !actions.is_empty() {
                 skipped = true;
                 break;
             }
             let remain_us = due_us.saturating_sub(anim_t0.elapsed().as_micros() as u64);
-            if remain_us > 500 {
-                std::thread::sleep(std::time::Duration::from_micros(remain_us.min(4_000)));
+            if remain_us > 4_500 {
+                std::thread::sleep(std::time::Duration::from_micros(
+                    (remain_us - 4_000).min(4_000),
+                ));
             } else {
                 break;
             }
@@ -387,7 +443,8 @@ pub(crate) fn play_custom_boot_animation(
             break;
         }
 
-        let aspect = (sw as f32) / (sh as f32);
+        let aspect = boot_anim_display_aspect(&manifest.platform_id, sw, sh);
+        let t_present = Instant::now();
         let _ = sdl.present_game_frame(
             &pixels,
             sw,
@@ -403,11 +460,18 @@ pub(crate) fn play_custom_boot_animation(
             false,
             ui_color,
         );
+        let present_us = t_present.elapsed().as_micros() as u64;
+        present_us_total = present_us_total.saturating_add(present_us);
+        if present_us > max_present_us {
+            max_present_us = present_us;
+        }
         shown += 1;
         if let Some((_, _, old_pixels)) = last_frame.replace((sw, sh, pixels)) {
             let _ = recycle_tx.try_send(old_pixels);
         }
+        let t_recv = Instant::now();
         next_item = rx.recv().ok();
+        recv_us_total = recv_us_total.saturating_add(t_recv.elapsed().as_micros() as u64);
     }
 
     stop_flag.store(true, Ordering::Relaxed);
@@ -421,7 +485,7 @@ pub(crate) fn play_custom_boot_animation(
         fps as f64
     };
     eprintln!(
-        "FluxUI boot_anim: id={} target={}fps frames={}/{} trimmed={} dropped={} elapsed={}ms actual_fps={:.1} fmt={} skipped={}",
+        "FluxUI boot_anim: id={} target={}fps frames={}/{} trimmed={} dropped={} elapsed={}ms actual_fps={:.1} recv_ms={} present_ms={} max_present_ms={} fmt={} skipped={}",
         manifest.id,
         fps,
         shown,
@@ -430,6 +494,9 @@ pub(crate) fn play_custom_boot_animation(
         dropped,
         video_elapsed_ms,
         actual_fps,
+        recv_us_total / 1000,
+        present_us_total / 1000,
+        max_present_us / 1000,
         if is_bin { "bin" } else { "png" },
         skipped,
     );
@@ -450,7 +517,8 @@ pub(crate) fn play_custom_boot_animation(
 
     if let Some((sw, sh, pixels)) = last_frame {
         let mut out = vec![0xFF00_0000u32; SCREEN_W * SCREEN_H];
-        if blit_argb_fit_to_canvas(&pixels, sw, sh, &mut out) {
+        let aspect = boot_anim_display_aspect(&manifest.platform_id, sw, sh);
+        if blit_argb_fit_to_canvas_with_aspect(&pixels, sw, sh, aspect, &mut out) {
             return Some(out);
         }
     }
@@ -459,7 +527,29 @@ pub(crate) fn play_custom_boot_animation(
 
 #[cfg(test)]
 mod blank_trim_tests {
-    use super::{is_frame_nearly_solid_white_or_black, trimmed_boot_anim_frame_count};
+    use super::{
+        blit_argb_fit_to_canvas_with_aspect, boot_anim_display_aspect,
+        is_frame_nearly_solid_white_or_black, trimmed_boot_anim_frame_count,
+    };
+    use crate::canvas::{SCREEN_H, SCREEN_W};
+
+    #[test]
+    fn boot_anim_display_aspect_uses_4_3_for_home_consoles_and_sar_for_handhelds() {
+        assert!((boot_anim_display_aspect("ps1", 256, 240) - 4.0 / 3.0).abs() < 1e-5);
+        assert!((boot_anim_display_aspect("segacd", 320, 224) - 4.0 / 3.0).abs() < 1e-5);
+        assert!((boot_anim_display_aspect("fds", 256, 240) - 4.0 / 3.0).abs() < 1e-5);
+        assert!((boot_anim_display_aspect("gba", 240, 160) - 1.5).abs() < 1e-5);
+        assert!((boot_anim_display_aspect("gbc", 160, 144) - (160.0 / 144.0)).abs() < 1e-5);
+
+        // PS1 256x240 with 4:3 DAR must fill 1024x768 completely (no black sidebars).
+        let src = vec![0xFF11_2233u32; 256 * 240];
+        let mut dst = vec![0u32; SCREEN_W * SCREEN_H];
+        let aspect = boot_anim_display_aspect("ps1", 256, 240);
+        assert!(blit_argb_fit_to_canvas_with_aspect(&src, 256, 240, aspect, &mut dst));
+        assert_eq!(dst[0], 0xFF11_2233);
+        assert_eq!(dst[SCREEN_W - 1], 0xFF11_2233);
+        assert_eq!(dst[SCREEN_W * SCREEN_H - 1], 0xFF11_2233);
+    }
 
     #[test]
     fn blank_detector_matches_solid_white_black_and_rejects_logo_frames() {
