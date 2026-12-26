@@ -486,6 +486,34 @@ fn spawn_save_cached_boot_prewarm_text(text: String) {
         });
 }
 
+/// Guard that prevents stale or still-held `A` / `Confirm` inputs from passing through
+/// into the main menu right after cold boot (crossfade / boot-anim) or returning from a game.
+/// Blocks `InputAction::Confirm` until BOTH the cooldown window has elapsed AND at least
+/// one poll has observed `!a_held` since arming.
+#[derive(Debug, Default)]
+pub(crate) struct ConfirmGuard {
+    until: Option<Instant>,
+    require_release: bool,
+}
+
+impl ConfirmGuard {
+    pub(crate) fn arm(&mut self, now: Instant, cooldown_ms: u64) {
+        self.until = Some(now + std::time::Duration::from_millis(cooldown_ms));
+        self.require_release = true;
+    }
+
+    pub(crate) fn update_and_should_block(&mut self, now: Instant, a_held: bool) -> bool {
+        if !a_held {
+            self.require_release = false;
+        }
+        let in_cooldown = self.until.is_some_and(|u| now < u);
+        if !in_cooldown {
+            self.until = None;
+        }
+        in_cooldown || self.require_release
+    }
+}
+
 pub fn run_ui(
     base_platforms_path: PathBuf,
     games_dir: PathBuf,
@@ -826,6 +854,11 @@ pub fn run_ui(
         None,
         hwctrl::PerfContext::Menu,
     );
+    // Drain any inputs queued during boot-anim, first_render, crossfade, BGM, or WebServer
+    // startup, and arm a 500ms ConfirmGuard requiring a clean A-button release before launching.
+    sdl_slot.as_mut().unwrap().drain_inputs(&mut axis_state, 0);
+    let mut confirm_guard = ConfirmGuard::default();
+    confirm_guard.arm(Instant::now(), 500);
 
     let mut last_tick = Instant::now();
     let mut menu_anim_boosted = false;
@@ -1302,7 +1335,14 @@ pub fn run_ui(
             }
             continue;
         }
+        let block_confirm = confirm_guard.update_and_should_block(
+            Instant::now(),
+            sdl_slot.as_ref().unwrap().is_a_held(),
+        );
         for action in actions {
+            if action == InputAction::Confirm && block_confirm {
+                continue;
+            }
             dirty_frames = 2;
 
             match action {
@@ -1552,6 +1592,7 @@ pub fn run_ui(
                                 if shutdown_requested {
                                     return Ok(());
                                 }
+                                confirm_guard.arm(Instant::now(), 500);
                             }
                         } else {
                             trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -1752,6 +1793,7 @@ pub fn run_ui(
                             }
                             menu_anim_boosted = false;
                             menu_anim_hold_until = None;
+                            confirm_guard.arm(Instant::now(), 500);
                         }
                     }
                     _ => {}
@@ -1825,6 +1867,7 @@ pub fn run_ui(
                             }
                             menu_anim_boosted = false;
                             menu_anim_hold_until = None;
+                            confirm_guard.arm(Instant::now(), 500);
                         }
                     }
                     _ => {}
@@ -2165,6 +2208,7 @@ pub fn run_ui(
                     }
                     menu_anim_boosted = false;
                     menu_anim_hold_until = None;
+                    confirm_guard.arm(Instant::now(), 500);
                 }
                 continue;
             }
@@ -3263,6 +3307,7 @@ pub fn run_ui(
                         );
                         menu_anim_boosted = false;
                         menu_anim_hold_until = None;
+                        confirm_guard.arm(Instant::now(), 500);
                     }
                 }
                 InputAction::Confirm => {
@@ -3291,6 +3336,7 @@ pub fn run_ui(
                             }
                             menu_anim_boosted = false;
                             menu_anim_hold_until = None;
+                            confirm_guard.arm(Instant::now(), 500);
                         }
                         None if !state.is_virtual_tab() => {
                             if state.grid_platforms().is_empty() {
@@ -4164,6 +4210,7 @@ fn launch_game_now_opts(
                 );
                 let bgm_t0 = Instant::now();
                 sync_theme_bgm(state, audio);
+                sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 0);
                 if std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1") {
                     eprintln!(
                         "FluxUI perf: post-exit sync_theme_bgm={:.2}ms",
@@ -4699,10 +4746,11 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
 #[cfg(test)]
 mod tests {
     use super::{
-        NetworkSnapshot, SystemStatus, grid_move_down, grid_move_up, parse_debug_input_action,
-        resolve_web_listen_addr, should_wake_on_power_unplug,
+        ConfirmGuard, NetworkSnapshot, SystemStatus, grid_move_down, grid_move_up,
+        parse_debug_input_action, resolve_web_listen_addr, should_wake_on_power_unplug,
     };
     use crate::sdl2::InputAction;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn resolve_web_listen_addr_hides_ip_when_offline_or_loopback() {
@@ -4787,5 +4835,26 @@ mod tests {
         );
         assert_eq!(parse_debug_input_action("quit"), Some(InputAction::Quit));
         assert_eq!(parse_debug_input_action("unknown_btn"), None);
+    }
+
+    #[test]
+    fn confirm_guard_blocks_during_cooldown_and_until_a_released() {
+        let t0 = Instant::now();
+        let mut guard = ConfirmGuard::default();
+        assert!(!guard.update_and_should_block(t0, false));
+
+        // Arm 500ms cooldown: blocked during cooldown even if A is already released
+        guard.arm(t0, 500);
+        assert!(guard.update_and_should_block(t0 + Duration::from_millis(100), false));
+        assert!(guard.update_and_should_block(t0 + Duration::from_millis(499), false));
+        // After cooldown with A released, Confirm is allowed
+        assert!(!guard.update_and_should_block(t0 + Duration::from_millis(500), false));
+
+        // If A stays held past cooldown, Confirm remains blocked until A is observed released
+        guard.arm(t0, 500);
+        assert!(guard.update_and_should_block(t0 + Duration::from_millis(200), true));
+        assert!(guard.update_and_should_block(t0 + Duration::from_millis(600), true));
+        // Observing release clears require_release and unblocks immediately (cooldown expired)
+        assert!(!guard.update_and_should_block(t0 + Duration::from_millis(610), false));
     }
 }

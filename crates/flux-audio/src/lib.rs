@@ -600,6 +600,11 @@ impl AudioEngine {
         }
     }
 
+    /// Number of queued stereo PCM samples still waiting in the game-stream ring buffer.
+    pub fn pending_pcm_samples(&self) -> usize {
+        self.mixer.lock().map(|g| g.pcm_len).unwrap_or(0)
+    }
+
     /// Flush queued game PCM samples immediately (e.g. upon opening the in-game pause menu).
     pub fn clear_game_stream(&mut self) {
         if let Ok(mut guard) = self.mixer.lock() {
@@ -752,9 +757,20 @@ mod tests {
         assert!(!engine.is_active());
         engine.play_sfx(SfxKind::Tick);
         assert!(engine.latest_spectrum().is_none());
+        assert_eq!(engine.pending_pcm_samples(), 0);
         engine.pause_and_release();
         engine.resume();
         assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn pending_pcm_samples_tracks_queue_and_resets_on_end() {
+        let mut engine = AudioEngine::open_best_effort(true);
+        engine.begin_game_stream();
+        engine.push_pcm_i16(&[1000, -1000, 2000, -2000]);
+        assert_eq!(engine.pending_pcm_samples(), 4);
+        engine.end_game_stream();
+        assert_eq!(engine.pending_pcm_samples(), 0);
     }
 
     #[test]
