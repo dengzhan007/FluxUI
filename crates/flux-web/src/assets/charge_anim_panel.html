@@ -1,0 +1,366 @@
+<script>
+(function initChargeAnimPanel() {
+  const MAX_IMG_BYTES = 16 * 1024 * 1024;
+  const LOOP_ORDER = [
+    'battery_0.bmp',
+    'battery_1.bmp',
+    'battery_2.bmp',
+    'battery_3.bmp',
+    'battery_4.bmp',
+    'battery_5.bmp'
+  ];
+
+  async function mount() {
+    const container = document.getElementById('sub-hw-display');
+    if (!container || document.getElementById('flux-charge-anim-card')) return;
+
+    let initial;
+    try {
+      const res = await fetch('/api/ops/charge-anim');
+      if (!res.ok) return;
+      initial = await res.json();
+    } catch (_) {
+      return;
+    }
+    if (!initial || !initial.available) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-charge-anim-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+        <div style="flex:1;min-width:240px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3 style="margin:0;font-size:15.5px;">关机充电动画 (Pocket AIS 专属)</h3>
+            <span id="ca-summary-badge" class="badge">加载中...</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
+            自定义 TF 卡启动分区 <code>BASEOS_BOOT</code> 中的 7 帧 24-bit <code>420×280</code> BMP 充电画面（支持 PNG / JPG / BMP 自动缩放转码，首次覆盖自动备份出厂默认，绝不触碰内置 eMMC；下次关机插电生效）。
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button id="ca-batch-btn" type="button" class="btn-primary">批量上传多帧</button>
+          <input id="ca-batch-input" type="file" accept=".png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp" multiple style="display:none;">
+          <button id="ca-reset-all-btn" type="button" class="btn-danger" style="display:none;">全部恢复默认</button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:minmax(240px,340px) 1fr;gap:16px;align-items:start;margin-bottom:14px;">
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div style="position:relative;width:100%;aspect-ratio:4/3;background:#000000;border-radius:12px;border:1px solid var(--hairline-strong);display:flex;align-items:center;justify-content:center;overflow:hidden;">
+            <img id="ca-stage-img" alt="充电动画预览" style="width:41%;height:auto;image-rendering:auto;display:block;object-fit:contain;">
+            <span id="ca-stage-tag" style="position:absolute;left:10px;bottom:8px;font-size:11px;font-family:var(--font-mono);color:rgba(255,255,255,.72);background:rgba(0,0,0,.55);padding:2px 8px;border-radius:999px;">battery_0.bmp</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button id="ca-play-btn" type="button" class="btn-sm">暂停预览</button>
+            <button id="ca-fail-preview-btn" type="button" class="btn-sm">预览低电告警</button>
+            <span id="ca-stage-caption" style="font-size:11.5px;color:var(--text-muted);margin-left:auto;">1024×768 居中实机比例</span>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
+            <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
+              <span>图片缩放裁切模式 (目标 420×280)</span>
+              <select id="ca-fit-sel" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
+                <option value="contain">完整居中 · 纯黑留白 (默认，推荐)</option>
+                <option value="cover">铺满裁切 · 无黑边</option>
+                <option value="stretch">直接拉伸填充</option>
+              </select>
+            </label>
+            <div style="font-size:12px;color:var(--text-subtle);line-height:1.5;padding:8px 10px;border-radius:8px;border:1px solid var(--hairline);background:var(--surface);">
+              <div>目标分区：<code id="ca-boot-src">BASEOS_BOOT</code></div>
+              <div>透明 PNG 会自动合成到纯黑 <code>#000000</code> 背景。</div>
+            </div>
+          </div>
+          <div id="ca-status-msg" style="font-size:12px;min-height:18px;color:var(--text-subtle);"></div>
+        </div>
+      </div>
+
+      <div id="ca-frames-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(185px,1fr));gap:10px;"></div>
+    `;
+    container.appendChild(card);
+
+    const summaryBadge = card.querySelector('#ca-summary-badge');
+    const batchBtn = card.querySelector('#ca-batch-btn');
+    const batchInput = card.querySelector('#ca-batch-input');
+    const resetAllBtn = card.querySelector('#ca-reset-all-btn');
+    const stageImg = card.querySelector('#ca-stage-img');
+    const stageTag = card.querySelector('#ca-stage-tag');
+    const playBtn = card.querySelector('#ca-play-btn');
+    const failPreviewBtn = card.querySelector('#ca-fail-preview-btn');
+    const fitSel = card.querySelector('#ca-fit-sel');
+    const bootSrcEl = card.querySelector('#ca-boot-src');
+    const statusMsg = card.querySelector('#ca-status-msg');
+    const grid = card.querySelector('#ca-frames-grid');
+
+    let state = initial;
+    let cacheBust = Date.now();
+    let playing = true;
+    let loopIdx = 0;
+    let previewName = 'battery_0.bmp';
+    let busy = false;
+
+    function frameUrl(name) {
+      return `/api/ops/charge-anim/frame?name=${encodeURIComponent(name)}&t=${cacheBust}`;
+    }
+
+    function updateStage(name) {
+      previewName = name;
+      stageImg.src = frameUrl(name);
+      const info = (state.frames || []).find(f => f.name === name);
+      stageTag.textContent = info ? `${name} · ${info.label}` : name;
+    }
+
+    function setBusy(v) {
+      busy = v;
+      batchBtn.disabled = v;
+      resetAllBtn.disabled = v;
+      fitSel.disabled = v;
+      grid.querySelectorAll('button').forEach(b => { b.disabled = v; });
+    }
+
+    async function uploadOne(frameName, file) {
+      if (file.size > MAX_IMG_BYTES) {
+        throw new Error(`${file.name} 超过 16 MB 限制`);
+      }
+      const res = await fetch('/api/ops/charge-anim/upload', {
+        method: 'POST',
+        headers: {
+          'X-Frame-Name': frameName,
+          'X-Fit-Mode': fitSel.value || 'contain'
+        },
+        body: file
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function render() {
+      const frames = Array.isArray(state.frames) ? state.frames : [];
+      const customCount = frames.filter(f => f.customized).length;
+      bootSrcEl.textContent = state.boot_source || '/dev/mmcblk1p1 (BASEOS_BOOT)';
+      if (customCount > 0) {
+        summaryBadge.textContent = `已自定义 ${customCount} / ${frames.length} 帧`;
+        summaryBadge.className = 'badge ok';
+        resetAllBtn.style.display = 'inline-flex';
+      } else {
+        summaryBadge.textContent = '出厂默认';
+        summaryBadge.className = 'badge';
+        resetAllBtn.style.display = 'none';
+      }
+
+      grid.innerHTML = '';
+      frames.forEach(f => {
+        const item = document.createElement('div');
+        item.style.cssText = 'display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;border:1px solid var(--hairline);background:var(--surface);';
+
+        const thumbWrap = document.createElement('div');
+        thumbWrap.title = '点击在左侧大屏预览';
+        thumbWrap.style.cssText = 'width:100%;aspect-ratio:3/2;background:#000000;border-radius:8px;border:1px solid var(--hairline-strong);overflow:hidden;cursor:pointer;display:flex;align-items:center;justify-content:center;';
+        const img = document.createElement('img');
+        img.src = frameUrl(f.name);
+        img.alt = f.name;
+        img.style.cssText = 'width:100%;height:100%;object-fit:contain;display:block;';
+        thumbWrap.appendChild(img);
+        thumbWrap.addEventListener('click', () => {
+          playing = false;
+          playBtn.textContent = '播放充电循环';
+          updateStage(f.name);
+        });
+
+        const meta = document.createElement('div');
+        const badgeHtml = f.customized
+          ? '<span class="badge ok" style="font-size:10.5px;">自定义</span>'
+          : '<span class="badge" style="font-size:10.5px;">默认</span>';
+        const dimText = f.exists ? `${f.width}×${f.height} · ${Math.round(f.size_bytes / 1024)} KB` : '缺失';
+        meta.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <strong style="font-size:12.5px;">${f.label}</strong>
+            ${badgeHtml}
+          </div>
+          <div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);margin-top:2px;">${f.name} · ${dimText}</div>
+        `;
+
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:auto;';
+
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = '.png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp';
+        fileInput.style.display = 'none';
+        fileInput.addEventListener('change', async () => {
+          const file = fileInput.files && fileInput.files[0];
+          fileInput.value = '';
+          if (!file || busy) return;
+          setBusy(true);
+          statusMsg.textContent = `正在转码并写入 ${f.name}...`;
+          try {
+            const data = await uploadOne(f.name, file);
+            if (data.status) state = data.status;
+            cacheBust = Date.now();
+            statusMsg.textContent = `已更新 ${f.name}（24-bit 420×280 BMP，${Math.round((data.size_bytes || 0) / 1024)} KB），下次关机充电生效。`;
+            render();
+            updateStage(f.name);
+          } catch (e) {
+            statusMsg.textContent = `更新 ${f.name} 失败：${e.message || e}`;
+          } finally {
+            setBusy(false);
+          }
+        });
+
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'btn-sm';
+        upBtn.style.borderColor = 'var(--accent)';
+        upBtn.textContent = f.customized ? '替换图片' : '上传图片';
+        upBtn.addEventListener('click', () => { if (!busy) fileInput.click(); });
+        actions.appendChild(upBtn);
+        actions.appendChild(fileInput);
+
+        if (f.customized) {
+          const rstBtn = document.createElement('button');
+          rstBtn.type = 'button';
+          rstBtn.className = 'btn-sm btn-danger';
+          rstBtn.textContent = '恢复';
+          rstBtn.addEventListener('click', async () => {
+            if (busy) return;
+            setBusy(true);
+            statusMsg.textContent = `正在恢复 ${f.name}...`;
+            try {
+              const res = await fetch('/api/ops/charge-anim/reset', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: f.name })
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+              if (data.status) state = data.status;
+              cacheBust = Date.now();
+              statusMsg.textContent = `已将 ${f.name} 恢复为出厂默认。`;
+              render();
+              updateStage(f.name);
+            } catch (e) {
+              statusMsg.textContent = `恢复失败：${e.message || e}`;
+            } finally {
+              setBusy(false);
+            }
+          });
+          actions.appendChild(rstBtn);
+        }
+
+        item.appendChild(thumbWrap);
+        item.appendChild(meta);
+        item.appendChild(actions);
+        grid.appendChild(item);
+      });
+    }
+
+    batchBtn.addEventListener('click', () => { if (!busy) batchInput.click(); });
+
+    batchInput.addEventListener('change', async () => {
+      const files = Array.from(batchInput.files || []);
+      batchInput.value = '';
+      if (!files.length || busy) return;
+
+      const knownSet = new Set([...LOOP_ORDER, 'battery_fail.bmp']);
+      const sorted = files.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+      const plan = [];
+      let seqIdx = 0;
+      sorted.forEach(file => {
+        const stem = file.name.replace(/\.[^.]+$/, '').toLowerCase();
+        const candidate = stem + '.bmp';
+        if (knownSet.has(candidate)) {
+          plan.push({ target: candidate, file });
+        } else if (seqIdx < LOOP_ORDER.length) {
+          plan.push({ target: LOOP_ORDER[seqIdx++], file });
+        }
+      });
+
+      if (!plan.length) {
+        statusMsg.textContent = '未匹配到可写入的充电帧图片。';
+        return;
+      }
+
+      setBusy(true);
+      let okCount = 0;
+      try {
+        for (const step of plan) {
+          statusMsg.textContent = `批量上传中 (${okCount + 1}/${plan.length})：${step.file.name} → ${step.target}...`;
+          const data = await uploadOne(step.target, step.file);
+          if (data.status) state = data.status;
+          okCount += 1;
+        }
+        cacheBust = Date.now();
+        statusMsg.textContent = `批量更新完成！已写入 ${okCount} 帧 24-bit 420×280 BMP 到 BASEOS_BOOT。`;
+        render();
+        updateStage(plan[0].target);
+      } catch (e) {
+        statusMsg.textContent = `批量上传中断（已成功 ${okCount} 帧）：${e.message || e}`;
+        if (okCount > 0) {
+          cacheBust = Date.now();
+          render();
+        }
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    resetAllBtn.addEventListener('click', async () => {
+      if (busy) return;
+      setBusy(true);
+      statusMsg.textContent = '正在将全部自定义充电帧恢复为出厂默认...';
+      try {
+        const res = await fetch('/api/ops/charge-anim/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ all: true })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        if (data.status) state = data.status;
+        cacheBust = Date.now();
+        statusMsg.textContent = `已恢复 ${(data.restored || []).length} 帧为出厂默认。`;
+        render();
+        updateStage(previewName);
+      } catch (e) {
+        statusMsg.textContent = `恢复失败：${e.message || e}`;
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    playBtn.addEventListener('click', () => {
+      playing = !playing;
+      playBtn.textContent = playing ? '暂停预览' : '播放充电循环';
+      if (playing) updateStage(LOOP_ORDER[loopIdx % LOOP_ORDER.length]);
+    });
+
+    failPreviewBtn.addEventListener('click', () => {
+      playing = false;
+      playBtn.textContent = '播放充电循环';
+      updateStage('battery_fail.bmp');
+    });
+
+    render();
+    updateStage(LOOP_ORDER[0]);
+
+    setInterval(() => {
+      if (!playing || document.hidden) return;
+      if (!document.body.contains(card)) return;
+      loopIdx = (loopIdx + 1) % LOOP_ORDER.length;
+      updateStage(LOOP_ORDER[loopIdx]);
+    }, 600);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
+</script>
