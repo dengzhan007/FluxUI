@@ -966,6 +966,43 @@ mod tests {
         assert!(total_nonzero >= clip_samples);
         assert!(mixer.pcm_clip.is_none());
     }
+
+    #[test]
+    fn pcm_clip_auto_releases_and_fades_in_bgm_after_completion() {
+        let mut mixer = MixerState::new();
+        mixer.bgm_volume = 1.0;
+        // Start a short PCM boot clip with auto-release enabled.
+        let clip: Vec<i16> = (0..512)
+            .map(|i| if i % 2 == 0 { 10_000 } else { -10_000 })
+            .collect();
+        mixer.pcm_active = true;
+        mixer.pcm_clip_auto_release = true;
+        mixer.pcm_clip = Some(clip);
+        mixer.pcm_clip_pos = 0;
+
+        // Pre-load BGM while boot clip is still playing (simulates sync_theme_bgm right after crossfade).
+        let bgm_frames = vec![[0.6f32, 0.6f32]; 128];
+        mixer.set_bgm(PathBuf::from("theme.ogg"), BgmTrack { frames: bgm_frames });
+        assert!(mixer.pcm_active);
+        assert_eq!(mixer.bgm_fade, 0.0);
+        assert_eq!(mixer.bgm_fade_dir, 1);
+
+        // First buffer: still inside clip (256 frames = 512 samples) -> BGM stays suppressed.
+        let mut out1 = vec![0i16; 256];
+        mixer.render_interleaved_s16(&mut out1);
+        assert!(mixer.pcm_active);
+        assert_eq!(mixer.bgm_fade, 0.0);
+        assert!(out1[0] > 12_000 && out1[1] < -12_000);
+
+        // Drain rest of clip + tail decay + 400ms of BGM fade-in.
+        let mut out2 = vec![0i16; (SAMPLE_RATE as usize * 420 / 1000) * 2];
+        mixer.render_interleaved_s16(&mut out2);
+        assert!(!mixer.pcm_active);
+        assert!(!mixer.pcm_clip_auto_release);
+        assert!((mixer.bgm_fade - 1.0).abs() < 1e-3);
+        assert!(out2[out2.len() - 2] > 10_000);
+        assert!(out2[out2.len() - 1] > 10_000);
+    }
 }
 
 impl AudioEngine {
@@ -984,6 +1021,7 @@ impl AudioEngine {
             }
             guard.clear_pcm();
             guard.pcm_active = true;
+            guard.pcm_clip_auto_release = true;
             guard.pcm_clip = Some(samples);
             guard.pcm_clip_pos = 0;
             self.last_activity = Some(Instant::now());
