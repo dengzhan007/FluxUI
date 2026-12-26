@@ -68,6 +68,8 @@ pub(crate) struct MixerState {
     pcm_len: usize,
     pcm_clip: Option<Vec<i16>>,
     pcm_clip_pos: usize,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pcm_clip_auto_release: bool,
     pcm_active: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     pcm_last_l: f32,
@@ -97,6 +99,7 @@ impl MixerState {
             pcm_len: 0,
             pcm_clip: None,
             pcm_clip_pos: 0,
+            pcm_clip_auto_release: false,
             pcm_active: false,
             pcm_last_l: 0.0,
             pcm_last_r: 0.0,
@@ -114,6 +117,7 @@ impl MixerState {
         self.pcm_len = 0;
         self.pcm_clip = None;
         self.pcm_clip_pos = 0;
+        self.pcm_clip_auto_release = false;
         self.pcm_last_l = 0.0;
         self.pcm_last_r = 0.0;
     }
@@ -268,6 +272,14 @@ impl MixerState {
                         }
                         l = self.pcm_last_l;
                         r = self.pcm_last_r;
+                        if self.pcm_clip_auto_release
+                            && self.pcm_last_l == 0.0
+                            && self.pcm_last_r == 0.0
+                        {
+                            self.pcm_active = false;
+                            self.pcm_clip_auto_release = false;
+                            self.reset_fade_and_spectrum();
+                        }
                     }
                 } else if self.bgm.as_ref().is_some_and(|b| !b.frames.is_empty()) {
                     let mut should_clear = false;
