@@ -2678,11 +2678,19 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             }
             self.glow_attempted = true;
             let t0 = std::time::Instant::now();
-            match GlowPass::new(&self.lib, &self.gl) {
-                Ok(p) => {
+            match GlowPass::new(
+                &self.lib,
+                &self.gl,
+                self.proc_addr,
+                &self.gpu_vendor,
+                &self.gpu_renderer,
+                &self.gpu_version,
+            ) {
+                Ok((p, cached)) => {
                     eprintln!(
-                        "FluxUI GPU: lazy GlowPass compiled in {}ms",
-                        t0.elapsed().as_millis()
+                        "FluxUI GPU: lazy GlowPass loaded in {}ms (cache={})",
+                        t0.elapsed().as_millis(),
+                        if cached { "hit" } else { "miss" }
                     );
                     self.glow_pass = Some(p);
                 }
