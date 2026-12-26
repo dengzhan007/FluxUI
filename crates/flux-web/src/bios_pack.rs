@@ -601,7 +601,7 @@ pub fn recommended_boot_anim_duration_secs(platform_id: &str) -> f32 {
     match normalize_bios_platform_id(platform_id).as_str() {
         "ps1" => 15.5,
         "segacd" => 15.0,
-        "saturn" | "dc" => 12.0,
+        "ss" | "saturn" | "dc" => 12.0,
         "fds" => 8.0,
         "nds" => 6.0,
         _ => 4.5,
