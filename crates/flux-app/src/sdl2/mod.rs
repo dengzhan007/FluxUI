@@ -1482,6 +1482,7 @@ impl SdlVideo {
         _from: &[u32],
         _to: &[u32],
         _duration_ms: u32,
+        _smoothstep: bool,
     ) -> Result<bool, String> {
         Ok(false)
     }
