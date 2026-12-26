@@ -487,23 +487,19 @@ fn spawn_save_cached_boot_prewarm_text(text: String) {
 }
 
 pub fn run_ui(
-    catalog: PlatformCatalog,
     base_platforms_path: PathBuf,
     games_dir: PathBuf,
     audio_enabled: bool,
 ) -> Result<(), String> {
     let mut boot_timing = boot_fx::BootTiming::start_run_ui();
-    // Spawn AppState::new() immediately before fb0 capture/clear (~66-78ms of pure RAM copy with
-    // zero TF-card I/O) and libSDL2/libmali dlopen (~735-745ms) so ROM/config loading finishes
-    // well before `handoff_present`, avoiding the +42-71ms CPU/I/O contention seen when it ran
-    // concurrently with `handoff_present`.
-    let state_games_dir = games_dir.clone();
-    let state_handle = std::thread::spawn(move || AppState::new(catalog, state_games_dir));
     let boot_handoff = boot_fx::capture_linux_fb0();
     clear_linux_fb0();
     boot_timing.mark_fb0();
     let defer_canvas_to_handoff = boot_handoff.is_some();
     let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
+    let mut state_handle: Option<std::thread::JoinHandle<Result<AppState, String>>> = None;
+    let state_platforms_path = base_platforms_path.clone();
+    let state_games_dir = games_dir.clone();
 
     let mut sdl_slot = Some(SdlVideo::open_with_post_dlopen_hook(
         "FluxUI",
@@ -513,6 +509,32 @@ pub fn run_ui(
             if !defer_canvas_to_handoff {
                 canvas_handle = Some(std::thread::spawn(Canvas::new));
             }
+            // Spawn catalog/clock/ROM loading right after `dlopen` (avoiding single-queue TF-card
+            // I/O contention with `libSDL2`/`libmali` loading) so it overlaps `sdl_init` + `win_ctx`
+            // + `handoff_present` without blocking `pre_ui` on the main thread.
+            let p_path = state_platforms_path.clone();
+            let g_dir = state_games_dir.clone();
+            state_handle = Some(std::thread::spawn(move || {
+                let startup_prefs_path = std::env::var("FLUXUI_PREFS_PATH")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        g_dir
+                            .parent()
+                            .map(|p| p.join(".fluxui/user.toml"))
+                            .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.fluxui/user.toml"))
+                    });
+                flux_web::ops::syshealth::init_clock_on_startup(&startup_prefs_path);
+                let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let mut overlay_dirs = vec![default_platforms_overlay_dir()];
+                overlay_dirs.extend(default_mods_roots(&pkg_dir));
+                let catalog = PlatformCatalog::load_with_overlays(&p_path, &overlay_dirs)
+                    .map_err(|err| format!("{err}"))?;
+                Ok(AppState::new(catalog, g_dir))
+            }));
         },
     )?);
     if defer_canvas_to_handoff {
@@ -539,14 +561,25 @@ pub fn run_ui(
     };
     boot_timing.mark_canvas();
     let led = LedClient::from_env();
-    let mut state = state_handle
-        .join()
-        .map_err(|_| "FluxUI boot state thread panicked".to_string())?;
+    let mut state = match state_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| "FluxUI boot state thread panicked".to_string())??,
+        None => {
+            let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let mut overlay_dirs = vec![default_platforms_overlay_dir()];
+            overlay_dirs.extend(default_mods_roots(&pkg_dir));
+            let catalog = PlatformCatalog::load_with_overlays(&base_platforms_path, &overlay_dirs)
+                .map_err(|err| format!("{err}"))?;
+            AppState::new(catalog, games_dir.clone())
+        }
+    };
     boot_timing.mark_state();
     state.apply_theme_assets(&mut canvas);
     boot_timing.mark_assets();
-    let mut audio = AudioEngine::open_best_effort(audio_enabled);
-    sync_theme_bgm(&state, &mut audio);
+    let mut audio_slot: Option<AudioEngine> = None;
     boot_timing.mark_audio();
     let mut led_throttler = LedAudioThrottler::default_25hz();
     let mut sys = SystemStatus::new();
@@ -567,59 +600,6 @@ pub fn run_ui(
     } else {
         (None, None)
     };
-    let web_cfg = WebConfig::default();
-    let _web_handle = if web_cfg.enabled {
-        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        let prefs_path = state.user_prefs_path.clone().unwrap_or_else(|| {
-            std::env::var_os("FLUXUI_INSTANCE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| pkg_dir.clone())
-                .join("user.toml")
-        });
-        let config_dir = prefs_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| pkg_dir.clone());
-        let net_services = Arc::new(NetServicesManager::new(
-            PathBuf::from("/mnt/sdcard"),
-            config_dir,
-        ));
-        state.net_services = Some(Arc::clone(&net_services));
-        let play_stats_path = state
-            .play_stats_path
-            .clone()
-            .unwrap_or_else(flux_core::default_play_stats_path);
-        let ctx = WebServerContext {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            reload_seq: Arc::clone(&reload_seq),
-            user_prefs_path: prefs_path,
-            play_stats_path,
-            wallpapers_dir: default_wallpapers_dir(),
-            fonts_dir: default_fonts_dir(),
-            platforms_overlay_dir: default_platforms_overlay_dir(),
-            base_platforms_path: base_platforms_path.clone(),
-            themes_root: pkg_dir.join("themes"),
-            mods_roots: default_mods_roots(&pkg_dir),
-            games_dir,
-            cloud_config_path: flux_cloud::default_cloud_config_path(),
-            saves_dir: ingame::saves_root_dir(),
-            bezels_dir: ingame::default_bezels_dir(),
-            cheats_dir: flux_libretro::default_cheats_dir(),
-            suspended_game: Arc::clone(&web_suspended),
-            active_platform: Arc::clone(&web_active_platform),
-            debug_screenshot: debug_screenshot.clone(),
-            debug_input_tx: debug_input_tx.clone(),
-            net_services: Some(net_services),
-            netplay: state.netplay.clone(),
-        };
-        spawn_server(ctx, web_cfg.port)
-    } else {
-        None
-    };
-    let web_port = _web_handle.as_ref().map(|h| h.port);
 
     hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
     led.set_effect_code(state.user_prefs.led_effect.as_u8());
@@ -635,7 +615,6 @@ pub fn run_ui(
         .unwrap()
         .set_display_color(state.display_color_uniforms(None));
     let mut net_mgr = NetworkManager::new();
-    state.web_listen_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
     let mut axis_state = (0i8, 0i8);
     let mut dirty_frames: u8 = 2;
     let mut suspended_session: Option<SuspendedSession> = None;
@@ -678,13 +657,18 @@ pub fn run_ui(
                     plat.id, game.title, entry.runner
                 );
                 let _ = mark_attempting(&fr_dir);
+                let audio = audio_slot.get_or_insert_with(|| {
+                    let mut a = AudioEngine::open_best_effort(audio_enabled);
+                    sync_theme_bgm(&state, &mut a);
+                    a
+                });
                 let shutdown_requested = launch_game_now_opts(
                     &plat,
                     &game,
                     &mut state,
                     &mut sdl_slot,
                     &mut canvas,
-                    &mut audio,
+                    audio,
                     &sys,
                     &mut suspended_session,
                     &mut axis_state,
@@ -760,6 +744,67 @@ pub fn run_ui(
         dirty_frames = 1;
     }
     drop(boot_handoff);
+    // Defer ALSA audio open (~13ms) and HTTP Web UI server spawn (~5-6ms) until right after the
+    // first UI frame / boot crossfade is visible so they never sit on the cold-boot critical path.
+    let mut audio = audio_slot.unwrap_or_else(|| {
+        let mut a = AudioEngine::open_best_effort(audio_enabled);
+        sync_theme_bgm(&state, &mut a);
+        a
+    });
+    let web_cfg = WebConfig::default();
+    let _web_handle = if web_cfg.enabled {
+        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let prefs_path = state.user_prefs_path.clone().unwrap_or_else(|| {
+            std::env::var_os("FLUXUI_INSTANCE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| pkg_dir.clone())
+                .join("user.toml")
+        });
+        let config_dir = prefs_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| pkg_dir.clone());
+        let net_services = Arc::new(NetServicesManager::new(
+            PathBuf::from("/mnt/sdcard"),
+            config_dir,
+        ));
+        state.net_services = Some(Arc::clone(&net_services));
+        let play_stats_path = state
+            .play_stats_path
+            .clone()
+            .unwrap_or_else(flux_core::default_play_stats_path);
+        let ctx = WebServerContext {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: prefs_path,
+            play_stats_path,
+            wallpapers_dir: default_wallpapers_dir(),
+            fonts_dir: default_fonts_dir(),
+            platforms_overlay_dir: default_platforms_overlay_dir(),
+            base_platforms_path: base_platforms_path.clone(),
+            themes_root: pkg_dir.join("themes"),
+            mods_roots: default_mods_roots(&pkg_dir),
+            games_dir,
+            cloud_config_path: flux_cloud::default_cloud_config_path(),
+            saves_dir: ingame::saves_root_dir(),
+            bezels_dir: ingame::default_bezels_dir(),
+            cheats_dir: flux_libretro::default_cheats_dir(),
+            suspended_game: Arc::clone(&web_suspended),
+            active_platform: Arc::clone(&web_active_platform),
+            debug_screenshot: debug_screenshot.clone(),
+            debug_input_tx: debug_input_tx.clone(),
+            net_services: Some(net_services),
+            netplay: state.netplay.clone(),
+        };
+        spawn_server(ctx, web_cfg.port)
+    } else {
+        None
+    };
+    let web_port = _web_handle.as_ref().map(|h| h.port);
+    state.web_listen_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
     spawn_save_cached_boot_prewarm_text(collect_boot_prewarm_text(&state));
     canvas.spawn_background_font_preread();
     hwctrl::apply_perf_profile_for_context(
