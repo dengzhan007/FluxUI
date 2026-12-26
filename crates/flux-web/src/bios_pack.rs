@@ -30,8 +30,257 @@ pub const MAX_BOOT_ANIM_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BOOT_ANIM_W: usize = 512;
 pub const MAX_BOOT_ANIM_H: usize = 384;
-pub const MAX_BOOT_ANIM_FRAMES: usize = 240;
-pub const DEFAULT_BOOT_ANIM_FPS: u8 = 30;
+pub const MAX_BOOT_ANIM_FRAMES: usize = 480;
+pub const DEFAULT_BOOT_ANIM_FPS: u8 = 60;
+pub const MAX_BOOT_ANIM_FPS: u8 = 60;
+pub const BOOT_ANIM_BIN_FILENAME: &str = "frames.bin";
+const BOOT_ANIM_BIN_MAGIC: &[u8; 8] = b"FXBA0001";
+
+#[inline(always)]
+fn rgb565_to_argb(px: u16) -> u32 {
+    let r5 = ((px >> 11) & 0x1F) as u32;
+    let g6 = ((px >> 5) & 0x3F) as u32;
+    let b5 = (px & 0x1F) as u32;
+    let r = (r5 << 3) | (r5 >> 2);
+    let g = (g6 << 2) | (g6 >> 4);
+    let b = (b5 << 3) | (b5 >> 2);
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+pub fn rgb888_to_rgb565(rgb: &[u8]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(rgb.len() / 3);
+    for px in rgb.chunks_exact(3) {
+        let r = ((px[0] as u16) & 0xF8) << 8;
+        let g = ((px[1] as u16) & 0xFC) << 3;
+        let b = (px[2] as u16) >> 3;
+        out.push(r | g | b);
+    }
+    out
+}
+
+/// Encode an RGB565 frame using PackBits RLE (`codec = 1`), falling back to raw
+/// little-endian RGB565 (`codec = 0`) if RLE does not save bytes.
+pub fn encode_rgb565_frame(pixels: &[u16]) -> (u8, Vec<u8>) {
+    let raw_len = pixels.len() * 2;
+    let mut rle = Vec::with_capacity(raw_len.min(65_536));
+    let mut i = 0usize;
+    while i < pixels.len() {
+        let mut run = 1usize;
+        while i + run < pixels.len() && run < 129 && pixels[i + run] == pixels[i] {
+            run += 1;
+        }
+        if run >= 2 {
+            rle.push((257 - run) as u8);
+            rle.extend_from_slice(&pixels[i].to_le_bytes());
+            i += run;
+        } else {
+            let start = i;
+            i += 1;
+            while i < pixels.len() && (i - start) < 128 {
+                if i + 1 < pixels.len() && pixels[i] == pixels[i + 1] {
+                    break;
+                }
+                i += 1;
+            }
+            let lit_len = i - start;
+            rle.push((lit_len - 1) as u8);
+            for &px in &pixels[start..i] {
+                rle.extend_from_slice(&px.to_le_bytes());
+            }
+        }
+        if rle.len() >= raw_len {
+            let mut raw = Vec::with_capacity(raw_len);
+            for &px in pixels {
+                raw.extend_from_slice(&px.to_le_bytes());
+            }
+            return (0, raw);
+        }
+    }
+    (1, rle)
+}
+
+/// Decode a single `FXBA0001` RGB565 frame (`codec = 0` raw, `codec = 1` PackBits RLE)
+/// directly into `0xFFRRGGBB` ARGB pixels.
+pub fn decode_rgb565_frame_to_argb(
+    codec: u8,
+    data: &[u8],
+    pixel_count: usize,
+    out: &mut Vec<u32>,
+) -> bool {
+    out.clear();
+    out.reserve(pixel_count);
+    match codec {
+        0 => {
+            if data.len() < pixel_count * 2 {
+                return false;
+            }
+            for ch in data[..pixel_count * 2].chunks_exact(2) {
+                let px = u16::from_le_bytes([ch[0], ch[1]]);
+                out.push(rgb565_to_argb(px));
+            }
+            true
+        }
+        1 => {
+            let mut pos = 0usize;
+            while pos < data.len() && out.len() < pixel_count {
+                let ctrl = data[pos];
+                pos += 1;
+                if ctrl < 128 {
+                    let count = (ctrl as usize) + 1;
+                    let need = count * 2;
+                    if pos + need > data.len() || out.len() + count > pixel_count {
+                        return false;
+                    }
+                    for ch in data[pos..pos + need].chunks_exact(2) {
+                        let px = u16::from_le_bytes([ch[0], ch[1]]);
+                        out.push(rgb565_to_argb(px));
+                    }
+                    pos += need;
+                } else {
+                    let count = 257usize - (ctrl as usize);
+                    if pos + 2 > data.len() || out.len() + count > pixel_count {
+                        return false;
+                    }
+                    let px = u16::from_le_bytes([data[pos], data[pos + 1]]);
+                    pos += 2;
+                    out.resize(out.len() + count, rgb565_to_argb(px));
+                }
+            }
+            out.len() == pixel_count
+        }
+        _ => false,
+    }
+}
+
+fn write_boot_anim_bin(
+    path: &Path,
+    width: u32,
+    height: u32,
+    frames: &[(u8, Vec<u8>)],
+) -> Result<(), String> {
+    let mut f = File::create(path).map_err(|e| format!("创建帧容器失败: {e}"))?;
+    let frame_count = frames.len() as u32;
+    let mut hdr = [0u8; 24];
+    hdr[0..8].copy_from_slice(BOOT_ANIM_BIN_MAGIC);
+    hdr[8..12].copy_from_slice(&width.to_le_bytes());
+    hdr[12..16].copy_from_slice(&height.to_le_bytes());
+    hdr[16..20].copy_from_slice(&frame_count.to_le_bytes());
+    f.write_all(&hdr).map_err(|e| format!("写入帧容器头失败: {e}"))?;
+
+    let mut offset = 24u64 + (frames.len() as u64) * 16;
+    for (codec, blob) in frames {
+        let mut ent = [0u8; 16];
+        ent[0..8].copy_from_slice(&offset.to_le_bytes());
+        ent[8..12].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+        ent[12] = *codec;
+        f.write_all(&ent).map_err(|e| format!("写入帧索引失败: {e}"))?;
+        offset = offset.saturating_add(blob.len() as u64);
+    }
+    for (_, blob) in frames {
+        f.write_all(blob).map_err(|e| format!("写入帧数据失败: {e}"))?;
+    }
+    let _ = f.sync_all();
+    Ok(())
+}
+
+/// Fast sequential & random-access reader for `FXBA0001` (`frames.bin`) boot animations.
+pub struct BootAnimBinReader {
+    file: File,
+    width: usize,
+    height: usize,
+    entries: Vec<(u64, u32, u8)>,
+    cur_offset: u64,
+}
+
+impl BootAnimBinReader {
+    pub fn open(path: &Path) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let mut hdr = [0u8; 24];
+        file.read_exact(&mut hdr).ok()?;
+        if &hdr[0..8] != BOOT_ANIM_BIN_MAGIC {
+            return None;
+        }
+        let width = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+        let height = u32::from_le_bytes(hdr[12..16].try_into().ok()?) as usize;
+        let frame_count = u32::from_le_bytes(hdr[16..20].try_into().ok()?) as usize;
+        if width == 0
+            || height == 0
+            || width > 2048
+            || height > 2048
+            || frame_count == 0
+            || frame_count > MAX_BOOT_ANIM_FRAMES
+        {
+            return None;
+        }
+        let mut table_bytes = vec![0u8; frame_count * 16];
+        file.read_exact(&mut table_bytes).ok()?;
+        let mut entries = Vec::with_capacity(frame_count);
+        for chunk in table_bytes.chunks_exact(16) {
+            let off = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
+            let len = u32::from_le_bytes(chunk[8..12].try_into().ok()?);
+            let codec = chunk[12];
+            entries.push((off, len, codec));
+        }
+        let cur_offset = 24u64 + (frame_count as u64) * 16;
+        Some(Self {
+            file,
+            width,
+            height,
+            entries,
+            cur_offset,
+        })
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn read_frame_argb(
+        &mut self,
+        idx: usize,
+        scratch: &mut Vec<u8>,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        let Some(&(off, len, codec)) = self.entries.get(idx) else {
+            return false;
+        };
+        let pixel_count = self.width.saturating_mul(self.height);
+        if (len as usize) > pixel_count.saturating_mul(2).saturating_add(1024) {
+            return false;
+        }
+        if self.cur_offset != off {
+            if std::io::Seek::seek(&mut self.file, std::io::SeekFrom::Start(off)).is_err() {
+                return false;
+            }
+            self.cur_offset = off;
+        }
+        scratch.resize(len as usize, 0);
+        if self.file.read_exact(scratch).is_err() {
+            return false;
+        }
+        self.cur_offset = off.saturating_add(len as u64);
+        decode_rgb565_frame_to_argb(codec, scratch, pixel_count, out)
+    }
+
+    pub fn read_frame_png(&mut self, idx: usize) -> Option<Vec<u8>> {
+        let mut scratch = Vec::new();
+        let mut argb = Vec::new();
+        if !self.read_frame_argb(idx, &mut scratch, &mut argb) {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity(argb.len() * 3);
+        for &px in &argb {
+            rgb.push(((px >> 16) & 0xFF) as u8);
+            rgb.push(((px >> 8) & 0xFF) as u8);
+            rgb.push((px & 0xFF) as u8);
+        }
+        encode_rgb_png(&rgb, self.width as u32, self.height as u32).ok()
+    }
+}
 
 /// Returns `true` when the host is Pocket AIS (RK3562) or when an explicit test/dev
 /// override env var (`FLUXUI_BOOT_ANIM_DIR` or `FLUXUI_POCKET_AIS_MODE=1`) is set.
