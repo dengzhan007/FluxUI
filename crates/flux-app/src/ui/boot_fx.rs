@@ -852,4 +852,32 @@ mod tests {
         assert_eq!(decoded[0], 0xFF12_3456);
         assert_eq!(decoded[SCREEN_W * SCREEN_H - 1], 0xFFAA_BBCC);
     }
+
+    #[test]
+    fn decode_pcm_wav_44100_stereo_parses_stereo_and_mono() {
+        let mut wav = Vec::new();
+        let samples: [i16; 4] = [1000, -1000, 2000, -2000];
+        let data_len = (samples.len() * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(
+            super::decode_pcm_wav_44100_stereo(&wav).as_deref(),
+            Some(&samples[..])
+        );
+        assert!(super::decode_pcm_wav_44100_stereo(b"not a wav").is_none());
+    }
 }
