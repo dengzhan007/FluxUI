@@ -178,7 +178,7 @@
       previewIdx = (previewIdx + 1) % clip.frame_count;
     };
     updateFrame();
-    const interval = Math.max(33, Math.round(1000 / (clip.fps || 20)));
+    const interval = Math.max(33, Math.round(1000 / (clip.fps || 30)));
     previewTimer = setInterval(updateFrame, interval);
   }
 
@@ -203,6 +203,11 @@
       }
       if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
       updateRecHint();
+    }
+
+    const skipCb = document.getElementById('boot-anim-skippable');
+    if (skipCb) {
+      skipCb.checked = !!bootAnimState.skippable;
     }
 
     const activeBanner = document.getElementById('boot-anim-active-banner');
@@ -309,8 +314,31 @@
       if (!r.ok || !d.ok) throw new Error(d.error || '设置失败');
       bootAnimState = d.status;
       renderBootAnimState();
-      showMsg(msg, id ? '已设为 FluxUI 开机动画，下次冷启动生效（按任意键可跳过）。' : '已停用自定义开机动画。', false);
+      const skipHint = bootAnimState && bootAnimState.skippable ? '已开启按任意键跳过' : '默认完整播放防误触';
+      showMsg(msg, id ? `已设为 FluxUI 开机动画，下次冷启动生效（${skipHint}）。` : '已停用自定义开机动画。', false);
     } catch (e) {
+      showMsg(msg, e.message || String(e), true);
+    }
+  }
+
+  async function handleToggleSkippable() {
+    const cb = document.getElementById('boot-anim-skippable');
+    const msg = document.getElementById('boot-anim-status-msg');
+    if (!cb) return;
+    const skippable = !!cb.checked;
+    try {
+      const r = await fetch('/api/bios/boot-anim/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ skippable }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '更新设置失败');
+      bootAnimState = d.status;
+      renderBootAnimState();
+      showMsg(msg, skippable ? '已允许开机时按任意键跳过开机动画。' : '已关闭按键跳过（开机动画将完整播放，防止误触跳过）。', false);
+    } catch (e) {
+      cb.checked = !skippable;
       showMsg(msg, e.message || String(e), true);
     }
   }
@@ -380,8 +408,8 @@
     const msg = document.getElementById('boot-anim-status-msg');
     const btn = document.getElementById('bios-rec-start-btn');
     const platform_id = document.getElementById('bios-rec-platform')?.value || '';
-    const duration_secs = parseFloat(document.getElementById('bios-rec-dur')?.value || '4');
-    const fps = parseInt(document.getElementById('bios-rec-fps')?.value || '20', 10);
+    const duration_secs = parseFloat(document.getElementById('bios-rec-dur')?.value || '4.5');
+    const fps = parseInt(document.getElementById('bios-rec-fps')?.value || '30', 10);
     const name = document.getElementById('bios-rec-name')?.value || '';
     const activate = !!document.getElementById('bios-rec-activate')?.checked;
     if (!platform_id) return;
@@ -432,7 +460,7 @@
     const maxStart = Math.max(0, (video.duration || 0) - 0.5);
     const t0 = Math.min(Math.max(0, startSec), maxStart);
     const actualDur = Math.min(Math.max(0.5, durSec), Math.max(0.5, (video.duration || durSec) - t0));
-    const totalFrames = Math.min(180, Math.max(2, Math.round(actualDur * fps)));
+    const totalFrames = Math.min(240, Math.max(2, Math.round(actualDur * fps)));
     const zipEntries = [];
 
     for (let i = 0; i < totalFrames; i++) {
@@ -464,9 +492,9 @@
       showMsg(msg, '请先选择一个 MP4/WebM 视频、ZIP 帧包或多张图片。', true);
       return;
     }
-    const fps = parseInt(document.getElementById('boot-anim-import-fps')?.value || '20', 10);
+    const fps = parseInt(document.getElementById('boot-anim-import-fps')?.value || '30', 10);
     const startSec = parseFloat(document.getElementById('boot-anim-import-start')?.value || '0');
-    const durSec = parseFloat(document.getElementById('boot-anim-import-dur')?.value || '4');
+    const durSec = parseFloat(document.getElementById('boot-anim-import-dur')?.value || '4.5');
     const name = document.getElementById('boot-anim-import-name')?.value || files[0].name.replace(/\.[^.]+$/, '');
     const activate = !!document.getElementById('boot-anim-import-activate')?.checked;
 
@@ -483,7 +511,7 @@
         showMsg(msg, `正在打包 ${files.length} 张图片帧...`, false);
         const sorted = files.sort((a, b) => a.name.localeCompare(b.name));
         const entries = [];
-        for (let i = 0; i < Math.min(180, sorted.length); i++) {
+        for (let i = 0; i < Math.min(240, sorted.length); i++) {
           const ext = (sorted[i].name.split('.').pop() || 'png').toLowerCase();
           entries.push({
             name: `frame_${String(i).padStart(4, '0')}.${ext}`,
@@ -547,7 +575,10 @@
     bootAnimCard.id = 'bios-boot-anim-card';
     bootAnimCard.innerHTML = `
       <div class="card-title">BIOS 开机动画录制与设置 <span class="bios-stat-pill ok">Pocket AIS</span></div>
-      <div id="boot-anim-active-banner" class="muted" style="font-size:13px;margin-bottom:12px;"></div>
+      <div id="boot-anim-active-banner" class="muted" style="font-size:13px;margin-bottom:8px;"></div>
+      <label style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;margin-bottom:12px;">
+        <input type="checkbox" id="boot-anim-skippable"> 允许开机时按任意键跳过开机动画（默认关闭，防止误触跳过）
+      </label>
       <div class="boot-stage-wrap">
         <div style="flex:0 0 auto;">
           <img id="boot-anim-preview-img" class="boot-stage-canvas" alt="开机动画预览">
@@ -558,8 +589,8 @@
             <div style="font-weight:600;font-size:13px;margin-bottom:8px;">方式一：原机 BIOS 一键录制（PS1 / GBA / GB / GBC / Sega CD / FDS / NDS）</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
               <select id="bios-rec-platform" style="grid-column:1 / -1;"></select>
-              <label style="font-size:12px;">时长(秒) <input id="bios-rec-dur" type="number" min="1.5" max="8" step="0.5" value="4" style="width:100%;"></label>
-              <label style="font-size:12px;">帧率(FPS) <select id="bios-rec-fps" style="width:100%;"><option value="15">15 FPS</option><option value="20" selected>20 FPS</option><option value="24">24 FPS</option><option value="30">30 FPS</option></select></label>
+              <label style="font-size:12px;">时长(秒) <input id="bios-rec-dur" type="number" min="1.5" max="8" step="0.5" value="4.5" style="width:100%;"></label>
+              <label style="font-size:12px;">帧率(FPS) <select id="bios-rec-fps" style="width:100%;"><option value="15">15 FPS</option><option value="20">20 FPS</option><option value="24">24 FPS</option><option value="30" selected>30 FPS</option></select></label>
               <input id="bios-rec-name" type="text" placeholder="片段名称（可选，如 PS1 经典开机）" style="grid-column:1 / -1;">
             </div>
             <div id="bios-rec-hint" class="muted" style="font-size:12px;margin:6px 0;"></div>
@@ -576,8 +607,8 @@
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
               <input id="boot-anim-import-files" type="file" multiple accept="video/mp4,video/webm,image/png,image/jpeg,image/bmp,.zip" style="grid-column:1 / -1;">
               <label style="font-size:12px;">起点(秒) <input id="boot-anim-import-start" type="number" min="0" step="0.5" value="0" style="width:100%;"></label>
-              <label style="font-size:12px;">截取时长(秒) <input id="boot-anim-import-dur" type="number" min="0.5" max="8" step="0.5" value="4" style="width:100%;"></label>
-              <label style="font-size:12px;">帧率(FPS) <input id="boot-anim-import-fps" type="number" min="10" max="30" value="20" style="width:100%;"></label>
+              <label style="font-size:12px;">截取时长(秒) <input id="boot-anim-import-dur" type="number" min="0.5" max="8" step="0.5" value="4.5" style="width:100%;"></label>
+              <label style="font-size:12px;">帧率(FPS) <input id="boot-anim-import-fps" type="number" min="10" max="30" value="30" style="width:100%;"></label>
               <input id="boot-anim-import-name" type="text" placeholder="片段名称（可选）" style="grid-column:1 / -1;">
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:8px;">
@@ -621,6 +652,7 @@
       }
     };
 
+    document.getElementById('boot-anim-skippable').onchange = handleToggleSkippable;
     document.getElementById('bios-rec-platform').onchange = updateRecHint;
     document.getElementById('bios-rec-start-btn').onclick = handleRecordBios;
     document.getElementById('boot-anim-import-btn').onclick = handleImportMedia;
