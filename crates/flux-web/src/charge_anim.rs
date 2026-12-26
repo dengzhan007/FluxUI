@@ -12,12 +12,14 @@
 //! - Automatically backs up stock factory BMPs into `<boot_dir>/charge_bmp_stock/`
 //!   before the first overwrite so users can restore any single frame or all 7 frames.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 pub const CHARGE_W: usize = 420;
 pub const CHARGE_H: usize = 280;
@@ -721,6 +723,160 @@ pub fn reset_charge_frames(name: Option<&str>) -> Result<(Vec<String>, ChargeAni
     Ok((restored, status))
 }
 
+// ---------------------------------------------------------------------------
+// HTTP Route Dispatcher (`/api/ops/charge-anim*`)
+// ---------------------------------------------------------------------------
+
+fn json_resp(status: u16, value: serde_json::Value) -> Response<Cursor<Vec<u8>>> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(h);
+    }
+    resp
+}
+
+fn err_resp(status: u16, msg: &str) -> Response<Cursor<Vec<u8>>> {
+    json_resp(status, json!({ "ok": false, "error": msg }))
+}
+
+fn url_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(raw_url: &str, key: &str) -> Option<String> {
+    let query = raw_url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode_simple(&v.replace('+', " ")));
+            }
+        }
+    }
+    None
+}
+
+fn header_param(req: &Request, name: &'static str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| url_decode_simple(h.value.as_str()))
+}
+
+pub(crate) fn handle_charge_anim_request(mut req: Request, raw_url: &str, path: &str) {
+    let method = req.method().clone();
+    let resp = match (method, path) {
+        (Method::Get, "/api/ops/charge-anim") => {
+            let st = inspect_charge_anim_status();
+            json_resp(200, serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+        }
+        (Method::Get, "/api/ops/charge-anim/frame") => {
+            let name = query_param(raw_url, "name").unwrap_or_default();
+            match read_charge_frame(&name) {
+                Ok(bytes) => {
+                    let mut r = Response::from_data(bytes).with_status_code(StatusCode(200));
+                    if let Ok(h) = Header::from_bytes("Content-Type", "image/bmp") {
+                        r.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+                        r.add_header(h);
+                    }
+                    r
+                }
+                Err(e) => err_resp(404, &e),
+            }
+        }
+        (Method::Post, "/api/ops/charge-anim/upload") => {
+            let name = header_param(&req, "X-Frame-Name")
+                .or_else(|| query_param(raw_url, "name"))
+                .unwrap_or_default();
+            let fit_raw = header_param(&req, "X-Fit-Mode")
+                .or_else(|| query_param(raw_url, "fit"));
+            let fit = FitMode::parse(fit_raw.as_deref());
+
+            let mut buf = Vec::new();
+            let read_res = req
+                .as_reader()
+                .take((MAX_CHARGE_UPLOAD_BYTES + 1) as u64)
+                .read_to_end(&mut buf);
+            match read_res {
+                Err(e) => err_resp(400, &format!("读取上传数据失败: {e}")),
+                Ok(_) if buf.len() > MAX_CHARGE_UPLOAD_BYTES => {
+                    err_resp(413, "图片大小超过 16 MiB 限制")
+                }
+                Ok(_) => match upload_charge_frame(&name, &buf, fit) {
+                    Ok((written, status)) => json_resp(
+                        200,
+                        json!({
+                            "ok": true,
+                            "frame": name,
+                            "fit": fit.as_str(),
+                            "size_bytes": written,
+                            "status": status,
+                        }),
+                    ),
+                    Err(e) => err_resp(400, &e),
+                },
+            }
+        }
+        (Method::Post, "/api/ops/charge-anim/reset") => {
+            #[derive(Default, Deserialize)]
+            struct ResetReq {
+                name: Option<String>,
+                #[serde(default)]
+                all: bool,
+            }
+            let mut body_buf = Vec::new();
+            let _ = req.as_reader().take(16 * 1024).read_to_end(&mut body_buf);
+            let parsed: ResetReq = if body_buf.is_empty() {
+                ResetReq::default()
+            } else {
+                match serde_json::from_slice(&body_buf) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = req.respond(err_resp(400, &format!("无效的 JSON 参数: {e}")));
+                        return;
+                    }
+                }
+            };
+            let target = if parsed.all {
+                None
+            } else {
+                parsed.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            };
+            match reset_charge_frames(target) {
+                Ok((restored, status)) => json_resp(
+                    200,
+                    json!({
+                        "ok": true,
+                        "restored": restored,
+                        "status": status,
+                    }),
+                ),
+                Err(e) => err_resp(400, &e),
+            }
+        }
+        _ => err_resp(404, "unknown charge-anim endpoint"),
+    };
+    let _ = req.respond(resp);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,7 +972,8 @@ mod tests {
 
         // Upload custom blue frame to battery_0.bmp
         let custom_png = make_solid_png(120, 80, [56, 189, 248, 255]);
-        let written = upload_frame_in(&root, "battery_0.bmp", &custom_png, FitMode::Contain).unwrap();
+        let written =
+            upload_frame_in(&root, "battery_0.bmp", &custom_png, FitMode::Contain).unwrap();
         assert_eq!(written, 352_854);
         assert!(root.join(STOCK_BACKUP_DIR).join("battery_0.bmp").is_file());
 
