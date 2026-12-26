@@ -7,11 +7,12 @@
 //! 2. Optional `GhostPass` (ping-pong source-resolution FBO): 50/50 Mix or exponential LCD
 //!    rise/fall Ghosting, outputting in the same `[B, G, R, A]` channel layout.
 //! 3. Main game shader: either single-pass `GAME_FRAGMENT_SHADER_SRC` (`None`, `SharpBilinear`,
-//!    `Scanline`, analytic-AA `LcdGrid`, `Lcd3x`, `Halftone`, `Simpletex`) or the 4-pass
-//!    RetroArch handheld LCD chain (`FourPass`: `gba-color` -> `nds-color` -> `zfast_lcd` -> `lcd1x`).
-//! 4. Optional bezel artwork overlay (`bezel_tex_id`).
-//! 5. Optional `GlowPass` (2-pass 3x3 blur + bezel-masked edge-spill glow, adapted from
-//!    LUCKLUCK-SLOT MIT, drawn after bezel so glow illuminates transparent bezel holes or open margins).
+//!    `Scanline`, analytic-AA `LcdGrid`, `Lcd3x`, `Halftone`, `Simpletex`) or the fused
+//!    RetroArch handheld LCD chain (`FourPass`: fused `gba-color` + `nds-color` offscreen ->
+//!    onscreen `lcd1x`, skipping the 1x no-op `zfast_lcd` pass).
+//! 4. Optional bezel artwork overlay (`bezel_tex_id`), skipping verified `alpha == 0` interior holes.
+//! 5. Optional `GlowPass` (4-tap bilinear blur + margin-strip bezel-masked edge-spill glow, adapted
+//!    from LUCKLUCK-SLOT MIT, drawn after bezel so glow illuminates transparent bezel holes or open margins).
 //! 6. Optional HUD / live shader-panel overlay (`overlay_tex_id`).
 
 use flux_libretro::{AspectMode, FrameBlend, LcdResponse, VideoFilter, compute_dest_rect};
@@ -27,12 +28,145 @@ pub struct GlesInitTiming {
 }
 
 /// Downsampled blur FBO dimensions for `GlowPass`: half source resolution clamped to
-/// `[16..=120] x [16..=90]`. Cuts 3x3 box-blur texel fetches 4x-16x on Mali-G52 while
+/// `[16..=120] x [16..=90]`. Cuts box-blur texel fetches 4x-16x on Mali-G52 while
 /// producing a wider, smoother edge-spill glow.
 pub(crate) fn glow_blur_dimensions(src_w: i32, src_h: i32) -> (i32, i32) {
     let w = (src_w.max(1) / 2).clamp(16, 120);
     let h = (src_h.max(1) / 2).clamp(16, 90);
     (w, h)
+}
+
+/// Split `outer \ inner` into up to 4 strictly non-overlapping pixel strips
+/// (top, bottom, left, right). Used to skip shaded interior pixels for both
+/// `GlowPass::draw_reflect` (outside game rect) and bezel overlays (around a
+/// verified `alpha == 0` interior hole).
+pub(crate) fn subtract_rect_strips(
+    outer: (usize, usize, usize, usize),
+    inner: (usize, usize, usize, usize),
+) -> [Option<(usize, usize, usize, usize)>; 4] {
+    let ox0 = outer.0;
+    let oy0 = outer.1;
+    let ox1 = outer.0.saturating_add(outer.2);
+    let oy1 = outer.1.saturating_add(outer.3);
+    if ox1 <= ox0 || oy1 <= oy0 {
+        return [None; 4];
+    }
+
+    let ix0 = inner.0.clamp(ox0, ox1);
+    let iy0 = inner.1.clamp(oy0, oy1);
+    let ix1 = inner.0.saturating_add(inner.2).clamp(ix0, ox1);
+    let iy1 = inner.1.saturating_add(inner.3).clamp(iy0, oy1);
+
+    let top = (iy0 > oy0).then_some((ox0, oy0, ox1 - ox0, iy0 - oy0));
+    let bottom = (oy1 > iy1).then_some((ox0, iy1, ox1 - ox0, oy1 - iy1));
+    let mid_h = iy1.saturating_sub(iy0);
+    let left = (ix0 > ox0 && mid_h > 0).then_some((ox0, iy0, ix0 - ox0, mid_h));
+    let right = (ox1 > ix1 && mid_h > 0).then_some((ix1, iy0, ox1 - ix1, mid_h));
+    [top, bottom, left, right]
+}
+
+/// Compute up to 4 non-overlapping margin strips around `rect` within `margin_px`,
+/// clamped to `[0..win_w, 0..win_h]`. Every pixel outside these strips has either
+/// `outside == 0` (inside `rect`) or `fade == 0` (beyond `margin_px`).
+pub(crate) fn glow_margin_rects(
+    rect: (usize, usize, usize, usize),
+    win_w: usize,
+    win_h: usize,
+    margin_px: f32,
+) -> [Option<(usize, usize, usize, usize)>; 4] {
+    if win_w == 0 || win_h == 0 {
+        return [None; 4];
+    }
+    let m = margin_px.ceil().max(0.0) as usize;
+    let ox0 = rect.0.saturating_sub(m).min(win_w);
+    let oy0 = rect.1.saturating_sub(m).min(win_h);
+    let ox1 = rect.0.saturating_add(rect.2).saturating_add(m).min(win_w);
+    let oy1 = rect.1.saturating_add(rect.3).saturating_add(m).min(win_h);
+    subtract_rect_strips(
+        (ox0, oy0, ox1.saturating_sub(ox0), oy1.saturating_sub(oy0)),
+        rect,
+    )
+}
+
+/// Convert a pixel sub-rectangle `(x, y, w, h)` inside `win_w x win_h` into a
+/// GLES2 triangle-strip quad whose UVs match `FULLSCREEN_VERTS` (`u = x/win_w`,
+/// `v = y/win_h`).
+pub(crate) fn subrect_fullscreen_quad(
+    strip: (usize, usize, usize, usize),
+    win_w: usize,
+    win_h: usize,
+) -> [f32; 16] {
+    let fw = win_w.max(1) as f32;
+    let fh = win_h.max(1) as f32;
+    let u0 = strip.0 as f32 / fw;
+    let u1 = (strip.0 + strip.2) as f32 / fw;
+    let v0 = strip.1 as f32 / fh;
+    let v1 = (strip.1 + strip.3) as f32 / fh;
+    let left = u0 * 2.0 - 1.0;
+    let right = u1 * 2.0 - 1.0;
+    let top = 1.0 - v0 * 2.0;
+    let bottom = 1.0 - v1 * 2.0;
+    [
+        left, top, u0, v0,
+        left, bottom, u0, v1,
+        right, top, u1, v0,
+        right, bottom, u1, v1,
+    ]
+}
+
+/// Compute a verified `alpha == 0` interior rectangle (inset by 1 px so `GL_LINEAR`
+/// never samples across opaque bezel pixels) for skipping transparent bezel overdraw.
+pub(crate) fn compute_bezel_transparent_interior(
+    pixels: &[u32],
+    w: usize,
+    h: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let hole = flux_libretro::detect_bezel_transparent_hole(pixels, w, h)?;
+    let ix = hole.0.saturating_add(1);
+    let iy = hole.1.saturating_add(1);
+    let iw = hole.2.saturating_sub(2);
+    let ih = hole.3.saturating_sub(2);
+    if iw < 32 || ih < 32 || ix + iw > w || iy + ih > h {
+        return None;
+    }
+    for y in iy..(iy + ih) {
+        let row = &pixels[y * w + ix..y * w + ix + iw];
+        if row.iter().any(|&px| (px >> 24) != 0) {
+            return None;
+        }
+    }
+    Some((ix, iy, iw, ih))
+}
+
+/// Map a verified `alpha == 0` bezel interior from `(src_w, src_h)` into `(dst_w, dst_h)`
+/// using inward-safe rounding so skipped pixels stay strictly inside the transparent hole.
+pub(crate) fn scale_clear_rect_inward(
+    clear: (usize, usize, usize, usize),
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Some(clear);
+    }
+    let sx = dst_w as f32 / src_w as f32;
+    let sy = dst_h as f32 / src_h as f32;
+    let x0 = ((clear.0 as f32 * sx).ceil() as usize).saturating_add(1);
+    let y0 = ((clear.1 as f32 * sy).ceil() as usize).saturating_add(1);
+    let x1 = (((clear.0 + clear.2) as f32 * sx).floor() as usize)
+        .min(dst_w)
+        .saturating_sub(1);
+    let y1 = (((clear.1 + clear.3) as f32 * sy).floor() as usize)
+        .min(dst_h)
+        .saturating_sub(1);
+    if x1 <= x0 + 16 || y1 <= y0 + 16 {
+        return None;
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
 }
 
 const SHADER_CACHE_MAGIC: &[u8; 8] = b"FXSB0001";
@@ -275,20 +409,21 @@ void main() {\n\
   gl_FragColor = vec4(c, 1.0);\n\
 }\n";
 
-/// GlowPass stage 1: 3x3 box blur of the active game texture at native source resolution.
+/// GlowPass stage 1: 4-tap bilinear box blur of the active game texture into the
+/// downsampled glow FBO. With `GL_LINEAR` filtering each diagonal tap averages a 2x2
+/// source neighborhood in hardware, cutting texture fetches from 9 to 4 per pixel.
 pub const GLOW_BLUR_FRAGMENT_SHADER_SRC: &str = "\
 precision mediump float;\n\
 uniform sampler2D u_tex;\n\
 uniform vec2 u_texel;\n\
 varying vec2 v_uv;\n\
 void main() {\n\
-  vec3 s = vec3(0.0);\n\
-  for (int y = -1; y <= 1; y++) {\n\
-    for (int x = -1; x <= 1; x++) {\n\
-      s += texture2D(u_tex, v_uv + vec2(float(x), float(y)) * u_texel).rgb;\n\
-    }\n\
-  }\n\
-  gl_FragColor = vec4(s / 9.0, 1.0);\n\
+  vec2 d = u_texel * 0.5;\n\
+  vec3 s = texture2D(u_tex, v_uv + vec2(-d.x, -d.y)).rgb\n\
+         + texture2D(u_tex, v_uv + vec2( d.x, -d.y)).rgb\n\
+         + texture2D(u_tex, v_uv + vec2(-d.x,  d.y)).rgb\n\
+         + texture2D(u_tex, v_uv + vec2( d.x,  d.y)).rgb;\n\
+  gl_FragColor = vec4(s * 0.25, 1.0);\n\
 }\n";
 
 /// GlowPass stage 2 (adapted from LUCKLUCK-SLOT, MIT):
@@ -335,6 +470,32 @@ void main() {\n\
   vec4 raw = texture2D(u_tex, m);\n\
   vec3 c = apply_bcsh_tint(vec3(raw.b, raw.g, raw.r));\n\
   gl_FragColor = vec4(c, fade * outside * hole * u_gain);\n\
+}\n";
+
+/// Fused single-pass offscreen color grade for `FourPass`, combining `gba-color`
+/// (`darken_screen=1.0`, `lum=0.94`) and `nds-color` (`lum=0.89`) in one `mediump`
+/// pass (collapsing intermediate `pow(pow(x, 1/2.2), 1.91)` into `pow(x, 1.91/2.2)`
+/// and omitting the 1x source-resolution `zfast_lcd` pass which is an identity no-op).
+/// Reads raw FluxUI `[B, G, R, A]` input and outputs linear-order `[R, G, B, 1]` for `lcd1x`.
+pub const FOUR_PASS_COLOR_FRAGMENT_SHADER_SRC: &str = "\
+precision mediump float;\n\
+uniform sampler2D u_tex;\n\
+varying vec2 v_uv;\n\
+void main() {\n\
+  vec3 c = texture2D(u_tex, v_uv).bgr;\n\
+  vec3 s0 = clamp(pow(c, vec3(3.2)) * 0.94, 0.0, 1.0);\n\
+  vec3 gba = clamp(vec3(\n\
+    dot(s0, vec3(0.82, 0.24, -0.06)),\n\
+    dot(s0, vec3(0.125, 0.665, 0.21)),\n\
+    dot(s0, vec3(0.195, 0.075, 0.73))\n\
+  ), 0.0, 1.0);\n\
+  vec3 s1 = clamp(pow(gba, vec3(1.91 / 2.2)) * 0.89, 0.0, 1.0);\n\
+  vec3 nds = clamp(vec3(\n\
+    dot(s1, vec3(0.87, 0.255, -0.125)),\n\
+    dot(s1, vec3(0.10, 0.645, 0.255)),\n\
+    dot(s1, vec3(0.10, 0.17, 0.73))\n\
+  ), 0.0, 1.0);\n\
+  gl_FragColor = vec4(pow(nds, vec3(1.0 / 1.91)), 1.0);\n\
 }\n";
 
 pub const GAME_FRAGMENT_SHADER_SRC: &str = "\
@@ -1351,7 +1512,7 @@ mod unix_gles2 {
         }
     }
 
-    /// Two-pass screen glow (3x3 box blur -> bezel-masked edge-spill reflection).
+    /// Two-pass screen glow (4-tap bilinear blur -> margin-strip bezel-masked edge-spill reflection).
     struct GlowPass {
         blur_program: c_uint,
         blur_loc_pos: c_int,
@@ -1497,7 +1658,7 @@ mod unix_gles2 {
             ok
         }
 
-        /// Pass 1 (off-screen): 3x3 box blur into a downsampled FBO (`glow_blur_dimensions`)
+        /// Pass 1 (off-screen): 4-tap bilinear box blur into a downsampled FBO (`glow_blur_dimensions`)
         /// before FBO 0 is bound. Clears the FBO so Mali-G52 TBDR skips DRAM tile-load.
         unsafe fn prepare_blur(
             &mut self,
@@ -1531,7 +1692,8 @@ mod unix_gles2 {
         }
 
         /// Pass 2 (on-screen): Edge-spill reflection blended onto the already-bound FBO 0
-        /// (after bezel, with zero FBO switch).
+        /// (after bezel, with zero FBO switch). Draws only the non-overlapping margin strips
+        /// around `rect` within `GLOW_MARGIN_PX`, eliminating ~89% overdraw inside the game rect.
         #[allow(clippy::too_many_arguments)]
         unsafe fn draw_reflect(
             &self,
@@ -1542,6 +1704,13 @@ mod unix_gles2 {
             mask_tex: Option<c_uint>,
             color: DisplayColorUniforms,
         ) {
+            let dst_w = win_w.max(1) as usize;
+            let dst_h = win_h.max(1) as usize;
+            let strips = glow_margin_rects(rect, dst_w, dst_h, GLOW_MARGIN_PX);
+            if strips.iter().all(Option::is_none) {
+                return;
+            }
+
             (gl.enable)(GL_BLEND);
             (gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (gl.use_program)(self.reflect_program);
@@ -1566,7 +1735,7 @@ mod unix_gles2 {
                 );
             }
             if self.ref_loc_canvas >= 0 {
-                (gl.uniform_2f)(self.ref_loc_canvas, win_w.max(1) as f32, win_h.max(1) as f32);
+                (gl.uniform_2f)(self.ref_loc_canvas, dst_w as f32, dst_h as f32);
             }
             if self.ref_loc_margin >= 0 {
                 (gl.uniform_1f)(self.ref_loc_margin, GLOW_MARGIN_PX);
@@ -1575,7 +1744,10 @@ mod unix_gles2 {
                 (gl.uniform_1f)(self.ref_loc_gain, GLOW_GAIN);
             }
             set_bcsh_tint_raw(gl, self.ref_loc_bcsh, self.ref_loc_tint, color);
-            draw_quad_raw(gl, self.ref_loc_pos, self.ref_loc_uv, &FULLSCREEN_VERTS);
+            for strip in strips.into_iter().flatten() {
+                let quad = subrect_fullscreen_quad(strip, dst_w, dst_h);
+                draw_quad_raw(gl, self.ref_loc_pos, self.ref_loc_uv, &quad);
+            }
 
             (gl.active_texture)(GL_TEXTURE0);
             (gl.disable)(GL_BLEND);
@@ -1590,7 +1762,7 @@ mod unix_gles2 {
         }
     }
 
-    struct FourPassProgram {
+    struct FourPassFinalProgram {
         program: c_uint,
         loc_vertex_coord: c_int,
         loc_tex_coord: c_int,
@@ -1608,12 +1780,18 @@ mod unix_gles2 {
         param_locs: [(c_int, f32); 5],
     }
 
-    /// RetroArch-compatible 4-pass handheld LCD shader chain:
-    /// `gba-color` -> `nds-color` -> `zfast_lcd` -> `lcd1x`.
+    /// RetroArch-compatible handheld LCD shader chain (`FourPass`):
+    /// - Offscreen pass 0: fused `gba-color` + `nds-color` in 1 `mediump` FBO pass
+    ///   (skipping the 1x source-resolution `zfast_lcd` pass, which is a mathematical no-op).
+    /// - Onscreen final pass: `lcd1x` with `mediump` BCSH/tint post-processing.
     struct FourPass {
-        passes: Vec<FourPassProgram>,
-        fbos: [c_uint; 2],
-        texs: [c_uint; 2],
+        color_program: c_uint,
+        color_loc_pos: c_int,
+        color_loc_uv: c_int,
+        color_loc_tex: c_int,
+        final_pass: FourPassFinalProgram,
+        color_fbo: c_uint,
+        color_tex: c_uint,
         w: i32,
         h: i32,
     }
@@ -1627,105 +1805,105 @@ mod unix_gles2 {
             let get_unif: Symbol<GlGetUniformLocFn> =
                 lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
 
-            let mut passes = Vec::with_capacity(4);
-            for (idx, raw_src) in FOUR_PASS_SOURCES.iter().enumerate() {
-                let cleaned = strip_pragmas(raw_src);
-                let mut src = cleaned.replace(
-                    "varying COMPAT_PRECISION vec2 invSize;",
-                    "COMPAT_VARYING COMPAT_PRECISION vec2 invSize;",
-                );
-                // Pass 0 reads raw FluxUI ARGB8888 texture ([B,G,R,A] in GL_RGBA), so swizzle once.
-                if idx == 0 {
-                    src = src.replace(
-                        "#define texture(c, d) COMPAT_TEXTURE(c, d)",
-                        "#define texture(c, d) COMPAT_TEXTURE(c, d).bgra",
-                    );
-                }
-                let vert = format!("#version 100\n#define VERTEX\n#define PARAMETER_UNIFORM\n{src}");
-                let frag = if idx == 3 {
-                    format!(
-                        "#version 100\n#define FRAGMENT\n#define PARAMETER_UNIFORM\n#define main retro_main\n{src}\n#undef main\n\
-uniform vec4 u_bcsh;\n\
-uniform vec4 u_color_tint;\n\
-vec3 flux_apply_bcsh(vec3 col) {{\n\
+            let color_program =
+                compile_program(lib, VERTEX_SHADER_SRC, FOUR_PASS_COLOR_FRAGMENT_SHADER_SRC)?;
+            let color_loc_pos = get_attrib(color_program, b"a_pos\0".as_ptr() as *const c_char);
+            let color_loc_uv = get_attrib(color_program, b"a_uv\0".as_ptr() as *const c_char);
+            let color_loc_tex = get_unif(color_program, b"u_tex\0".as_ptr() as *const c_char);
+
+            let cleaned = strip_pragmas(FOUR_PASS_SOURCES[3]);
+            let src = cleaned.replace(
+                "varying COMPAT_PRECISION vec2 invSize;",
+                "COMPAT_VARYING COMPAT_PRECISION vec2 invSize;",
+            );
+            let vert = format!("#version 100\n#define VERTEX\n#define PARAMETER_UNIFORM\n{src}");
+            let frag = format!(
+                "#version 100\n#define FRAGMENT\n#define PARAMETER_UNIFORM\n#define main retro_main\n{src}\n#undef main\n\
+uniform mediump vec4 u_bcsh;\n\
+uniform mediump vec4 u_color_tint;\n\
+mediump vec3 flux_apply_bcsh(mediump vec3 col) {{\n\
   col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
-  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  mediump float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
   col = mix(vec3(luma), col, u_bcsh.z);\n\
-  float angle = u_bcsh.w;\n\
+  mediump float angle = u_bcsh.w;\n\
   if (abs(angle) > 0.001) {{\n\
-    float ca = cos(angle); float sa = sin(angle);\n\
-    vec3 k = vec3(0.57735027);\n\
+    mediump float ca = cos(angle); mediump float sa = sin(angle);\n\
+    mediump vec3 k = vec3(0.57735027);\n\
     col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
   }}\n\
   col *= u_color_tint.rgb;\n\
   return clamp(col, 0.0, 1.0);\n\
 }}\n\
 void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.0); }}\n"
-                    )
-                } else {
-                    format!("#version 100\n#define FRAGMENT\n#define PARAMETER_UNIFORM\n{src}")
-                };
+            );
 
-                let program = compile_program(lib, &vert, &frag)?;
-                let loc_vertex_coord =
-                    get_attrib(program, b"VertexCoord\0".as_ptr() as *const c_char);
-                let loc_tex_coord = get_attrib(program, b"TexCoord\0".as_ptr() as *const c_char);
-                let loc_color = get_attrib(program, b"COLOR\0".as_ptr() as *const c_char);
-                let loc_mvp = get_unif(program, b"MVPMatrix\0".as_ptr() as *const c_char);
-                let loc_texture = get_unif(program, b"Texture\0".as_ptr() as *const c_char);
-                let loc_frame_dir =
-                    get_unif(program, b"FrameDirection\0".as_ptr() as *const c_char);
-                let loc_frame_count =
-                    get_unif(program, b"FrameCount\0".as_ptr() as *const c_char);
-                let loc_tex_size = get_unif(program, b"TextureSize\0".as_ptr() as *const c_char);
-                let loc_input_size = get_unif(program, b"InputSize\0".as_ptr() as *const c_char);
-                let loc_orig_input_size =
-                    get_unif(program, b"OrigInputSize\0".as_ptr() as *const c_char);
-                let loc_output_size = get_unif(program, b"OutputSize\0".as_ptr() as *const c_char);
-                let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
-                let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
-
-                let mut param_locs = [(-1 as c_int, 0.0f32); 5];
-                for (pi, (name, val)) in FOUR_PASS_PARAMETERS.iter().enumerate() {
-                    let cname = std::ffi::CString::new(*name).unwrap();
-                    param_locs[pi] = (get_unif(program, cname.as_ptr()), *val);
+            let program = match compile_program(lib, &vert, &frag) {
+                Ok(p) => p,
+                Err(e) => {
+                    (gl.delete_program)(color_program);
+                    return Err(e);
                 }
+            };
+            let loc_vertex_coord =
+                get_attrib(program, b"VertexCoord\0".as_ptr() as *const c_char);
+            let loc_tex_coord = get_attrib(program, b"TexCoord\0".as_ptr() as *const c_char);
+            let loc_color = get_attrib(program, b"COLOR\0".as_ptr() as *const c_char);
+            let loc_mvp = get_unif(program, b"MVPMatrix\0".as_ptr() as *const c_char);
+            let loc_texture = get_unif(program, b"Texture\0".as_ptr() as *const c_char);
+            let loc_frame_dir =
+                get_unif(program, b"FrameDirection\0".as_ptr() as *const c_char);
+            let loc_frame_count =
+                get_unif(program, b"FrameCount\0".as_ptr() as *const c_char);
+            let loc_tex_size = get_unif(program, b"TextureSize\0".as_ptr() as *const c_char);
+            let loc_input_size = get_unif(program, b"InputSize\0".as_ptr() as *const c_char);
+            let loc_orig_input_size =
+                get_unif(program, b"OrigInputSize\0".as_ptr() as *const c_char);
+            let loc_output_size = get_unif(program, b"OutputSize\0".as_ptr() as *const c_char);
+            let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
 
-                passes.push(FourPassProgram {
-                    program,
-                    loc_vertex_coord,
-                    loc_tex_coord,
-                    loc_color,
-                    loc_mvp,
-                    loc_texture,
-                    loc_frame_dir,
-                    loc_frame_count,
-                    loc_tex_size,
-                    loc_input_size,
-                    loc_orig_input_size,
-                    loc_output_size,
-                    loc_bcsh,
-                    loc_tint,
-                    param_locs,
-                });
+            let mut param_locs = [(-1 as c_int, 0.0f32); 5];
+            for (pi, (name, val)) in FOUR_PASS_PARAMETERS.iter().enumerate() {
+                let cname = std::ffi::CString::new(*name).unwrap();
+                param_locs[pi] = (get_unif(program, cname.as_ptr()), *val);
             }
 
-            let mut fbos = [0 as c_uint; 2];
-            let mut texs = [0 as c_uint; 2];
-            (gl.gen_framebuffers)(2, fbos.as_mut_ptr());
-            (gl.gen_textures)(2, texs.as_mut_ptr());
-            for &tid in &texs {
-                (gl.bind_texture)(GL_TEXTURE_2D, tid);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            }
+            let final_pass = FourPassFinalProgram {
+                program,
+                loc_vertex_coord,
+                loc_tex_coord,
+                loc_color,
+                loc_mvp,
+                loc_texture,
+                loc_frame_dir,
+                loc_frame_count,
+                loc_tex_size,
+                loc_input_size,
+                loc_orig_input_size,
+                loc_output_size,
+                loc_bcsh,
+                loc_tint,
+                param_locs,
+            };
+
+            let mut color_fbo: c_uint = 0;
+            let mut color_tex: c_uint = 0;
+            (gl.gen_framebuffers)(1, &mut color_fbo);
+            (gl.gen_textures)(1, &mut color_tex);
+            (gl.bind_texture)(GL_TEXTURE_2D, color_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
             Ok(Self {
-                passes,
-                fbos,
-                texs,
+                color_program,
+                color_loc_pos,
+                color_loc_uv,
+                color_loc_tex,
+                final_pass,
+                color_fbo,
+                color_tex,
                 w: 0,
                 h: 0,
             })
@@ -1737,32 +1915,27 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             }
             let mut prev_fb: c_int = 0;
             (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
-            let mut ok = true;
-            for i in 0..2 {
-                (gl.bind_texture)(GL_TEXTURE_2D, self.texs[i]);
-                (gl.tex_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    GL_RGBA as c_int,
-                    w,
-                    h,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    ptr::null(),
-                );
-                (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i]);
-                (gl.framebuffer_texture_2d)(
-                    GL_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    self.texs[i],
-                    0,
-                );
-                if (gl.check_framebuffer_status)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
-                    ok = false;
-                }
-            }
+            (gl.bind_texture)(GL_TEXTURE_2D, self.color_tex);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                w,
+                h,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                ptr::null(),
+            );
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.color_fbo);
+            (gl.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.color_tex,
+                0,
+            );
+            let ok = (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
             if ok {
                 self.w = w;
@@ -1771,19 +1944,48 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             ok
         }
 
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn draw_pass_quad(
+        /// Run the fused `gba-color + nds-color` off-screen pass into `color_fbo`
+        /// before FBO 0 is bound. Clears the FBO so Mali-G52 TBDR skips DRAM tile-load.
+        unsafe fn prepare_offscreen(
+            &mut self,
             gl: &GlFns,
-            pass: &FourPassProgram,
-            cur_tex: c_uint,
-            sw: f32,
-            sh: f32,
-            out_w: f32,
-            out_h: f32,
-            mvp: &[f32; 16],
-            color: Option<DisplayColorUniforms>,
+            input_tex: c_uint,
+            src_w: i32,
+            src_h: i32,
+        ) -> Option<c_uint> {
+            if !self.ensure_size(gl, src_w, src_h) {
+                return None;
+            }
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.color_fbo);
+            (gl.viewport)(0, 0, src_w, src_h);
+            (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
+            (gl.use_program)(self.color_program);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, input_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            if self.color_loc_tex >= 0 {
+                (gl.uniform_1i)(self.color_loc_tex, 0);
+            }
+            draw_quad_raw(gl, self.color_loc_pos, self.color_loc_uv, &FBO_COPY_VERTS);
+            Some(self.color_tex)
+        }
+
+        /// Draw final pass (`lcd1x`) onto the already-bound FBO 0.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn draw_final(
+            &self,
+            gl: &GlFns,
+            input_tex: c_uint,
+            src_w: i32,
+            src_h: i32,
+            rect: (usize, usize, usize, usize),
+            win_w: i32,
+            win_h: i32,
+            color: DisplayColorUniforms,
         ) {
-            // VertexCoord in [0,1]x[0,1], TexCoord in [0,1]x[0,1]
             const VERTS: [f32; 16] = [
                 0.0, 0.0, 0.0, 0.0,
                 1.0, 0.0, 1.0, 0.0,
@@ -1791,9 +1993,26 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 1.0, 1.0, 1.0, 1.0,
             ];
 
+            let pass = &self.final_pass;
+            let sw = src_w.max(1) as f32;
+            let sh = src_h.max(1) as f32;
+            let fw = win_w.max(1) as f32;
+            let fh = win_h.max(1) as f32;
+            let rx = rect.0 as f32;
+            let ry = rect.1 as f32;
+            let rw = rect.2.max(1) as f32;
+            let rh = rect.3.max(1) as f32;
+            // Maps (0,0) -> (left, top) and (1,1) -> (right, bottom) in screen NDC
+            let mvp = [
+                2.0 * rw / fw, 0.0, 0.0, 0.0,
+                0.0, -2.0 * rh / fh, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                2.0 * rx / fw - 1.0, 1.0 - 2.0 * ry / fh, 0.0, 1.0,
+            ];
+
             (gl.use_program)(pass.program);
             (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_texture)(GL_TEXTURE_2D, cur_tex);
+            (gl.bind_texture)(GL_TEXTURE_2D, input_tex);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
@@ -1816,7 +2035,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 (gl.uniform_2f)(pass.loc_orig_input_size, sw, sh);
             }
             if pass.loc_output_size >= 0 {
-                (gl.uniform_2f)(pass.loc_output_size, out_w, out_h);
+                (gl.uniform_2f)(pass.loc_output_size, rw, rh);
             }
             for &(loc, val) in &pass.param_locs {
                 if loc >= 0 {
@@ -1826,9 +2045,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             if pass.loc_mvp >= 0 {
                 (gl.uniform_matrix_4fv)(pass.loc_mvp, 1, 0, mvp.as_ptr());
             }
-            if let Some(c) = color {
-                set_bcsh_tint_raw(gl, pass.loc_bcsh, pass.loc_tint, c);
-            }
+            set_bcsh_tint_raw(gl, pass.loc_bcsh, pass.loc_tint, color);
 
             let stride = (4 * std::mem::size_of::<f32>()) as c_int;
             if pass.loc_vertex_coord >= 0 {
@@ -1866,88 +2083,11 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             }
         }
 
-        /// Run off-screen passes 0..3 into ping-pong FBOs before FBO 0 is bound.
-        /// Clears each off-screen FBO before drawing so Mali-G52 TBDR skips DRAM tile-load.
-        unsafe fn prepare_offscreen(
-            &mut self,
-            gl: &GlFns,
-            input_tex: c_uint,
-            src_w: i32,
-            src_h: i32,
-        ) -> Option<c_uint> {
-            if !self.ensure_size(gl, src_w, src_h) {
-                return None;
-            }
-            (gl.disable)(GL_BLEND);
-            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
-            let sw = src_w.max(1) as f32;
-            let sh = src_h.max(1) as f32;
-            // Maps (0,0) -> (-1,-1) and (1,1) -> (1,1) preserving row 0 in FBO
-            const FBO_MVP: [f32; 16] = [
-                2.0, 0.0, 0.0, 0.0,
-                0.0, 2.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                -1.0, -1.0, 0.0, 1.0,
-            ];
-
-            let mut cur_tex = input_tex;
-            for (i, pass) in self.passes.iter().take(3).enumerate() {
-                (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbos[i % 2]);
-                (gl.viewport)(0, 0, src_w, src_h);
-                (gl.clear)(GL_COLOR_BUFFER_BIT);
-                Self::draw_pass_quad(gl, pass, cur_tex, sw, sh, sw, sh, &FBO_MVP, None);
-                cur_tex = self.texs[i % 2];
-            }
-            Some(cur_tex)
-        }
-
-        /// Draw final pass 3 (`lcd1x`) onto the already-bound FBO 0.
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn draw_final(
-            &self,
-            gl: &GlFns,
-            input_tex: c_uint,
-            src_w: i32,
-            src_h: i32,
-            rect: (usize, usize, usize, usize),
-            win_w: i32,
-            win_h: i32,
-            color: DisplayColorUniforms,
-        ) {
-            let sw = src_w.max(1) as f32;
-            let sh = src_h.max(1) as f32;
-            let fw = win_w.max(1) as f32;
-            let fh = win_h.max(1) as f32;
-            let rx = rect.0 as f32;
-            let ry = rect.1 as f32;
-            let rw = rect.2.max(1) as f32;
-            let rh = rect.3.max(1) as f32;
-            // Maps (0,0) -> (left, top) and (1,1) -> (right, bottom) in screen NDC
-            let mvp = [
-                2.0 * rw / fw, 0.0, 0.0, 0.0,
-                0.0, -2.0 * rh / fh, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                2.0 * rx / fw - 1.0, 1.0 - 2.0 * ry / fh, 0.0, 1.0,
-            ];
-            Self::draw_pass_quad(
-                gl,
-                &self.passes[3],
-                input_tex,
-                sw,
-                sh,
-                rw,
-                rh,
-                &mvp,
-                Some(color),
-            );
-        }
-
         unsafe fn destroy(&self, gl: &GlFns) {
-            for p in &self.passes {
-                (gl.delete_program)(p.program);
-            }
-            (gl.delete_textures)(2, self.texs.as_ptr());
-            (gl.delete_framebuffers)(2, self.fbos.as_ptr());
+            (gl.delete_program)(self.color_program);
+            (gl.delete_program)(self.final_pass.program);
+            (gl.delete_textures)(1, &self.color_tex);
+            (gl.delete_framebuffers)(1, &self.color_fbo);
         }
     }
 
@@ -2169,6 +2309,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         bezel_tex_id: c_uint,
         bezel_w: i32,
         bezel_h: i32,
+        bezel_clear_rect: Option<(usize, usize, usize, usize)>,
         has_bezel: bool,
         overlay_tex_id: c_uint,
         overlay_w: i32,
@@ -2238,7 +2379,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             (gl.viewport)(0, 0, win_w, win_h);
             let dlopen_ms = t_dl.elapsed().as_millis() as u64;
 
-            // Boot-critical path: compile ONLY the UI fullscreen shader; all 8 in-game
+            // Boot-critical path: compile ONLY the UI fullscreen shader; all in-game
             // shader programs (GameShader, OverlayShader, GhostPass, GlowPass, FourPass)
             // and the procedural paper-grain texture are lazily initialized on first use.
             let t_ui_shader = std::time::Instant::now();
@@ -2341,6 +2482,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 bezel_tex_id,
                 bezel_w: 0,
                 bezel_h: 0,
+                bezel_clear_rect: None,
                 has_bezel: false,
                 overlay_tex_id,
                 overlay_w: 0,
@@ -2605,6 +2747,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         ) -> Result<(), String> {
             if w <= 0 || h <= 0 || pixels.len() < (w * h) as usize {
                 self.has_bezel = false;
+                self.bezel_clear_rect = None;
                 flux_libretro::set_active_bezel_hole(None);
                 return Ok(());
             }
@@ -2639,13 +2782,38 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let hole =
                 flux_libretro::detect_bezel_transparent_hole(pixels, w as usize, h as usize);
             flux_libretro::set_active_bezel_hole(hole);
+            self.bezel_clear_rect =
+                compute_bezel_transparent_interior(pixels, w as usize, h as usize);
             self.has_bezel = true;
             Ok(())
         }
 
         pub fn clear_bezel(&mut self) {
             self.has_bezel = false;
+            self.bezel_clear_rect = None;
             flux_libretro::set_active_bezel_hole(None);
+        }
+
+        unsafe fn draw_bezel_quads(&self, ov: &OverlayShader, dst_w: usize, dst_h: usize) {
+            if let Some(clear) = self.bezel_clear_rect.and_then(|c| {
+                scale_clear_rect_inward(
+                    c,
+                    self.bezel_w.max(0) as usize,
+                    self.bezel_h.max(0) as usize,
+                    dst_w,
+                    dst_h,
+                )
+            }) {
+                for strip in subtract_rect_strips((0, 0, dst_w, dst_h), clear)
+                    .into_iter()
+                    .flatten()
+                {
+                    let quad = subrect_fullscreen_quad(strip, dst_w, dst_h);
+                    draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &quad);
+                }
+            } else {
+                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
+            }
         }
 
         pub unsafe fn upload_overlay(
@@ -2717,7 +2885,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let mut four_pass_tex: Option<c_uint> = None;
 
             // Phase A: Execute ALL off-screen FBO passes (GhostPass, GlowPass blur,
-            // FourPass passes 0..3) BEFORE binding/clearing FBO 0. On Mali-G52 TBDR
+            // FourPass fused color pass) BEFORE binding/clearing FBO 0. On Mali-G52 TBDR
             // this guarantees FBO 0 is resolved in a single uninterrupted render pass
             // with zero mid-frame tile-store/tile-load round-trips to DRAM.
             if src_w > 0 && src_h > 0 && src_pixels.len() >= src_w * src_h {
@@ -2778,7 +2946,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 active_tex = Some(blended_tex);
                 active_rect = Some(rect);
 
-                // Stage 2: Optional downsampled 3x3 glow blur FBO (prepared off-screen).
+                // Stage 2: Optional downsampled 4-tap bilinear glow blur FBO (prepared off-screen).
                 let has_margins =
                     rect.0 > 0 || rect.1 > 0 || rect.2 < dst_w || rect.3 < dst_h;
                 if reflective_bezel && has_margins {
@@ -2788,7 +2956,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     }
                 }
 
-                // Stage 3: Optional FourPass off-screen passes 0..3.
+                // Stage 3: Optional FourPass fused off-screen color pass (gba-color + nds-color).
                 if filter == VideoFilter::FourPass {
                     self.ensure_four_pass();
                     if let Some(fp) = self.four_pass.as_mut() {
@@ -2881,7 +3049,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 }
             }
 
-            // Stage 4: Optional bezel artwork overlay.
+            // Stage 4: Optional bezel artwork overlay (skipping verified transparent hole).
             let show_bezel = draw_bezel && self.has_bezel && aspect_mode != AspectMode::Full;
             if show_bezel {
                 self.ensure_overlay_shader()?;
@@ -2895,12 +3063,12 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 }
                 set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
-                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
+                self.draw_bezel_quads(ov, dst_w, dst_h);
                 (self.gl.disable)(GL_BLEND);
             }
 
             // Stage 5: Optional screen glow reflection (uses pre-blurred FBO from Phase A,
-            // drawn AFTER bezel with zero FBO switch).
+            // drawn AFTER bezel with zero FBO switch, restricted to margin strips).
             if glow_ready {
                 if let (Some(rect), Some(glow)) = (active_rect, self.glow_pass.as_ref()) {
                     let mask = if show_bezel {
@@ -3035,7 +3203,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 draw_quad_raw(&self.gl, gs.loc_pos, gs.loc_uv, &verts);
             }
 
-            // Optional bezel artwork overlay.
+            // Optional bezel artwork overlay (skipping verified transparent hole).
             if draw_bezel && self.has_bezel && aspect_mode != AspectMode::Full {
                 self.ensure_overlay_shader()?;
                 let ov = self.overlay_shader.as_ref().expect("overlay shader initialized");
@@ -3048,7 +3216,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 }
                 set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.bezel_tex_id);
-                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
+                self.draw_bezel_quads(ov, dst_w, dst_h);
                 (self.gl.disable)(GL_BLEND);
             }
 
@@ -3180,6 +3348,9 @@ mod tests {
         assert!(GLOW_REFLECT_FRAGMENT_SHADER_SRC.contains("u_mask"));
         assert!(GLOW_REFLECT_FRAGMENT_SHADER_SRC.contains("u_margin"));
         assert!(GLOW_REFLECT_FRAGMENT_SHADER_SRC.contains("u_gain"));
+        assert!(FOUR_PASS_COLOR_FRAGMENT_SHADER_SRC.contains("1.91 / 2.2"));
+        assert!(FOUR_PASS_COLOR_FRAGMENT_SHADER_SRC.contains("0.82, 0.24, -0.06"));
+        assert!(FOUR_PASS_COLOR_FRAGMENT_SHADER_SRC.contains("0.87, 0.255, -0.125"));
         assert!(BEZEL_REFLECT_FRAGMENT_SHADER_SRC.contains("GL_FRAGMENT_PRECISION_HIGH"));
         assert!(OVERLAY_FRAGMENT_SHADER_SRC.contains("u_bcsh"));
 
@@ -3238,5 +3409,55 @@ mod tests {
         assert_eq!(glow_blur_dimensions(160, 144), (80, 72));
         assert_eq!(glow_blur_dimensions(16, 16), (16, 16));
         assert_eq!(glow_blur_dimensions(0, 0), (16, 16));
+    }
+
+    #[test]
+    fn glow_margin_rects_and_subrect_quad_skip_game_interior() {
+        // GBA 240x160 on 1024x768 -> rect = (0, 42, 1024, 683), only top & bottom strips
+        let gba_strips = glow_margin_rects((0, 42, 1024, 683), 1024, 768, 96.0);
+        assert_eq!(gba_strips[0], Some((0, 0, 1024, 42)));
+        assert_eq!(gba_strips[1], Some((0, 725, 1024, 43)));
+        assert_eq!(gba_strips[2], None);
+        assert_eq!(gba_strips[3], None);
+        let gba_area: usize = gba_strips.into_iter().flatten().map(|r| r.2 * r.3).sum();
+        assert_eq!(gba_area, 1024 * (42 + 43));
+
+        // GBC 160x144 on 1024x768 -> rect = (85, 0, 853, 768), only left & right strips
+        let gbc_strips = glow_margin_rects((85, 0, 853, 768), 1024, 768, 96.0);
+        assert_eq!(gbc_strips[0], None);
+        assert_eq!(gbc_strips[1], None);
+        assert_eq!(gbc_strips[2], Some((0, 0, 85, 768)));
+        assert_eq!(gbc_strips[3], Some((938, 0, 86, 768)));
+
+        // Fullscreen rect has zero margin strips
+        let full_strips = glow_margin_rects((0, 0, 1024, 768), 1024, 768, 96.0);
+        assert!(full_strips.iter().all(Option::is_none));
+
+        // Subrect quad matches FULLSCREEN_VERTS when covering full viewport
+        let q = subrect_fullscreen_quad((0, 0, 1024, 768), 1024, 768);
+        assert!((q[0] - (-1.0)).abs() < 1e-5 && (q[1] - 1.0).abs() < 1e-5);
+        assert!((q[2] - 0.0).abs() < 1e-5 && (q[3] - 0.0).abs() < 1e-5);
+        assert!((q[12] - 1.0).abs() < 1e-5 && (q[13] - (-1.0)).abs() < 1e-5);
+        assert!((q[14] - 1.0).abs() < 1e-5 && (q[15] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn compute_bezel_transparent_interior_verifies_zero_alpha_and_insets() {
+        let w = 128usize;
+        let h = 96usize;
+        let mut pixels = vec![0xFF00_0000u32; w * h];
+        // Carve a transparent hole at (16, 12, 96, 72)
+        for y in 12..84 {
+            for x in 16..112 {
+                pixels[y * w + x] = 0x0000_0000;
+            }
+        }
+        let clear = compute_bezel_transparent_interior(&pixels, w, h)
+            .expect("clean hole should produce inset transparent interior");
+        assert_eq!(clear, (17, 13, 94, 70));
+
+        // Any non-zero alpha pixel inside the inset hole disables stripping safely
+        pixels[48 * w + 64] = 0x10FF_FFFF;
+        assert_eq!(compute_bezel_transparent_interior(&pixels, w, h), None);
     }
 }
