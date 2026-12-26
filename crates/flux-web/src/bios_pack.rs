@@ -594,6 +594,20 @@ struct ActiveBootAnimFile {
     skippable: bool,
 }
 
+/// Recommended default BIOS boot-animation recording duration (in seconds) per
+/// platform so longer native console jingles (PS1 ~15.5s, Sega CD ~15.0s) are not
+/// truncated by the handheld 4.5s default.
+pub fn recommended_boot_anim_duration_secs(platform_id: &str) -> f32 {
+    match normalize_bios_platform_id(platform_id).as_str() {
+        "ps1" => 15.5,
+        "segacd" => 15.0,
+        "saturn" | "dc" => 12.0,
+        "fds" => 8.0,
+        "nds" => 6.0,
+        _ => 4.5,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RecordablePlatformInfo {
     pub platform_id: String,
@@ -604,6 +618,7 @@ pub struct RecordablePlatformInfo {
     pub core_found: bool,
     pub core_name: Option<String>,
     pub hw_render_only: bool,
+    pub recommended_duration_secs: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1085,6 +1100,7 @@ fn list_recordable_platforms(ctx: &WebServerContext) -> Vec<RecordablePlatformIn
             core_found,
             core_name,
             hw_render_only,
+            recommended_duration_secs: recommended_boot_anim_duration_secs(def.platform_id),
         });
     }
     out
@@ -1199,7 +1215,10 @@ fn record_bios_boot_anim(ctx: &WebServerContext, req: &RecordBiosReq) -> Result<
         .fps
         .unwrap_or(DEFAULT_BOOT_ANIM_FPS)
         .clamp(10, MAX_BOOT_ANIM_FPS);
-    let duration_secs = req.duration_secs.unwrap_or(4.5).clamp(1.5, 16.0);
+    let duration_secs = req
+        .duration_secs
+        .unwrap_or_else(|| recommended_boot_anim_duration_secs(&pid))
+        .clamp(1.5, 16.0);
     let target_frames = ((duration_secs * target_fps as f32).round() as usize)
         .clamp(15, MAX_BOOT_ANIM_FRAMES);
     let stride = ((core_fps / target_fps as f64).round() as usize).max(1);
@@ -1840,5 +1859,18 @@ mod tests {
         assert!(decode_rgb565_frame_to_argb(codec_raw, &raw_blob, 640, &mut out));
         assert_eq!(out[0], rgb565_to_argb(semi_noisy[0]));
         assert_eq!(out[639], rgb565_to_argb(semi_noisy[639]));
+    }
+
+    #[test]
+    fn recommended_boot_anim_duration_matches_platform_jingles() {
+        assert!((recommended_boot_anim_duration_secs("ps1") - 15.5).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("PSX") - 15.5).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("segacd") - 15.0).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("saturn") - 12.0).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("dc") - 12.0).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("fds") - 8.0).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("nds") - 6.0).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("gba") - 4.5).abs() < 1e-5);
+        assert!((recommended_boot_anim_duration_secs("gbc") - 4.5).abs() < 1e-5);
     }
 }
