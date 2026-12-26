@@ -669,8 +669,12 @@ pub fn reset_frames_in(boot_dir: &Path, name: Option<&str>) -> Result<Vec<String
             fs::read(&bak_path).map_err(|e| format!("读取 {} 备份失败: {e}", spec.name))?;
         let dest = boot_dir.join(spec.name);
         atomic_write_file(&dest, &bak_bytes)?;
+        let _ = fs::remove_file(&bak_path);
         restored.push(spec.name.to_string());
     }
+
+    // Remove the backup directory once all backups have been restored.
+    let _ = fs::remove_dir(&backup_dir);
 
     if restored.is_empty() && name.is_none() {
         return Err("当前所有充电帧均为出厂默认，无需恢复".to_string());
@@ -999,10 +1003,13 @@ mod tests {
         upload_frame_in(&root, "battery_2.bmp", &custom_png, FitMode::Cover).unwrap();
         upload_frame_in(&root, "battery_fail.bmp", &custom_png, FitMode::Contain).unwrap();
         let restored_all = reset_frames_in(&root, None).unwrap();
+        assert_eq!(restored_all.len(), 2);
         assert!(restored_all.contains(&"battery_2.bmp".to_string()));
         assert!(restored_all.contains(&"battery_fail.bmp".to_string()));
         assert_eq!(fs::read(root.join("battery_2.bmp")).unwrap(), stock_bmp);
         assert_eq!(fs::read(root.join("battery_fail.bmp")).unwrap(), stock_bmp);
+        assert!(!root.join(STOCK_BACKUP_DIR).exists());
+        assert!(reset_frames_in(&root, None).is_err());
 
         // Safety invariant: BOOT_DEV must never point to internal eMMC
         assert!(!BOOT_DEV.contains("mmcblk0"));
