@@ -178,7 +178,7 @@
       previewIdx = (previewIdx + 1) % clip.frame_count;
     };
     updateFrame();
-    const interval = Math.max(33, Math.round(1000 / (clip.fps || 30)));
+    const interval = Math.max(16, Math.round(1000 / (clip.fps || 60)));
     previewTimer = setInterval(updateFrame, interval);
   }
 
