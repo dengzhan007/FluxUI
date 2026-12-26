@@ -176,7 +176,8 @@ pub(crate) fn play_custom_boot_animation(
     audio_slot: &mut Option<flux_audio::AudioEngine>,
     audio_enabled: bool,
 ) -> Option<Vec<u32>> {
-    let (clip_dir, manifest) = flux_web::bios_pack::load_active_boot_anim_frames_dir(games_dir)?;
+    let (clip_dir, manifest, skippable) =
+        flux_web::bios_pack::load_active_boot_anim_with_options(games_dir)?;
     let fps = manifest.fps.clamp(5, 30) as u64;
     let frame_budget_us = 1_000_000 / fps;
     let frame_count = manifest.frame_count.max(1) as usize;
@@ -240,7 +241,8 @@ pub(crate) fn play_custom_boot_animation(
         // Feed audio in <= 2048-sample chunks (~23 ms) and poll input every ~16 ms
         // so both audio pacing and button-skip responsiveness stay tight.
         loop {
-            if !sdl.poll_actions(axis_state).is_empty() {
+            let actions = sdl.poll_actions(axis_state);
+            if skippable && !actions.is_empty() {
                 skipped = true;
                 break;
             }
@@ -268,6 +270,47 @@ pub(crate) fn play_custom_boot_animation(
 
     if audio_started {
         if let Some(engine) = audio_slot.as_mut() {
+            if !skipped {
+                if let Some(pcm) = audio_pcm.as_ref() {
+                    let flush_t0 = Instant::now();
+                    while pcm_cursor < pcm.len() && flush_t0.elapsed().as_millis() < 400 {
+                        let actions = sdl.poll_actions(axis_state);
+                        if skippable && !actions.is_empty() {
+                            skipped = true;
+                            break;
+                        }
+                        if engine.pending_pcm_samples() <= 4096 {
+                            let next_end = (pcm_cursor + 2048).min(pcm.len());
+                            engine.push_pcm_i16(&pcm[pcm_cursor..next_end]);
+                            pcm_cursor = next_end;
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                }
+                if !skipped {
+                    let drain_t0 = Instant::now();
+                    while engine.pending_pcm_samples() > 0 && drain_t0.elapsed().as_millis() < 600 {
+                        let actions = sdl.poll_actions(axis_state);
+                        if skippable && !actions.is_empty() {
+                            skipped = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                if !skipped {
+                    let tail_t0 = Instant::now();
+                    while tail_t0.elapsed().as_millis() < 140 {
+                        let actions = sdl.poll_actions(axis_state);
+                        if skippable && !actions.is_empty() {
+                            skipped = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
             engine.end_game_stream();
         }
     }
