@@ -1721,7 +1721,7 @@ pub fn run_ui(
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                         state.trigger_test_modal = None;
                     }
-                    InputAction::ToggleFav | InputAction::Confirm => {
+                    InputAction::Confirm | InputAction::Left | InputAction::Right => {
                         state.toggle_trigger_digital();
                         sdl_slot
                             .as_mut()
