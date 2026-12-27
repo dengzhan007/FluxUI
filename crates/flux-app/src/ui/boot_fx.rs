@@ -1005,7 +1005,7 @@ pub(crate) fn emit_boot_timing_detail(
         String::new()
     };
     eprintln!(
-        "FluxUI boot_timing_detail: sdl_open={}ms (dlopen={}ms sdl_init={}ms win_ctx={}ms gles_dlopen={}ms ui_shader={}ms({}) ui_tex={}ms evdev={}ms gles={}) handoff_present={}ms(draw={}ms[clr={}ms up={}ms quad={}ms] finish={}ms swap={}ms) first_render={}ms (theme={} mode={} bg={}ms topbar={}ms list={}ms stage={}ms cover={}ms/{} rest={}ms{decl_suffix} cpu_pre={} cpu_post={})",
+        "FluxUI boot_timing_detail: sdl_open={}ms (dlopen={}ms sdl_init={}ms win_ctx={}ms gles_dlopen={}ms ui_shader={}ms({}) ui_tex={}ms evdev={}ms gles={}) handoff_present={}ms(draw={}ms[clr={}ms prog={}ms tex={}ms quad={}ms] finish={}ms swap={}ms) first_render={}ms (theme={} mode={} bg={}ms topbar={}ms list={}ms stage={}ms cover={}ms/{} rest={}ms{decl_suffix} cpu_pre={} cpu_post={})",
         sdl_timing.total_ms,
         sdl_timing.dlopen_ms,
         sdl_timing.sdl_init_ms,
@@ -1019,7 +1019,8 @@ pub(crate) fn emit_boot_timing_detail(
         handoff_present_ms,
         sdl_timing.handoff_draw_ms,
         sdl_timing.handoff_clear_ms,
-        sdl_timing.handoff_upload_ms,
+        sdl_timing.handoff_prog_ms,
+        sdl_timing.handoff_tex_ms,
         sdl_timing.handoff_quad_ms,
         sdl_timing.handoff_finish_ms,
         sdl_timing.handoff_swap_ms,
