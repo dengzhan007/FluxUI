@@ -576,9 +576,10 @@ pub fn run_ui(
         }));
     }
     let handoff_present_ms = sdl_slot.as_ref().unwrap().open_timing().handoff_present_ms;
-    // Clear fb0 only after KMSDRM owns the scanout and has presented the handoff frame,
-    // so early Linux bootlogo stays visible without a black gap during SDL/GLES init.
-    clear_linux_fb0();
+    // Do NOT clear /dev/fb0 yet: SDL2 KMSDRM's first swap queues a page-flip that latches
+    // on the next vblank (~16.6 ms later), so zeroing /dev/fb0 here flashes 1 black frame
+    // while VOP2 is still scanning out fb0. Clear /dev/fb0 only after the boot crossfade
+    // (or first present) has settled on KMSDRM scanout below.
     boot_timing.mark_sdl();
     let mut canvas = match canvas_handle {
         Some(h) => h
@@ -794,6 +795,9 @@ pub fn run_ui(
         dirty_frames = 1;
     }
     drop(boot_handoff);
+    // Clear /dev/fb0 now that KMSDRM has scanned out multiple vblanks (crossfade / first UI),
+    // preventing both the 1-frame fb0 black flash during takeover and stale boot pixels on exit.
+    clear_linux_fb0();
     // Defer ALSA audio open (~13ms) and HTTP Web UI server spawn (~5-6ms) until right after the
     // first UI frame / boot crossfade is visible so they never sit on the cold-boot critical path.
     let mut audio = match audio_slot {
