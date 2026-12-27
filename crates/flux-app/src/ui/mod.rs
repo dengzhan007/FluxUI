@@ -764,6 +764,13 @@ pub fn run_ui(
         );
         let cpu_post = hwctrl::read_cpu_freq_info();
         boot_timing.mark_first_render();
+        boot_fx::trace_display_state(
+            "after_first_render",
+            &format!(
+                "ui={}",
+                boot_fx::summarize_argb_frame(&canvas.pixels, SCREEN_W, SCREEN_H)
+            ),
+        );
         let custom_boot_last = boot_fx::play_custom_boot_animation(
             sdl_slot.as_mut().unwrap(),
             &state.games_dir,
@@ -790,6 +797,10 @@ pub fn run_ui(
             sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
             boot_timing.mark_first_present();
         }
+        boot_fx::trace_display_state(
+            "after_crossfade_or_present",
+            &format!("crossfade_ms={crossfade_ms} from_boot_anim={from_boot_anim}"),
+        );
         boot_timing.emit_once();
         boot_fx::emit_boot_timing_detail(
             sdl_slot.as_ref().unwrap().open_timing(),
@@ -804,6 +815,7 @@ pub fn run_ui(
     // Clear /dev/fb0 now that KMSDRM has scanned out multiple vblanks (crossfade / first UI),
     // preventing both the 1-frame fb0 black flash during takeover and stale boot pixels on exit.
     clear_linux_fb0();
+    boot_fx::trace_display_state("after_clear_fb0", "");
     // Defer ALSA audio open (~13ms) and HTTP Web UI server spawn (~5-6ms) until right after the
     // first UI frame / boot crossfade is visible so they never sit on the cold-boot critical path.
     let mut audio = match audio_slot {
