@@ -436,6 +436,19 @@ impl SdlVideo {
         height: i32,
         on_after_dlopen: F,
     ) -> Result<Self, String> {
+        Self::open_with_post_dlopen_hook_and_handoff(title, width, height, None, on_after_dlopen)
+    }
+
+    /// Open SDL2 KMSDRM/GLES video, invoke `on_after_dlopen` right after `libSDL2` loads,
+    /// and immediately present `initial_handoff` on the first KMSDRM flip right after GLES
+    /// initializes (before joining `evdev` probing) to eliminate any cold-boot black-frame gap.
+    pub fn open_with_post_dlopen_hook_and_handoff<F: FnOnce()>(
+        title: &str,
+        width: i32,
+        height: i32,
+        initial_handoff: Option<&[u32]>,
+        on_after_dlopen: F,
+    ) -> Result<Self, String> {
         let open_t0 = Instant::now();
         // Overlap /dev/input/event* probing (~75-94ms) with libSDL2 dlopen + KMSDRM/GLES init.
         // /dev/input + /sys/class/input live on devtmpfs/sysfs (zero TF-card I/O contention).
@@ -588,6 +601,19 @@ impl SdlVideo {
             )?;
             let gles_timing = gles.init_timing();
 
+            type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
+            let swap_window = *sdl
+                .get::<SwapWindowFn>(b"SDL_GL_SwapWindow\0")
+                .map_err(|e| format!("SDL_GL_SwapWindow missing: {e}"))?;
+            let handoff_present_ms = if let Some(handoff) = initial_handoff {
+                let handoff_t0 = Instant::now();
+                let _ = gles.draw_argb(handoff, DisplayColorUniforms::default());
+                (swap_window)(window);
+                handoff_t0.elapsed().as_millis() as u64
+            } else {
+                0
+            };
+
             let evdev_t0 = Instant::now();
             let evdevs = evdev_handle
                 .join()
@@ -612,14 +638,10 @@ impl SdlVideo {
             }
             let evdev_ms = evdev_t0.elapsed().as_millis() as u64;
 
-            type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
             type GlMakeCurrentFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
             type PollEventFn = unsafe extern "C" fn(*mut SdlEventRaw) -> c_int;
             type DelayFn = unsafe extern "C" fn(u32);
 
-            let swap_window = *sdl
-                .get::<SwapWindowFn>(b"SDL_GL_SwapWindow\0")
-                .map_err(|e| format!("SDL_GL_SwapWindow missing: {e}"))?;
             let gl_make_current = sdl
                 .get::<GlMakeCurrentFn>(b"SDL_GL_MakeCurrent\0")
                 .ok()
@@ -661,6 +683,7 @@ impl SdlVideo {
                     ui_shader_ms: gles_timing.ui_shader_ms,
                     ui_shader_cached: gles_timing.ui_shader_cached,
                     ui_tex_ms: gles_timing.ui_tex_ms,
+                    handoff_present_ms,
                     evdev_ms,
                     total_ms: open_t0.elapsed().as_millis() as u64,
                     gles_major: active_gles_major,
@@ -903,7 +926,7 @@ impl SdlVideo {
         unsafe {
             target.gles.upload_crossfade_textures(from, to)?;
         }
-        let mut elapsed_ms = 0.0f32;
+        let mut elapsed_ms = 16.6f32;
         let mut last_frame = Instant::now();
         loop {
             let frame_t0 = Instant::now();
@@ -1455,9 +1478,19 @@ impl SdlVideo {
     }
 
     pub fn open_with_post_dlopen_hook<F: FnOnce()>(
+        title: &str,
+        width: i32,
+        height: i32,
+        on_after_dlopen: F,
+    ) -> Result<Self, String> {
+        Self::open_with_post_dlopen_hook_and_handoff(title, width, height, None, on_after_dlopen)
+    }
+
+    pub fn open_with_post_dlopen_hook_and_handoff<F: FnOnce()>(
         _title: &str,
         _width: i32,
         _height: i32,
+        _initial_handoff: Option<&[u32]>,
         _on_after_dlopen: F,
     ) -> Result<Self, String> {
         Err("SDL2 KMSDRM/GLES2 display backend is only supported on Linux; use --dump-frame on Windows".into())
