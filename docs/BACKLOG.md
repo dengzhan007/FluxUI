@@ -8,7 +8,7 @@
 
 - [x] **单系统直启、品牌统一与硬件控制吸收**（Run #330 / #335 验收通过，FluxUI PR #119 / #120 / #121）：已补齐霍尔线性扳机实时轴值测试与「转数字扳机」开关、eMMC 只读桥接状态展示、`FluxOS` 品牌与 SMB/Web 命名统一，以及冷启动 `fb0` bootlogo 提前交接与 `smoothstep` 平滑淡入（PR #121 待下一轮真机复核）。
 - [ ] **清理旧多前端打包外壳 `packaging/baseos/`**：确认 `FluxOS` CI 不再依赖 `baseos-frontend.conf` / `profiles/pocket-ais.conf` / `launch.sh` 后，从 `FluxUI` 退役或精简为单系统打包目录。
-- [ ] **配合 FluxOS P2 实时刷新率控制（50 / 59.73 / 60.10 Hz）**：待 `FluxOS` 落地 `/sys/kernel/baseos_panel/` ABI 后，在 FluxUI 按平台帧率自动切换刷新率并在退出/休眠时恢复出厂 `59.85 Hz`。
+- [x] **配合 FluxOS P2 实时刷新率控制（50 / 59.73 / 60.10 Hz）**：已对接 `FluxOS` `/sys/kernel/baseos_panel/` ABI，支持按 `core.fps()` / 平台与区域（PAL/NTSC）自动切换面板刷新率、读取 `/data/baseos/panel-refresh.conf` 安全范围、设置项开关，以及在退出游戏/休眠/关机时恢复出厂 `59.85 Hz`。
 - [ ] *（可选优化）* **Sega CD 开机动画 `max_present_ms` 细化**：Run #314 实测 `segacd` 冷启动 `recv_ms` 已压至 `13–14 ms`、`59.8–59.9 FPS`，仅偶发 2–3 帧 `max_present_ms=23–28 ms`；后续有空可排查 `306×216` 宽度纹理上传对齐余量。
 
 ## 已完成 / P0 性能与显示进阶项（M11）
