@@ -1980,4 +1980,24 @@ crtc[74]: video_port0
             "crtc=[video_port0:en=1,act=0,mode=?] planes=[NONE]"
         );
     }
+
+    #[test]
+    fn summarize_rgba_bottom_up_frame_reports_orientation_and_coverage() {
+        let mut buf = vec![0u8; 4 * 4 * 4];
+        // Bottom-left (0, 0): #112233
+        buf[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+        // Top-left (0, 3): #AABBCC
+        let tl_off = (3 * 4) * 4;
+        buf[tl_off..tl_off + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+        // Center (2, 2): #ECF2F8
+        let ctr_off = (2 * 4 + 2) * 4;
+        buf[ctr_off..ctr_off + 4].copy_from_slice(&[0xEC, 0xF2, 0xF8, 0xFF]);
+
+        let s = super::summarize_rgba_bottom_up_frame(&buf, 4, 4);
+        assert!(s.contains("ctr=#ecf2f8"), "got {s}");
+        assert!(s.contains("tl=#aabbcc"), "got {s}");
+        assert!(s.contains("bl=#112233"), "got {s}");
+        assert!(s.contains("non_black=18.8%"), "got {s}");
+        assert_eq!(super::summarize_rgba_bottom_up_frame(&buf[..8], 4, 4), "empty");
+    }
 }
