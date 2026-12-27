@@ -39,7 +39,8 @@ pub struct SdlOpenTiming {
     pub evdev_ms: u64,
     pub handoff_draw_ms: u64,
     pub handoff_clear_ms: u64,
-    pub handoff_upload_ms: u64,
+    pub handoff_prog_ms: u64,
+    pub handoff_tex_ms: u64,
     pub handoff_quad_ms: u64,
     pub handoff_finish_ms: u64,
     pub handoff_swap_ms: u64,
@@ -625,16 +626,17 @@ impl SdlVideo {
             let (
                 handoff_draw_ms,
                 handoff_clear_ms,
-                handoff_upload_ms,
+                handoff_prog_ms,
+                handoff_tex_ms,
                 handoff_quad_ms,
                 handoff_finish_ms,
                 handoff_swap_ms,
                 handoff_present_ms,
             ) = if let Some(handoff) = initial_handoff {
                 let handoff_t0 = Instant::now();
-                let (clr_ms, up_ms, quad_ms) = gles
+                let (clr_ms, prog_ms, tex_ms, quad_ms) = gles
                     .draw_argb_timed(handoff, DisplayColorUniforms::default())
-                    .unwrap_or((0, 0, 0));
+                    .unwrap_or((0, 0, 0, 0));
                 let handoff_t1 = Instant::now();
                 call_gl_finish();
                 let handoff_t2 = Instant::now();
@@ -643,14 +645,15 @@ impl SdlVideo {
                 (
                     handoff_t1.duration_since(handoff_t0).as_millis() as u64,
                     clr_ms,
-                    up_ms,
+                    prog_ms,
+                    tex_ms,
                     quad_ms,
                     handoff_t2.duration_since(handoff_t1).as_millis() as u64,
                     handoff_t3.duration_since(handoff_t2).as_millis() as u64,
                     handoff_t3.duration_since(handoff_t0).as_millis() as u64,
                 )
             } else {
-                (0, 0, 0, 0, 0, 0, 0)
+                (0, 0, 0, 0, 0, 0, 0, 0)
             };
 
             let evdev_t0 = Instant::now();
@@ -724,7 +727,8 @@ impl SdlVideo {
                     ui_tex_ms: gles_timing.ui_tex_ms,
                     handoff_draw_ms,
                     handoff_clear_ms,
-                    handoff_upload_ms,
+                    handoff_prog_ms,
+                    handoff_tex_ms,
                     handoff_quad_ms,
                     handoff_finish_ms,
                     handoff_swap_ms,
