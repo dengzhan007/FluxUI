@@ -2362,6 +2362,8 @@ pub struct UserPrefs {
     #[serde(default)]
     pub dpad_debounce: DpadDebounceTier,
     #[serde(default)]
+    pub trigger_digital: bool,
+    #[serde(default)]
     pub perf_profile: PerfProfile,
     #[serde(default)]
     pub platform_perf: BTreeMap<String, PerfProfile>,
@@ -2464,6 +2466,7 @@ impl Default for UserPrefs {
             led_brightness: 3,
             led_effect: LedEffect::Solid,
             dpad_debounce: DpadDebounceTier::Off,
+            trigger_digital: false,
             perf_profile: PerfProfile::Auto,
             platform_perf: BTreeMap::new(),
             game_perf: BTreeMap::new(),
