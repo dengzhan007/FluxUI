@@ -215,11 +215,11 @@
     const activeClip = clips.find(c => c.id === bootAnimState.active_id);
     if (activeBanner) {
       if (activeClip) {
-        activeBanner.innerHTML = `当前 FluxUI 开机动画：<strong>${esc(activeClip.name)}</strong>（${activeClip.frame_count} 帧 · ${activeClip.fps} FPS · ${(activeClip.duration_ms / 1000).toFixed(1)}s） <button class="btn sm secondary" id="boot-anim-disable-btn" style="margin-left:8px;">停用自定义开机动画</button>`;
+        activeBanner.innerHTML = `当前 FluxOS 开机动画：<strong>${esc(activeClip.name)}</strong>（${activeClip.frame_count} 帧 · ${activeClip.fps} FPS · ${(activeClip.duration_ms / 1000).toFixed(1)}s） <button class="btn sm secondary" id="boot-anim-disable-btn" style="margin-left:8px;">停用自定义开机动画</button>`;
         const disBtn = document.getElementById('boot-anim-disable-btn');
         if (disBtn) disBtn.onclick = () => activateClip(null);
       } else {
-        activeBanner.textContent = '当前未启用自定义开机动画（冷启动将直接淡入 FluxUI 主界面，零额外延迟）。';
+        activeBanner.textContent = '当前未启用自定义开机动画（冷启动将直接淡入 FluxOS 主界面，零额外延迟）。';
       }
     }
 
@@ -321,7 +321,7 @@
       bootAnimState = d.status;
       renderBootAnimState();
       const skipHint = bootAnimState && bootAnimState.skippable ? '已开启按任意键跳过' : '默认完整播放防误触';
-      showMsg(msg, id ? `已设为 FluxUI 开机动画，下次冷启动生效（${skipHint}）。` : '已停用自定义开机动画。', false);
+      showMsg(msg, id ? `已设为 FluxOS 开机动画，下次冷启动生效（${skipHint}）。` : '已停用自定义开机动画。', false);
     } catch (e) {
       showMsg(msg, e.message || String(e), true);
     }

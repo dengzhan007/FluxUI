@@ -152,6 +152,8 @@ impl JoypadWire {
             ly: self.ly,
             rx: self.rx,
             ry: self.ry,
+            l2_analog: if b(RETRO_DEVICE_ID_JOYPAD_L2) { 32_767 } else { 0 },
+            r2_analog: if b(RETRO_DEVICE_ID_JOYPAD_R2) { 32_767 } else { 0 },
         }
     }
 }

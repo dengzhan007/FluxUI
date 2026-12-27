@@ -6,6 +6,23 @@ use super::{InputAction, SystemButtons};
 use flux_mod::DpadDebounceTier;
 use std::time::{Duration, Instant};
 
+/// Live Hall-effect linear trigger telemetry snapshot for the Controls test modal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerTelemetry {
+    pub l2_present: bool,
+    pub l2_raw: i32,
+    pub l2_min: i32,
+    pub l2_max: i32,
+    pub l2_pct: u8,
+    pub l2_pressed: bool,
+    pub r2_present: bool,
+    pub r2_raw: i32,
+    pub r2_min: i32,
+    pub r2_max: i32,
+    pub r2_pct: u8,
+    pub r2_pressed: bool,
+}
+
 /// Tracks physical `KEY_POWER` hold duration to distinguish:
 /// - Short press (`< 900ms` on release) -> `InputAction::PowerButton` (S3 deep sleep)
 /// - Long press (`>= 900ms` while held) -> `InputAction::PowerLongPress` (Power Menu)
@@ -300,6 +317,8 @@ mod linux_impl {
         ly: i16,
         rx: i16,
         ry: i16,
+        l2_analog: i16,
+        r2_analog: i16,
     }
 
     pub struct EvdevDevice {
@@ -316,6 +335,9 @@ mod linux_impl {
         ry_dir: i8,
         l2_active: bool,
         r2_active: bool,
+        l2_raw: i32,
+        r2_raw: i32,
+        trigger_digital: bool,
         hat_x: i8,
         hat_y: i8,
         held: HeldButtons,
@@ -436,6 +458,9 @@ mod linux_impl {
                     ry_dir: 0,
                     l2_active: false,
                     r2_active: false,
+                    l2_raw: 0,
+                    r2_raw: 0,
+                    trigger_digital: false,
                     hat_x: 0,
                     hat_y: 0,
                     held: HeldButtons::default(),
@@ -449,6 +474,29 @@ mod linux_impl {
 
         pub fn set_dpad_debounce(&mut self, tier: super::DpadDebounceTier) {
             self.dpad_filter.set_tier(tier);
+        }
+
+        pub fn set_trigger_digital(&mut self, digital: bool) {
+            self.trigger_digital = digital;
+        }
+
+        pub fn merge_trigger_telemetry(&self, out: &mut super::TriggerTelemetry) {
+            if let Some(info) = self.abs_z {
+                out.l2_present = true;
+                out.l2_raw = self.l2_raw;
+                out.l2_min = info.minimum;
+                out.l2_max = info.maximum;
+                out.l2_pct = trigger_pct(self.l2_raw, info);
+                out.l2_pressed = self.l2_active;
+            }
+            if let Some(info) = self.abs_rz {
+                out.r2_present = true;
+                out.r2_raw = self.r2_raw;
+                out.r2_min = info.minimum;
+                out.r2_max = info.maximum;
+                out.r2_pct = trigger_pct(self.r2_raw, info);
+                out.r2_pressed = self.r2_active;
+            }
         }
 
         pub fn a_held(&self) -> bool {
@@ -667,22 +715,44 @@ mod linux_impl {
                         }
                         ABS_Z => {
                             if let Some(info) = self.abs_z {
-                                let pressed = trigger_pressed(ev.value, info, self.l2_active);
+                                self.l2_raw = ev.value;
+                                let pressed = trigger_pressed(
+                                    ev.value,
+                                    info,
+                                    self.l2_active,
+                                    self.trigger_digital,
+                                );
                                 if pressed && !self.l2_active {
                                     out.push(InputAction::JumpPrev);
                                 }
                                 self.l2_active = pressed;
                                 self.held.l2 = pressed;
+                                self.held.l2_analog = if self.trigger_digital {
+                                    if pressed { 32_767 } else { 0 }
+                                } else {
+                                    trigger_analog(ev.value, info)
+                                };
                             }
                         }
                         ABS_RZ => {
                             if let Some(info) = self.abs_rz {
-                                let pressed = trigger_pressed(ev.value, info, self.r2_active);
+                                self.r2_raw = ev.value;
+                                let pressed = trigger_pressed(
+                                    ev.value,
+                                    info,
+                                    self.r2_active,
+                                    self.trigger_digital,
+                                );
                                 if pressed && !self.r2_active {
                                     out.push(InputAction::JumpNext);
                                 }
                                 self.r2_active = pressed;
                                 self.held.r2 = pressed;
+                                self.held.r2_analog = if self.trigger_digital {
+                                    if pressed { 32_767 } else { 0 }
+                                } else {
+                                    trigger_analog(ev.value, info)
+                                };
                             }
                         }
                         _ => {}
@@ -732,6 +802,12 @@ mod linux_impl {
             if self.held.ry.unsigned_abs() > out.ry.unsigned_abs() {
                 out.ry = self.held.ry;
             }
+            if self.held.l2_analog > out.l2_analog {
+                out.l2_analog = self.held.l2_analog;
+            }
+            if self.held.r2_analog > out.r2_analog {
+                out.r2_analog = self.held.r2_analog;
+            }
         }
 
         pub fn merge_system_buttons(&self, out: &mut SystemButtons) {
@@ -756,13 +832,25 @@ mod linux_impl {
         byte < bits.len() && (bits[byte] & (1u8 << bit)) != 0
     }
 
-    fn trigger_pressed(value: i32, info: InputAbsInfo, was_active: bool) -> bool {
+    fn trigger_pct(value: i32, info: InputAbsInfo) -> u8 {
         let span = (info.maximum as i64 - info.minimum as i64).max(1);
         let pct = ((value as i64 - info.minimum as i64) * 100) / span;
+        pct.clamp(0, 100) as u8
+    }
+
+    fn trigger_analog(value: i32, info: InputAbsInfo) -> i16 {
+        let span = (info.maximum as i64 - info.minimum as i64).max(1);
+        let scaled = ((value as i64 - info.minimum as i64) * 32_767) / span;
+        scaled.clamp(0, 32_767) as i16
+    }
+
+    fn trigger_pressed(value: i32, info: InputAbsInfo, was_active: bool, digital: bool) -> bool {
+        let pct = trigger_pct(value, info);
+        let (enter, exit) = if digital { (25, 15) } else { (55, 35) };
         if was_active {
-            pct >= 35
+            pct >= exit
         } else {
-            pct >= 55
+            pct >= enter
         }
     }
 
@@ -809,6 +897,10 @@ impl EvdevDevice {
     pub fn merge_system_buttons(&self, _out: &mut SystemButtons) {}
 
     pub fn set_dpad_debounce(&mut self, _tier: DpadDebounceTier) {}
+
+    pub fn set_trigger_digital(&mut self, _digital: bool) {}
+
+    pub fn merge_trigger_telemetry(&self, _out: &mut TriggerTelemetry) {}
 
     pub fn a_held(&self) -> bool {
         false

@@ -274,7 +274,7 @@ fn handle_client(
     lan_ip: &str,
     stop: &AtomicBool,
 ) {
-    if send_reply(&mut ctrl, 220, "FluxUI FTP Server ready").is_err() {
+    if send_reply(&mut ctrl, 220, "FluxOS FTP Server ready").is_err() {
         return;
     }
     let Ok(ctrl_clone) = ctrl.try_clone() else {

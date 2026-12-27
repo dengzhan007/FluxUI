@@ -53,6 +53,7 @@ pub const RETRO_DEVICE_ID_JOYPAD_R3: c_uint = 15;
 // Analog stick indices and axis IDs
 pub const RETRO_DEVICE_INDEX_ANALOG_LEFT: c_uint = 0;
 pub const RETRO_DEVICE_INDEX_ANALOG_RIGHT: c_uint = 1;
+pub const RETRO_DEVICE_INDEX_ANALOG_BUTTON: c_uint = 2;
 pub const RETRO_DEVICE_ID_ANALOG_X: c_uint = 0;
 pub const RETRO_DEVICE_ID_ANALOG_Y: c_uint = 1;
 

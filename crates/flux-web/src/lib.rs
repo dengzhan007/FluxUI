@@ -516,6 +516,7 @@ struct HardwarePrefsPatch {
     led_effect: Option<flux_mod::LedEffect>,
     led_boot_cycle_ms: Option<u32>,
     dpad_debounce: Option<DpadDebounceTier>,
+    trigger_digital: Option<bool>,
     perf_profile: Option<PerfProfile>,
     platform_perf: Option<BTreeMap<String, String>>,
     fast_forward_speed: Option<u8>,
@@ -617,6 +618,7 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "led_boot_cycle_min_ms": flux_led::MIN_BOOT_CYCLE_MS,
         "led_boot_cycle_max_ms": flux_led::MAX_BOOT_CYCLE_MS,
         "dpad_debounce": prefs.dpad_debounce,
+        "trigger_digital": prefs.trigger_digital,
         "perf_profile": prefs.perf_profile,
         "platform_perf": prefs.platform_perf,
         "fast_forward_speed": prefs.effective_fast_forward_speed(),
@@ -1604,6 +1606,9 @@ fn handle_request(
                     }
                     if let Some(dd) = patch.dpad_debounce {
                         prefs.dpad_debounce = dd;
+                    }
+                    if let Some(td) = patch.trigger_digital {
+                        prefs.trigger_digital = td;
                     }
                     if let Some(pp) = patch.perf_profile {
                         prefs.perf_profile = pp;
