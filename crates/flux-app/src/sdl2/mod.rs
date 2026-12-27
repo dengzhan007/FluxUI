@@ -37,6 +37,7 @@ pub struct SdlOpenTiming {
     pub ui_shader_cached: bool,
     pub ui_tex_ms: u64,
     pub evdev_ms: u64,
+    pub handoff_present_ms: u64,
     pub total_ms: u64,
     pub gles_major: u32,
 }
