@@ -669,6 +669,7 @@ pub fn run_ui(
         }
         FastResumeStartup::Resume(entry) => {
             did_fast_resume = true;
+            boot_fx::mark_boot_first_frame(boot_fx::read_linux_uptime_ms());
             let found = state
                 .libraries
                 .iter()
