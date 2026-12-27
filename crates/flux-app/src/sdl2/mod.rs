@@ -1222,6 +1222,20 @@ impl SdlVideo {
             dev.set_dpad_debounce(tier);
         }
     }
+
+    pub fn set_trigger_digital(&mut self, digital: bool) {
+        for dev in &mut self.evdevs {
+            dev.set_trigger_digital(digital);
+        }
+    }
+
+    pub fn trigger_telemetry(&self) -> evdev::TriggerTelemetry {
+        let mut out = evdev::TriggerTelemetry::default();
+        for dev in &self.evdevs {
+            dev.merge_trigger_telemetry(&mut out);
+        }
+        out
+    }
 }
 
 impl Drop for SdlVideo {
@@ -1610,6 +1624,12 @@ impl SdlVideo {
     }
 
     pub fn set_dpad_debounce(&mut self, _tier: flux_mod::DpadDebounceTier) {}
+
+    pub fn set_trigger_digital(&mut self, _digital: bool) {}
+
+    pub fn trigger_telemetry(&self) -> evdev::TriggerTelemetry {
+        evdev::TriggerTelemetry::default()
+    }
 }
 
 #[cfg(not(unix))]
