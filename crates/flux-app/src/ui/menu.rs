@@ -101,6 +101,8 @@ pub enum SysMenuItem {
     HotkeyOverview,
     HotkeyRemap,
     DpadDebounce,
+    TriggerMode,
+    TriggerTest,
 
     // 5. 网络 (Network)
     WifiManager,
@@ -158,6 +160,8 @@ impl SysMenuItem {
             Self::HotkeyOverview => "快捷键一览",
             Self::HotkeyRemap => "按键与快捷键映射",
             Self::DpadDebounce => "十字键防抖",
+            Self::TriggerMode => "霍尔扳机模式",
+            Self::TriggerTest => "霍尔扳机实时测试",
 
             Self::WifiManager => "Wi-Fi 网络",
             Self::CloudSyncProfile => "云存档方式",
@@ -173,7 +177,7 @@ impl SysMenuItem {
             Self::RescanLibrary => "重新扫描游戏库",
             Self::EmmcRomsHook => "原厂 eMMC 游戏库兼容",
             Self::DateTime => "日期与时间",
-            Self::About => "关于 FluxUI",
+            Self::About => "关于 FluxOS",
         }
     }
 
@@ -231,9 +235,13 @@ impl SysMenuItem {
                 Self::BiosBootAnim,
                 Self::BiosBootFile,
             ],
-            SysCategory::Controls => {
-                vec![Self::HotkeyOverview, Self::HotkeyRemap, Self::DpadDebounce]
-            }
+            SysCategory::Controls => vec![
+                Self::HotkeyOverview,
+                Self::HotkeyRemap,
+                Self::DpadDebounce,
+                Self::TriggerMode,
+                Self::TriggerTest,
+            ],
             SysCategory::Network => {
                 let mut v = vec![
                     Self::WifiManager,
