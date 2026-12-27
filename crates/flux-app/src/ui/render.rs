@@ -865,7 +865,7 @@ fn render_frame_with_net_inner(
             canvas.fill_round_rect(cx, cy, cw, ch, theme.card_radius, card_bg);
             canvas.stroke_round_rect(cx, cy, cw, ch, theme.card_radius, hairline);
             canvas.fill_round_rect(cx + 28, cy + 28, 44, 6, 3, accent);
-            canvas.draw_text(cx + 28, cy + 64, theme.scaled_font(36), page_txt_main, cw - 56, "FluxUI");
+            canvas.draw_text(cx + 28, cy + 64, theme.scaled_font(36), page_txt_main, cw - 56, "FluxOS");
             canvas.draw_text_ellipsis(
                 cx + 28,
                 cy + 116,
@@ -1233,6 +1233,25 @@ fn render_frame_with_net_inner(
         canvas.reset_draw_transform();
     }
 
+    // 7.78. Hall-Effect Linear Trigger Live Test Modal
+    if let Some(tm) = state.trigger_test_modal {
+        apply_top_popup(canvas, 14);
+        render_trigger_test_modal(
+            canvas,
+            &theme,
+            tm,
+            state.user_prefs.trigger_digital,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            accent,
+            divider,
+            hairline,
+        );
+        canvas.reset_draw_transform();
+    }
+
     // 7.8. Pre-launch Missing / Corrupted BIOS Alert Modal
     if let Some(bm) = state.bios_alert_modal.as_ref() {
         apply_top_popup(canvas, 13);
@@ -1458,7 +1477,7 @@ fn build_layout_template_ctx(
             platform_hardware_spec(&lib.platform),
         )
     } else {
-        ("FluxUI".to_string(), String::new(), "1024 × 768 · Pocket AIS".to_string())
+        ("FluxOS".to_string(), String::new(), "1024 × 768 · Pocket AIS".to_string())
     };
 
     let (game_title, game_core, play_time, play_count, disc_count) = match selected_item {
@@ -4023,7 +4042,9 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
         | SysMenuItem::BiosBootFile
         | SysMenuItem::HotkeyOverview
         | SysMenuItem::HotkeyRemap
-        | SysMenuItem::DpadDebounce => {
+        | SysMenuItem::DpadDebounce
+        | SysMenuItem::TriggerMode
+        | SysMenuItem::TriggerTest => {
             canvas.fill_rect(cx - 7, cy - 1, 8, 2, color);
             canvas.fill_rect(cx - 4, cy - 4, 2, 8, color);
             canvas.fill_circle(cx + 4, cy - 2, 2, color);
@@ -4472,6 +4493,14 @@ fn sys_item_value_label(
         SysMenuItem::HotkeyOverview => "A 查看 ›".into(),
         SysMenuItem::HotkeyRemap => "Web 端 / 游戏内设置 ›".into(),
         SysMenuItem::DpadDebounce => format!("◀  {}  ▶", state.user_prefs.dpad_debounce.label()),
+        SysMenuItem::TriggerMode => {
+            if state.user_prefs.trigger_digital {
+                "◀  数字扳机 (25% 瞬发)  ▶".into()
+            } else {
+                "◀  线性模拟 (霍尔全行程)  ▶".into()
+            }
+        }
+        SysMenuItem::TriggerTest => "A 实时轴值测试 ›".into(),
         SysMenuItem::WifiManager => {
             if let Some(ssid) = net.and_then(|n| n.wifi_ssid.as_deref()) {
                 format!("{ssid} ›")
@@ -4829,12 +4858,19 @@ fn render_emmc_hook_modal(
     );
     canvas.fill_rect(mx + 28, my + 68, mw - 56, 1, with_alpha(divider, 160));
 
+    let emmc_ro_bridge = std::path::Path::new("/run/emmc-sys/usr").exists();
+    let bridge_line = if emmc_ro_bridge {
+        "• eMMC 只读桥接状态：已挂载 (/run/emmc-sys · 只读零写入保护)"
+    } else {
+        "• eMMC 只读桥接状态：未挂载（保持对内置 eMMC 零写入）"
+    };
     let notes = [
+        bridge_line,
         "• 仅在原厂 eMMC STORAGE 写入 .config/autostart 挂载脚本，",
-        "  使拔出 TF 卡切回原厂系统或双系统切换时可读取 BASEOS-AIS 游戏库。",
+        "  使拔出 TF 卡切回原厂系统或双系统切换时可读取 FluxOS TF 卡游戏库。",
         "• 绝不修改原厂系统分区，随时可在本菜单一键卸载。",
     ];
-    let mut ny = my + 90;
+    let mut ny = my + 84;
     for line in notes {
         canvas.draw_text_ellipsis(mx + 34, ny, body_sz, txt_subtle, mw - 68, line);
         ny += 32;
@@ -4905,6 +4941,106 @@ fn render_emmc_hook_modal(
         accent,
         mw - 56,
         "[← / →] 切换选项   [A] 确认   [B / BACK] 关闭",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_trigger_test_modal(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    tm: crate::sdl2::evdev::TriggerTelemetry,
+    digital_mode: bool,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+) {
+    let mw = 740;
+    let mh = 420;
+    let mx = (SCREEN_W - mw) / 2;
+    let my = (SCREEN_H - mh) / 2;
+
+    canvas.fill_rect(0, 0, SCREEN_W, SCREEN_H, 0xB800_0000);
+    canvas.fill_round_rect(mx, my, mw, mh, 18, card_bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, 18, with_alpha(accent, 150));
+
+    let title_sz = theme.scaled_font(22);
+    let body_sz = theme.scaled_font(16);
+    let hint_sz = theme.scaled_font(14);
+
+    canvas.draw_text(mx + 30, my + 24, title_sz, txt_main, mw - 240, "霍尔线性扳机实时测试 (L2 / R2)");
+
+    let mode_lbl = if digital_mode { "数字扳机 · 25% 触发" } else { "线性模拟 · 55% 触发" };
+    let mode_col = if digital_mode { 0xFF38_BDF8 } else { 0xFF8B_5CF6 };
+    let sw = 186;
+    canvas.fill_round_rect(mx + mw - 30 - sw, my + 22, sw, 30, 8, with_alpha(mode_col, 42));
+    canvas.stroke_round_rect(mx + mw - 30 - sw, my + 22, sw, 30, 8, with_alpha(mode_col, 150));
+    canvas.draw_text_centered(mx + mw - 30 - sw / 2, my + 27, hint_sz, mode_col, sw - 10, mode_lbl);
+    canvas.fill_rect(mx + 28, my + 66, mw - 56, 1, with_alpha(divider, 160));
+
+    let thresh_pct: i32 = if digital_mode { 25 } else { 55 };
+    let rows = [
+        ("L2 左扳机", tm.l2_present, tm.l2_pct, tm.l2_raw, tm.l2_min, tm.l2_max, tm.l2_pressed, my + 94),
+        ("R2 右扳机", tm.r2_present, tm.r2_pct, tm.r2_raw, tm.r2_min, tm.r2_max, tm.r2_pressed, my + 216),
+    ];
+
+    for (label, present, pct, raw, min_v, max_v, pressed, ry) in rows {
+        let bx = mx + 34;
+        let bw = mw - 68;
+        canvas.fill_round_rect(bx, ry, bw, 98, 12, with_alpha(surface, 200));
+        canvas.stroke_round_rect(
+            bx,
+            ry,
+            bw,
+            98,
+            12,
+            if pressed { accent } else { hairline },
+        );
+
+        let badge = if !present {
+            "未检测到线性轴"
+        } else if pressed {
+            "已触发 ●"
+        } else {
+            "释放中 ○"
+        };
+        let badge_col = if pressed { 0xFF22_C55E } else { txt_subtle };
+        canvas.draw_text(bx + 18, ry + 14, body_sz, txt_main, 220, label);
+        let detail = if present {
+            format!("{pct:3}%   raw={raw}  ({min_v}..{max_v})")
+        } else {
+            "请按压 L2 / R2 或检查手柄连接".to_string()
+        };
+        canvas.draw_text(bx + 150, ry + 15, hint_sz, txt_subtle, 340, &detail);
+        canvas.draw_text(bx + bw - 128, ry + 15, hint_sz, badge_col, 114, badge);
+
+        // Progress bar track
+        let bar_x = bx + 18;
+        let bar_y = ry + 54;
+        let bar_w = bw - 36;
+        let bar_h = 22;
+        canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, 8, with_alpha(divider, 90));
+        let fill_w = ((bar_w as i32 * pct as i32) / 100).clamp(0, bar_w);
+        if fill_w > 0 {
+            let fill_col = if pressed { 0xFF22_C55E } else { accent };
+            canvas.fill_round_rect(bar_x, bar_y, fill_w.max(10).min(bar_w), bar_h, 8, fill_col);
+        }
+        // Threshold tick marker
+        let tx = bar_x + (bar_w * thresh_pct) / 100;
+        canvas.fill_rect(tx, bar_y - 4, 2, bar_h + 8, 0xFFF5_9E0B);
+    }
+
+    canvas.fill_rect(mx + 28, my + mh - 54, mw - 56, 1, with_alpha(divider, 150));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 36,
+        hint_sz,
+        accent,
+        mw - 56,
+        "[A / Y] 切换线性/数字扳机模式     [B / BACK] 关闭测试",
     );
 }
 
