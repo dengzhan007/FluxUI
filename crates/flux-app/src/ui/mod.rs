@@ -530,7 +530,7 @@ pub fn run_ui(
     let state_games_dir = games_dir.clone();
 
     let mut sdl_slot = Some(SdlVideo::open_with_post_dlopen_hook(
-        "FluxUI",
+        "FluxOS",
         SCREEN_W as i32,
         SCREEN_H as i32,
         || {
@@ -638,6 +638,10 @@ pub fn run_ui(
         .as_mut()
         .unwrap()
         .set_dpad_debounce(state.user_prefs.dpad_debounce);
+    sdl_slot
+        .as_mut()
+        .unwrap()
+        .set_trigger_digital(state.user_prefs.trigger_digital);
     sdl_slot
         .as_mut()
         .unwrap()
@@ -970,6 +974,10 @@ pub fn run_ui(
             sdl_slot
                 .as_mut()
                 .unwrap()
+                .set_trigger_digital(state.user_prefs.trigger_digital);
+            sdl_slot
+                .as_mut()
+                .unwrap()
                 .set_display_color(state.display_color_uniforms(None));
             let lcol = state.active_led_color().to_string();
             led_state.sync_now(&led, &lcol);
@@ -1064,6 +1072,8 @@ pub fn run_ui(
             12
         } else if state.bios_alert_modal.is_some() {
             13
+        } else if state.trigger_test_modal.is_some() {
+            14
         } else if state.emmc_hook_modal.is_some() {
             11
         } else if state.cloud_sync_overlay.is_some() {
@@ -1141,6 +1151,14 @@ pub fn run_ui(
             if ov.is_running() {
                 animating = true;
             }
+        }
+        if let Some(prev) = state.trigger_test_modal {
+            let live = sdl_slot.as_ref().unwrap().trigger_telemetry();
+            if live != prev {
+                state.trigger_test_modal = Some(live);
+                dirty_frames = dirty_frames.max(2);
+            }
+            animating = true;
         }
         if cloud_finished {
             net_mgr.send(NetworkCommand::RefreshWifi);
@@ -1409,6 +1427,7 @@ pub fn run_ui(
             let any_overlay_open = state.power_menu.open
                 || state.cloud_sync_overlay.is_some()
                 || state.emmc_hook_modal.is_some()
+                || state.trigger_test_modal.is_some()
                 || state.bios_alert_modal.is_some()
                 || state.info_modal.is_some()
                 || state.guide_reader.is_some()
@@ -1431,6 +1450,7 @@ pub fn run_ui(
                 state.power_menu.close();
                 state.cloud_sync_overlay = None;
                 state.emmc_hook_modal = None;
+                state.trigger_test_modal = None;
                 state.bios_alert_modal = None;
                 state.info_modal = None;
                 state.guide_reader = None;
@@ -1689,6 +1709,25 @@ pub fn run_ui(
                         }
                         state.emmc_hook_modal = None;
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if state.trigger_test_modal.is_some() {
+                match action {
+                    InputAction::Back | InputAction::Menu => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.trigger_test_modal = None;
+                    }
+                    InputAction::ToggleFav | InputAction::Confirm => {
+                        state.toggle_trigger_digital();
+                        sdl_slot
+                            .as_mut()
+                            .unwrap()
+                            .set_trigger_digital(state.user_prefs.trigger_digital);
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                     }
                     _ => {}
                 }
@@ -2747,6 +2786,19 @@ pub fn run_ui(
                                         .set_dpad_debounce(state.user_prefs.dpad_debounce);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::TriggerMode => {
+                                    state.toggle_trigger_digital();
+                                    sdl_slot
+                                        .as_mut()
+                                        .unwrap()
+                                        .set_trigger_digital(state.user_prefs.trigger_digital);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::TriggerTest if action == InputAction::Confirm => {
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    let live = sdl_slot.as_ref().unwrap().trigger_telemetry();
+                                    state.trigger_test_modal = Some(live);
+                                }
                                 SysMenuItem::WifiManager if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                                     state.wifi_idx = 0;
@@ -2899,9 +2951,9 @@ pub fn run_ui(
                                             }
                                         });
                                     state.info_modal = Some((
-                                        "关于 FluxUI".to_string(),
+                                        "关于 FluxOS".to_string(),
                                         vec![
-                                            format!("版本：FluxUI v{}", env!("CARGO_PKG_VERSION")),
+                                            format!("版本：FluxOS v{}", env!("CARGO_PKG_VERSION")),
                                             "平台：AISLPC Pocket AIS (RK3562 · 1024×768 4:3 · Mali-G52)".to_string(),
                                             format!("已识别平台：{} 个（支持 46 平台目录）", state.libraries.len()),
                                             format!("Web 管理后台：{web_s}"),
@@ -4364,11 +4416,15 @@ fn launch_game_now_opts(
     state.system_volume = vol_watcher.stop();
     std::thread::sleep(std::time::Duration::from_millis(60));
     clear_linux_fb0();
-    *sdl_slot = Some(SdlVideo::open("FluxUI", SCREEN_W as i32, SCREEN_H as i32)?);
+    *sdl_slot = Some(SdlVideo::open("FluxOS", SCREEN_W as i32, SCREEN_H as i32)?);
     sdl_slot
         .as_mut()
         .unwrap()
         .set_dpad_debounce(state.user_prefs.dpad_debounce);
+    sdl_slot
+        .as_mut()
+        .unwrap()
+        .set_trigger_digital(state.user_prefs.trigger_digital);
     sdl_slot
         .as_mut()
         .unwrap()
