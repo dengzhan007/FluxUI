@@ -2913,7 +2913,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let a = alpha.clamp(0.0, 1.0);
             self.reset_gl_state();
             (self.gl.viewport)(0, 0, self.win_w, self.win_h);
-            (self.gl.clear_color)(0.05, 0.07, 0.10, 1.0);
+            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
             (self.gl.clear)(GL_COLOR_BUFFER_BIT);
 
             (self.gl.use_program)(self.program);
