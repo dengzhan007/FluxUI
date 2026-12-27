@@ -521,7 +521,6 @@ pub fn run_ui(
 ) -> Result<(), String> {
     let mut boot_timing = boot_fx::BootTiming::start_run_ui();
     let boot_handoff = boot_fx::capture_linux_fb0();
-    clear_linux_fb0();
     boot_timing.mark_fb0();
     let defer_canvas_to_handoff = boot_handoff.is_some();
     let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
@@ -580,6 +579,9 @@ pub fn run_ui(
     } else {
         0
     };
+    // Clear fb0 only after KMSDRM owns the scanout and has presented the handoff frame,
+    // so early Linux bootlogo stays visible without a black gap during SDL/GLES init.
+    clear_linux_fb0();
     boot_timing.mark_sdl();
     let mut canvas = match canvas_handle {
         Some(h) => h
