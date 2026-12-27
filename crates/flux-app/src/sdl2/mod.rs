@@ -37,6 +37,9 @@ pub struct SdlOpenTiming {
     pub ui_shader_cached: bool,
     pub ui_tex_ms: u64,
     pub evdev_ms: u64,
+    pub handoff_draw_ms: u64,
+    pub handoff_finish_ms: u64,
+    pub handoff_swap_ms: u64,
     pub handoff_present_ms: u64,
     pub total_ms: u64,
     pub gles_major: u32,
@@ -616,15 +619,24 @@ impl SdlVideo {
             let swap_window = *sdl
                 .get::<SwapWindowFn>(b"SDL_GL_SwapWindow\0")
                 .map_err(|e| format!("SDL_GL_SwapWindow missing: {e}"))?;
-            let handoff_present_ms = if let Some(handoff) = initial_handoff {
-                let handoff_t0 = Instant::now();
-                let _ = gles.draw_argb(handoff, DisplayColorUniforms::default());
-                call_gl_finish();
-                (swap_window)(window);
-                handoff_t0.elapsed().as_millis() as u64
-            } else {
-                0
-            };
+            let (handoff_draw_ms, handoff_finish_ms, handoff_swap_ms, handoff_present_ms) =
+                if let Some(handoff) = initial_handoff {
+                    let handoff_t0 = Instant::now();
+                    let _ = gles.draw_argb(handoff, DisplayColorUniforms::default());
+                    let handoff_t1 = Instant::now();
+                    call_gl_finish();
+                    let handoff_t2 = Instant::now();
+                    (swap_window)(window);
+                    let handoff_t3 = Instant::now();
+                    (
+                        handoff_t1.duration_since(handoff_t0).as_millis() as u64,
+                        handoff_t2.duration_since(handoff_t1).as_millis() as u64,
+                        handoff_t3.duration_since(handoff_t2).as_millis() as u64,
+                        handoff_t3.duration_since(handoff_t0).as_millis() as u64,
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
 
             let evdev_t0 = Instant::now();
             let evdevs = evdev_handle
@@ -695,6 +707,9 @@ impl SdlVideo {
                     ui_shader_ms: gles_timing.ui_shader_ms,
                     ui_shader_cached: gles_timing.ui_shader_cached,
                     ui_tex_ms: gles_timing.ui_tex_ms,
+                    handoff_draw_ms,
+                    handoff_finish_ms,
+                    handoff_swap_ms,
                     handoff_present_ms,
                     evdev_ms,
                     total_ms: open_t0.elapsed().as_millis() as u64,
