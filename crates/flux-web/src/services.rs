@@ -171,7 +171,7 @@ impl NetServicesManager {
                         enabled: false,
                         running: false,
                         port: SMB_PORT,
-                        url: format!(r"\\{lan_ip}\FluxUI"),
+                        url: format!(r"\\{lan_ip}\FluxOS"),
                         error: Some("mutex poisoned".to_string()),
                     },
                     ftp: ServiceStatus {
@@ -204,7 +204,7 @@ impl NetServicesManager {
                 enabled: st.smb_enabled,
                 running: st.smb_running,
                 port: SMB_PORT,
-                url: format!(r"\\{lan_ip}\FluxUI"),
+                url: format!(r"\\{lan_ip}\FluxOS"),
                 error: st.smb_error.clone(),
             },
             ftp: ServiceStatus {
@@ -292,7 +292,7 @@ pub fn build_smb_conf() -> String {
         "\
 [global]
     workgroup = WORKGROUP
-    server string = FluxUI Pocket AIS
+    server string = FluxOS Pocket AIS
     security = user
     map to guest = never
     server min protocol = SMB2
@@ -314,8 +314,8 @@ pub fn build_smb_conf() -> String {
     interfaces = lo wlan0 eth0 usb0
     bind interfaces only = no
 
-[FluxUI]
-    comment = FluxUI ROMs
+[FluxOS]
+    comment = FluxOS ROMs
     path = /storage/roms
     browseable = yes
     read only = no
@@ -325,7 +325,7 @@ pub fn build_smb_conf() -> String {
     directory mask = 0775
 
 [Saves]
-    comment = FluxUI Saves
+    comment = FluxOS Saves
     path = /storage/saves
     browseable = yes
     read only = no
@@ -573,7 +573,7 @@ mod tests {
     #[test]
     fn smb_conf_exposes_fluxui_and_requires_root() {
         let conf = build_smb_conf();
-        assert!(conf.contains("[FluxUI]"));
+        assert!(conf.contains("[FluxOS]"));
         assert!(conf.contains("[Saves]"));
         assert!(conf.contains("valid users = root"));
         assert!(conf.contains("guest ok = no"));
