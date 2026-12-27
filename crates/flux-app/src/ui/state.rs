@@ -789,6 +789,7 @@ pub struct AppState {
     pub y_hold_progress: f32,
     pub info_modal: Option<(String, Vec<String>)>,
     pub emmc_hook_modal: Option<EmmcHookModalState>,
+    pub trigger_test_modal: Option<crate::sdl2::evdev::TriggerTelemetry>,
     pub bios_alert_modal: Option<BiosAlertModalState>,
     pub emmc_hook_status: EmmcHookStatus,
     pub system_volume: u8,
@@ -1026,6 +1027,7 @@ impl AppState {
             y_hold_progress: 0.0,
             info_modal: None,
             emmc_hook_modal: None,
+            trigger_test_modal: None,
             bios_alert_modal: None,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume,
@@ -1193,6 +1195,7 @@ impl AppState {
             y_hold_progress: 0.0,
             info_modal: None,
             emmc_hook_modal: None,
+            trigger_test_modal: None,
             bios_alert_modal: None,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
@@ -2193,6 +2196,11 @@ impl AppState {
 
     pub fn cycle_dpad_debounce(&mut self, dir: i8) {
         self.user_prefs.dpad_debounce = self.user_prefs.dpad_debounce.cycle(dir);
+        self.save_user_prefs();
+    }
+
+    pub fn toggle_trigger_digital(&mut self) {
+        self.user_prefs.trigger_digital = !self.user_prefs.trigger_digital;
         self.save_user_prefs();
     }
 
