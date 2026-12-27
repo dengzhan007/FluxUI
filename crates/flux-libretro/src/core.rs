@@ -422,6 +422,8 @@ pub struct JoypadState {
     pub ly: i16,
     pub rx: i16,
     pub ry: i16,
+    pub l2_analog: i16,
+    pub r2_analog: i16,
 }
 
 impl JoypadState {
@@ -456,6 +458,8 @@ impl JoypadState {
             (RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y) => self.ly,
             (RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X) => self.rx,
             (RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y) => self.ry,
+            (RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_L2) => self.l2_analog,
+            (RETRO_DEVICE_INDEX_ANALOG_BUTTON, RETRO_DEVICE_ID_JOYPAD_R2) => self.r2_analog,
             _ => 0,
         }
     }
