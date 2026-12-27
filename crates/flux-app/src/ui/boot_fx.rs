@@ -820,6 +820,375 @@ pub(crate) fn mark_process_start() {
     let _ = PROCESS_START.set((Instant::now(), read_linux_uptime_ms()));
 }
 
+/// Fast stride-sampled summary of an ARGB (`0xAARRGGBB`) frame for boot-handoff diagnostics.
+pub(crate) fn summarize_argb_frame(pixels: &[u32], w: usize, h: usize) -> String {
+    if w == 0 || h == 0 || pixels.len() < w.saturating_mul(h) {
+        return "empty".to_string();
+    }
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 48).max(1);
+    let mut total: u64 = 0;
+    let mut non_black: u64 = 0;
+    let mut luma_sum: u64 = 0;
+    for y in (0..h).step_by(step_y) {
+        let row = y * w;
+        for x in (0..w).step_by(step_x) {
+            let px = pixels[row + x];
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            if r > 12 || g > 12 || b > 12 {
+                non_black += 1;
+            }
+            luma_sum += ((r * 77 + g * 150 + b * 29) >> 8) as u64;
+            total += 1;
+        }
+    }
+    let pct = if total > 0 {
+        (non_black as f64 * 100.0) / (total as f64)
+    } else {
+        0.0
+    };
+    let avg_luma = if total > 0 { luma_sum / total } else { 0 };
+    let ctr = pixels[(h / 2) * w + (w / 2)] & 0x00FF_FFFF;
+    let tl = pixels[0] & 0x00FF_FFFF;
+    format!("non_black={pct:.1}% luma={avg_luma} ctr=#{ctr:06x} tl=#{tl:06x}")
+}
+
+/// Parse `/sys/kernel/debug/dri/0/framebuffer` into `fb_id -> (owner, size, format)`.
+pub(crate) fn parse_dri_fb_owners(
+    raw: &str,
+) -> std::collections::HashMap<u32, (String, String, String)> {
+    let mut map = std::collections::HashMap::new();
+    let mut cur_id: Option<u32> = None;
+    let mut owner = String::new();
+    let mut size = String::new();
+    let mut fmt = String::new();
+
+    let flush = |map: &mut std::collections::HashMap<u32, (String, String, String)>,
+                 cur_id: &mut Option<u32>,
+                 owner: &mut String,
+                 size: &mut String,
+                 fmt: &mut String| {
+        if let Some(id) = cur_id.take() {
+            map.insert(
+                id,
+                (
+                    std::mem::take(owner),
+                    std::mem::take(size),
+                    std::mem::take(fmt),
+                ),
+            );
+        } else {
+            owner.clear();
+            size.clear();
+            fmt.clear();
+        }
+    };
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("framebuffer[") {
+            flush(&mut map, &mut cur_id, &mut owner, &mut size, &mut fmt);
+            if let Some(id_str) = rest.split(']').next() {
+                cur_id = id_str.parse::<u32>().ok();
+            }
+        } else if let Some(val) = t.strip_prefix("allocated by =") {
+            owner = val
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string();
+        } else if let Some(val) = t.strip_prefix("format=") {
+            fmt = val.split_whitespace().next().unwrap_or("").to_string();
+        } else if let Some(val) = t.strip_prefix("size=") {
+            size = val.trim().to_string();
+        }
+    }
+    flush(&mut map, &mut cur_id, &mut owner, &mut size, &mut fmt);
+    map
+}
+
+/// Parse `/sys/kernel/debug/dri/0/state` (plus optional `framebuffer` table) into a compact
+/// single-line summary showing active CRTCs and every active plane's `fb_id` and owner.
+pub(crate) fn parse_dri_state_summary(state_raw: &str, fb_raw: Option<&str>) -> String {
+    let fb_map = fb_raw.map(parse_dri_fb_owners).unwrap_or_default();
+
+    enum Section {
+        None,
+        Plane {
+            name: String,
+            crtc: String,
+            fb_id: Option<u32>,
+            owner: String,
+            size: String,
+            fmt: String,
+        },
+        Crtc {
+            name: String,
+            enable: Option<u8>,
+            active: Option<u8>,
+            mode: String,
+        },
+    }
+
+    let mut crtcs: Vec<String> = Vec::new();
+    let mut planes: Vec<String> = Vec::new();
+    let mut cur = Section::None;
+
+    let flush = |cur: &mut Section,
+                 crtcs: &mut Vec<String>,
+                 planes: &mut Vec<String>,
+                 fb_map: &std::collections::HashMap<u32, (String, String, String)>| {
+        match std::mem::replace(cur, Section::None) {
+            Section::None => {}
+            Section::Plane {
+                name,
+                crtc,
+                fb_id,
+                mut owner,
+                mut size,
+                mut fmt,
+            } => {
+                if let Some(id) = fb_id.filter(|&id| id != 0) {
+                    if let Some((fo, fs, ff)) = fb_map.get(&id) {
+                        if owner.is_empty() {
+                            owner = fo.clone();
+                        }
+                        if size.is_empty() {
+                            size = fs.clone();
+                        }
+                        if fmt.is_empty() {
+                            fmt = ff.clone();
+                        }
+                    }
+                    let o = if owner.is_empty() { "?" } else { owner.as_str() };
+                    let s = if size.is_empty() { "?" } else { size.as_str() };
+                    let f = if fmt.is_empty() { "?" } else { fmt.as_str() };
+                    let c = if crtc.is_empty() { "?" } else { crtc.as_str() };
+                    planes.push(format!("{name}({c}):fb={id}[owner={o},{s},{f}]"));
+                }
+            }
+            Section::Crtc {
+                name,
+                enable,
+                active,
+                mode,
+            } => {
+                if enable == Some(1) || active == Some(1) {
+                    let en = enable.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+                    let act = active.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+                    let m = if mode.is_empty() { "?" } else { mode.as_str() };
+                    crtcs.push(format!("{name}:en={en},act={act},mode={m}"));
+                }
+            }
+        }
+    };
+
+    for line in state_raw.lines() {
+        let is_top = !line.starts_with('\t') && !line.starts_with(' ');
+        let t = line.trim();
+        if is_top {
+            flush(&mut cur, &mut crtcs, &mut planes, &fb_map);
+            if t.starts_with("plane[") {
+                let name = t
+                    .split_once("]:")
+                    .map(|(_, r)| r.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(t)
+                    .to_string();
+                cur = Section::Plane {
+                    name,
+                    crtc: String::new(),
+                    fb_id: None,
+                    owner: String::new(),
+                    size: String::new(),
+                    fmt: String::new(),
+                };
+            } else if t.starts_with("crtc[") {
+                let name = t
+                    .split_once("]:")
+                    .map(|(_, r)| r.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(t)
+                    .to_string();
+                cur = Section::Crtc {
+                    name,
+                    enable: None,
+                    active: None,
+                    mode: String::new(),
+                };
+            }
+            continue;
+        }
+        match &mut cur {
+            Section::Plane {
+                crtc,
+                fb_id,
+                owner,
+                size,
+                fmt,
+                ..
+            } => {
+                if let Some(v) = t.strip_prefix("crtc=") {
+                    *crtc = v.trim().to_string();
+                } else if let Some(v) = t.strip_prefix("fb=") {
+                    *fb_id = v.trim().parse::<u32>().ok();
+                } else if let Some(v) = t.strip_prefix("allocated by =") {
+                    *owner = v
+                        .trim()
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .to_string();
+                } else if let Some(v) = t.strip_prefix("size=") {
+                    *size = v.trim().to_string();
+                } else if let Some(v) = t.strip_prefix("format=") {
+                    *fmt = v.split_whitespace().next().unwrap_or("").to_string();
+                }
+            }
+            Section::Crtc {
+                enable,
+                active,
+                mode,
+                ..
+            } => {
+                if let Some(v) = t.strip_prefix("enable=") {
+                    *enable = v.trim().parse::<u8>().ok();
+                } else if let Some(v) = t.strip_prefix("active=") {
+                    *active = v.trim().parse::<u8>().ok();
+                } else if let Some(v) = t.strip_prefix("mode:") {
+                    if let Some(start) = v.find('"') {
+                        if let Some(end) = v[start + 1..].find('"') {
+                            *mode = v[start + 1..start + 1 + end].to_string();
+                        }
+                    }
+                }
+            }
+            Section::None => {}
+        }
+    }
+    flush(&mut cur, &mut crtcs, &mut planes, &fb_map);
+
+    let crtc_str = if crtcs.is_empty() {
+        "NONE".to_string()
+    } else {
+        crtcs.join(";")
+    };
+    let plane_str = if planes.is_empty() {
+        "NONE".to_string()
+    } else {
+        planes.join(";")
+    };
+    format!("crtc=[{crtc_str}] planes=[{plane_str}]")
+}
+
+fn read_monotonic_secs() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        if rc == 0 {
+            return ts.tv_sec as f64 + (ts.tv_nsec as f64 / 1_000_000_000.0);
+        }
+    }
+    0.0
+}
+
+fn read_display_hw_snapshot() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let mut dri = "dri=unmounted".to_string();
+        for dir in ["/sys/kernel/debug/dri/0", "/sys/kernel/debug/dri/1"] {
+            let state_path = format!("{dir}/state");
+            if let Ok(state_raw) = std::fs::read_to_string(&state_path) {
+                let fb_raw = std::fs::read_to_string(format!("{dir}/framebuffer")).ok();
+                dri = parse_dri_state_summary(&state_raw, fb_raw.as_deref());
+                break;
+            }
+        }
+
+        let fb0_blank = std::fs::read_to_string("/sys/class/graphics/fb0/blank")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "n/a".to_string());
+
+        let mut bl = "n/a".to_string();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                let bri = std::fs::read_to_string(p.join("brightness"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "?".into());
+                let pwr = std::fs::read_to_string(p.join("bl_power"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "?".into());
+                bl = format!("{bri}/pwr={pwr}");
+                break;
+            }
+        }
+
+        let mut conns: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("card0-") {
+                    continue;
+                }
+                let p = ent.path();
+                let status = std::fs::read_to_string(p.join("status"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if status == "connected" {
+                    let en = std::fs::read_to_string(p.join("enabled"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| "?".into());
+                    let dpms = std::fs::read_to_string(p.join("dpms"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| "?".into());
+                    let short = name.strip_prefix("card0-").unwrap_or(&name);
+                    conns.push(format!("{short}:en={en},dpms={dpms}"));
+                }
+            }
+        }
+        let conn_str = if conns.is_empty() {
+            "none".to_string()
+        } else {
+            conns.join(";")
+        };
+
+        format!("{dri} fb0_blank={fb0_blank} bl={bl} conn=[{conn_str}]")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "non-linux".to_string()
+    }
+}
+
+/// Emit a monotonic-timestamped display pipeline checkpoint to both `stderr` and `/dev/kmsg`
+/// (interleaved directly with kernel `dmesg` timestamps) showing the active CRTC, plane `FB_ID`,
+/// framebuffer owner, backlight, and connector DPMS state.
+pub(crate) fn trace_display_state(stage: &str, detail: &str) {
+    if std::env::var("FLUXUI_DISPLAY_TRACE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let t = read_monotonic_secs();
+    let pid = std::process::id();
+    let hw = read_display_hw_snapshot();
+    let line = if detail.is_empty() {
+        format!("FluxUI disp_trace [t={t:.3}s pid={pid} stage={stage}] {hw}")
+    } else {
+        format!("FluxUI disp_trace [t={t:.3}s pid={pid} stage={stage}] {detail} | {hw}")
+    };
+    eprintln!("{line}");
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        if let Ok(mut kmsg) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+            let _ = writeln!(kmsg, "<6>{line}");
+        }
+    }
+}
+
 /// Lightweight per-stage startup timing breakdown from `main()` entry to first visible UI frame.
 pub(crate) struct BootTiming {
     proc_t0: Instant,
@@ -1477,5 +1846,92 @@ mod tests {
             Some(&samples[..])
         );
         assert!(super::decode_pcm_wav_44100_stereo(b"not a wav").is_none());
+    }
+}
+
+#[cfg(test)]
+mod display_trace_tests {
+    use super::{parse_dri_fb_owners, parse_dri_state_summary, summarize_argb_frame};
+
+    #[test]
+    fn summarize_argb_frame_distinguishes_black_and_visible_content() {
+        let black = vec![0xFF00_0000u32; 64 * 48];
+        let s_black = summarize_argb_frame(&black, 64, 48);
+        assert!(s_black.contains("non_black=0.0%"));
+        assert!(s_black.contains("luma=0"));
+        assert!(s_black.contains("ctr=#000000"));
+
+        let mut bright = vec![0xFF10_2030u32; 64 * 48];
+        bright[24 * 64 + 32] = 0xFFFF_8040;
+        let s_bright = summarize_argb_frame(&bright, 64, 48);
+        assert!(s_bright.contains("non_black=100.0%"));
+        assert!(s_bright.contains("ctr=#ff8040"));
+        assert!(s_bright.contains("tl=#102030"));
+    }
+
+    #[test]
+    fn parse_dri_state_extracts_active_crtc_plane_and_fb_owner() {
+        let state = "\
+plane[57]: Smart0-win0
+\tcrtc=video_port0
+\tfb=123
+\t\tallocated by = [fbcon]
+\t\tformat=XR24 little-endian (0x34325258)
+\t\tsize=1024x768
+plane[60]: Esmart0-win0
+\tcrtc=(null)
+\tfb=0
+crtc[74]: video_port0
+\tenable=1
+\tactive=1
+\tmode: \"1024x768\": 60 65000 1024
+";
+        let summary = parse_dri_state_summary(state, None);
+        assert_eq!(
+            summary,
+            "crtc=[video_port0:en=1,act=1,mode=1024x768] planes=[Smart0-win0(video_port0):fb=123[owner=fbcon,1024x768,XR24]]"
+        );
+    }
+
+    #[test]
+    fn parse_dri_state_falls_back_to_framebuffer_table_and_detects_empty_planes() {
+        let fb_table = "\
+framebuffer[140]:
+\tallocated by = [fluxui]
+\tformat=AR24 little-endian (0x34325241)
+\tsize=1024x768
+";
+        let owners = parse_dri_fb_owners(fb_table);
+        assert_eq!(
+            owners.get(&140),
+            Some(&("fluxui".to_string(), "1024x768".to_string(), "AR24".to_string()))
+        );
+
+        let state_fb_lookup = "\
+plane[57]: Smart0-win0
+\tcrtc=video_port0
+\tfb=140
+crtc[74]: video_port0
+\tenable=1
+\tactive=1
+\tmode: \"1024x768\": 60 65000 1024
+";
+        assert_eq!(
+            parse_dri_state_summary(state_fb_lookup, Some(fb_table)),
+            "crtc=[video_port0:en=1,act=1,mode=1024x768] planes=[Smart0-win0(video_port0):fb=140[owner=fluxui,1024x768,AR24]]"
+        );
+
+        let state_blank = "\
+plane[57]: Smart0-win0
+\tcrtc=(null)
+\tfb=0
+crtc[74]: video_port0
+\tenable=1
+\tactive=0
+";
+        assert_eq!(
+            parse_dri_state_summary(state_blank, None),
+            "crtc=[video_port0:en=1,act=0,mode=?] planes=[NONE]"
+        );
     }
 }

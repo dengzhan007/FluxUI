@@ -507,6 +507,7 @@ impl SdlVideo {
             let init: Symbol<InitFn> = sdl
                 .get(b"SDL_Init\0")
                 .map_err(|e| format!("SDL_Init missing: {e}"))?;
+            crate::ui::boot_fx::trace_display_state("before_sdl_init", "");
             // Defer SDL_INIT_JOYSTICK until evdev fallback is actually needed:
             // on handheld hardware evdev handles all input directly, avoiding
             // SDL joystick udev/sysfs probing during boot.
@@ -514,6 +515,10 @@ impl SdlVideo {
                 return Err(format!("SDL_Init failed: {}", Self::get_error(&sdl)));
             }
             let sdl_init_ms = sdl_init_t0.elapsed().as_millis() as u64;
+            crate::ui::boot_fx::trace_display_state(
+                "after_sdl_init",
+                &format!("sdl_init_ms={sdl_init_ms}"),
+            );
 
             let win_ctx_t0 = Instant::now();
             if let Ok(show_cursor) = sdl.get::<ShowCursorFn>(b"SDL_ShowCursor\0") {
@@ -563,11 +568,19 @@ impl SdlVideo {
                 if w.is_null() {
                     continue;
                 }
+                crate::ui::boot_fx::trace_display_state(
+                    "after_create_window",
+                    &format!("try_gles={try_major}"),
+                );
                 let ctx = create_ctx(w);
                 if !ctx.is_null() {
                     window = w;
                     gl_ctx = ctx;
                     active_gles_major = try_major as u32;
+                    crate::ui::boot_fx::trace_display_state(
+                        "after_gl_context",
+                        &format!("gles={try_major}"),
+                    );
                     break;
                 }
                 eprintln!(
@@ -618,6 +631,10 @@ impl SdlVideo {
                 Some(gl_get_proc_address),
             )?;
             let gles_timing = gles.init_timing();
+            crate::ui::boot_fx::trace_display_state(
+                "after_gles_init",
+                &format!("win={win_w}x{win_h}"),
+            );
 
             type SwapWindowFn = unsafe extern "C" fn(*mut c_void);
             let swap_window = *sdl
@@ -640,8 +657,19 @@ impl SdlVideo {
                 let handoff_t1 = Instant::now();
                 call_gl_finish();
                 let handoff_t2 = Instant::now();
+                crate::ui::boot_fx::trace_display_state(
+                    "before_handoff_swap",
+                    &format!(
+                        "draw_ms={} tex_ms={tex_ms}",
+                        handoff_t1.duration_since(handoff_t0).as_millis()
+                    ),
+                );
                 (swap_window)(window);
                 let handoff_t3 = Instant::now();
+                crate::ui::boot_fx::trace_display_state(
+                    "after_handoff_swap",
+                    &format!("swap_ms={}", handoff_t3.duration_since(handoff_t2).as_millis()),
+                );
                 (
                     handoff_t1.duration_since(handoff_t0).as_millis() as u64,
                     clr_ms,
@@ -997,9 +1025,13 @@ impl SdlVideo {
                 target.gles.draw_crossfade_step(eased, self.ui_color);
                 if first_step {
                     call_gl_finish();
+                    crate::ui::boot_fx::trace_display_state("before_crossfade_first_swap", "");
+                    (target.swap_window)(target.window);
+                    crate::ui::boot_fx::trace_display_state("after_crossfade_first_swap", "");
                     first_step = false;
+                } else {
+                    (target.swap_window)(target.window);
                 }
-                (target.swap_window)(target.window);
             }
             if progress >= 1.0 {
                 break;
