@@ -919,6 +919,7 @@ impl BootTiming {
         }
         self.emitted = true;
         let uptime_ui = read_linux_uptime_ms();
+        mark_boot_first_frame(uptime_ui);
         let total_ms = self.proc_t0.elapsed().as_millis() as u64;
         let fmt_opt = |v: Option<u64>| {
             v.map(|ms| format!("{ms}ms"))
@@ -1031,9 +1032,41 @@ pub(crate) fn emit_boot_timing_detail(
     );
 }
 
+const DEFAULT_BOOT_FIRST_FRAME_PATH: &str = "/run/boot-first-frame";
+
+/// Atomically write `/run/boot-first-frame` once per boot so `baseos-init`
+/// (`spawn_deferred_services`) and `frontend-session` (`start_post_first_frame_tasks`)
+/// release deferred background services and boot-log writes right after frame 1.
+pub(crate) fn write_boot_first_frame_marker_to(path: &Path, uptime_ms: Option<u64>) {
+    if path.exists() {
+        return;
+    }
+    let content = match uptime_ms {
+        Some(ms) => format!("{:.2}\n", ms as f64 / 1000.0),
+        None => "1\n".to_string(),
+    };
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, content.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+pub(crate) fn mark_boot_first_frame(uptime_ms: Option<u64>) {
+    #[cfg(target_os = "linux")]
+    {
+        write_boot_first_frame_marker_to(Path::new(DEFAULT_BOOT_FIRST_FRAME_PATH), uptime_ms);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = uptime_ms;
+    }
+}
+
 #[cfg(test)]
 mod timing_tests {
-    use super::parse_proc_uptime_ms;
+    use super::{parse_proc_uptime_ms, write_boot_first_frame_marker_to};
 
     #[test]
     fn parse_proc_uptime_ms_handles_valid_and_invalid_inputs() {
@@ -1043,6 +1076,31 @@ mod timing_tests {
         assert_eq!(parse_proc_uptime_ms(""), None);
         assert_eq!(parse_proc_uptime_ms("-1.0 0.0"), None);
         assert_eq!(parse_proc_uptime_ms("NaN 0.0"), None);
+    }
+
+    #[test]
+    fn write_boot_first_frame_marker_writes_once_and_formats_seconds() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxui-boot-ff-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let p1 = dir.join("boot-first-frame");
+        write_boot_first_frame_marker_to(&p1, Some(2340));
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "2.34\n");
+        // Idempotent across respawns: must not overwrite an existing cold-boot marker.
+        write_boot_first_frame_marker_to(&p1, Some(9990));
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "2.34\n");
+
+        let p2 = dir.join("boot-first-frame-fallback");
+        write_boot_first_frame_marker_to(&p2, None);
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "1\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
