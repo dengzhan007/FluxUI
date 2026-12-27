@@ -2826,7 +2826,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             &self,
             argb: &[u32],
             color: DisplayColorUniforms,
-        ) -> Result<(u64, u64, u64, u64), String> {
+        ) -> Result<(u64, u64, u64, u64, u64, u64), String> {
             if argb.len() < (self.width * self.height) as usize {
                 return Err("framebuffer smaller than texture dimensions".into());
             }
@@ -2845,6 +2845,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let idx = self.tex_idx.get();
             self.tex_idx.set(idx ^ 1);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
+            let t_bind = std::time::Instant::now();
+
             (self.gl.tex_image_2d)(
                 GL_TEXTURE_2D,
                 0,
@@ -2870,6 +2872,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 t2.duration_since(t1).as_millis() as u64,
                 t3.duration_since(t2).as_millis() as u64,
                 t4.duration_since(t3).as_millis() as u64,
+                t_bind.duration_since(t2).as_micros() as u64,
+                t3.duration_since(t_bind).as_micros() as u64,
             ))
         }
 
