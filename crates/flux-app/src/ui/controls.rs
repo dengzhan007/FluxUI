@@ -111,6 +111,8 @@ pub fn apply_controls(
         ly: raw.ly,
         rx: raw.rx,
         ry: raw.ry,
+        l2_analog: raw.l2_analog,
+        r2_analog: raw.r2_analog,
         ..JoypadState::default()
     };
 
