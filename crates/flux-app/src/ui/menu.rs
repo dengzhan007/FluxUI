@@ -66,6 +66,7 @@ pub enum SysMenuItem {
     // 1. 画面 (Display)
     Brightness,
     BlueLight,
+    AutoRefreshRate,
     AspectRatio,
     ShaderFilter,
     FrameBlend,
@@ -128,6 +129,7 @@ impl SysMenuItem {
         match self {
             Self::Brightness => "屏幕亮度",
             Self::BlueLight => "护眼蓝光过滤",
+            Self::AutoRefreshRate => "自动切换刷新率",
             Self::AspectRatio => "画面比例",
             Self::ShaderFilter => "画面着色器",
             Self::FrameBlend => "GPU 帧混合",
@@ -204,6 +206,7 @@ impl SysMenuItem {
             SysCategory::Display => vec![
                 Self::Brightness,
                 Self::BlueLight,
+                Self::AutoRefreshRate,
                 Self::AspectRatio,
                 Self::ShaderFilter,
                 Self::FrameBlend,

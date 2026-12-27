@@ -166,6 +166,7 @@ impl Drop for ActivePlatformGuard {
             .map(flux_mod::UserPrefs::load)
             .unwrap_or_else(|| self.fallback_prefs.clone());
         let _ = flux_web::fan::apply_fan_for_user(&prefs, None);
+        hwctrl::reset_panel_refresh();
     }
 }
 
@@ -332,6 +333,7 @@ fn enter_menu_sleep(
     if let Some(sess) = suspended_session {
         persist_sram_for_suspended(sess);
     }
+    hwctrl::reset_panel_refresh();
     hwctrl::set_backlight_off();
     hwctrl::apply_perf_profile_for_context(
         state.user_prefs.perf_profile,
@@ -904,6 +906,7 @@ pub fn run_ui(
                     state.suspended_game = None;
                 }
                 audio.pause_and_release();
+                hwctrl::reset_panel_refresh();
                 drop(sdl_slot.take());
                 return Ok(());
             }
@@ -1380,6 +1383,7 @@ pub fn run_ui(
                         state.suspended_game = None;
                     }
                     audio.pause_and_release();
+                    hwctrl::reset_panel_refresh();
                     drop(sdl_slot.take());
                     return Ok(());
                 }
@@ -1491,6 +1495,7 @@ pub fn run_ui(
                                     state.suspended_game = None;
                                 }
                                 audio.pause_and_release();
+                                hwctrl::reset_panel_refresh();
                                 drop(sdl_slot.take());
                                 if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
                                     eprintln!("FluxUI reboot error: {err}");
@@ -1506,6 +1511,7 @@ pub fn run_ui(
                                     state.suspended_game = None;
                                 }
                                 audio.pause_and_release();
+                                hwctrl::reset_panel_refresh();
                                 drop(sdl_slot.take());
                                 if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
                                     eprintln!("FluxUI poweroff error: {err}");
@@ -1545,6 +1551,7 @@ pub fn run_ui(
                                     state.suspended_game = None;
                                 }
                                 audio.pause_and_release();
+                                hwctrl::reset_panel_refresh();
                                 drop(sdl_slot.take());
                                 if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
                                     eprintln!("FluxUI usb-storage reboot error: {err}");
@@ -2575,6 +2582,15 @@ pub fn run_ui(
                                         .as_mut()
                                         .unwrap()
                                         .set_display_color(state.display_color_uniforms(None));
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::AutoRefreshRate => {
+                                    state.user_prefs.auto_refresh_rate =
+                                        !state.user_prefs.auto_refresh_rate;
+                                    state.save_user_prefs();
+                                    if !state.user_prefs.auto_refresh_rate {
+                                        hwctrl::reset_panel_refresh();
+                                    }
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::AspectRatio => {
@@ -4399,12 +4415,16 @@ fn launch_game_now_opts(
         &FastResumeEntry::new(&platform.id, &game.rom_path, &game.title, runner_tier),
     );
     apply_ingame_led_state(led, &state.user_prefs, &plan.led_color);
+    if state.user_prefs.auto_refresh_rate {
+        let _ = hwctrl::apply_panel_refresh_for_game(&platform.id, &game.rom_path, None);
+    }
     let res = execute_launch_plan_cancellable_with_opts(
         &plan,
         &NoopCloudHook,
         Some(&force_exit),
         auto_state_opts,
     );
+    hwctrl::reset_panel_refresh();
     if fast_resume_mode {
         clear_attempting(&default_fast_resume_dir());
     }

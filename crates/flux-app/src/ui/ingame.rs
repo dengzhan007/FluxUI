@@ -821,6 +821,7 @@ fn run_ingame_sleep(
     game_perf_override: Option<flux_mod::PerfProfile>,
     core: &LibretroCore,
     sram_path: &Path,
+    rom_path: &Path,
     axis_state: &mut (i8, i8),
     paused: bool,
     fast_forward: bool,
@@ -838,6 +839,7 @@ fn run_ingame_sleep(
         &platform.id,
         super::hwctrl::PerfContext::Sleep,
     );
+    super::hwctrl::reset_panel_refresh();
     super::hwctrl::set_backlight_off();
     let led = flux_led::LedClient::from_env();
     led.brightness(0);
@@ -898,6 +900,13 @@ fn run_ingame_sleep(
         &platform.id,
         wake_ctx,
     );
+    if state.user_prefs.auto_refresh_rate {
+        let _ = super::hwctrl::apply_panel_refresh_for_game(
+            &platform.id,
+            rom_path,
+            Some(core.fps()),
+        );
+    }
     if state.user_prefs.led_enabled && !state.user_prefs.led_off_in_game {
         led.brightness(state.user_prefs.effective_led_brightness());
         let lcol = state.active_led_color().to_string();
@@ -1204,6 +1213,13 @@ pub fn run_ingame_loop_with_prewarm(
         init_perf_ctx,
     );
 
+    if state.user_prefs.auto_refresh_rate {
+        let _ = super::hwctrl::apply_panel_refresh_for_game(
+            &platform.id,
+            &game.rom_path,
+            Some(core.fps()),
+        );
+    }
     let is_hw_render = core.is_hw_render();
     let anim_speed = state.effective_anim_speed();
     let fx_style = super::page_fx::LaunchTransitionStyle::for_platform_category(platform.category);
@@ -1379,6 +1395,7 @@ pub fn run_ingame_loop_with_prewarm(
                     state.user_prefs.game_perf_override(&rom_perf_key),
                     core,
                     &sram_path,
+                    &game.rom_path,
                     &mut axis_state,
                     paused,
                     session.fast_forward,
@@ -1496,6 +1513,7 @@ pub fn run_ingame_loop_with_prewarm(
                                         state.user_prefs.game_perf_override(&rom_perf_key),
                                         core,
                                         &sram_path,
+                                        &game.rom_path,
                                         &mut axis_state,
                                         paused,
                                         session.fast_forward,
@@ -3458,6 +3476,7 @@ pub fn run_ingame_loop_with_prewarm(
     } else {
         sdl.reset_gl_state();
     }
+    super::hwctrl::reset_panel_refresh();
     if matches!(res, Ok(InGameExit::Exited | InGameExit::Suspended)) && !is_hw_render {
         let exit_speed = state.effective_anim_speed();
         if super::page_fx::launch_transition_duration_ms(exit_speed) > 0 {

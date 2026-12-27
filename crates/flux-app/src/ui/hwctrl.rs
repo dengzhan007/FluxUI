@@ -5,6 +5,7 @@
 //! - Linux S3 Suspend-to-RAM (`mem` / `deep`) ultra-low-power standby with graceful fallback
 //! - Power supply / charging detection so idle auto-sleep preserves USB/ADB while charging
 //! - CPU/GPU frequency & governor status reader for Web UI
+//! - RK3562 MIPI-DSI panel dynamic refresh-rate control (`/sys/kernel/baseos_panel/`)
 
 use flux_mod::PerfProfile;
 use std::fs;
@@ -13,6 +14,380 @@ use std::sync::Mutex;
 
 /// `(profile, is_sleep)` cache so dedicated `Sleep` (`powersave` min OPP) never collides with `PowerSave`.
 static LAST_APPLIED_STATE: Mutex<Option<(PerfProfile, bool)>> = Mutex::new(None);
+
+const DEFAULT_PANEL_REFRESH_ROOT: &str = "/sys/kernel/baseos_panel";
+const DEFAULT_PANEL_REFRESH_CONF: &str = "/data/baseos/panel-refresh.conf";
+pub const DEFAULT_PANEL_STOCK_MHZ: u32 = 59_851;
+pub const DEFAULT_PANEL_SAFE_MIN_MHZ: u32 = 49_500;
+pub const DEFAULT_PANEL_SAFE_MAX_MHZ: u32 = 60_500;
+pub const PANEL_STOCK_TOLERANCE_MHZ: u32 = 50;
+
+/// Last applied non-stock panel refresh rate (in mHz), or `None` when at stock / unknown.
+static LAST_PANEL_REFRESH_MHZ: Mutex<Option<u32>> = Mutex::new(None);
+
+pub fn panel_refresh_root() -> PathBuf {
+    std::env::var_os("FLUXUI_PANEL_REFRESH_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PANEL_REFRESH_ROOT))
+}
+
+pub fn panel_refresh_conf_path() -> PathBuf {
+    std::env::var_os("FLUXUI_PANEL_REFRESH_CONF")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PANEL_REFRESH_CONF))
+}
+
+pub fn is_panel_refresh_supported_in(root: &Path) -> bool {
+    root.join("refresh_mhz").exists() && root.join("reset").exists()
+}
+
+#[allow(dead_code)]
+pub fn is_panel_refresh_supported() -> bool {
+    is_panel_refresh_supported_in(&panel_refresh_root())
+}
+
+fn read_sysfs_u32(path: &Path) -> Option<u32> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Read `(stock_mhz, safe_min_mhz, safe_max_mhz)` from sysfs + optional calibrated
+/// `/data/baseos/panel-refresh.conf` (`SAFE_MIN_MHZ=...`, `SAFE_MAX_MHZ=...`).
+/// Calibrated conf bounds take precedence over kernel defaults when valid.
+pub fn read_panel_refresh_bounds_in(root: &Path, conf_path: &Path) -> (u32, u32, u32) {
+    let stock = read_sysfs_u32(&root.join("stock_mhz")).unwrap_or(DEFAULT_PANEL_STOCK_MHZ);
+    let mut safe_min =
+        read_sysfs_u32(&root.join("safe_min_mhz")).unwrap_or(DEFAULT_PANEL_SAFE_MIN_MHZ);
+    let mut safe_max =
+        read_sysfs_u32(&root.join("safe_max_mhz")).unwrap_or(DEFAULT_PANEL_SAFE_MAX_MHZ);
+
+    if let Ok(raw) = fs::read_to_string(conf_path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                let val_str = v.trim().trim_matches('"').trim_matches('\'');
+                if let Ok(val) = val_str.parse::<u32>() {
+                    if key == "SAFE_MIN_MHZ" && val >= 45_000 {
+                        safe_min = val;
+                    } else if key == "SAFE_MAX_MHZ" && val <= 66_500 {
+                        safe_max = val;
+                    }
+                }
+            }
+        }
+    }
+
+    if safe_min > safe_max {
+        safe_min = DEFAULT_PANEL_SAFE_MIN_MHZ;
+        safe_max = DEFAULT_PANEL_SAFE_MAX_MHZ;
+    }
+    (stock, safe_min, safe_max)
+}
+
+/// Detect common No-Intro / Redump / GoodTools PAL region tags in a ROM filename.
+pub fn is_pal_rom_name(rom_path: &Path) -> bool {
+    let Some(name) = rom_path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    const PAL_TOKENS: &[&str] = &[
+        "(e)",
+        "(eu)",
+        "(eur)",
+        "(europe)",
+        "(pal)",
+        "(uk)",
+        "(fr)",
+        "(france)",
+        "(de)",
+        "(germany)",
+        "(es)",
+        "(spain)",
+        "(it)",
+        "(italy)",
+        "(nl)",
+        "(netherlands)",
+        "(se)",
+        "(sweden)",
+        "(au)",
+        "(australia)",
+        "[e]",
+        "[pal]",
+    ];
+    PAL_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+/// Native platform refresh rate in millihertz (mHz) when exact core FPS is unavailable
+/// (e.g. external RetroArch or standalone emulators).
+pub fn default_platform_refresh_mhz(platform_id: &str, rom_path: &Path) -> Option<u32> {
+    let pid = platform_id.trim().to_ascii_lowercase();
+    let is_pal = is_pal_rom_name(rom_path);
+    match pid.as_str() {
+        // Handhelds are region-independent
+        "gb" | "gbc" | "gba" => Some(59_727),
+        "nds" => Some(59_826),
+        "psp" => Some(59_940),
+        "ngp" | "ngpc" => Some(60_000),
+        "gg" => Some(59_923),
+        "lynx" => Some(60_000),
+        "ws" | "wsc" => Some(75_470),
+        // Home consoles: PAL 50.000 Hz vs NTSC native
+        "fc" | "nes" | "fds" | "sfc" | "snes" => Some(if is_pal { 50_000 } else { 60_098 }),
+        "md" | "genesis" | "sms" | "segacd" | "sega32x" | "32x" => {
+            Some(if is_pal { 50_000 } else { 59_923 })
+        }
+        "pce" | "pcecd" | "tg16" | "sgx" => Some(59_826),
+        "ps1" | "psx" | "n64" | "dc" | "ss" | "saturn" | "3do" | "ps2" | "gc" | "wii" => {
+            Some(if is_pal { 50_000 } else { 59_940 })
+        }
+        "atari2600" | "atari7800" | "coleco" | "msx" => {
+            Some(if is_pal { 50_000 } else { 59_940 })
+        }
+        "neogeo" | "neogeocd" => Some(59_186),
+        "cps1" | "cps2" | "cps3" => Some(59_637),
+        "fbneo" | "mame" | "naomi" | "atomiswave" | "arcade" => Some(60_000),
+        _ => None,
+    }
+}
+
+/// Resolve the safe target panel refresh rate (in mHz) for a game launch/resume.
+/// Prefers exact `core_fps` when valid (`> 10.0 && < 120.0`), otherwise falls back to
+/// `default_platform_refresh_mhz`. Any target outside `safe_min_mhz..=safe_max_mhz`
+/// falls back safely to `stock_mhz`.
+pub fn resolve_game_refresh_mhz(
+    platform_id: &str,
+    rom_path: &Path,
+    core_fps: Option<f64>,
+    stock_mhz: u32,
+    safe_min_mhz: u32,
+    safe_max_mhz: u32,
+) -> u32 {
+    let raw_target = core_fps
+        .filter(|fps| fps.is_finite() && *fps > 10.0 && *fps < 120.0)
+        .map(|fps| (fps * 1000.0).round() as u32)
+        .or_else(|| default_platform_refresh_mhz(platform_id, rom_path));
+
+    match raw_target {
+        Some(mhz) if mhz >= safe_min_mhz && mhz <= safe_max_mhz => mhz,
+        _ => stock_mhz,
+    }
+}
+
+/// Restore the panel to its exact stock refresh rate (`59.851 Hz`) and cancel any pending revert timer.
+pub fn reset_panel_refresh_in(root: &Path) -> bool {
+    let reset_path = root.join("reset");
+    if !reset_path.exists() {
+        return false;
+    }
+    fs::write(&reset_path, "1\n").is_ok()
+}
+
+/// Apply `target_mhz` to `/sys/kernel/baseos_panel/`.
+/// - Gracefully no-ops (`None`) if the sysfs ABI is absent.
+/// - If `target_mhz` is out of safe bounds or within `PANEL_STOCK_TOLERANCE_MHZ` of `stock_mhz`,
+///   calls `reset` so the panel stays at exact stock VPLL (`59.851 Hz`) and returns `Some(stock_mhz)`.
+/// - Otherwise writes `refresh_mhz` and immediately disarms `revert_ms` (`"0\n"`) so the kernel's
+///   default 7-second safety revert timer does not snap back mid-game.
+pub fn apply_panel_refresh_mhz_in(root: &Path, conf_path: &Path, target_mhz: u32) -> Option<u32> {
+    if !is_panel_refresh_supported_in(root) {
+        return None;
+    }
+    let (stock_mhz, safe_min_mhz, safe_max_mhz) = read_panel_refresh_bounds_in(root, conf_path);
+    if target_mhz < safe_min_mhz
+        || target_mhz > safe_max_mhz
+        || target_mhz.abs_diff(stock_mhz) <= PANEL_STOCK_TOLERANCE_MHZ
+    {
+        let _ = reset_panel_refresh_in(root);
+        return Some(stock_mhz);
+    }
+    if fs::write(root.join("refresh_mhz"), format!("{target_mhz}\n")).is_ok() {
+        let revert_path = root.join("revert_ms");
+        if revert_path.exists() {
+            let _ = fs::write(&revert_path, "0\n");
+        }
+        Some(target_mhz)
+    } else {
+        None
+    }
+}
+
+/// Apply the optimal panel refresh rate for a game launch/resume (deduplicated via `LAST_PANEL_REFRESH_MHZ`).
+pub fn apply_panel_refresh_for_game(
+    platform_id: &str,
+    rom_path: &Path,
+    core_fps: Option<f64>,
+) -> Option<u32> {
+    let root = panel_refresh_root();
+    if !is_panel_refresh_supported_in(&root) {
+        return None;
+    }
+    let conf_path = panel_refresh_conf_path();
+    let (stock_mhz, safe_min_mhz, safe_max_mhz) = read_panel_refresh_bounds_in(&root, &conf_path);
+    let target = resolve_game_refresh_mhz(
+        platform_id,
+        rom_path,
+        core_fps,
+        stock_mhz,
+        safe_min_mhz,
+        safe_max_mhz,
+    );
+    let effective = if target.abs_diff(stock_mhz) <= PANEL_STOCK_TOLERANCE_MHZ {
+        stock_mhz
+    } else {
+        target
+    };
+    let mut guard = LAST_PANEL_REFRESH_MHZ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *guard == Some(effective) {
+        return Some(effective);
+    }
+    let applied = apply_panel_refresh_mhz_in(&root, &conf_path, target);
+    if let Some(val) = applied {
+        *guard = if val == stock_mhz { None } else { Some(val) };
+    }
+    applied
+}
+
+/// Restore stock panel refresh rate (`59.851 Hz`) on return to menu, sleep, or exit.
+pub fn reset_panel_refresh() -> bool {
+    let mut guard = LAST_PANEL_REFRESH_MHZ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    reset_panel_refresh_in(&panel_refresh_root())
+}
+
+#[cfg(test)]
+mod panel_refresh_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_panel_tmp(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fluxui_panel_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detects_pal_roms_and_resolves_platform_and_core_fps_targets() {
+        assert!(is_pal_rom_name(Path::new("/roms/sfc/Super Mario World (Europe).sfc")));
+        assert!(is_pal_rom_name(Path::new("/roms/ps1/Crash Bandicoot (PAL).chd")));
+        assert!(is_pal_rom_name(Path::new("/roms/md/Sonic [E].bin")));
+        assert!(!is_pal_rom_name(Path::new("/roms/sfc/Super Mario World (USA).sfc")));
+        assert!(is_pal_rom_name(Path::new("/roms/gba/Pokemon Emerald (Europe).gba")));
+
+        // Handhelds ignore PAL tag and keep native LCD rate
+        assert_eq!(
+            default_platform_refresh_mhz("gba", Path::new("/roms/gba/Aria (Europe).gba")),
+            Some(59_727)
+        );
+        assert_eq!(
+            default_platform_refresh_mhz("fc", Path::new("/roms/fc/Mario (USA).nes")),
+            Some(60_098)
+        );
+        assert_eq!(
+            default_platform_refresh_mhz("fc", Path::new("/roms/fc/Mario (Europe).nes")),
+            Some(50_000)
+        );
+        assert_eq!(
+            default_platform_refresh_mhz("ps1", Path::new("/roms/ps1/FF7 (USA).chd")),
+            Some(59_940)
+        );
+        assert_eq!(
+            default_platform_refresh_mhz("ps1", Path::new("/roms/ps1/FF7 (EUR).chd")),
+            Some(50_000)
+        );
+
+        // Exact core_fps overrides platform default when within safe bounds
+        assert_eq!(
+            resolve_game_refresh_mhz(
+                "gba",
+                Path::new("/roms/gba/test.gba"),
+                Some(59.7275),
+                59_851,
+                49_500,
+                60_500
+            ),
+            59_728
+        );
+        // Out-of-bounds 75.47 Hz WS/WSC safely falls back to stock_mhz
+        assert_eq!(
+            resolve_game_refresh_mhz(
+                "wsc",
+                Path::new("/roms/wsc/gunpey.wsc"),
+                None,
+                59_851,
+                49_500,
+                60_500
+            ),
+            59_851
+        );
+        // Invalid core_fps (0.0 or NaN) falls back to platform default
+        assert_eq!(
+            resolve_game_refresh_mhz(
+                "sfc",
+                Path::new("/roms/sfc/zelda (USA).sfc"),
+                Some(0.0),
+                59_851,
+                49_500,
+                60_500
+            ),
+            60_098
+        );
+    }
+
+    #[test]
+    fn panel_refresh_sysfs_apply_disarms_revert_honors_conf_and_resets_near_stock() {
+        let tmp = make_panel_tmp("abi");
+        let missing = tmp.join("nonexistent");
+        assert!(!is_panel_refresh_supported_in(&missing));
+        assert_eq!(apply_panel_refresh_mhz_in(&missing, &tmp.join("none.conf"), 50_000), None);
+        assert!(!reset_panel_refresh_in(&missing));
+
+        let sysfs = tmp.join("baseos_panel");
+        fs::create_dir_all(&sysfs).unwrap();
+        fs::write(sysfs.join("stock_mhz"), "59851\n").unwrap();
+        fs::write(sysfs.join("safe_min_mhz"), "49500\n").unwrap();
+        fs::write(sysfs.join("safe_max_mhz"), "60500\n").unwrap();
+        fs::write(sysfs.join("refresh_mhz"), "59851\n").unwrap();
+        fs::write(sysfs.join("revert_ms"), "7000\n").unwrap();
+        fs::write(sysfs.join("reset"), "0\n").unwrap();
+
+        let conf = tmp.join("panel-refresh.conf");
+        fs::write(&conf, "# calibrated\nSAFE_MIN_MHZ=48000\nSAFE_MAX_MHZ=62000\n").unwrap();
+
+        assert!(is_panel_refresh_supported_in(&sysfs));
+        assert_eq!(read_panel_refresh_bounds_in(&sysfs, &conf), (59_851, 48_000, 62_000));
+
+        // Non-stock rate within calibrated conf bounds writes refresh_mhz and disarms revert_ms
+        assert_eq!(apply_panel_refresh_mhz_in(&sysfs, &conf, 50_000), Some(50_000));
+        assert_eq!(fs::read_to_string(sysfs.join("refresh_mhz")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(sysfs.join("revert_ms")).unwrap().trim(), "0");
+
+        // Rate within 50 mHz of stock (59826 vs 59851) calls reset instead of tweaking VPLL
+        assert_eq!(apply_panel_refresh_mhz_in(&sysfs, &conf, 59_826), Some(59_851));
+        assert_eq!(fs::read_to_string(sysfs.join("reset")).unwrap().trim(), "1");
+
+        // Out-of-bounds rate (75000) falls back to reset / stock
+        fs::write(sysfs.join("reset"), "0\n").unwrap();
+        assert_eq!(apply_panel_refresh_mhz_in(&sysfs, &conf, 75_000), Some(59_851));
+        assert_eq!(fs::read_to_string(sysfs.join("reset")).unwrap().trim(), "1");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerfContext {

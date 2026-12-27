@@ -2389,6 +2389,10 @@ pub struct UserPrefs {
     pub browse_mode: BrowseMode,
     #[serde(default)]
     pub display_color: DisplayColorPrefs,
+    /// Automatically switch the RK3562 LCD refresh rate to match each game/platform's
+    /// native FPS (50 / 59.727 / 60.098 Hz, etc.) via `/sys/kernel/baseos_panel/`.
+    #[serde(default = "default_enabled")]
+    pub auto_refresh_rate: bool,
     /// PWM fan mode, multi-preset custom profiles, perf matching, and per-platform overrides.
     #[serde(default)]
     pub fan: FanPrefs,
@@ -2480,6 +2484,7 @@ impl Default for UserPrefs {
             platform_aspect: BTreeMap::new(),
             browse_mode: BrowseMode::Flat,
             display_color: DisplayColorPrefs::default(),
+            auto_refresh_rate: true,
             fan: FanPrefs::default(),
             fast_resume: true,
             auto_load_state: true,
@@ -3161,6 +3166,7 @@ PS1 = "#22D3EE"
                 handheld_color: HandheldColorMode::Gba,
                 gb_palette: GbPalette::DmgGreen,
             },
+            auto_refresh_rate: false,
             fan,
             game_cores,
             game_controls,
@@ -3181,6 +3187,8 @@ PS1 = "#22D3EE"
         assert_eq!(loaded.last_platform_id.as_deref(), Some("psp"));
         assert_eq!(loaded.display_color.blue_light, BlueLightFilter::Medium);
         assert_eq!(loaded.display_color.gb_palette, GbPalette::DmgGreen);
+        assert!(UserPrefs::default().auto_refresh_rate);
+        assert!(!loaded.auto_refresh_rate);
         assert_eq!(loaded.fan.mode, FanMode::CustomCurve);
         assert_eq!(loaded.fan.curve.len(), 3);
         assert_eq!(loaded.fan.custom_presets.len(), 1);
