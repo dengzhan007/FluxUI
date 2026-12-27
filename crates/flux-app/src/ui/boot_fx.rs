@@ -1848,3 +1848,90 @@ mod tests {
         assert!(super::decode_pcm_wav_44100_stereo(b"not a wav").is_none());
     }
 }
+
+#[cfg(test)]
+mod display_trace_tests {
+    use super::{parse_dri_fb_owners, parse_dri_state_summary, summarize_argb_frame};
+
+    #[test]
+    fn summarize_argb_frame_distinguishes_black_and_visible_content() {
+        let black = vec![0xFF00_0000u32; 64 * 48];
+        let s_black = summarize_argb_frame(&black, 64, 48);
+        assert!(s_black.contains("non_black=0.0%"));
+        assert!(s_black.contains("luma=0"));
+        assert!(s_black.contains("ctr=#000000"));
+
+        let mut bright = vec![0xFF10_2030u32; 64 * 48];
+        bright[24 * 64 + 32] = 0xFFFF_8040;
+        let s_bright = summarize_argb_frame(&bright, 64, 48);
+        assert!(s_bright.contains("non_black=100.0%"));
+        assert!(s_bright.contains("ctr=#ff8040"));
+        assert!(s_bright.contains("tl=#102030"));
+    }
+
+    #[test]
+    fn parse_dri_state_extracts_active_crtc_plane_and_fb_owner() {
+        let state = "\
+plane[57]: Smart0-win0
+\tcrtc=video_port0
+\tfb=123
+\t\tallocated by = [fbcon]
+\t\tformat=XR24 little-endian (0x34325258)
+\t\tsize=1024x768
+plane[60]: Esmart0-win0
+\tcrtc=(null)
+\tfb=0
+crtc[74]: video_port0
+\tenable=1
+\tactive=1
+\tmode: \"1024x768\": 60 65000 1024
+";
+        let summary = parse_dri_state_summary(state, None);
+        assert_eq!(
+            summary,
+            "crtc=[video_port0:en=1,act=1,mode=1024x768] planes=[Smart0-win0(video_port0):fb=123[owner=fbcon,1024x768,XR24]]"
+        );
+    }
+
+    #[test]
+    fn parse_dri_state_falls_back_to_framebuffer_table_and_detects_empty_planes() {
+        let fb_table = "\
+framebuffer[140]:
+\tallocated by = [fluxui]
+\tformat=AR24 little-endian (0x34325241)
+\tsize=1024x768
+";
+        let owners = parse_dri_fb_owners(fb_table);
+        assert_eq!(
+            owners.get(&140),
+            Some(&("fluxui".to_string(), "1024x768".to_string(), "AR24".to_string()))
+        );
+
+        let state_fb_lookup = "\
+plane[57]: Smart0-win0
+\tcrtc=video_port0
+\tfb=140
+crtc[74]: video_port0
+\tenable=1
+\tactive=1
+\tmode: \"1024x768\": 60 65000 1024
+";
+        assert_eq!(
+            parse_dri_state_summary(state_fb_lookup, Some(fb_table)),
+            "crtc=[video_port0:en=1,act=1,mode=1024x768] planes=[Smart0-win0(video_port0):fb=140[owner=fluxui,1024x768,AR24]]"
+        );
+
+        let state_blank = "\
+plane[57]: Smart0-win0
+\tcrtc=(null)
+\tfb=0
+crtc[74]: video_port0
+\tenable=1
+\tactive=0
+";
+        assert_eq!(
+            parse_dri_state_summary(state_blank, None),
+            "crtc=[video_port0:en=1,act=0,mode=?] planes=[NONE]"
+        );
+    }
+}
