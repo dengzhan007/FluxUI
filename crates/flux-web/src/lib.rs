@@ -4228,7 +4228,7 @@ mod tests {
             "name": "坚果云 WebDAV",
             "provider": "webdav",
             "endpoint": "https://dav.jianguoyun.com/dav",
-            "remote_root": "FluxUI/Saves",
+            "remote_root": "FluxOS/Saves",
             "username": "user1",
             "password": "secret1",
             "activate": true

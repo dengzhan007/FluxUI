@@ -1108,8 +1108,8 @@ mod timing_tests {
 pub(crate) fn boot_crossfade_duration_ms(anim_speed: AnimationSpeed) -> u32 {
     match anim_speed {
         AnimationSpeed::Off => 0,
-        AnimationSpeed::Fast => 100,
-        AnimationSpeed::Full => 160,
+        AnimationSpeed::Fast => 200,
+        AnimationSpeed::Full => 320,
     }
 }
 
@@ -1327,14 +1327,14 @@ pub(crate) fn play_boot_handoff_crossfade(
     };
 
     if matches!(
-        sdl.present_boot_crossfade(from, &target, duration_ms, from_boot_anim),
+        sdl.present_boot_crossfade(from, &target, duration_ms, true),
         Ok(true)
     ) {
         canvas.pixels.copy_from_slice(&target);
         return;
     }
 
-    let mut elapsed_ms = 0.0f32;
+    let mut elapsed_ms = 16.6f32;
     let mut last_frame = Instant::now();
     loop {
         let frame_t0 = Instant::now();
@@ -1346,11 +1346,7 @@ pub(crate) fn play_boot_handoff_crossfade(
         last_frame = frame_t0;
         elapsed_ms += dt_ms;
         let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
-        let eased = if from_boot_anim {
-            progress * progress * (3.0 - 2.0 * progress)
-        } else {
-            1.0 - (1.0 - progress).powi(3)
-        };
+        let eased = progress * progress * (3.0 - 2.0 * progress);
         let alpha = (eased * 255.0).round() as u32;
         blend_boot_crossfade_pixels(&mut canvas.pixels, from, &target, alpha);
         let _ = sdl.present(&canvas.pixels);
@@ -1376,8 +1372,8 @@ mod tests {
     #[test]
     fn boot_crossfade_duration_tracks_animation_speed() {
         assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Off), 0);
-        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 100);
-        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 160);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 200);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 320);
         assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Off), 0);
         assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Fast), 240);
         assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Full), 420);

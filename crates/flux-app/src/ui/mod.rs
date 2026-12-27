@@ -528,10 +528,11 @@ pub fn run_ui(
     let state_platforms_path = base_platforms_path.clone();
     let state_games_dir = games_dir.clone();
 
-    let mut sdl_slot = Some(SdlVideo::open_with_post_dlopen_hook(
+    let mut sdl_slot = Some(SdlVideo::open_with_post_dlopen_hook_and_handoff(
         "FluxOS",
         SCREEN_W as i32,
         SCREEN_H as i32,
+        boot_handoff.as_deref(),
         || {
             if !defer_canvas_to_handoff {
                 canvas_handle = Some(std::thread::spawn(Canvas::new));
@@ -572,13 +573,7 @@ pub fn run_ui(
             Canvas::new_with_boot_text(&boot_text)
         }));
     }
-    let handoff_present_ms = if let Some(ref handoff) = boot_handoff {
-        let t_hp = Instant::now();
-        let _ = sdl_slot.as_mut().unwrap().present(handoff);
-        t_hp.elapsed().as_millis() as u64
-    } else {
-        0
-    };
+    let handoff_present_ms = sdl_slot.as_ref().unwrap().open_timing().handoff_present_ms;
     // Clear fb0 only after KMSDRM owns the scanout and has presented the handoff frame,
     // so early Linux bootlogo stays visible without a black gap during SDL/GLES init.
     clear_linux_fb0();
