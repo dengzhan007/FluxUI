@@ -828,7 +828,7 @@ pub fn read_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Result<
 
 fn collect_system_info_text(version: &str) -> String {
     let mut info = String::new();
-    info.push_str(&format!("FluxUI Version: {version}\n"));
+    info.push_str(&format!("FluxOS Version: {version}\n"));
     if let Ok(kv) = fs::read_to_string("/proc/version") {
         info.push_str(&format!("Kernel: {}\n", kv.trim()));
     }
@@ -1369,7 +1369,7 @@ pub(crate) fn handle_ops_request(
                 schedule_frontend_restart();
                 json_resp(
                     200,
-                    json!({ "ok": true, "message": "FluxUI 正在重启以应用新版本..." }),
+                    json!({ "ok": true, "message": "FluxOS 正在重启以应用新版本..." }),
                 )
             }
         }
