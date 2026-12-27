@@ -2,13 +2,13 @@
 
 记录已确认但暂未排入当前迭代的功能想法与后续里程碑。
 
-> 状态核对日期：2026-12-26（M1–M18 已全部落地并完成 Pocket AIS 实机验收，下一阶段核心为 **M19：去多前端化，与底座重构合并为单一系统 FluxOS**）。
+> 状态核对日期：2026-12-27（M1–M18 已全部落地，M19 主体已完成：底座仓库已更名为 **`dengzhan007/FluxOS`**，前端仓库保持 **`dengzhan007/FluxUI`** 双仓协同构建）。
 
-## 待办 / M19 下一阶段架构规划（不再区分底座与前端，合并为单一系统）
+## 待办 / M19 收尾与后续联调项
 
-- [ ] **移除多前端外挂封装层**：退役 `packaging/baseos/`（`baseos-frontend.conf` / `profiles/pocket-ais.conf` / `launch.sh` 多前端壳），改为直接以系统主界面方式由 `baseos-init` 拉起。
-- [ ] **吸收底座控制中心剩余硬件项**：在 FluxUI 设置页 / Web 管理台补齐霍尔线性扳机轴值测试与「转数字扳机」开关、eMMC 只读桥接状态与首次开机引导，替代独立 C 版 `baseos-control-center`。
-- [ ] **单仓单 CI 融合**：与 `BaseOS-MultiFrontend-PocketAIS` 合并为单一系统仓库（`FluxOS`），统一版本号、构建流水线与单系统产物命名。
+- [x] **单系统直启、品牌统一与硬件控制吸收**（Run #330 / #335 验收通过，FluxUI PR #119 / #120 / #121）：已补齐霍尔线性扳机实时轴值测试与「转数字扳机」开关、eMMC 只读桥接状态展示、`FluxOS` 品牌与 SMB/Web 命名统一，以及冷启动 `fb0` bootlogo 提前交接与 `smoothstep` 平滑淡入（PR #121 待下一轮真机复核）。
+- [ ] **清理旧多前端打包外壳 `packaging/baseos/`**：确认 `FluxOS` CI 不再依赖 `baseos-frontend.conf` / `profiles/pocket-ais.conf` / `launch.sh` 后，从 `FluxUI` 退役或精简为单系统打包目录。
+- [ ] **配合 FluxOS P2 实时刷新率控制（50 / 59.73 / 60.10 Hz）**：待 `FluxOS` 落地 `/sys/kernel/baseos_panel/` ABI 后，在 FluxUI 按平台帧率自动切换刷新率并在退出/休眠时恢复出厂 `59.85 Hz`。
 - [ ] *（可选优化）* **Sega CD 开机动画 `max_present_ms` 细化**：Run #314 实测 `segacd` 冷启动 `recv_ms` 已压至 `13–14 ms`、`59.8–59.9 FPS`，仅偶发 2–3 帧 `max_present_ms=23–28 ms`；后续有空可排查 `306×216` 宽度纹理上传对齐余量。
 
 ## 已完成 / P0 性能与显示进阶项（M11）
