@@ -545,7 +545,7 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <div class="form-grid">
 <div><label>云配置名称</label><input type="text" id="cl-name" placeholder="例如：坚果云 / 家里 LinkSave"></div>
 <div><label>服务提供商</label><select id="cl-provider" onchange="toggleCloudProviderFields()"><option value="webdav">WebDAV (内置轻量)</option><option value="linksave">LinkSave (官方 CLI)</option></select></div>
-<div><label>远端根目录</label><input type="text" id="cl-root" placeholder="FluxUI/Saves"></div>
+<div><label>远端根目录</label><input type="text" id="cl-root" placeholder="FluxOS/Saves"></div>
 </div>
 <div id="cl-linksave-row" class="form-grid" style="margin-top:10px;display:none">
 <div><label>LinkSave 后端协议</label><select id="cl-ls-kind" onchange="toggleCloudProviderFields()"><option value="http">linksave-server HTTP</option><option value="webdav">WebDAV (via LinkSave)</option><option value="s3">S3 兼容存储 (R2 / MinIO / OSS)</option></select></div>
