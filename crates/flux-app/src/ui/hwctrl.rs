@@ -286,7 +286,7 @@ mod panel_refresh_tests {
         assert!(is_pal_rom_name(Path::new("/roms/ps1/Crash Bandicoot (PAL).chd")));
         assert!(is_pal_rom_name(Path::new("/roms/md/Sonic [E].bin")));
         assert!(!is_pal_rom_name(Path::new("/roms/sfc/Super Mario World (USA).sfc")));
-        assert!(!is_pal_rom_name(Path::new("/roms/gba/Pokemon Emerald (Europe).gba")) || true);
+        assert!(is_pal_rom_name(Path::new("/roms/gba/Pokemon Emerald (Europe).gba")));
 
         // Handhelds ignore PAL tag and keep native LCD rate
         assert_eq!(
