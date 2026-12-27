@@ -2819,6 +2819,56 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             (self.gl.active_texture)(GL_TEXTURE0);
         }
 
+        /// Same as `draw_argb`, returning `(clear_ms, upload_ms, quad_ms)` for cold-boot
+        /// handoff profiling without adding `Instant::now()` overhead to steady-state draws.
+        pub unsafe fn draw_argb_timed(
+            &self,
+            argb: &[u32],
+            color: DisplayColorUniforms,
+        ) -> Result<(u64, u64, u64), String> {
+            if argb.len() < (self.width * self.height) as usize {
+                return Err("framebuffer smaller than texture dimensions".into());
+            }
+
+            let t0 = std::time::Instant::now();
+            self.reset_gl_state();
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            (self.gl.clear_color)(0.05, 0.07, 0.10, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+            let t1 = std::time::Instant::now();
+
+            (self.gl.use_program)(self.program);
+            (self.gl.active_texture)(GL_TEXTURE0);
+            let idx = self.tex_idx.get();
+            self.tex_idx.set(idx ^ 1);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                argb.as_ptr() as *const c_void,
+            );
+            let t2 = std::time::Instant::now();
+
+            if self.loc_tex >= 0 {
+                (self.gl.uniform_1i)(self.loc_tex, 0);
+            }
+            set_bcsh_tint_raw(&self.gl, self.loc_bcsh, self.loc_tint, color);
+            draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+            let t3 = std::time::Instant::now();
+
+            Ok((
+                t1.duration_since(t0).as_millis() as u64,
+                t2.duration_since(t1).as_millis() as u64,
+                t3.duration_since(t2).as_millis() as u64,
+            ))
+        }
+
         pub unsafe fn draw_argb(
             &self,
             argb: &[u32],
