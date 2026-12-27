@@ -855,6 +855,52 @@ pub(crate) fn summarize_argb_frame(pixels: &[u32], w: usize, h: usize) -> String
     format!("non_black={pct:.1}% luma={avg_luma} ctr=#{ctr:06x} tl=#{tl:06x}")
 }
 
+/// Fast stride-sampled summary of a bottom-up `GL_RGBA` (`[R, G, B, A]`) backbuffer readback
+/// (e.g. from `glReadPixels`), reporting non-black coverage, average luma, center pixel,
+/// top-left pixel, and bottom-left pixel so orientation/Y-flip bugs are immediately visible.
+pub(crate) fn summarize_rgba_bottom_up_frame(bytes: &[u8], w: usize, h: usize) -> String {
+    let valid = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|n| w > 0 && h > 0 && bytes.len() >= n);
+    if !valid {
+        return "empty".to_string();
+    }
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 48).max(1);
+    let mut total: u64 = 0;
+    let mut non_black: u64 = 0;
+    let mut luma_sum: u64 = 0;
+    for y in (0..h).step_by(step_y) {
+        let row = y * w * 4;
+        for x in (0..w).step_by(step_x) {
+            let off = row + x * 4;
+            let r = bytes[off] as u64;
+            let g = bytes[off + 1] as u64;
+            let b = bytes[off + 2] as u64;
+            if r > 12 || g > 12 || b > 12 {
+                non_black += 1;
+            }
+            luma_sum += (r * 77 + g * 150 + b * 29) >> 8;
+            total += 1;
+        }
+    }
+    let pct = if total > 0 {
+        (non_black as f64 * 100.0) / (total as f64)
+    } else {
+        0.0
+    };
+    let avg_luma = if total > 0 { luma_sum / total } else { 0 };
+    let px_hex = |x: usize, y: usize| -> u32 {
+        let off = (y * w + x) * 4;
+        ((bytes[off] as u32) << 16) | ((bytes[off + 1] as u32) << 8) | (bytes[off + 2] as u32)
+    };
+    let ctr = px_hex(w / 2, h / 2);
+    let tl = px_hex(0, h - 1);
+    let bl = px_hex(0, 0);
+    format!("non_black={pct:.1}% luma={avg_luma} ctr=#{ctr:06x} tl=#{tl:06x} bl=#{bl:06x}")
+}
+
 /// Parse `/sys/kernel/debug/dri/0/framebuffer` into `fb_id -> (owner, size, format)`.
 pub(crate) fn parse_dri_fb_owners(
     raw: &str,
