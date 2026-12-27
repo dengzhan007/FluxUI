@@ -389,6 +389,17 @@ impl GlRenderTarget {
 
 static SDL_GL_GET_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Synchronously wait for queued GLES2 commands to finish rasterizing into the active
+/// GBM backbuffer before KMSDRM commits an initial modeset or first crossfade flip.
+unsafe fn call_gl_finish() {
+    type GlFinishFn = unsafe extern "C" fn();
+    let sym = gl_get_proc_address(b"glFinish\0".as_ptr() as *const c_char);
+    if !sym.is_null() {
+        let finish: GlFinishFn = std::mem::transmute(sym);
+        finish();
+    }
+}
+
 /// Runtime `SDL_GL_GetProcAddress` trampoline passed to libretro `HW_RENDER` cores.
 #[cfg(unix)]
 pub unsafe extern "C" fn gl_get_proc_address(sym: *const libc::c_char) -> *const libc::c_void {
@@ -608,6 +619,7 @@ impl SdlVideo {
             let handoff_present_ms = if let Some(handoff) = initial_handoff {
                 let handoff_t0 = Instant::now();
                 let _ = gles.draw_argb(handoff, DisplayColorUniforms::default());
+                call_gl_finish();
                 (swap_window)(window);
                 handoff_t0.elapsed().as_millis() as u64
             } else {
@@ -928,6 +940,7 @@ impl SdlVideo {
         }
         let mut elapsed_ms = 16.6f32;
         let mut last_frame = Instant::now();
+        let mut first_step = true;
         loop {
             let frame_t0 = Instant::now();
             let dt_ms = frame_t0
@@ -945,6 +958,10 @@ impl SdlVideo {
             };
             unsafe {
                 target.gles.draw_crossfade_step(eased, self.ui_color);
+                if first_step {
+                    call_gl_finish();
+                    first_step = false;
+                }
                 (target.swap_window)(target.window);
             }
             if progress >= 1.0 {
