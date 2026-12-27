@@ -4958,12 +4958,12 @@ fn render_trigger_test_modal(
     divider: u32,
     hairline: u32,
 ) {
-    let mw = 740;
-    let mh = 420;
-    let mx = (SCREEN_W - mw) / 2;
-    let my = (SCREEN_H - mh) / 2;
+    let mw: i32 = 740;
+    let mh: i32 = 420;
+    let mx: i32 = (SCREEN_W as i32 - mw) / 2;
+    let my: i32 = (SCREEN_H as i32 - mh) / 2;
 
-    canvas.fill_rect(0, 0, SCREEN_W, SCREEN_H, 0xB800_0000);
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, 0xB800_0000);
     canvas.fill_round_rect(mx, my, mw, mh, 18, card_bg);
     canvas.stroke_round_rect(mx, my, mw, mh, 18, with_alpha(accent, 150));
 
@@ -5040,7 +5040,7 @@ fn render_trigger_test_modal(
         hint_sz,
         accent,
         mw - 56,
-        "[A / Y] 切换线性/数字扳机模式     [B / BACK] 关闭测试",
+        "[A / ← / →] 切换线性/数字扳机模式     [B / BACK] 关闭测试",
     );
 }
 
