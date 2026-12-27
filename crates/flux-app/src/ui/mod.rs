@@ -522,8 +522,14 @@ pub fn run_ui(
     audio_enabled: bool,
 ) -> Result<(), String> {
     let mut boot_timing = boot_fx::BootTiming::start_run_ui();
+    boot_fx::trace_display_state("run_ui_start", "");
     let boot_handoff = boot_fx::capture_linux_fb0();
     boot_timing.mark_fb0();
+    let fb0_summary = match boot_handoff.as_deref() {
+        Some(px) => format!("fb0=Some({})", boot_fx::summarize_argb_frame(px, SCREEN_W, SCREEN_H)),
+        None => "fb0=None".to_string(),
+    };
+    boot_fx::trace_display_state("after_fb0_capture", &fb0_summary);
     let defer_canvas_to_handoff = boot_handoff.is_some();
     let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
     let mut state_handle: Option<std::thread::JoinHandle<Result<AppState, String>>> = None;
