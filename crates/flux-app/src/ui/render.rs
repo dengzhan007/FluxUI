@@ -3985,7 +3985,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
     let cx = x + size / 2;
     let cy = y + size / 2;
     match item {
-        SysMenuItem::Brightness | SysMenuItem::BlueLight => {
+        SysMenuItem::Brightness | SysMenuItem::BlueLight | SysMenuItem::AutoRefreshRate => {
             canvas.fill_circle(cx, cy, 4, color);
             canvas.fill_rect(cx - 1, cy - 8, 2, 3, color);
             canvas.fill_rect(cx - 1, cy + 5, 2, 3, color);
@@ -4387,6 +4387,13 @@ fn sys_item_value_label(
         }
         SysMenuItem::BlueLight => {
             format!("◀  {}  ▶", state.user_prefs.display_color.blue_light.label())
+        }
+        SysMenuItem::AutoRefreshRate => {
+            if state.user_prefs.auto_refresh_rate {
+                "◀  开启 (50/59.7/60.1 Hz)  ▶".into()
+            } else {
+                "◀  关闭 (出厂 59.85 Hz)  ▶".into()
+            }
         }
         SysMenuItem::AspectRatio => {
             let mode = AspectMode::from_str_lossy(
