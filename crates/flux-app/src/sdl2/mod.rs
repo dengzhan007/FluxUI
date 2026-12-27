@@ -398,6 +398,39 @@ static SDL_GL_GET_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_m
 
 /// Synchronously wait for queued GLES2 commands to finish rasterizing into the active
 /// GBM backbuffer before KMSDRM commits an initial modeset or first crossfade flip.
+unsafe fn read_backbuffer_rgba_summary(win_w: c_int, win_h: c_int) -> String {
+    if win_w <= 0 || win_h <= 0 || win_w > 4096 || win_h > 4096 {
+        return "invalid_dim".to_string();
+    }
+    type ReadPixelsFn = unsafe extern "C" fn(
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        libc::c_uint,
+        libc::c_uint,
+        *mut c_void,
+    );
+    let sym = gl_get_proc_address(b"glReadPixels\0".as_ptr() as *const c_char);
+    if sym.is_null() {
+        return "no_glReadPixels".to_string();
+    }
+    let read_pixels: ReadPixelsFn = std::mem::transmute(sym);
+    let w = win_w as usize;
+    let h = win_h as usize;
+    let mut buf = vec![0u8; w * h * 4];
+    read_pixels(
+        0,
+        0,
+        win_w,
+        win_h,
+        0x1908, // GL_RGBA
+        0x1401, // GL_UNSIGNED_BYTE
+        buf.as_mut_ptr() as *mut c_void,
+    );
+    crate::ui::boot_fx::summarize_rgba_bottom_up_frame(&buf, w, h)
+}
+
 unsafe fn call_gl_finish() {
     type GlFinishFn = unsafe extern "C" fn();
     let sym = gl_get_proc_address(b"glFinish\0".as_ptr() as *const c_char);
@@ -650,36 +683,53 @@ impl SdlVideo {
                 handoff_swap_ms,
                 handoff_present_ms,
             ) = if let Some(handoff) = initial_handoff {
-                let handoff_t0 = Instant::now();
-                let (clr_ms, prog_ms, tex_ms, quad_ms) = gles
-                    .draw_argb_timed(handoff, DisplayColorUniforms::default())
-                    .unwrap_or((0, 0, 0, 0));
-                let handoff_t1 = Instant::now();
-                call_gl_finish();
-                let handoff_t2 = Instant::now();
-                crate::ui::boot_fx::trace_display_state(
-                    "before_handoff_swap",
-                    &format!(
-                        "draw_ms={} tex_ms={tex_ms}",
-                        handoff_t1.duration_since(handoff_t0).as_millis()
-                    ),
-                );
-                (swap_window)(window);
-                let handoff_t3 = Instant::now();
-                crate::ui::boot_fx::trace_display_state(
-                    "after_handoff_swap",
-                    &format!("swap_ms={}", handoff_t3.duration_since(handoff_t2).as_millis()),
-                );
-                (
-                    handoff_t1.duration_since(handoff_t0).as_millis() as u64,
-                    clr_ms,
-                    prog_ms,
-                    tex_ms,
-                    quad_ms,
-                    handoff_t2.duration_since(handoff_t1).as_millis() as u64,
-                    handoff_t3.duration_since(handoff_t2).as_millis() as u64,
-                    handoff_t3.duration_since(handoff_t0).as_millis() as u64,
-                )
+                let skip_handoff =
+                    std::env::var("FLUXUI_SKIP_HANDOFF_PRESENT").is_ok_and(|v| v == "1");
+                if skip_handoff {
+                    crate::ui::boot_fx::trace_display_state(
+                        "handoff_skipped",
+                        "env=FLUXUI_SKIP_HANDOFF_PRESENT=1",
+                    );
+                    (0, 0, 0, 0, 0, 0, 0, 0)
+                } else {
+                    let handoff_t0 = Instant::now();
+                    let (clr_ms, prog_ms, tex_ms, quad_ms, tex_bind_us, tex_upload_us) = gles
+                        .draw_argb_timed(handoff, DisplayColorUniforms::default())
+                        .unwrap_or((0, 0, 0, 0, 0, 0));
+                    let handoff_t1 = Instant::now();
+                    call_gl_finish();
+                    let handoff_t2 = Instant::now();
+                    let draw_ms = handoff_t1.duration_since(handoff_t0).as_millis() as u64;
+                    let finish_ms = handoff_t2.duration_since(handoff_t1).as_millis() as u64;
+                    // Sample the finished handoff backbuffer OUTSIDE draw/finish/swap timing windows.
+                    let rb_t0 = Instant::now();
+                    let rb_summary = read_backbuffer_rgba_summary(win_w, win_h);
+                    let rb_ms = rb_t0.elapsed().as_millis() as u64;
+                    crate::ui::boot_fx::trace_display_state(
+                        "before_handoff_swap",
+                        &format!(
+                            "draw_ms={draw_ms} tex_ms={tex_ms} (bind={tex_bind_us}us upload={tex_upload_us}us) finish_ms={finish_ms} readback_ms={rb_ms} handoff_fb={rb_summary}"
+                        ),
+                    );
+                    let swap_t0 = Instant::now();
+                    (swap_window)(window);
+                    let swap_t1 = Instant::now();
+                    let swap_ms = swap_t1.duration_since(swap_t0).as_millis() as u64;
+                    crate::ui::boot_fx::trace_display_state(
+                        "after_handoff_swap",
+                        &format!("swap_ms={swap_ms}"),
+                    );
+                    (
+                        draw_ms,
+                        clr_ms,
+                        prog_ms,
+                        tex_ms,
+                        quad_ms,
+                        finish_ms,
+                        swap_ms,
+                        draw_ms + finish_ms + swap_ms,
+                    )
+                }
             } else {
                 (0, 0, 0, 0, 0, 0, 0, 0)
             };
