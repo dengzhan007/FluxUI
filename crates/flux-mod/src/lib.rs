@@ -1863,6 +1863,36 @@ pub enum LedColorSource {
     #[default]
     FollowPlatform,
     FollowWallpaper,
+    Custom,
+}
+
+impl LedColorSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowPlatform => "follow_platform",
+            Self::FollowWallpaper => "follow_wallpaper",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FollowPlatform => "跟随当前平台",
+            Self::FollowWallpaper => "跟随壁纸主色",
+            Self::Custom => "固定颜色",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        const ALL: [LedColorSource; 3] = [
+            LedColorSource::FollowPlatform,
+            LedColorSource::FollowWallpaper,
+            LedColorSource::Custom,
+        ];
+        let idx = ALL.iter().position(|&e| e == self).unwrap_or(0) as i8;
+        let next = (idx + if dir >= 0 { 1 } else { -1 }).rem_euclid(ALL.len() as i8) as usize;
+        ALL[next]
+    }
 }
 
 pub fn default_wallpapers_dir() -> PathBuf {
@@ -2036,6 +2066,95 @@ impl LedEffect {
         let next = (idx + if dir >= 0 { 1 } else { -1 }).rem_euclid(ALL.len() as i8) as usize;
         ALL[next]
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LedBgmMode {
+    #[default]
+    Off,
+    SinglePulse,
+    NeonSpectrum,
+}
+
+impl LedBgmMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::SinglePulse => "single_pulse",
+            Self::NeonSpectrum => "neon_spectrum",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::SinglePulse => "单色脉动",
+            Self::NeonSpectrum => "霓虹频谱",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        const ALL: [LedBgmMode; 3] = [
+            LedBgmMode::Off,
+            LedBgmMode::SinglePulse,
+            LedBgmMode::NeonSpectrum,
+        ];
+        let idx = ALL.iter().position(|&e| e == self).unwrap_or(0) as i8;
+        let next = (idx + if dir >= 0 { 1 } else { -1 }).rem_euclid(ALL.len() as i8) as usize;
+        ALL[next]
+    }
+}
+
+pub const LED_CUSTOM_COLOR_PRESETS: [(&str, &str); 7] = [
+    ("white", "白色"),
+    ("cyan", "青色"),
+    ("blue", "蓝色"),
+    ("red", "红色"),
+    ("yellow", "黄色"),
+    ("green", "绿色"),
+    ("magenta", "紫色"),
+];
+
+pub fn normalize_led_custom_color(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "white" | "w" => "white",
+        "cyan" | "c" => "cyan",
+        "blue" | "b" => "blue",
+        "red" | "r" => "red",
+        "yellow" | "y" => "yellow",
+        "green" | "g" => "green",
+        "magenta" | "purple" | "m" => "magenta",
+        _ => "white",
+    }
+}
+
+pub fn led_custom_color_label(raw: &str) -> &'static str {
+    let norm = normalize_led_custom_color(raw);
+    LED_CUSTOM_COLOR_PRESETS
+        .iter()
+        .find(|(k, _)| *k == norm)
+        .map(|(_, lbl)| *lbl)
+        .unwrap_or("白色")
+}
+
+pub fn cycle_led_custom_color(cur: &str, dir: i8) -> &'static str {
+    let norm = normalize_led_custom_color(cur);
+    let idx = LED_CUSTOM_COLOR_PRESETS
+        .iter()
+        .position(|(k, _)| *k == norm)
+        .unwrap_or(0) as i8;
+    let next = (idx + if dir >= 0 { 1 } else { -1 })
+        .rem_euclid(LED_CUSTOM_COLOR_PRESETS.len() as i8) as usize;
+    LED_CUSTOM_COLOR_PRESETS[next].0
+}
+
+fn default_led_custom_color() -> String {
+    "white".to_string()
 }
 
 fn default_led_brightness() -> u8 {
@@ -2327,6 +2446,8 @@ pub struct UserPrefs {
     #[serde(default)]
     pub last_platform_id: Option<String>,
     pub led_color_source: LedColorSource,
+    #[serde(default = "default_led_custom_color")]
+    pub led_custom_color: String,
     pub video_filter: VideoFilter,
     pub platform_filters: BTreeMap<String, VideoFilter>,
     #[serde(default)]
@@ -2359,6 +2480,8 @@ pub struct UserPrefs {
     pub led_brightness: u8,
     #[serde(default)]
     pub led_effect: LedEffect,
+    #[serde(default)]
+    pub led_bgm_mode: LedBgmMode,
     #[serde(default)]
     pub dpad_debounce: DpadDebounceTier,
     #[serde(default)]
@@ -2452,6 +2575,7 @@ impl Default for UserPrefs {
             last_category: None,
             last_platform_id: None,
             led_color_source: LedColorSource::default(),
+            led_custom_color: default_led_custom_color(),
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
             frame_blend: FrameBlend::default(),
@@ -2469,6 +2593,7 @@ impl Default for UserPrefs {
             led_off_in_game: false,
             led_brightness: 3,
             led_effect: LedEffect::Solid,
+            led_bgm_mode: LedBgmMode::Off,
             dpad_debounce: DpadDebounceTier::Off,
             trigger_digital: false,
             perf_profile: PerfProfile::Auto,
@@ -2657,6 +2782,10 @@ impl UserPrefs {
 
     pub fn effective_led_brightness(&self) -> u8 {
         self.led_brightness.clamp(1, 4)
+    }
+
+    pub fn effective_led_custom_color(&self) -> &'static str {
+        normalize_led_custom_color(&self.led_custom_color)
     }
 
     /// Look up a non-`Auto` per-platform performance override (case-insensitive).
