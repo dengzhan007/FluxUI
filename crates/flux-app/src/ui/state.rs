@@ -4103,17 +4103,7 @@ mod tests {
 
     #[test]
     fn boot_state_defers_non_first_frame_work_and_finishes_idempotently() {
-        let catalog = PlatformCatalog::from_toml_str(
-            r#"
-[[platform]]
-id = "gba"
-name = "Game Boy Advance"
-short = "GBA"
-rom_dir = "GBA"
-extensions = ["gba"]
-"#,
-        )
-        .unwrap();
+        let catalog = test_catalog();
         let tmp = std::env::temp_dir().join(format!(
             "fluxui-boot-defer-test-{}",
             std::process::id()
