@@ -4555,7 +4555,7 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         assert_eq!(hw_post_v["rewind_mode"], "on");
         assert_eq!(hw_post_v["rewind_buffer_mb"], 64);
         assert_eq!(hw_post_v["sleep_timeout_secs"], 300);
-        assert_eq!(hw_post_v["led_boot_cycle_default_ms"], 4250);
+        assert_eq!(hw_post_v["led_boot_cycle_default_ms"], 2500);
 
         let (code, tb_body) = http_call(
             port,
