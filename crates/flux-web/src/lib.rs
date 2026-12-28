@@ -517,6 +517,7 @@ struct HardwarePrefsPatch {
     led_bgm_mode: Option<flux_mod::LedBgmMode>,
     led_color_source: Option<LedColorSource>,
     led_custom_color: Option<String>,
+    led_preset_hex_overrides: Option<BTreeMap<String, String>>,
     led_boot_cycle_ms: Option<u32>,
     led_breath_cycle_bri: Option<u8>,
     led_breath_cycle_ms: Option<u32>,
@@ -622,6 +623,16 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "led_bgm_mode": prefs.led_bgm_mode.as_str(),
         "led_color_source": prefs.led_color_source.as_str(),
         "led_custom_color": prefs.effective_led_custom_color(),
+        "led_preset_hex_overrides": prefs.normalized_led_preset_hex_overrides(),
+        "led_preset_hex_defaults": {
+            "white": led_preset_hex("white"),
+            "cyan": led_preset_hex("cyan"),
+            "blue": led_preset_hex("blue"),
+            "red": led_preset_hex("red"),
+            "yellow": led_preset_hex("yellow"),
+            "green": led_preset_hex("green"),
+            "magenta": led_preset_hex("magenta"),
+        },
         "led_boot_cycle_ms": flux_led::read_boot_cycle_ms(&flux_led::led_conf_path()),
         "led_boot_cycle_default_ms": flux_led::DEFAULT_BOOT_CYCLE_MS,
         "led_boot_cycle_min_ms": flux_led::MIN_BOOT_CYCLE_MS,
@@ -1379,14 +1390,28 @@ fn handle_request(
                     p.is_file().then(|| analyze_wallpaper_file(&p))
                 })
                 .unwrap_or_else(|| ("#38BDF8".to_string(), "cyan"));
+            let active_plat_id = ctx
+                .active_platform
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| prefs.last_platform_id.clone());
+            let active_lib = active_plat_id
+                .as_deref()
+                .and_then(|pid| {
+                    libs.iter()
+                        .find(|l| l.platform.id.eq_ignore_ascii_case(pid))
+                })
+                .or_else(|| libs.first());
             let led_color = match prefs.led_color_source {
                 LedColorSource::Custom => prefs.effective_led_custom_color(),
                 LedColorSource::FollowWallpaper if prefs.wallpaper.is_some() => led_name,
-                _ => libs
-                    .first()
+                _ => active_lib
                     .map(|l| l.platform.led_color.as_str())
                     .unwrap_or("cyan"),
             };
+            let led_color_hex =
+                prefs.effective_led_preset_hex(led_color, led_preset_hex(led_color));
             json_response(
                 200,
                 json!({
@@ -1401,7 +1426,7 @@ fn handle_request(
                     "font_file": prefs.font_file,
                     "dominant_hex": dom_hex,
                     "led_color": led_color,
-                    "led_color_hex": led_preset_hex(led_color),
+                    "led_color_hex": led_color_hex,
                     "led_color_source": prefs.led_color_source,
                     "led_custom_color": prefs.effective_led_custom_color(),
                     "led_bgm_mode": prefs.led_bgm_mode.as_str(),
@@ -1619,6 +1644,18 @@ fn handle_request(
                     if let Some(ref lc) = patch.led_custom_color {
                         prefs.led_custom_color = flux_mod::normalize_led_custom_color(lc).to_string();
                     }
+                    if let Some(overrides) = patch.led_preset_hex_overrides {
+                        let mut clean = BTreeMap::new();
+                        for (k, v) in overrides {
+                            let norm_k = flux_mod::normalize_led_custom_color(&k);
+                            if let Some(hex) = flux_mod::normalize_hex_color(&v) {
+                                if !hex.eq_ignore_ascii_case(led_preset_hex(norm_k)) {
+                                    clean.insert(norm_k.to_string(), hex);
+                                }
+                            }
+                        }
+                        prefs.led_preset_hex_overrides = clean;
+                    }
                     if let Some(boot_ms) = patch.led_boot_cycle_ms {
                         let clamped = flux_led::clamp_boot_cycle_ms(boot_ms);
                         let conf_path = flux_led::led_conf_path();
@@ -1778,6 +1815,48 @@ fn handle_request(
                         )
                     }
                     Err(e) => err_response(400, &format!("invalid test-switch json: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/system/led/preview-color") => match read_body_limited(&mut req, 4 * 1024) {
+            Ok(body) => {
+                #[derive(Deserialize, Default)]
+                struct LedPreviewColorReq {
+                    color: Option<String>,
+                    brightness: Option<u8>,
+                    restore: Option<bool>,
+                }
+                let parsed: Result<LedPreviewColorReq, _> = if body.is_empty() {
+                    Ok(LedPreviewColorReq::default())
+                } else {
+                    serde_json::from_slice(&body)
+                };
+                match parsed {
+                    Ok(req_body) => {
+                        if req_body.restore == Some(true) {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(200, json!({ "ok": true, "restored": true }))
+                        } else {
+                            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+                            let bri = req_body
+                                .brightness
+                                .unwrap_or_else(|| prefs.effective_led_brightness())
+                                .clamp(1, 4);
+                            let color = flux_mod::normalize_led_custom_color(
+                                req_body.color.as_deref().unwrap_or("white"),
+                            );
+                            let client = flux_led::LedClient::from_env();
+                            client.set_effect_code(0);
+                            client.brightness(bri);
+                            client.mode(color);
+                            json_response(
+                                200,
+                                json!({ "ok": true, "color": color, "brightness": bri }),
+                            )
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid preview-color json: {e}")),
                 }
             }
             Err(e) => err_response(400, e),
