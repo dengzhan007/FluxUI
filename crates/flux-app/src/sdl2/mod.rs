@@ -1021,12 +1021,31 @@ impl SdlVideo {
         if !target.gles.supports_gpu_crossfade() {
             return Ok(false);
         }
+        let upload_t0 = Instant::now();
         unsafe {
             target.gles.upload_crossfade_textures(from, to)?;
         }
+        let upload_ms = upload_t0.elapsed().as_millis() as u64;
+        // Present an alpha=0.0 pure-`from` anchor frame first to absorb the initial
+        // KMSDRM `fbcon -> fluxui` modeset flip with pixel-identical bootlogo content
+        // before starting the smooth UI fade-in.
+        unsafe {
+            target.gles.draw_crossfade_step(0.0, self.ui_color);
+            call_gl_finish();
+            crate::ui::boot_fx::trace_display_state(
+                "before_crossfade_first_swap",
+                &format!("upload_ms={upload_ms} alpha=0.0"),
+            );
+            let swap_t0 = Instant::now();
+            (target.swap_window)(target.window);
+            let anchor_swap_ms = swap_t0.elapsed().as_millis() as u64;
+            crate::ui::boot_fx::trace_display_state(
+                "after_crossfade_first_swap",
+                &format!("swap_ms={anchor_swap_ms}"),
+            );
+        }
         let mut elapsed_ms = 16.6f32;
         let mut last_frame = Instant::now();
-        let mut first_step = true;
         loop {
             let frame_t0 = Instant::now();
             let dt_ms = frame_t0
@@ -1044,15 +1063,7 @@ impl SdlVideo {
             };
             unsafe {
                 target.gles.draw_crossfade_step(eased, self.ui_color);
-                if first_step {
-                    call_gl_finish();
-                    crate::ui::boot_fx::trace_display_state("before_crossfade_first_swap", "");
-                    (target.swap_window)(target.window);
-                    crate::ui::boot_fx::trace_display_state("after_crossfade_first_swap", "");
-                    first_step = false;
-                } else {
-                    (target.swap_window)(target.window);
-                }
+                (target.swap_window)(target.window);
             }
             if progress >= 1.0 {
                 break;
@@ -1880,5 +1891,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(15));
         slot.request_shutdown();
         assert!(jh.join().unwrap());
+    }
+
+    #[test]
+    fn should_skip_handoff_present_defaults_true_and_allows_explicit_zero_override() {
+        assert!(should_skip_handoff_present(None));
+        assert!(should_skip_handoff_present(Some("")));
+        assert!(should_skip_handoff_present(Some("1")));
+        assert!(!should_skip_handoff_present(Some("0")));
+        assert!(!should_skip_handoff_present(Some(" 0 ")));
     }
 }
