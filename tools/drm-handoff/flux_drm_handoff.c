@@ -10,12 +10,12 @@
  *   - No-op same-FB SETCRTC (cur.fb_id == req->fb_id, e.g. 129 -> 129) is
  *     short-circuited (return 0) WITHOUT consuming the one-shot handoff flag,
  *     so the real 129 -> 131 transition is intercepted.
- *   FLUX_DRM_HANDOFF_MODE=pageflip (default)
+ *   FLUX_DRM_HANDOFF_MODE=pageflip
  *       Converts the first same-mode DRM_IOCTL_MODE_SETCRTC (cur_fb -> new_fb)
  *       into a VBlank-synchronized DRM_IOCTL_MODE_PAGE_FLIP (waiting for and
  *       consuming our own DRM_EVENT_FLIP_COMPLETE so SDL2's event queue stays
  *       clean). Falls back to real DRM_IOCTL_MODE_SETCRTC on any mismatch or error.
- *   FLUX_DRM_HANDOFF_MODE=skip1
+ *   FLUX_DRM_HANDOFF_MODE=skip1 (default)
  *       Skips presenting the first swap buffer (fb=131), keeping fbcon
  *       (fb=129) undisturbed on screen and returning 0 to SDL2 so frame 2
  *       (fb=132) performs the first atomic DRM_IOCTL_MODE_PAGE_FLIP directly.
@@ -145,14 +145,14 @@ static int get_handoff_mode(void) {
         }
     }
     const char *env = getenv("FLUX_DRM_HANDOFF_MODE");
-    if (!env || !env[0] || strcmp(env, "pageflip") == 0) {
-        g_mode = MODE_PAGEFLIP;
-    } else if (strcmp(env, "skip1") == 0) {
+    if (!env || !env[0] || strcmp(env, "skip1") == 0) {
         g_mode = MODE_SKIP1;
+    } else if (strcmp(env, "pageflip") == 0) {
+        g_mode = MODE_PAGEFLIP;
     } else if (strcmp(env, "off") == 0 || strcmp(env, "0") == 0) {
         g_mode = MODE_OFF;
     } else {
-        g_mode = MODE_PAGEFLIP;
+        g_mode = MODE_SKIP1;
     }
     return g_mode;
 }
