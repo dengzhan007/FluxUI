@@ -4176,19 +4176,28 @@ fn launch_game_now_opts(
                     && !fast_resume_mode
                     && launch_transition_duration_ms(anim_speed) > 0;
                 let (core, prewarmed) = if can_prewarm {
+                    let prewarm_saves_root = saves_root_dir();
+                    let prewarm_platform_id = platform.id.clone();
+                    let prewarm_rom_path = game.rom_path.clone();
                     let resume_path = if !skip_auto_load
                         && state.user_prefs.effective_auto_load_state(&platform.id)
                     {
                         Some(rom_resume_state_path(
-                            &saves_root_dir(),
-                            &platform.id,
-                            &game.rom_path,
+                            &prewarm_saves_root,
+                            &prewarm_platform_id,
+                            &prewarm_rom_path,
                         ))
                     } else {
                         None
                     };
                     let prewarm_handle = std::thread::spawn(move || {
-                        let pw = prewarm_direct_core(&mut core, resume_path.as_deref());
+                        let pw = prewarm_direct_core(
+                            &mut core,
+                            resume_path.as_deref(),
+                            &prewarm_saves_root,
+                            &prewarm_platform_id,
+                            &prewarm_rom_path,
+                        );
                         (core, pw)
                     });
                     let dim_t0 = Instant::now();
@@ -4418,9 +4427,33 @@ fn launch_game_now_opts(
     } else {
         (None, None)
     };
+    let ra_saves_root = saves_root_dir();
+    let ra_auto_state_path =
+        flux_core::retroarch_auto_state_path(&ra_saves_root, &platform.id, &game.rom_path);
+    let ra_auto_save = state.user_prefs.effective_auto_save_state(&platform.id);
+    let mut ra_auto_load =
+        !skip_auto_load && state.user_prefs.effective_auto_load_state(&platform.id);
+    if launch_platform.runner == RunnerKind::Retroarch
+        && ra_auto_load
+        && ra_auto_state_path.is_file()
+    {
+        if let flux_core::ResumeGuardDecision::SkipBatterySaveChanged { reason } =
+            flux_core::verify_resume_guard(
+                &ra_auto_state_path,
+                &ra_saves_root,
+                &platform.id,
+                &game.rom_path,
+            )
+        {
+            eprintln!(
+                "FluxUI RetroArch: auto-load state.auto blocked by save guard ({reason}); starting from battery save"
+            );
+            ra_auto_load = false;
+        }
+    }
     let auto_state_opts = RetroarchAutoStateOpts {
-        auto_save: state.user_prefs.effective_auto_save_state(&platform.id),
-        auto_load: !skip_auto_load && state.user_prefs.effective_auto_load_state(&platform.id),
+        auto_save: ra_auto_save,
+        auto_load: ra_auto_load,
         overlay_path,
         wayland_bezel_raw,
         wayland_bezel_hole,
@@ -4446,6 +4479,19 @@ fn launch_game_now_opts(
         Some(&force_exit),
         auto_state_opts,
     );
+    if launch_platform.runner == RunnerKind::Retroarch
+        && ra_auto_save
+        && ra_auto_state_path.is_file()
+    {
+        if let Err(err) = flux_core::write_resume_guard(
+            &ra_auto_state_path,
+            &ra_saves_root,
+            &platform.id,
+            &game.rom_path,
+        ) {
+            eprintln!("FluxUI RetroArch: write resume guard warning: {err}");
+        }
+    }
     hwctrl::reset_panel_refresh();
     if fast_resume_mode {
         clear_attempting(&default_fast_resume_dir());

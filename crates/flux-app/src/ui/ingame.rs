@@ -923,16 +923,20 @@ pub struct PrewarmedStart {
     pub auto_loaded_bytes: Option<usize>,
     pub auto_load_ms: Option<u64>,
     pub auto_load_err: Option<String>,
+    pub auto_load_guard_skipped: Option<String>,
     pub first_frame_ready: bool,
     pub prewarm_ms: u64,
 }
 
-/// Silently deserialize `.resume.state` (when requested and present) and step 1–3 core frames
-/// until the first valid video frame is available, discarding all generated audio samples so
-/// gameplay opens cleanly with zero pop or crackle.
+/// Silently deserialize `.resume.state` (when requested, present, and battery-save guard matches)
+/// and step 1–3 core frames until the first valid video frame is available, discarding all
+/// generated audio samples so gameplay opens cleanly with zero pop or crackle.
 pub fn prewarm_direct_core(
     core: &mut LibretroCore,
     resume_state_path: Option<&Path>,
+    saves_root: &Path,
+    platform_id: &str,
+    rom_path: &Path,
 ) -> PrewarmedStart {
     let t0 = Instant::now();
     let mut out = PrewarmedStart {
@@ -943,14 +947,23 @@ pub fn prewarm_direct_core(
     if let Some(path) = resume_state_path {
         if path.is_file() {
             let load_t0 = Instant::now();
-            match load_state_file(core, path, 0) {
-                Ok(bytes) => {
-                    out.auto_loaded_bytes = Some(bytes);
+            match flux_core::verify_resume_guard(path, saves_root, platform_id, rom_path) {
+                flux_core::ResumeGuardDecision::SkipBatterySaveChanged { reason } => {
+                    out.auto_load_guard_skipped = Some(reason);
                     out.auto_load_ms = Some(load_t0.elapsed().as_millis() as u64);
                 }
-                Err(err) => {
-                    out.auto_load_err = Some(err);
-                    out.auto_load_ms = Some(load_t0.elapsed().as_millis() as u64);
+                flux_core::ResumeGuardDecision::Allow
+                | flux_core::ResumeGuardDecision::AllowNoGuard => {
+                    match load_state_file(core, path, 0) {
+                        Ok(bytes) => {
+                            out.auto_loaded_bytes = Some(bytes);
+                            out.auto_load_ms = Some(load_t0.elapsed().as_millis() as u64);
+                        }
+                        Err(err) => {
+                            out.auto_load_err = Some(err);
+                            out.auto_load_ms = Some(load_t0.elapsed().as_millis() as u64);
+                        }
+                    }
                 }
             }
         }
@@ -1138,6 +1151,14 @@ pub fn run_ingame_loop_with_prewarm(
                     "已从自动存档续玩".to_string(),
                     Instant::now() + Duration::from_secs(2),
                 ));
+            } else if let Some(reason) = pw.auto_load_guard_skipped {
+                eprintln!(
+                    "FluxUI libretro: auto-load resume.state blocked by save guard ({reason}); starting from battery save"
+                );
+                ingame_toast = Some((
+                    "检测到局内存档已更新，已跳过旧自动存档".to_string(),
+                    Instant::now() + Duration::from_secs(3),
+                ));
             } else if let Some(err) = pw.auto_load_err {
                 eprintln!(
                     "FluxUI libretro: auto-load resume.state skipped ({err}); starting fresh"
@@ -1148,36 +1169,55 @@ pub fn run_ingame_loop_with_prewarm(
         && state.user_prefs.effective_auto_load_state(&platform.id)
         && resume_state_path.is_file()
     {
-        // YabaSanshiro needs a couple of run frames to initialize SH2/CD state before
-        // `retro_unserialize` reliably restores instead of reverting to a fresh boot.
-        let is_yaba = core
-            .core_path()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().contains("yabasanshiro"));
-        if is_yaba && !prewarm_frame_ready {
-            for _ in 0..3 {
-                core.run_frame(&flux_libretro::JoypadState::default());
-            }
-            core.clear_audio_buffers();
-        }
-        let load_t0 = Instant::now();
-        match load_state_file(core, &resume_state_path, 0) {
-            Ok(bytes) => {
+        match flux_core::verify_resume_guard(
+            &resume_state_path,
+            &saves_root,
+            &platform.id,
+            &game.rom_path,
+        ) {
+            flux_core::ResumeGuardDecision::SkipBatterySaveChanged { reason } => {
                 eprintln!(
-                    "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) in {}ms <- {}",
-                    load_t0.elapsed().as_millis(),
-                    resume_state_path.display()
+                    "FluxUI libretro: auto-load resume.state blocked by save guard ({reason}); starting from battery save"
                 );
                 ingame_toast = Some((
-                    "已从自动存档续玩".to_string(),
-                    Instant::now() + Duration::from_secs(2),
+                    "检测到局内存档已更新，已跳过旧自动存档".to_string(),
+                    Instant::now() + Duration::from_secs(3),
                 ));
             }
-            Err(err) => {
-                eprintln!(
-                    "FluxUI libretro: auto-load resume.state skipped ({err}); starting fresh"
-                );
+            flux_core::ResumeGuardDecision::Allow
+            | flux_core::ResumeGuardDecision::AllowNoGuard => {
+                // YabaSanshiro needs a couple of run frames to initialize SH2/CD state before
+                // `retro_unserialize` reliably restores instead of reverting to a fresh boot.
+                let is_yaba = core
+                    .core_path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("yabasanshiro"));
+                if is_yaba && !prewarm_frame_ready {
+                    for _ in 0..3 {
+                        core.run_frame(&flux_libretro::JoypadState::default());
+                    }
+                    core.clear_audio_buffers();
+                }
+                let load_t0 = Instant::now();
+                match load_state_file(core, &resume_state_path, 0) {
+                    Ok(bytes) => {
+                        eprintln!(
+                            "FluxUI libretro: auto-loaded resume.state ({bytes} bytes) in {}ms <- {}",
+                            load_t0.elapsed().as_millis(),
+                            resume_state_path.display()
+                        );
+                        ingame_toast = Some((
+                            "已从自动存档续玩".to_string(),
+                            Instant::now() + Duration::from_secs(2),
+                        ));
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "FluxUI libretro: auto-load resume.state skipped ({err}); starting fresh"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1364,7 +1404,15 @@ pub fn run_ingame_loop_with_prewarm(
             // without returning to the main UI loop.
             if actions.contains(&InputAction::Quit) {
                 if state.user_prefs.effective_auto_save_state(&platform.id) {
-                    auto_save_resume_state_on_exit(core, state, &resume_state_path);
+                    auto_save_resume_state_on_exit(
+                        core,
+                        state,
+                        &resume_state_path,
+                        &sram_path,
+                        &saves_root,
+                        &platform.id,
+                        &game.rom_path,
+                    );
                 }
                 if !state.netplay.guardrails().guest_sram_write_blocked {
                     let _ = core.save_sram(&sram_path);
@@ -1470,6 +1518,10 @@ pub fn run_ingame_loop_with_prewarm(
                                             core,
                                             state,
                                             &resume_state_path,
+                                            &sram_path,
+                                            &saves_root,
+                                            &platform.id,
+                                            &game.rom_path,
                                         );
                                     }
                                     if !state.netplay.guardrails().guest_sram_write_blocked {
@@ -1535,6 +1587,10 @@ pub fn run_ingame_loop_with_prewarm(
                                             core,
                                             state,
                                             &resume_state_path,
+                                            &sram_path,
+                                            &saves_root,
+                                            &platform.id,
+                                            &game.rom_path,
                                         );
                                     }
                                     if !state.netplay.guardrails().guest_sram_write_blocked {
@@ -2382,6 +2438,10 @@ pub fn run_ingame_loop_with_prewarm(
                                                     core,
                                                     state,
                                                     &resume_state_path,
+                                                    &sram_path,
+                                                    &saves_root,
+                                                    &platform.id,
+                                                    &game.rom_path,
                                                 );
                                             }
                                             persist_sram_and_finish(core, audio, state, &sram_path);
@@ -2672,7 +2732,15 @@ pub fn run_ingame_loop_with_prewarm(
                     HotkeyCommand::ExitGame => {
                         trigger_sfx(state, audio, SfxKind::Confirm);
                         if state.user_prefs.effective_auto_save_state(&platform.id) {
-                            auto_save_resume_state_on_exit(core, state, &resume_state_path);
+                            auto_save_resume_state_on_exit(
+                                core,
+                                state,
+                                &resume_state_path,
+                                &sram_path,
+                                &saves_root,
+                                &platform.id,
+                                &game.rom_path,
+                            );
                         }
                         persist_sram_and_finish(core, audio, state, &sram_path);
                         return Ok(InGameExit::Exited);
@@ -3579,13 +3647,25 @@ fn auto_save_resume_state_on_exit(
     core: &LibretroCore,
     state: &mut AppState,
     resume_path: &Path,
+    sram_path: &Path,
+    saves_root: &Path,
+    platform_id: &str,
+    rom_path: &Path,
 ) {
+    if !state.netplay.guardrails().guest_sram_write_blocked {
+        let _ = core.save_sram(sram_path);
+    }
     match save_state_file(core, resume_path) {
         Ok(bytes) => {
             eprintln!(
                 "FluxUI libretro: auto-saved resume.state on exit ({bytes} bytes) -> {}",
                 resume_path.display()
             );
+            if let Err(err) =
+                flux_core::write_resume_guard(resume_path, saves_root, platform_id, rom_path)
+            {
+                eprintln!("FluxUI libretro: write resume guard warning: {err}");
+            }
             state.set_toast("已自动保存恢复存档".to_string());
         }
         Err(err) => {
