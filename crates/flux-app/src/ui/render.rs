@@ -4072,7 +4072,12 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_rect(cx - 1, cy - 8, 2, 6, color);
         }
-        SysMenuItem::LedControl | SysMenuItem::LedEffect => {
+        SysMenuItem::LedControl
+        | SysMenuItem::LedBgmMode
+        | SysMenuItem::LedEffect
+        | SysMenuItem::LedColorSource
+        | SysMenuItem::LedCustomColor
+        | SysMenuItem::LedOffInGame => {
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_circle(cx, cy, 3, color);
         }
@@ -4539,25 +4544,31 @@ fn sys_item_value_label(
         SysMenuItem::LedControl => {
             if state.user_prefs.led_enabled {
                 let bri = state.user_prefs.effective_led_brightness();
-                if matches!(
-                    state.user_prefs.led_effect,
-                    LedEffect::Breath | LedEffect::RainbowBreath
-                ) {
+                if !state.is_led_effect_disabled()
+                    && matches!(
+                        state.user_prefs.led_effect,
+                        LedEffect::Breath | LedEffect::RainbowBreath
+                    )
+                {
                     format!(
-                        "◀  开 · {} · 亮度 {}/4 (呼吸 {})  ▶",
-                        state.led_source_label(),
+                        "◀  开 · 亮度 {}/4 (呼吸 {})  ▶",
                         bri,
                         led_breath_period_label(bri)
                     )
                 } else {
-                    format!("◀  开 · {} · 亮度 {}/4  ▶", state.led_source_label(), bri)
+                    format!("◀  开 · 亮度 {}/4  ▶", bri)
                 }
             } else {
                 "◀  已关闭  ▶".into()
             }
         }
+        SysMenuItem::LedBgmMode => {
+            format!("◀  {}  ▶", state.user_prefs.led_bgm_mode.label())
+        }
         SysMenuItem::LedEffect => {
-            if matches!(
+            if state.is_led_effect_disabled() {
+                format!("已由 {} 接管", state.user_prefs.led_bgm_mode.label())
+            } else if matches!(
                 state.user_prefs.led_effect,
                 LedEffect::Breath | LedEffect::RainbowBreath
             ) {
@@ -4569,6 +4580,28 @@ fn sys_item_value_label(
                 )
             } else {
                 format!("◀  {}  ▶", state.user_prefs.led_effect.label())
+            }
+        }
+        SysMenuItem::LedColorSource => {
+            if state.is_led_color_source_disabled() {
+                "当前模式自动变色".into()
+            } else {
+                format!("◀  {}  ▶", state.user_prefs.led_color_source.label())
+            }
+        }
+        SysMenuItem::LedCustomColor => {
+            let lbl = flux_mod::led_custom_color_label(&state.user_prefs.led_custom_color);
+            if state.is_led_custom_color_disabled() {
+                format!("{lbl} (仅固定颜色生效)")
+            } else {
+                format!("◀  {lbl}  ▶")
+            }
+        }
+        SysMenuItem::LedOffInGame => {
+            if state.user_prefs.led_off_in_game {
+                "◀  进游戏自动关闭  ▶".into()
+            } else {
+                "◀  保持开启  ▶".into()
             }
         }
         SysMenuItem::ModsManager => format!("{} 个核心 Mod · A 查看 ›", state.core_mods.len()),
@@ -4665,9 +4698,33 @@ fn render_system_menu(
                     false,
                 );
             }
-            let lcol = if selected { txt_main } else { txt_subtle };
-            let vcol = if selected { accent } else { txt_subtle };
-            let icon_col = if selected { accent } else { txt_subtle };
+            let disabled = match item {
+                SysMenuItem::LedEffect => state.is_led_effect_disabled(),
+                SysMenuItem::LedColorSource => state.is_led_color_source_disabled(),
+                SysMenuItem::LedCustomColor => state.is_led_custom_color_disabled(),
+                _ => false,
+            };
+            let lcol = if disabled {
+                with_alpha(txt_subtle, 125)
+            } else if selected {
+                txt_main
+            } else {
+                txt_subtle
+            };
+            let vcol = if disabled {
+                with_alpha(txt_subtle, 125)
+            } else if selected {
+                accent
+            } else {
+                txt_subtle
+            };
+            let icon_col = if disabled {
+                with_alpha(txt_subtle, 115)
+            } else if selected {
+                accent
+            } else {
+                txt_subtle
+            };
             draw_item_icon(canvas, item, mx + 44, ry + (row_h - 8 - 28) / 2, 28, icon_col);
 
             let val = sys_item_value_label(state, theme, net, item);
