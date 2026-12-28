@@ -9,8 +9,8 @@ use std::os::unix::net::UnixDatagram;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/baseos-led.sock";
 pub const DEFAULT_LED_CONF_PATH: &str = "/data/led.conf";
-pub const DEFAULT_BOOT_CYCLE_MS: u32 = 4250;
-pub const MIN_BOOT_CYCLE_MS: u32 = 3800;
+pub const DEFAULT_BOOT_CYCLE_MS: u32 = 2500;
+pub const MIN_BOOT_CYCLE_MS: u32 = 1100;
 pub const MAX_BOOT_CYCLE_MS: u32 = 4800;
 
 pub fn led_conf_path() -> PathBuf {
@@ -23,7 +23,7 @@ pub fn clamp_boot_cycle_ms(ms: u32) -> u32 {
     ms.clamp(MIN_BOOT_CYCLE_MS, MAX_BOOT_CYCLE_MS)
 }
 
-/// Read `BOOT_CYCLE_MS` from BaseOS `/data/led.conf`, falling back to `DEFAULT_BOOT_CYCLE_MS` (4250 ms).
+/// Read `BOOT_CYCLE_MS` from BaseOS `/data/led.conf`, falling back to `DEFAULT_BOOT_CYCLE_MS` (2500 ms).
 pub fn read_boot_cycle_ms(path: &Path) -> u32 {
     let Ok(content) = fs::read_to_string(path) else {
         return DEFAULT_BOOT_CYCLE_MS;
@@ -385,7 +385,7 @@ mod tests {
         assert!(content.contains("BOOT_CYCLE_MS=4375"));
 
         // Clamping checks
-        assert_eq!(write_boot_cycle_ms(&conf, 2000).unwrap(), MIN_BOOT_CYCLE_MS);
+        assert_eq!(write_boot_cycle_ms(&conf, 500).unwrap(), MIN_BOOT_CYCLE_MS);
         assert_eq!(read_boot_cycle_ms(&conf), MIN_BOOT_CYCLE_MS);
         assert_eq!(write_boot_cycle_ms(&conf, 9999).unwrap(), MAX_BOOT_CYCLE_MS);
         assert_eq!(read_boot_cycle_ms(&conf), MAX_BOOT_CYCLE_MS);
