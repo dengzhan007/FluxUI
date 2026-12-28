@@ -3993,7 +3993,7 @@ fn launch_game_now_opts(
                 }
             }
 
-            if led_on && target_bri > 1 {
+            if led_on && !led.is_animated() && target_bri > 1 {
                 let speed = if load_done_at.is_some() { 4.2 } else { 2.85 };
                 breath_phase = (breath_phase + speed * dt).rem_euclid(std::f32::consts::TAU);
                 let wave = 0.5 - 0.5 * breath_phase.cos();
@@ -4020,6 +4020,7 @@ fn launch_game_now_opts(
 
             if let Some(done_t) = load_done_at {
                 let near_peak = !led_on
+                    || led.is_animated()
                     || target_bri <= 1
                     || last_bri >= target_bri
                     || (breath_phase - std::f32::consts::PI).abs() < 0.20
@@ -4127,7 +4128,7 @@ fn launch_game_now_opts(
 
                     let speed = if load_done_at.is_some() { 4.2 } else { 2.85 };
                     breath_phase = (breath_phase + speed * dt).rem_euclid(std::f32::consts::TAU);
-                    if led_on && target_bri > 1 {
+                    if led_on && !led.is_animated() && target_bri > 1 {
                         let wave = 0.5 - 0.5 * breath_phase.cos();
                         let bri = (1.0 + wave * (target_bri - 1) as f32).round() as u8;
                         if bri != last_bri {
@@ -4152,6 +4153,7 @@ fn launch_game_now_opts(
 
                     if let Some(done_t) = load_done_at {
                         let near_peak = !led_on
+                            || led.is_animated()
                             || target_bri <= 1
                             || last_bri >= target_bri
                             || (breath_phase - std::f32::consts::PI).abs() < 0.20
