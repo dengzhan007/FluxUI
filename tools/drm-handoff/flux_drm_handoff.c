@@ -6,12 +6,15 @@
  * libSDL2 or the kernel.
  *
  * Intercepts ioctl(fd, DRM_IOCTL_MODE_SETCRTC, ...) for the fluxui process
- * ONLY on the very first active same-mode handoff:
+ * ONLY on the very first active same-mode FB transition (cur.fb_id != req->fb_id):
+ *   - No-op same-FB SETCRTC (cur.fb_id == req->fb_id, e.g. 129 -> 129) is
+ *     short-circuited (return 0) WITHOUT consuming the one-shot handoff flag,
+ *     so the real 129 -> 131 transition is intercepted.
  *   FLUX_DRM_HANDOFF_MODE=pageflip (default)
- *       Converts the first same-mode DRM_IOCTL_MODE_SETCRTC into a VBlank-
- *       synchronized DRM_IOCTL_MODE_PAGE_FLIP (waiting for and consuming our
- *       own DRM_EVENT_FLIP_COMPLETE so SDL2's event queue stays clean).
- *       Falls back to real DRM_IOCTL_MODE_SETCRTC on any mismatch or error.
+ *       Converts the first same-mode DRM_IOCTL_MODE_SETCRTC (cur_fb -> new_fb)
+ *       into a VBlank-synchronized DRM_IOCTL_MODE_PAGE_FLIP (waiting for and
+ *       consuming our own DRM_EVENT_FLIP_COMPLETE so SDL2's event queue stays
+ *       clean). Falls back to real DRM_IOCTL_MODE_SETCRTC on any mismatch or error.
  *   FLUX_DRM_HANDOFF_MODE=skip1
  *       Skips presenting the first swap buffer (fb=131), keeping fbcon
  *       (fb=129) undisturbed on screen and returning 0 to SDL2 so frame 2
@@ -113,6 +116,7 @@ enum handoff_mode {
 static PFN_ioctl g_real_ioctl = NULL;
 static int g_mode = MODE_UNINIT;
 static int g_handoff_done = 0;
+static int g_post_log_count = 0;
 
 static double mono_sec(void) {
     struct timespec ts;
@@ -227,9 +231,9 @@ int ioctl(int fd, unsigned long request, ...) {
         return -1;
     }
 
-    if (request == FLUX_DRM_IOCTL_MODE_SETCRTC && arg != NULL && !g_handoff_done) {
+    if (request == FLUX_DRM_IOCTL_MODE_SETCRTC && arg != NULL) {
         int mode = get_handoff_mode();
-        if (mode == MODE_PAGEFLIP || mode == MODE_SKIP1) {
+        if (!g_handoff_done && (mode == MODE_PAGEFLIP || mode == MODE_SKIP1)) {
             const struct flux_drm_mode_crtc *req = (const struct flux_drm_mode_crtc *)arg;
             if (req->crtc_id != 0 && req->fb_id != 0 &&
                 req->mode_valid != 0 && req->count_connectors > 0) {
@@ -243,8 +247,24 @@ int ioctl(int fd, unsigned long request, ...) {
                     cur.x == req->x &&
                     cur.y == req->y &&
                     modes_match(&cur.mode, &req->mode)) {
-                    g_handoff_done = 1;
                     double t0 = mono_sec();
+
+                    /*
+                     * SDL2 KMSDRM may emit a redundant same-FB SETCRTC
+                     * (e.g. cur_fb=129 -> req_fb=129) right before switching to
+                     * the first GBM BO (129 -> 131). Short-circuit the no-op
+                     * without disarming g_handoff_done so 129 -> 131 is caught.
+                     */
+                    if (cur.fb_id == req->fb_id) {
+                        fprintf(stderr,
+                                "[drm-handoff] t=%.3fs noop_same_fb crtc=%u fb=%u (%ux%u) -> return 0 (armed)\n",
+                                t0, (unsigned)req->crtc_id, (unsigned)req->fb_id,
+                                (unsigned)req->mode.hdisplay, (unsigned)req->mode.vdisplay);
+                        fflush(stderr);
+                        return 0;
+                    }
+
+                    g_handoff_done = 1;
 
                     if (mode == MODE_SKIP1) {
                         fprintf(stderr,
@@ -283,17 +303,27 @@ int ioctl(int fd, unsigned long request, ...) {
                     fflush(stderr);
                     errno = saved_errno;
                 } else {
-                    g_handoff_done = 1;
+                    if (cur.fb_id != req->fb_id) {
+                        g_handoff_done = 1;
+                    }
                     fprintf(stderr,
-                            "[drm-handoff] t=%.3fs passthrough SETCRTC gr=%d crtc=%u cur_fb=%u->%u cur_valid=%u req_valid=%u cur=%ux%u req=%ux%u\n",
+                            "[drm-handoff] t=%.3fs passthrough SETCRTC gr=%d crtc=%u cur_fb=%u->%u cur_valid=%u req_valid=%u cur=%ux%u req=%ux%u armed=%d\n",
                             mono_sec(), gr, (unsigned)req->crtc_id, (unsigned)cur.fb_id,
                             (unsigned)req->fb_id, (unsigned)cur.mode_valid,
                             (unsigned)req->mode_valid, (unsigned)cur.mode.hdisplay,
                             (unsigned)cur.mode.vdisplay, (unsigned)req->mode.hdisplay,
-                            (unsigned)req->mode.vdisplay);
+                            (unsigned)req->mode.vdisplay, !g_handoff_done);
                     fflush(stderr);
                 }
             }
+        } else if (g_handoff_done && (mode == MODE_PAGEFLIP || mode == MODE_SKIP1) && g_post_log_count < 5) {
+            const struct flux_drm_mode_crtc *req = (const struct flux_drm_mode_crtc *)arg;
+            g_post_log_count++;
+            fprintf(stderr,
+                    "[drm-handoff] t=%.3fs post_handoff SETCRTC #%d crtc=%u req_fb=%u valid=%u\n",
+                    mono_sec(), g_post_log_count, (unsigned)req->crtc_id,
+                    (unsigned)req->fb_id, (unsigned)req->mode_valid);
+            fflush(stderr);
         }
     }
 
