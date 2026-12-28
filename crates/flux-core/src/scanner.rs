@@ -25,13 +25,58 @@ struct GamelistMeta {
     image: Option<PathBuf>,
 }
 
+struct GamesRootIndex {
+    exact: HashMap<String, PathBuf>,
+    lower: HashMap<String, PathBuf>,
+}
+
+impl GamesRootIndex {
+    fn build(games_root: &Path) -> Self {
+        let mut exact = HashMap::new();
+        let mut lower = HashMap::new();
+        let Ok(entries) = fs::read_dir(games_root) else {
+            return Self { exact, lower };
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let is_dir = ft.is_dir() || (ft.is_symlink() && path.is_dir());
+            if !is_dir {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                let lower_key = name.to_ascii_lowercase();
+                exact.insert(name.to_string(), path.clone());
+                lower.entry(lower_key).or_insert(path);
+            }
+        }
+        Self { exact, lower }
+    }
+
+    fn resolve(&self, games_root: &Path, rom_dir: &str) -> Option<PathBuf> {
+        if rom_dir.contains('/') || rom_dir.contains('\\') {
+            return find_platform_dir(games_root, rom_dir);
+        }
+        if let Some(path) = self.exact.get(rom_dir) {
+            return Some(path.clone());
+        }
+        self.lower.get(&rom_dir.to_ascii_lowercase()).cloned()
+    }
+}
+
 /// Scan all platforms under `games_root`, hiding platforms with zero ROMs.
+/// Reads `games_root` once into a directory index so missing platforms never
+/// trigger repeated `read_dir` + `stat` scans on cold TF cards.
 pub fn scan_library(catalog: &PlatformCatalog, games_root: &Path) -> Vec<PlatformLibrary> {
+    let root_index = GamesRootIndex::build(games_root);
     catalog
         .platforms
         .iter()
         .filter_map(|platform| {
-            let games = scan_platform(platform, games_root);
+            let dir = root_index.resolve(games_root, &platform.rom_dir)?;
+            let games = scan_platform_dir(platform, &dir);
             if games.is_empty() {
                 None
             } else {
@@ -51,9 +96,12 @@ pub fn find_platform_dir(games_root: &Path, rom_dir: &str) -> Option<PathBuf> {
     }
     let entries = fs::read_dir(games_root).ok()?;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if ft.is_dir() || (ft.is_symlink() && path.is_dir()) {
+            if let Some(name) = entry.file_name().to_str() {
                 if name.eq_ignore_ascii_case(rom_dir) {
                     return Some(path);
                 }
@@ -138,8 +186,12 @@ fn collect_rom_files_recursive(
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let p = entry.path();
-        if p.is_file() {
+        let is_file = ft.is_file() || (ft.is_symlink() && p.is_file());
+        if is_file {
             if !should_skip_rom_file(&p)
                 && p.extension()
                     .and_then(|e| e.to_str())
@@ -147,11 +199,8 @@ fn collect_rom_files_recursive(
             {
                 out.push(p);
             }
-        } else if p.is_dir() && depth_left > 0 {
-            let skip = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(should_skip_subdir);
+        } else if depth_left > 0 && (ft.is_dir() || (ft.is_symlink() && p.is_dir())) {
+            let skip = entry.file_name().to_str().is_none_or(should_skip_subdir);
             if !skip {
                 collect_rom_files_recursive(&p, allowed, depth_left - 1, out);
             }
@@ -165,19 +214,26 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
     let Some(dir) = find_platform_dir(games_root, &platform.rom_dir) else {
         return Vec::new();
     };
+    scan_platform_dir(platform, &dir)
+}
 
+fn scan_platform_dir(platform: &PlatformDef, dir: &Path) -> Vec<GameEntry> {
     let allowed: HashSet<String> = platform
         .extensions
         .iter()
         .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
         .collect();
 
-    let meta = load_gamelist_xml(&dir);
-    let pegasus_meta = load_pegasus_meta(&dir);
-
     let mut files: Vec<PathBuf> = Vec::new();
-    collect_rom_files_recursive(&dir, &allowed, 2, &mut files);
+    collect_rom_files_recursive(dir, &allowed, 2, &mut files);
+    if files.is_empty() {
+        return Vec::new();
+    }
     files.sort();
+
+    let meta = load_gamelist_xml(dir);
+    let pegasus_meta = load_pegasus_meta(dir);
+    let imgs_covers = ImgsCoverIndex::build(dir);
 
     // Hide raw .bin/.img tracks when a .cue/.chd/.m3u with the same stem exists in the same directory.
     let preferred_stems: HashSet<(PathBuf, String)> = files
@@ -242,7 +298,8 @@ pub fn scan_platform(platform: &PlatformDef, games_root: &Path) -> Vec<GameEntry
         let title = pegasus_title
             .or_else(|| info.and_then(|m| m.name.clone()))
             .unwrap_or_else(|| base_title.clone());
-        let cover_path = find_imgs_cover(&dir, &primary)
+        let cover_path = imgs_covers
+            .find(&primary)
             .or_else(|| info.and_then(|m| m.image.clone()));
         result.push(GameEntry {
             id: format!("{}:{rel_key}", platform.id),
@@ -269,27 +326,95 @@ fn load_pegasus_meta(platform_dir: &Path) -> BTreeMap<String, PegasusMetaEntry> 
         .unwrap_or_default()
 }
 
-fn find_imgs_cover(platform_dir: &Path, rom_path: &Path) -> Option<PathBuf> {
-    let stem = rom_path.file_stem().and_then(|s| s.to_str())?;
-    let base_stem = strip_disc_suffix(stem);
-    for folder in ["Imgs", "imgs"] {
-        let dir = platform_dir.join(folder);
-        if !dir.is_dir() {
-            continue;
+struct ImgsCoverIndex {
+    exact: HashMap<String, (u8, PathBuf)>,
+    lower: HashMap<String, (u8, PathBuf)>,
+}
+
+impl ImgsCoverIndex {
+    fn ext_rank(ext: &str) -> Option<u8> {
+        match ext {
+            "png" => Some(0),
+            "jpg" => Some(1),
+            "jpeg" => Some(2),
+            "PNG" => Some(3),
+            "JPG" => Some(4),
+            "JPEG" => Some(5),
+            _ => None,
         }
-        for candidate_stem in [stem, base_stem.as_str()] {
-            if candidate_stem.is_empty() {
+    }
+
+    fn build(platform_dir: &Path) -> Self {
+        let mut exact: HashMap<String, (u8, PathBuf)> = HashMap::new();
+        let mut lower: HashMap<String, (u8, PathBuf)> = HashMap::new();
+        for (folder_idx, folder) in ["Imgs", "imgs"].iter().enumerate() {
+            let dir = platform_dir.join(folder);
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
-            }
-            for ext in ["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"] {
-                let p = dir.join(format!("{candidate_stem}.{ext}"));
-                if p.is_file() {
-                    return Some(p);
+            };
+            let folder_base = (folder_idx as u8) * 8;
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let p = entry.path();
+                if !(ft.is_file() || (ft.is_symlink() && p.is_file())) {
+                    continue;
+                }
+                let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                let Some(ext_rank) = Self::ext_rank(ext) else {
+                    continue;
+                };
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let rank = folder_base + ext_rank;
+                match exact.get(stem) {
+                    Some((cur, _)) if *cur <= rank => {}
+                    _ => {
+                        exact.insert(stem.to_string(), (rank, p.clone()));
+                    }
+                }
+                let lower_key = stem.to_ascii_lowercase();
+                match lower.get(&lower_key) {
+                    Some((cur, _)) if *cur <= rank => {}
+                    _ => {
+                        lower.insert(lower_key, (rank, p));
+                    }
                 }
             }
         }
+        Self { exact, lower }
     }
-    None
+
+    fn lookup_stem(&self, stem: &str) -> Option<PathBuf> {
+        if stem.is_empty() {
+            return None;
+        }
+        if let Some((_, p)) = self.exact.get(stem) {
+            return Some(p.clone());
+        }
+        self.lower
+            .get(&stem.to_ascii_lowercase())
+            .map(|(_, p)| p.clone())
+    }
+
+    fn find(&self, rom_path: &Path) -> Option<PathBuf> {
+        if self.exact.is_empty() {
+            return None;
+        }
+        let stem = rom_path.file_stem().and_then(|s| s.to_str())?;
+        if let Some(p) = self.lookup_stem(stem) {
+            return Some(p);
+        }
+        let base_stem = strip_disc_suffix(stem);
+        if base_stem != stem {
+            return self.lookup_stem(&base_stem);
+        }
+        None
+    }
 }
 
 fn strip_disc_suffix(stem: &str) -> String {
@@ -526,6 +651,57 @@ mod tests {
         let games = scan_platform(&ss, &root);
         let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
         assert_eq!(titles, vec!["Panzer Dragoon II Zwei"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_library_uses_single_root_index_and_handles_missing_and_case_insensitive_dirs() {
+        let root = temp_dir("scanner-lib-index");
+        let gba_dir = root.join("gba");
+        fs::create_dir_all(gba_dir.join("Imgs")).unwrap();
+        fs::write(gba_dir.join("Metroid.gba"), b"ROM").unwrap();
+        fs::write(gba_dir.join("Imgs/Metroid.jpg"), b"JPG").unwrap();
+        fs::write(gba_dir.join("Imgs/Metroid.png"), b"PNG").unwrap();
+        // Empty platform dir should be skipped without error
+        fs::create_dir_all(root.join("SFC")).unwrap();
+
+        let make_plat = |id: &str, rom_dir: &str, ext: &str| PlatformDef {
+            id: id.into(),
+            name: id.to_ascii_uppercase(),
+            category: PlatformCategory::Handheld,
+            media_type: MediaType::Cart,
+            theme_color: "#6C5CE7".into(),
+            led_color: "blue".into(),
+            rom_dir: rom_dir.into(),
+            extensions: vec![ext.into()],
+            runner: RunnerKind::Retroarch,
+            core: "mgba_libretro.so".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            wayland: false,
+            save_rule: None,
+            perf_profile: None,
+        };
+
+        let catalog = PlatformCatalog {
+            platforms: vec![
+                make_plat("gba", "GBA", "gba"),
+                make_plat("sfc", "SFC", "sfc"),
+                make_plat("missing", "MISSING_DIR", "bin"),
+            ],
+        };
+
+        let libs = scan_library(&catalog, &root);
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].platform.id, "gba");
+        assert_eq!(libs[0].games.len(), 1);
+        assert_eq!(libs[0].games[0].title, "Metroid");
+        assert!(libs[0].games[0]
+            .cover_path
+            .as_ref()
+            .unwrap()
+            .ends_with("Imgs/Metroid.png"));
 
         let _ = fs::remove_dir_all(&root);
     }
