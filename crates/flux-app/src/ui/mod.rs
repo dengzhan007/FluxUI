@@ -1052,10 +1052,23 @@ pub fn run_ui(
         }
         led_state.tick(&led);
         audio.tick_idle();
-        if !led.is_animated() {
-            if let Some(spec) = audio.latest_spectrum() {
-                if led_throttler.should_send(Instant::now()) {
-                    led.audio(spec.level, spec.bass, spec.mid, spec.treble);
+        if state.user_prefs.led_enabled {
+            match state.user_prefs.led_bgm_mode {
+                flux_mod::LedBgmMode::Off => {}
+                flux_mod::LedBgmMode::SinglePulse => {
+                    if let Some(spec) = audio.latest_spectrum() {
+                        if led_throttler.should_send(Instant::now()) {
+                            let lcol = state.active_led_color();
+                            led.audio_brightness(spec.level, lcol);
+                        }
+                    }
+                }
+                flux_mod::LedBgmMode::NeonSpectrum => {
+                    if let Some(spec) = audio.latest_spectrum() {
+                        if led_throttler.should_send(Instant::now()) {
+                            led.audio(spec.level, spec.bass, spec.mid, spec.treble);
+                        }
+                    }
                 }
             }
         }
@@ -2972,13 +2985,58 @@ pub fn run_ui(
                                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                     }
                                 }
-                                SysMenuItem::LedEffect => {
-                                    state.cycle_led_effect(dir);
-                                    led.set_effect_code(state.user_prefs.led_effect.as_u8());
-                                    if state.user_prefs.led_enabled {
+                                SysMenuItem::LedBgmMode => {
+                                    state.cycle_led_bgm_mode(dir);
+                                    if state.user_prefs.led_enabled
+                                        && !state.user_prefs.led_bgm_mode.is_active()
+                                    {
                                         let lcol = state.active_led_color().to_string();
                                         led_state.sync_now(&led, &lcol);
                                     }
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::LedEffect => {
+                                    if state.is_led_effect_disabled() {
+                                        state.set_toast("已开启 BGM 节拍律动，基础灯效已禁用");
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    } else {
+                                        state.cycle_led_effect(dir);
+                                        led.set_effect_code(state.user_prefs.led_effect.as_u8());
+                                        if state.user_prefs.led_enabled {
+                                            let lcol = state.active_led_color().to_string();
+                                            led_state.sync_now(&led, &lcol);
+                                        }
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    }
+                                }
+                                SysMenuItem::LedColorSource => {
+                                    if state.is_led_color_source_disabled() {
+                                        state.set_toast("当前灯效为自动变色，无需指定灯色来源");
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    } else {
+                                        state.cycle_led_color_source(dir);
+                                        if state.user_prefs.led_enabled {
+                                            let lcol = state.active_led_color().to_string();
+                                            led_state.sync_now(&led, &lcol);
+                                        }
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    }
+                                }
+                                SysMenuItem::LedCustomColor => {
+                                    if state.is_led_custom_color_disabled() {
+                                        state.set_toast("请先将「灯色来源」切换为「固定颜色」");
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    } else {
+                                        state.cycle_led_custom_color(dir);
+                                        if state.user_prefs.led_enabled {
+                                            let lcol = state.active_led_color().to_string();
+                                            led_state.sync_now(&led, &lcol);
+                                        }
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    }
+                                }
+                                SysMenuItem::LedOffInGame => {
+                                    state.toggle_led_off_in_game();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::ModsManager if action == InputAction::Confirm => {
