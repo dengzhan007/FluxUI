@@ -530,7 +530,10 @@ pub fn run_ui(
         None => "fb0=None".to_string(),
     };
     boot_fx::trace_display_state("after_fb0_capture", &fb0_summary);
-    let defer_canvas_to_handoff = boot_handoff.is_some();
+    let skip_handoff_present = crate::sdl2::should_skip_handoff_present(
+        std::env::var("FLUXUI_SKIP_HANDOFF_PRESENT").ok().as_deref(),
+    );
+    let defer_canvas_to_handoff = boot_handoff.is_some() && !skip_handoff_present;
     let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
     let mut state_handle: Option<std::thread::JoinHandle<Result<AppState, String>>> = None;
     let state_platforms_path = base_platforms_path.clone();
@@ -543,7 +546,10 @@ pub fn run_ui(
         boot_handoff.as_deref(),
         || {
             if !defer_canvas_to_handoff {
-                canvas_handle = Some(std::thread::spawn(Canvas::new));
+                canvas_handle = Some(std::thread::spawn(|| {
+                    let boot_text = load_cached_boot_prewarm_text();
+                    Canvas::new_with_boot_text(&boot_text)
+                }));
             }
             // Spawn catalog/clock/ROM loading right after `dlopen` (avoiding single-queue TF-card
             // I/O contention with `libSDL2`/`libmali` loading) so it overlaps `sdl_init` + `win_ctx`

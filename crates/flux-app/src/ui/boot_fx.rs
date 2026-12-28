@@ -1530,8 +1530,8 @@ mod timing_tests {
 pub(crate) fn boot_crossfade_duration_ms(anim_speed: AnimationSpeed) -> u32 {
     match anim_speed {
         AnimationSpeed::Off => 0,
-        AnimationSpeed::Fast => 200,
-        AnimationSpeed::Full => 320,
+        AnimationSpeed::Fast => 100,
+        AnimationSpeed::Full => 160,
     }
 }
 
@@ -1794,8 +1794,8 @@ mod tests {
     #[test]
     fn boot_crossfade_duration_tracks_animation_speed() {
         assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Off), 0);
-        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 200);
-        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 320);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Fast), 100);
+        assert_eq!(boot_crossfade_duration_ms(AnimationSpeed::Full), 160);
         assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Off), 0);
         assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Fast), 240);
         assert_eq!(boot_anim_crossfade_duration_ms(AnimationSpeed::Full), 420);

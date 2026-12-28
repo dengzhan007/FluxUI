@@ -2924,6 +2924,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
         /// Upload the static `from` (boot splash) and `to` (first FluxUI frame) ARGB8888
         /// textures once into the existing ping-pong UI textures (`tex_ids[0]` and `tex_ids[1]`).
+        /// Uses `glTexImage2D` (not `glTexSubImage2D`) to bypass Mali-G52's first-upload stall
+        /// on `NULL`-allocated textures (~130-145ms x 2).
         pub unsafe fn upload_crossfade_textures(
             &self,
             from: &[u32],
@@ -2936,25 +2938,25 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             self.reset_gl_state();
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[0]);
-            (self.gl.tex_sub_image_2d)(
+            (self.gl.tex_image_2d)(
                 GL_TEXTURE_2D,
                 0,
-                0,
-                0,
+                GL_RGBA as c_int,
                 self.width,
                 self.height,
+                0,
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
                 from.as_ptr() as *const c_void,
             );
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[1]);
-            (self.gl.tex_sub_image_2d)(
+            (self.gl.tex_image_2d)(
                 GL_TEXTURE_2D,
                 0,
-                0,
-                0,
+                GL_RGBA as c_int,
                 self.width,
                 self.height,
+                0,
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
                 to.as_ptr() as *const c_void,
