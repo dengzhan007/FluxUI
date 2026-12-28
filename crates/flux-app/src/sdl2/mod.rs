@@ -26,6 +26,14 @@ use std::time::{Duration, Instant};
 
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 
+/// Skip the early `handoff_present` swap during `SdlVideo::open` by default so
+/// `fbcon` stays on scanout until `present_boot_crossfade` (eliminating the
+/// cold-boot black-flash gap). Set `FLUXUI_SKIP_HANDOFF_PRESENT=0` to force
+/// the legacy early handoff swap for diagnostics.
+pub(crate) fn should_skip_handoff_present(env_val: Option<&str>) -> bool {
+    !matches!(env_val.map(str::trim), Some("0"))
+}
+
 /// Per-substage timing breakdown for `SdlVideo::open` (in milliseconds).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SdlOpenTiming {
@@ -398,38 +406,6 @@ static SDL_GL_GET_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_m
 
 /// Synchronously wait for queued GLES2 commands to finish rasterizing into the active
 /// GBM backbuffer before KMSDRM commits an initial modeset or first crossfade flip.
-unsafe fn read_backbuffer_rgba_summary(win_w: c_int, win_h: c_int) -> String {
-    if win_w <= 0 || win_h <= 0 || win_w > 4096 || win_h > 4096 {
-        return "invalid_dim".to_string();
-    }
-    type ReadPixelsFn = unsafe extern "C" fn(
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        libc::c_uint,
-        libc::c_uint,
-        *mut c_void,
-    );
-    let sym = gl_get_proc_address(b"glReadPixels\0".as_ptr() as *const c_char);
-    if sym.is_null() {
-        return "no_glReadPixels".to_string();
-    }
-    let read_pixels: ReadPixelsFn = std::mem::transmute(sym);
-    let w = win_w as usize;
-    let h = win_h as usize;
-    let mut buf = vec![0u8; w * h * 4];
-    read_pixels(
-        0,
-        0,
-        win_w,
-        win_h,
-        0x1908, // GL_RGBA
-        0x1401, // GL_UNSIGNED_BYTE
-        buf.as_mut_ptr() as *mut c_void,
-    );
-    crate::ui::boot_fx::summarize_rgba_bottom_up_frame(&buf, w, h)
-}
 
 unsafe fn call_gl_finish() {
     type GlFinishFn = unsafe extern "C" fn();
@@ -683,12 +659,11 @@ impl SdlVideo {
                 handoff_swap_ms,
                 handoff_present_ms,
             ) = if let Some(handoff) = initial_handoff {
-                let skip_handoff =
-                    std::env::var("FLUXUI_SKIP_HANDOFF_PRESENT").is_ok_and(|v| v == "1");
-                if skip_handoff {
+                let skip_env = std::env::var("FLUXUI_SKIP_HANDOFF_PRESENT").ok();
+                if should_skip_handoff_present(skip_env.as_deref()) {
                     crate::ui::boot_fx::trace_display_state(
                         "handoff_skipped",
-                        "env=FLUXUI_SKIP_HANDOFF_PRESENT=1",
+                        "default=keep_fbcon_until_crossfade",
                     );
                     (0, 0, 0, 0, 0, 0, 0, 0)
                 } else {
@@ -701,14 +676,10 @@ impl SdlVideo {
                     let handoff_t2 = Instant::now();
                     let draw_ms = handoff_t1.duration_since(handoff_t0).as_millis() as u64;
                     let finish_ms = handoff_t2.duration_since(handoff_t1).as_millis() as u64;
-                    // Sample the finished handoff backbuffer OUTSIDE draw/finish/swap timing windows.
-                    let rb_t0 = Instant::now();
-                    let rb_summary = read_backbuffer_rgba_summary(win_w, win_h);
-                    let rb_ms = rb_t0.elapsed().as_millis() as u64;
                     crate::ui::boot_fx::trace_display_state(
                         "before_handoff_swap",
                         &format!(
-                            "draw_ms={draw_ms} tex_ms={tex_ms} (bind={tex_bind_us}us upload={tex_upload_us}us) finish_ms={finish_ms} readback_ms={rb_ms} handoff_fb={rb_summary}"
+                            "draw_ms={draw_ms} tex_ms={tex_ms} (bind={tex_bind_us}us upload={tex_upload_us}us) finish_ms={finish_ms}"
                         ),
                     );
                     let swap_t0 = Instant::now();
@@ -1050,12 +1021,31 @@ impl SdlVideo {
         if !target.gles.supports_gpu_crossfade() {
             return Ok(false);
         }
+        let upload_t0 = Instant::now();
         unsafe {
             target.gles.upload_crossfade_textures(from, to)?;
         }
+        let upload_ms = upload_t0.elapsed().as_millis() as u64;
+        // Present an alpha=0.0 pure-`from` anchor frame first to absorb the initial
+        // KMSDRM `fbcon -> fluxui` modeset flip with pixel-identical bootlogo content
+        // before starting the smooth UI fade-in.
+        unsafe {
+            target.gles.draw_crossfade_step(0.0, self.ui_color);
+            call_gl_finish();
+            crate::ui::boot_fx::trace_display_state(
+                "before_crossfade_first_swap",
+                &format!("upload_ms={upload_ms} alpha=0.0"),
+            );
+            let swap_t0 = Instant::now();
+            (target.swap_window)(target.window);
+            let anchor_swap_ms = swap_t0.elapsed().as_millis() as u64;
+            crate::ui::boot_fx::trace_display_state(
+                "after_crossfade_first_swap",
+                &format!("swap_ms={anchor_swap_ms}"),
+            );
+        }
         let mut elapsed_ms = 16.6f32;
         let mut last_frame = Instant::now();
-        let mut first_step = true;
         loop {
             let frame_t0 = Instant::now();
             let dt_ms = frame_t0
@@ -1073,15 +1063,7 @@ impl SdlVideo {
             };
             unsafe {
                 target.gles.draw_crossfade_step(eased, self.ui_color);
-                if first_step {
-                    call_gl_finish();
-                    crate::ui::boot_fx::trace_display_state("before_crossfade_first_swap", "");
-                    (target.swap_window)(target.window);
-                    crate::ui::boot_fx::trace_display_state("after_crossfade_first_swap", "");
-                    first_step = false;
-                } else {
-                    (target.swap_window)(target.window);
-                }
+                (target.swap_window)(target.window);
             }
             if progress >= 1.0 {
                 break;
@@ -1909,5 +1891,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(15));
         slot.request_shutdown();
         assert!(jh.join().unwrap());
+    }
+
+    #[test]
+    fn should_skip_handoff_present_defaults_true_and_allows_explicit_zero_override() {
+        assert!(should_skip_handoff_present(None));
+        assert!(should_skip_handoff_present(Some("")));
+        assert!(should_skip_handoff_present(Some("1")));
+        assert!(!should_skip_handoff_present(Some("0")));
+        assert!(!should_skip_handoff_present(Some(" 0 ")));
     }
 }
