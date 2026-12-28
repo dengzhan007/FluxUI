@@ -2922,18 +2922,13 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             self.gl.blend_color.is_some()
         }
 
-        /// Upload the static `from` (boot splash) and `to` (first FluxUI frame) ARGB8888
-        /// textures once into the existing ping-pong UI textures (`tex_ids[0]` and `tex_ids[1]`).
-        /// Uses `glTexImage2D` (not `glTexSubImage2D`) to bypass Mali-G52's first-upload stall
-        /// on `NULL`-allocated textures (~130-145ms x 2).
-        pub unsafe fn upload_crossfade_textures(
-            &self,
-            from: &[u32],
-            to: &[u32],
-        ) -> Result<(), String> {
+        /// Pre-upload the static `from` (boot splash) ARGB8888 texture into `tex_ids[0]`
+        /// right after SDL/GLES opens, overlapping Mali-G52's ~90ms first-upload cost with
+        /// background canvas/state initialization before the first UI frame is ready.
+        pub unsafe fn upload_crossfade_from(&self, from: &[u32]) -> Result<(), String> {
             let min_len = (self.width * self.height) as usize;
-            if from.len() < min_len || to.len() < min_len {
-                return Err("crossfade framebuffer smaller than texture dimensions".into());
+            if from.len() < min_len {
+                return Err("crossfade from framebuffer smaller than texture dimensions".into());
             }
             self.reset_gl_state();
             (self.gl.active_texture)(GL_TEXTURE0);
@@ -2949,6 +2944,44 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 GL_UNSIGNED_BYTE,
                 from.as_ptr() as *const c_void,
             );
+            Ok(())
+        }
+
+        /// Upload the static `from` (boot splash) and `to` (first FluxUI frame) ARGB8888
+        /// textures into the existing ping-pong UI textures (`tex_ids[0]` and `tex_ids[1]`).
+        /// When `skip_from` is true, `tex_ids[0]` is already populated by `upload_crossfade_from`.
+        /// Returns `(from_ms, to_ms)` upload durations.
+        pub unsafe fn upload_crossfade_textures_timed(
+            &self,
+            from: &[u32],
+            to: &[u32],
+            skip_from: bool,
+        ) -> Result<(u64, u64), String> {
+            let min_len = (self.width * self.height) as usize;
+            if from.len() < min_len || to.len() < min_len {
+                return Err("crossfade framebuffer smaller than texture dimensions".into());
+            }
+            self.reset_gl_state();
+            (self.gl.active_texture)(GL_TEXTURE0);
+            let from_ms = if skip_from {
+                0
+            } else {
+                let t0 = std::time::Instant::now();
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[0]);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as c_int,
+                    self.width,
+                    self.height,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    from.as_ptr() as *const c_void,
+                );
+                t0.elapsed().as_millis() as u64
+            };
+            let t1 = std::time::Instant::now();
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[1]);
             (self.gl.tex_image_2d)(
                 GL_TEXTURE_2D,
@@ -2961,8 +2994,22 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 GL_UNSIGNED_BYTE,
                 to.as_ptr() as *const c_void,
             );
+            let to_ms = t1.elapsed().as_millis() as u64;
             self.tex_idx.set(0);
-            Ok(())
+            Ok((from_ms, to_ms))
+        }
+
+        /// Upload the static `from` (boot splash) and `to` (first FluxUI frame) ARGB8888
+        /// textures once into the existing ping-pong UI textures (`tex_ids[0]` and `tex_ids[1]`).
+        /// Uses `glTexImage2D` (not `glTexSubImage2D`) to bypass Mali-G52's first-upload stall
+        /// on `NULL`-allocated textures (~130-145ms x 2).
+        pub unsafe fn upload_crossfade_textures(
+            &self,
+            from: &[u32],
+            to: &[u32],
+        ) -> Result<(), String> {
+            self.upload_crossfade_textures_timed(from, to, false)
+                .map(|_| ())
         }
 
         /// Render one GPU crossfade step between `tex_ids[0]` (`from`) and `tex_ids[1]` (`to`)
