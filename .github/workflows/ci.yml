@@ -45,6 +45,8 @@ jobs:
             -o target/librkcrypto.so tools/rkcrypto-stub/rkcrypto_stub.c
           aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-soname,libflux_bezel_hook.so \
             -o target/libflux_bezel_hook.so tools/bezel-hook/flux_bezel_hook.c -ldl
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-soname,libflux_drm_handoff.so \
+            -o target/libflux_drm_handoff.so tools/drm-handoff/flux_drm_handoff.c -ldl
       - name: Fetch LinkSave CLI (v0.0.9 aarch64)
         run: |
           set -euo pipefail
@@ -99,6 +101,8 @@ jobs:
           chmod 0755 "$STAGE/lib/librkcrypto.so"
           cp target/libflux_bezel_hook.so "$STAGE/lib/libflux_bezel_hook.so"
           chmod 0755 "$STAGE/lib/libflux_bezel_hook.so"
+          cp target/libflux_drm_handoff.so "$STAGE/lib/libflux_drm_handoff.so"
+          chmod 0755 "$STAGE/lib/libflux_drm_handoff.so"
           cp target/fonts/NotoSansCJKsc-Regular.otf "$STAGE/assets/fonts/"
           cp target/fonts/NotoSansSymbols2-Regular.ttf "$STAGE/assets/fonts/"
           cp target/fonts/NotoEmoji-Regular.ttf "$STAGE/assets/fonts/"
