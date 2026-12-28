@@ -841,6 +841,18 @@ pub struct AppState {
     pub page_transition: Option<PageTransitionState>,
     pub marquee_start: Instant,
     pub marquee_active: bool,
+    pub deferred_boot_init_done: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppStateBootTiming {
+    pub scan_ms: u64,
+    pub themes_ms: u64,
+    pub prefs_ms: u64,
+    pub stats_ms: u64,
+    pub fonts_ms: u64,
+    pub wp_ms: u64,
+    pub total_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -966,42 +978,72 @@ pub fn ensure_platform_media_dirs(
 
 impl AppState {
     pub fn new(catalog: PlatformCatalog, games_dir: PathBuf) -> Self {
+        let (mut s, _) = Self::new_for_boot(catalog, games_dir);
+        s.finish_deferred_boot_init();
+        s
+    }
+
+    /// Cold-boot constructor that loads only what the first rendered UI frame needs
+    /// and defers non-first-frame TF-card / OS scans (`ensure_platform_media_dirs`,
+    /// `discover_all_core_mods`, `CloudSyncConfig::load`, `read_rk817_volume`,
+    /// `discover_wallpapers`, and `discover_fonts` when `user_prefs.font_file` is set)
+    /// to `finish_deferred_boot_init()` right after the first frame is visible.
+    pub fn new_for_boot(catalog: PlatformCatalog, games_dir: PathBuf) -> (Self, AppStateBootTiming) {
+        let t_all = Instant::now();
+
+        let t0 = Instant::now();
         let libraries = scan_library(&catalog, &games_dir);
-        ensure_platform_media_dirs(
-            &flux_libretro::default_cheats_dir(),
-            &super::ingame::default_bezels_dir(),
-            &libraries,
-        );
+        let scan_ms = t0.elapsed().as_millis() as u64;
+
+        let t0 = Instant::now();
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
         let themes = discover_themes(&pkg_dir.join("themes"), &mods_roots[0]);
-        let core_mods = discover_all_core_mods(&mods_roots);
+        let themes_ms = t0.elapsed().as_millis() as u64;
+
+        let t0 = Instant::now();
         let user_prefs_path = std::env::var_os("FLUXUI_INSTANCE_DIR")
             .map(|d| PathBuf::from(d).join("user.toml"));
         let user_prefs = user_prefs_path
             .as_deref()
             .map(UserPrefs::load)
             .unwrap_or_default();
+        let prefs_ms = t0.elapsed().as_millis() as u64;
+
+        let t0 = Instant::now();
         let play_stats_path = Some(default_play_stats_path());
         let play_stats = play_stats_path
             .as_deref()
             .map(PlayStatsStore::load)
             .unwrap_or_default();
-        let mut cloud_config =
-            flux_cloud::CloudSyncConfig::load(&flux_cloud::default_cloud_config_path());
+        let stats_ms = t0.elapsed().as_millis() as u64;
+
+        let mut cloud_config = flux_cloud::CloudSyncConfig::default();
         cloud_config.ensure_profiles();
+
         let theme_idx = user_prefs
             .theme_id
             .as_deref()
             .and_then(|id| themes.iter().position(|t| t.scheme.id == id))
             .unwrap_or(0);
-        let system_volume = read_rk817_volume().unwrap_or(85);
+
+        let t0 = Instant::now();
         let fonts_dir = default_fonts_dir();
-        let fonts = discover_fonts(&fonts_dir);
+        let need_boot_font_scan = user_prefs
+            .font_file
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        let fonts = if need_boot_font_scan {
+            discover_fonts(&fonts_dir)
+        } else {
+            Vec::new()
+        };
+        let fonts_ms = t0.elapsed().as_millis() as u64;
+
         let wallpapers_dir = default_wallpapers_dir();
-        let wallpapers = discover_wallpapers(&wallpapers_dir);
         let platform_icons_dir = default_platform_icons_dir();
         let mut s = Self {
             catalog,
@@ -1030,7 +1072,7 @@ impl AppState {
             trigger_test_modal: None,
             bios_alert_modal: None,
             emmc_hook_status: EmmcHookStatus::Unavailable,
-            system_volume,
+            system_volume: 85,
             volume_osd: None,
             volume_osd_anim: OsdAnim::default(),
             brightness_osd: None,
@@ -1041,7 +1083,7 @@ impl AppState {
             user_prefs_path,
             play_stats,
             play_stats_path,
-            core_mods,
+            core_mods: Vec::new(),
             suspended_game: None,
             selected_resume_cache: None,
             disc_select: None,
@@ -1055,7 +1097,7 @@ impl AppState {
             fonts_dir,
             fonts,
             wallpapers_dir,
-            wallpapers,
+            wallpapers: Vec::new(),
             active_wallpaper_key: None,
             wallpaper_image: None,
             wallpaper_dominant_rgb: None,
@@ -1078,10 +1120,50 @@ impl AppState {
             page_transition: None,
             marquee_start: Instant::now(),
             marquee_active: false,
+            deferred_boot_init_done: false,
         };
         s.restore_last_nav_state();
-        s.refresh_wallpaper();
-        s
+
+        let t0 = Instant::now();
+        s.load_active_wallpaper_only();
+        let wp_ms = t0.elapsed().as_millis() as u64;
+
+        let timing = AppStateBootTiming {
+            scan_ms,
+            themes_ms,
+            prefs_ms,
+            stats_ms,
+            fonts_ms,
+            wp_ms,
+            total_ms: t_all.elapsed().as_millis() as u64,
+        };
+        (s, timing)
+    }
+
+    /// Complete non-first-frame initialization deferred out of `new_for_boot()`.
+    /// Safe to call multiple times; runs at most once.
+    pub fn finish_deferred_boot_init(&mut self) {
+        if self.deferred_boot_init_done {
+            return;
+        }
+        self.deferred_boot_init_done = true;
+
+        ensure_platform_media_dirs(
+            &flux_libretro::default_cheats_dir(),
+            &super::ingame::default_bezels_dir(),
+            &self.libraries,
+        );
+        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let mods_roots = default_mods_roots(&pkg_dir);
+        self.core_mods = discover_all_core_mods(&mods_roots);
+        self.reload_cloud_config();
+        self.system_volume = read_rk817_volume().unwrap_or(85);
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        if self.fonts.is_empty() {
+            self.fonts = discover_fonts(&self.fonts_dir);
+        }
     }
 
     /// Build deterministic mock libraries for `--dump-frame` when no SD card ROMs exist.
@@ -1246,6 +1328,7 @@ impl AppState {
             page_transition: None,
             marquee_start: Instant::now(),
             marquee_active: false,
+            deferred_boot_init_done: true,
         };
         s.refresh_wallpaper();
         s
@@ -2849,11 +2932,15 @@ impl AppState {
         self.bg_cache.clear();
     }
 
-    pub fn refresh_wallpaper(&mut self) {
-        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+    fn load_active_wallpaper_only(&mut self) {
         let spec = self.active_wallpaper_spec();
         self.active_wallpaper_key = spec.clone();
         self.load_wallpaper_for_spec(spec.as_deref());
+    }
+
+    pub fn refresh_wallpaper(&mut self) {
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        self.load_active_wallpaper_only();
     }
 
     /// Switch active wallpaper immediately if the newly selected platform has a distinct
@@ -4012,5 +4099,29 @@ mod tests {
         state.nudge_carousel(-1.0);
         assert_eq!(state.carousel_offset, 0.0);
         assert!(!state.tick_carousel_anim(1.0 / 60.0));
+    }
+
+    #[test]
+    fn boot_state_defers_non_first_frame_work_and_finishes_idempotently() {
+        let catalog = test_catalog();
+        let tmp = std::env::temp_dir().join(format!(
+            "fluxui-boot-defer-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (mut state, timing) = AppState::new_for_boot(catalog, tmp.clone());
+        assert!(!state.deferred_boot_init_done);
+        assert!(state.wallpaper_image.is_some());
+        assert!(timing.total_ms < 60_000);
+
+        state.finish_deferred_boot_init();
+        assert!(state.deferred_boot_init_done);
+        // Second call must be a safe no-op.
+        state.finish_deferred_boot_init();
+        assert!(state.deferred_boot_init_done);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

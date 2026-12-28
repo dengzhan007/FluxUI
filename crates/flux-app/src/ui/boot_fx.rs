@@ -1386,6 +1386,8 @@ pub(crate) struct FirstRenderBreakdown {
 pub(crate) fn emit_boot_timing_detail(
     sdl_timing: crate::sdl2::SdlOpenTiming,
     handoff_present_ms: u64,
+    preupload_ms: u64,
+    state_timing: &crate::ui::state::AppStateBootTiming,
     fr: &FirstRenderBreakdown,
     cpu_pre: &(String, Option<u32>),
     cpu_post: &(String, Option<u32>),
@@ -1420,7 +1422,7 @@ pub(crate) fn emit_boot_timing_detail(
         String::new()
     };
     eprintln!(
-        "FluxUI boot_timing_detail: sdl_open={}ms (dlopen={}ms sdl_init={}ms win_ctx={}ms gles_dlopen={}ms ui_shader={}ms({}) ui_tex={}ms evdev={}ms gles={}) handoff_present={}ms(draw={}ms[clr={}ms prog={}ms tex={}ms quad={}ms] finish={}ms swap={}ms) first_render={}ms (theme={} mode={} bg={}ms topbar={}ms list={}ms stage={}ms cover={}ms/{} rest={}ms{decl_suffix} cpu_pre={} cpu_post={})",
+        "FluxUI boot_timing_detail: sdl_open={}ms (dlopen={}ms sdl_init={}ms win_ctx={}ms gles_dlopen={}ms ui_shader={}ms({}) ui_tex={}ms evdev={}ms gles={}) handoff_present={}ms(draw={}ms[clr={}ms prog={}ms tex={}ms quad={}ms] finish={}ms swap={}ms) preupload={}ms state_detail=(scan={}ms themes={}ms prefs={}ms stats={}ms fonts={}ms wp={}ms total={}ms) first_render={}ms (theme={} mode={} bg={}ms topbar={}ms list={}ms stage={}ms cover={}ms/{} rest={}ms{decl_suffix} cpu_pre={} cpu_post={})",
         sdl_timing.total_ms,
         sdl_timing.dlopen_ms,
         sdl_timing.sdl_init_ms,
@@ -1439,6 +1441,14 @@ pub(crate) fn emit_boot_timing_detail(
         sdl_timing.handoff_quad_ms,
         sdl_timing.handoff_finish_ms,
         sdl_timing.handoff_swap_ms,
+        preupload_ms,
+        state_timing.scan_ms,
+        state_timing.themes_ms,
+        state_timing.prefs_ms,
+        state_timing.stats_ms,
+        state_timing.fonts_ms,
+        state_timing.wp_ms,
+        state_timing.total_ms,
         fr.total_ms,
         theme,
         mode,
@@ -1729,6 +1739,7 @@ pub(crate) fn play_boot_handoff_crossfade(
     from_pixels: Option<&[u32]>,
     anim_speed: AnimationSpeed,
     from_boot_anim: bool,
+    from_preuploaded: bool,
 ) {
     let duration_ms = if from_boot_anim {
         boot_anim_crossfade_duration_ms(anim_speed)
@@ -1740,6 +1751,7 @@ pub(crate) fn play_boot_handoff_crossfade(
     }
     let target = canvas.pixels.clone();
     let black_fallback: Vec<u32>;
+    let from_matches = matches!(from_pixels, Some(buf) if buf.len() == target.len());
     let from: &[u32] = match from_pixels {
         Some(buf) if buf.len() == target.len() => buf,
         _ => {
@@ -1747,9 +1759,10 @@ pub(crate) fn play_boot_handoff_crossfade(
             &black_fallback
         }
     };
+    let skip_from_upload = from_preuploaded && !from_boot_anim && from_matches;
 
     if matches!(
-        sdl.present_boot_crossfade(from, &target, duration_ms, true),
+        sdl.present_boot_crossfade_opts(from, &target, duration_ms, true, skip_from_upload),
         Ok(true)
     ) {
         canvas.pixels.copy_from_slice(&target);

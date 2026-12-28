@@ -1004,12 +1004,40 @@ impl SdlVideo {
     /// GLES2 `glBlendColor(GL_CONSTANT_ALPHA)`: uploads `from` and `to` once into
     /// the ping-pong UI textures and blends them in VRAM with zero CPU pixel blend
     /// or per-frame texture upload. Returns `Ok(false)` if `glBlendColor` is unavailable.
+    /// Pre-upload the bootlogo `from` buffer into `tex_ids[0]` right after SDL/GLES opens,
+    /// overlapping the ~90ms `glTexImage2D` upload with background canvas/state init.
+    pub fn preupload_boot_handoff(&self, from: &[u32]) -> Result<u64, String> {
+        let target = self
+            .gl_target
+            .as_ref()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        if !target.gles.supports_gpu_crossfade() {
+            return Err("gpu crossfade unsupported".into());
+        }
+        let t0 = Instant::now();
+        unsafe {
+            target.gles.upload_crossfade_from(from)?;
+        }
+        Ok(t0.elapsed().as_millis() as u64)
+    }
+
     pub fn present_boot_crossfade(
         &self,
         from: &[u32],
         to: &[u32],
         duration_ms: u32,
         smoothstep: bool,
+    ) -> Result<bool, String> {
+        self.present_boot_crossfade_opts(from, to, duration_ms, smoothstep, false)
+    }
+
+    pub fn present_boot_crossfade_opts(
+        &self,
+        from: &[u32],
+        to: &[u32],
+        duration_ms: u32,
+        smoothstep: bool,
+        from_preuploaded: bool,
     ) -> Result<bool, String> {
         if duration_ms == 0 {
             return Ok(true);
@@ -1022,9 +1050,11 @@ impl SdlVideo {
             return Ok(false);
         }
         let upload_t0 = Instant::now();
-        unsafe {
-            target.gles.upload_crossfade_textures(from, to)?;
-        }
+        let (from_ms, to_ms) = unsafe {
+            target
+                .gles
+                .upload_crossfade_textures_timed(from, to, from_preuploaded)?
+        };
         let upload_ms = upload_t0.elapsed().as_millis() as u64;
         // Present an alpha=0.0 pure-`from` anchor frame first to absorb the initial
         // KMSDRM `fbcon -> fluxui` modeset flip with pixel-identical bootlogo content
@@ -1034,7 +1064,9 @@ impl SdlVideo {
             call_gl_finish();
             crate::ui::boot_fx::trace_display_state(
                 "before_crossfade_first_swap",
-                &format!("upload_ms={upload_ms} alpha=0.0"),
+                &format!(
+                    "upload_ms={upload_ms} (from={from_ms} to={to_ms} pre={from_preuploaded}) alpha=0.0"
+                ),
             );
             let swap_t0 = Instant::now();
             (target.swap_window)(target.window);
@@ -1680,12 +1712,27 @@ impl SdlVideo {
         Ok(())
     }
 
+    pub fn preupload_boot_handoff(&self, _from: &[u32]) -> Result<u64, String> {
+        Ok(0)
+    }
+
     pub fn present_boot_crossfade(
         &self,
         _from: &[u32],
         _to: &[u32],
         _duration_ms: u32,
         _smoothstep: bool,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    pub fn present_boot_crossfade_opts(
+        &self,
+        _from: &[u32],
+        _to: &[u32],
+        _duration_ms: u32,
+        _smoothstep: bool,
+        _from_preuploaded: bool,
     ) -> Result<bool, String> {
         Ok(false)
     }
