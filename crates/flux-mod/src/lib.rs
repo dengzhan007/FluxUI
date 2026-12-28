@@ -2448,6 +2448,10 @@ pub struct UserPrefs {
     pub led_color_source: LedColorSource,
     #[serde(default = "default_led_custom_color")]
     pub led_custom_color: String,
+    /// Per-LED-color UI accent hex overrides (`"white"|"cyan"|"blue"|"red"|"yellow"|"green"|"magenta" -> "#RRGGBB"`)
+    /// for calibrating screen accent colors against Pocket AIS physical joystick LED optics.
+    #[serde(default)]
+    pub led_preset_hex_overrides: BTreeMap<String, String>,
     pub video_filter: VideoFilter,
     pub platform_filters: BTreeMap<String, VideoFilter>,
     #[serde(default)]
@@ -2576,6 +2580,7 @@ impl Default for UserPrefs {
             last_platform_id: None,
             led_color_source: LedColorSource::default(),
             led_custom_color: default_led_custom_color(),
+            led_preset_hex_overrides: BTreeMap::new(),
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
             frame_blend: FrameBlend::default(),
@@ -2786,6 +2791,34 @@ impl UserPrefs {
 
     pub fn effective_led_custom_color(&self) -> &'static str {
         normalize_led_custom_color(&self.led_custom_color)
+    }
+
+    /// Resolve UI accent hex for a hardware LED preset color, honoring user calibration overrides.
+    pub fn effective_led_preset_hex(&self, color: &str, default_hex: &str) -> String {
+        let key = normalize_led_custom_color(color);
+        if let Some(raw) = self.led_preset_hex_overrides.get(key) {
+            if let Some(norm) = normalize_hex_color(raw) {
+                return norm;
+            }
+        }
+        for (k, v) in &self.led_preset_hex_overrides {
+            if normalize_led_custom_color(k) == key {
+                if let Some(norm) = normalize_hex_color(v) {
+                    return norm;
+                }
+            }
+        }
+        default_hex.to_string()
+    }
+
+    pub fn normalized_led_preset_hex_overrides(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (k, v) in &self.led_preset_hex_overrides {
+            if let Some(hex) = normalize_hex_color(v) {
+                out.insert(normalize_led_custom_color(k).to_string(), hex);
+            }
+        }
+        out
     }
 
     /// Look up a non-`Auto` per-platform performance override (case-insensitive).
