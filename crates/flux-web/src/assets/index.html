@@ -346,7 +346,7 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap"><button onclick="previewLedBootCycle()">预览开机切色</button><button onclick="resetLedBootCycle()">恢复默认 (2500ms)</button></div>
 </div>
 <div class="form-grid" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--hairline)">
-<div style="grid-column:span 2"><label>平台呼吸切色周期（<span id="hw-led-switch-tier">档位 3</span>）: <strong id="hw-led-switch-ms-val">4250 ms</strong></label><input type="range" id="hw-led-switch-ms" min="3200" max="5400" step="25" value="4250" oninput="onLedSwitchSliderInput(this.value)"><div id="hw-led-switch-hint" style="font-size:12px;color:var(--text-muted);margin-top:4px">按当前亮度档位微调各平台呼吸灯波谷切色周期并消除长时间开环漂移（档位 1–4 默认 1330 / 2500 / 4250 / 5700 ms）。</div></div>
+<div style="grid-column:span 2"><label>平台呼吸波谷校准（<span id="hw-led-switch-tier">档位 3</span>）: <strong id="hw-led-switch-ms-val">4250 ms</strong></label><input type="range" id="hw-led-switch-ms" min="3200" max="5400" step="25" value="4250" oninput="onLedSwitchSliderInput(this.value)"><div id="hw-led-switch-hint" style="font-size:12px;color:var(--text-muted);margin-top:4px">仅用于对齐波谷切色时机；Pocket AIS 硬件 MCU 的真实呼吸快慢绑定在上方「摇杆灯亮度」档位（1 最快 ≈1.33s · 2 ≈2.50s · 3 ≈4.25s · 4 最慢 ≈5.70s），无法在同一亮度下独立变速。</div></div>
 <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap"><button onclick="previewLedSwitchCycle()">预览平台切色</button><button id="hw-led-switch-reset-btn" onclick="resetLedSwitchCycle()">恢复当前档位默认 (4250ms)</button></div>
 </div>
 </div>
