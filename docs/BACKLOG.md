@@ -2,14 +2,19 @@
 
 记录已确认但暂未排入当前迭代的功能想法与后续里程碑。
 
-> 状态核对日期：2026-12-27（M1–M18 已全部落地，M19 主体已完成：底座仓库已更名为 **`dengzhan007/FluxOS`**，前端仓库保持 **`dengzhan007/FluxUI`** 双仓协同构建）。
+> 状态核对日期：2026-12-28（M1–M19 已全部落地并完成 Pocket AIS 实机验收，底座仓库 **`dengzhan007/FluxOS`** 与前端仓库 **`dengzhan007/FluxUI`** 双仓协同构建）。
 
-## 待办 / M19 收尾与后续联调项
+## 待办 / 剩余清理与可选优化
 
-- [x] **单系统直启、品牌统一与硬件控制吸收**（Run #330 / #335 验收通过，FluxUI PR #119 / #120 / #121）：已补齐霍尔线性扳机实时轴值测试与「转数字扳机」开关、eMMC 只读桥接状态展示、`FluxOS` 品牌与 SMB/Web 命名统一，以及冷启动 `fb0` bootlogo 提前交接与 `smoothstep` 平滑淡入（PR #121 待下一轮真机复核）。
 - [ ] **清理旧多前端打包外壳 `packaging/baseos/`**：确认 `FluxOS` CI 不再依赖 `baseos-frontend.conf` / `profiles/pocket-ais.conf` / `launch.sh` 后，从 `FluxUI` 退役或精简为单系统打包目录。
-- [x] **配合 FluxOS P2 实时刷新率控制（50 / 59.73 / 60.10 Hz）**：已对接 `FluxOS` `/sys/kernel/baseos_panel/` ABI，支持按 `core.fps()` / 平台与区域（PAL/NTSC）自动切换面板刷新率、读取 `/data/baseos/panel-refresh.conf` 安全范围、设置项开关，以及在退出游戏/休眠/关机时恢复出厂 `59.85 Hz`。
 - [ ] *（可选优化）* **Sega CD 开机动画 `max_present_ms` 细化**：Run #314 实测 `segacd` 冷启动 `recv_ms` 已压至 `13–14 ms`、`59.8–59.9 FPS`，仅偶发 2–3 帧 `max_present_ms=23–28 ms`；后续有空可排查 `306×216` 宽度纹理上传对齐余量。
+
+## 已完成 / M19 单系统融合、存档保护与冷启动 Wave 2–4（已合入 `main` @ `977ab47b`）
+
+- [x] **单系统直启、品牌统一与硬件控制吸收**（PR #119 / #120 / #121 / #131–#134，Run #330 / #335 / #401 实机验收 PASS）：补齐霍尔线性扳机实时轴值测试与「转数字扳机」开关、eMMC 只读桥接状态展示、`FluxOS` 品牌与 SMB/Web 命名统一，以及 `FLUX_DRM_HANDOFF_MODE=skip1` 无黑闪 `fb0` bootlogo 平滑淡入（3/3 PASS）。
+- [x] **配合 FluxOS P2 实时刷新率控制**（PR #123）：对接 `/sys/kernel/baseos_panel/` ABI，支持按 `core.fps()` / 平台与区域自动切换面板刷新率、读取 `/data/baseos/panel-refresh.conf` 安全范围与设置项开关，退出游戏/休眠/关机时恢复出厂 `59.85 Hz`。
+- [x] **局内存档哈希保护（不依赖系统时钟）**（PR #135 / `48e06bf3`）：内置 IEEE 802.3 CRC32 与 `.guard.json` 旁路校验，外部更新 `.srm` 后自动跳过旧 `.resume.state` 并弹 Toast 提示。
+- [x] **Pocket AIS 冷启动 Wave 2–4 极致压榨**（PR #136 / #137 / #138 / `977ab47b`，实机验收 PASS）：GLES2 crossfade 优化 + `160ms` 淡入 + handoff `fb0` 预上传（`upload_ms` `291ms → 2ms`）+ `state_thread` 提前并行 + `scanner.rs` 单遍 `GamesRootIndex`/`ImgsCoverIndex`/`d_type` 索引，将 `FluxUI total` 由 `2016ms` 降至 **`1334–1338ms`（`-33.8%`）**，`state` 主线程等待降至 **`2ms`**。
 
 ## 已完成 / P0 性能与显示进阶项（M11）
 
