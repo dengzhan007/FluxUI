@@ -98,6 +98,9 @@ fn render_frame_with_net_inner(
     let target_accent = parse_hex_color(&accent_hex, 0xFF38_BDF8);
     let page_fx = state.sample_page_transition(Instant::now(), target_accent);
     let accent = page_fx.display_accent;
+    // System chrome (status bar, global settings, network, power, search, OSD) uses the
+    // theme's stable default accent so switching platforms never repaints system UI.
+    let system_accent = parse_hex_color(&theme.accent_color, 0xFF38_BDF8);
     let hairline = with_alpha(
         if is_light { 0x0000_0000 } else { 0x00FF_FFFF },
         (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
@@ -964,7 +967,7 @@ fn render_frame_with_net_inner(
         let by = 648;
         canvas.draw_drop_shadow(bx, by, box_w, 46, 12, theme.shadow_strength);
         canvas.fill_round_rect(bx, by, box_w, 46, 12, card_bg);
-        canvas.stroke_round_rect(bx, by, box_w, 46, 12, with_alpha(accent, 190));
+        canvas.stroke_round_rect(bx, by, box_w, 46, 12, with_alpha(system_accent, 190));
         canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 12, toast_sz, txt_main, box_w - 24, msg);
     }
 
@@ -1076,7 +1079,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
             is_light,
@@ -1095,7 +1098,7 @@ fn render_frame_with_net_inner(
             badge_bg,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
             is_light,
@@ -1115,7 +1118,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
             is_light,
@@ -1135,7 +1138,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
             is_light,
@@ -1206,7 +1209,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
             is_light,
@@ -1225,7 +1228,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
             is_light,
@@ -1245,7 +1248,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
         );
@@ -1263,7 +1266,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
             divider,
             hairline,
             is_light,
@@ -1279,7 +1282,7 @@ fn render_frame_with_net_inner(
             &theme,
             state.power_menu.selected_idx,
             sys.battery_pct,
-            accent,
+            system_accent,
         );
         canvas.reset_draw_transform();
     }
@@ -1305,7 +1308,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
         );
         canvas.reset_draw_transform();
         osd_y_stack += 54;
@@ -1318,7 +1321,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
         );
         osd_y_stack += 54;
     }
@@ -1334,7 +1337,7 @@ fn render_frame_with_net_inner(
             surface,
             txt_main,
             txt_subtle,
-            accent,
+            system_accent,
         );
         canvas.reset_draw_transform();
     }
@@ -2311,7 +2314,7 @@ fn render_layout_status_bar(
         canvas.fill_rect(bx + 28, by + 5, 2, 7, pal.txt_subtle);
         let fill_w = ((pct as i32 * 22) / 100).clamp(2, 22);
         let fill_col = if sys.charging {
-            pal.accent
+            0xFF22_C55E
         } else if pct <= 15 {
             0xFFEF_4444
         } else {
@@ -2326,7 +2329,7 @@ fn render_layout_status_bar(
             canvas,
             rx - 11,
             cy + 8,
-            pal.accent,
+            pal.txt_main,
             pal.txt_subtle,
             sys.wifi_status(),
         );
@@ -3809,7 +3812,7 @@ fn render_status_cluster(
         canvas.fill_rect(bx + 28, by + 5, 2, 7, txt_subtle);
         let fill_w = ((pct as i32 * 22) / 100).clamp(2, 22);
         let fill_col = if sys.charging {
-            accent
+            0xFF22_C55E
         } else if pct <= 15 {
             0xFFEF_4444
         } else {
@@ -3819,8 +3822,8 @@ fn render_status_cluster(
         rx -= 16;
     }
 
-    draw_status_bar_wifi_icon(canvas, rx - 11, 35, accent, txt_subtle, sys.wifi_status());
-    let _ = (state, badge_bg);
+    draw_status_bar_wifi_icon(canvas, rx - 11, 35, txt_main, txt_subtle, sys.wifi_status());
+    let _ = (state, badge_bg, accent);
 }
 
 /// Crisp anti-aliased fan-shaped Wi-Fi icon (bottom dot + 3 concentric 90° upward arcs).
@@ -3829,7 +3832,7 @@ fn render_status_cluster(
 /// Render the status bar Wi-Fi icon using the 3-state model:
 /// - `WifiStatus::Off`: draw nothing.
 /// - `WifiStatus::Disconnected`: draw muted Wi-Fi fan with diagonal slash.
-/// - `WifiStatus::Connected`: draw normal accent Wi-Fi signal icon.
+/// - `WifiStatus::Connected`: draw neutral foreground Wi-Fi signal icon (never follows platform accent).
 fn draw_status_bar_wifi_icon(
     canvas: &mut Canvas,
     cx: i32,
