@@ -514,6 +514,9 @@ struct HardwarePrefsPatch {
     led_off_in_game: Option<bool>,
     led_brightness: Option<u8>,
     led_effect: Option<flux_mod::LedEffect>,
+    led_bgm_mode: Option<flux_mod::LedBgmMode>,
+    led_color_source: Option<LedColorSource>,
+    led_custom_color: Option<String>,
     led_boot_cycle_ms: Option<u32>,
     led_breath_cycle_bri: Option<u8>,
     led_breath_cycle_ms: Option<u32>,
@@ -616,6 +619,9 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "led_off_in_game": prefs.led_off_in_game,
         "led_brightness": prefs.effective_led_brightness(),
         "led_effect": prefs.led_effect.as_str(),
+        "led_bgm_mode": prefs.led_bgm_mode.as_str(),
+        "led_color_source": prefs.led_color_source.as_str(),
+        "led_custom_color": prefs.effective_led_custom_color(),
         "led_boot_cycle_ms": flux_led::read_boot_cycle_ms(&flux_led::led_conf_path()),
         "led_boot_cycle_default_ms": flux_led::DEFAULT_BOOT_CYCLE_MS,
         "led_boot_cycle_min_ms": flux_led::MIN_BOOT_CYCLE_MS,
@@ -1373,14 +1379,13 @@ fn handle_request(
                     p.is_file().then(|| analyze_wallpaper_file(&p))
                 })
                 .unwrap_or_else(|| ("#38BDF8".to_string(), "cyan"));
-            let led_color = if prefs.led_color_source == LedColorSource::FollowWallpaper
-                && prefs.wallpaper.is_some()
-            {
-                led_name
-            } else {
-                libs.first()
+            let led_color = match prefs.led_color_source {
+                LedColorSource::Custom => prefs.effective_led_custom_color(),
+                LedColorSource::FollowWallpaper if prefs.wallpaper.is_some() => led_name,
+                _ => libs
+                    .first()
                     .map(|l| l.platform.led_color.as_str())
-                    .unwrap_or("cyan")
+                    .unwrap_or("cyan"),
             };
             json_response(
                 200,
@@ -1398,6 +1403,8 @@ fn handle_request(
                     "led_color": led_color,
                     "led_color_hex": led_preset_hex(led_color),
                     "led_color_source": prefs.led_color_source,
+                    "led_custom_color": prefs.effective_led_custom_color(),
+                    "led_bgm_mode": prefs.led_bgm_mode.as_str(),
                     "accent_mode": prefs.accent_mode,
                     "accent_color": prefs.normalized_accent_hex(),
                     "wallpaper_dim": prefs.effective_wallpaper_dim(),
@@ -1602,6 +1609,15 @@ fn handle_request(
                     }
                     if let Some(le) = patch.led_effect {
                         prefs.led_effect = le;
+                    }
+                    if let Some(bm) = patch.led_bgm_mode {
+                        prefs.led_bgm_mode = bm;
+                    }
+                    if let Some(src) = patch.led_color_source {
+                        prefs.led_color_source = src;
+                    }
+                    if let Some(ref lc) = patch.led_custom_color {
+                        prefs.led_custom_color = flux_mod::normalize_led_custom_color(lc).to_string();
                     }
                     if let Some(boot_ms) = patch.led_boot_cycle_ms {
                         let clamped = flux_led::clamp_boot_cycle_ms(boot_ms);
