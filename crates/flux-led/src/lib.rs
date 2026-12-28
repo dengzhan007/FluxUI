@@ -261,6 +261,12 @@ impl LedClient {
         }
     }
 
+    pub fn audio_brightness(&self, level: u8, color: &str) {
+        if self.is_enabled() {
+            self.send_raw(&format!("audio_bri {} {color}", level.min(100)));
+        }
+    }
+
     pub fn restore(&self) {
         if self.is_enabled() {
             self.send_raw("restore");
