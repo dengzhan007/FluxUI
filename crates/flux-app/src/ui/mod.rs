@@ -535,7 +535,9 @@ pub fn run_ui(
     );
     let defer_canvas_to_handoff = boot_handoff.is_some() && !skip_handoff_present;
     let mut canvas_handle: Option<std::thread::JoinHandle<Canvas>> = None;
-    let mut state_handle: Option<std::thread::JoinHandle<Result<AppState, String>>> = None;
+    let mut state_handle: Option<
+        std::thread::JoinHandle<Result<(AppState, state::AppStateBootTiming), String>>,
+    > = None;
     let state_platforms_path = base_platforms_path.clone();
     let state_games_dir = games_dir.clone();
 
@@ -575,7 +577,7 @@ pub fn run_ui(
                 overlay_dirs.extend(default_mods_roots(&pkg_dir));
                 let catalog = PlatformCatalog::load_with_overlays(&p_path, &overlay_dirs)
                     .map_err(|err| format!("{err}"))?;
-                Ok(AppState::new(catalog, g_dir))
+                Ok(AppState::new_for_boot(catalog, g_dir))
             }));
         },
     )?);
@@ -593,6 +595,33 @@ pub fn run_ui(
     // while VOP2 is still scanning out fb0. Clear /dev/fb0 only after the boot crossfade
     // (or first present) has settled on KMSDRM scanout below.
     boot_timing.mark_sdl();
+    // Pre-upload the bootlogo `from` texture into `tex_ids[0]` right after SDL/GLES opens,
+    // overlapping Mali-G52's ~90ms `glTexImage2D` upload with background canvas/state init
+    // so `present_boot_crossfade` only needs to upload the first rendered UI frame (`to`).
+    let (boot_handoff_preuploaded, preupload_ms) = if skip_handoff_present {
+        if let Some(from_px) = boot_handoff.as_deref() {
+            match sdl_slot.as_ref().unwrap().preupload_boot_handoff(from_px) {
+                Ok(ms) => {
+                    boot_fx::trace_display_state(
+                        "after_preupload_handoff",
+                        &format!("preupload_ms={ms} ok=true"),
+                    );
+                    (true, ms)
+                }
+                Err(err) => {
+                    boot_fx::trace_display_state(
+                        "after_preupload_handoff",
+                        &format!("preupload_ms=0 ok=false err={err}"),
+                    );
+                    (false, 0)
+                }
+            }
+        } else {
+            (false, 0)
+        }
+    } else {
+        (false, 0)
+    };
     let mut canvas = match canvas_handle {
         Some(h) => h
             .join()
@@ -601,7 +630,7 @@ pub fn run_ui(
     };
     boot_timing.mark_canvas();
     let led = LedClient::from_env();
-    let mut state = match state_handle {
+    let (mut state, state_boot_timing) = match state_handle {
         Some(h) => h
             .join()
             .map_err(|_| "FluxUI boot state thread panicked".to_string())??,
@@ -613,7 +642,7 @@ pub fn run_ui(
             overlay_dirs.extend(default_mods_roots(&pkg_dir));
             let catalog = PlatformCatalog::load_with_overlays(&base_platforms_path, &overlay_dirs)
                 .map_err(|err| format!("{err}"))?;
-            AppState::new(catalog, games_dir.clone())
+            AppState::new_for_boot(catalog, games_dir.clone())
         }
     };
     boot_timing.mark_state();
@@ -702,6 +731,7 @@ pub fn run_ui(
                     plat.id, game.title, entry.runner
                 );
                 let _ = mark_attempting(&fr_dir);
+                state.finish_deferred_boot_init();
                 let audio = audio_slot.get_or_insert_with(|| {
                     let mut a = AudioEngine::open_best_effort(audio_enabled);
                     sync_theme_bgm(&state, &mut a);
@@ -797,6 +827,7 @@ pub fn run_ui(
                 custom_boot_last.as_deref().or(boot_handoff.as_deref()),
                 state.effective_anim_speed(),
                 from_boot_anim,
+                boot_handoff_preuploaded && !from_boot_anim,
             );
             boot_timing.mark_crossfade();
         } else {
@@ -811,6 +842,8 @@ pub fn run_ui(
         boot_fx::emit_boot_timing_detail(
             sdl_slot.as_ref().unwrap().open_timing(),
             handoff_present_ms,
+            preupload_ms,
+            &state_boot_timing,
             &fr_breakdown,
             &cpu_pre,
             &cpu_post,
@@ -822,6 +855,9 @@ pub fn run_ui(
     // preventing both the 1-frame fb0 black flash during takeover and stale boot pixels on exit.
     clear_linux_fb0();
     boot_fx::trace_display_state("after_clear_fb0", "");
+    // Complete non-first-frame AppState scans (core_mods, cloud_config, RK817 volume,
+    // wallpaper list, media dirs) now that the first UI frame is already on screen.
+    state.finish_deferred_boot_init();
     // Defer ALSA audio open (~13ms) and HTTP Web UI server spawn (~5-6ms) until right after the
     // first UI frame / boot crossfade is visible so they never sit on the cold-boot critical path.
     let mut audio = match audio_slot {
