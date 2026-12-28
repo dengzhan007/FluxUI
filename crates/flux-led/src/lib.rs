@@ -13,6 +13,11 @@ pub const DEFAULT_BOOT_CYCLE_MS: u32 = 2500;
 pub const MIN_BOOT_CYCLE_MS: u32 = 1100;
 pub const MAX_BOOT_CYCLE_MS: u32 = 4800;
 
+/// Hardware-calibrated native MCU breath periods for brightness levels 1..=4 (in ms).
+pub const DEFAULT_BREATH_CYCLES_MS: [u32; 4] = [1330, 2500, 4250, 5700];
+pub const BREATH_CYCLE_MIN_MS: [u32; 4] = [900, 1800, 3200, 4200];
+pub const BREATH_CYCLE_MAX_MS: [u32; 4] = [2200, 3600, 5400, 7500];
+
 pub fn led_conf_path() -> PathBuf {
     std::env::var("FLUXUI_LED_CONF")
         .map(PathBuf::from)
@@ -70,6 +75,75 @@ pub fn write_boot_cycle_ms(path: &Path, ms: u32) -> Result<u32, String> {
     let _ = fs::remove_file(&tmp);
     fs::write(path, &out).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(clamped)
+}
+
+pub fn clamp_breath_cycle_ms(bri: u8, ms: u32) -> u32 {
+    let idx = (bri.clamp(1, 4) - 1) as usize;
+    ms.clamp(BREATH_CYCLE_MIN_MS[idx], BREATH_CYCLE_MAX_MS[idx])
+}
+
+/// Read per-brightness `BREATH_CYCLE_1..4` overrides from `/data/led.conf`,
+/// falling back to `DEFAULT_BREATH_CYCLES_MS`.
+pub fn read_breath_cycles_ms(path: &Path) -> [u32; 4] {
+    let mut out = DEFAULT_BREATH_CYCLES_MS;
+    let Ok(content) = fs::read_to_string(path) else {
+        return out;
+    };
+    for line in content.lines() {
+        let trimmed = line.trim();
+        for tier in 1u8..=4 {
+            let prefix = format!("BREATH_CYCLE_{tier}=");
+            if let Some(val) = trimmed.strip_prefix(&prefix) {
+                if let Ok(ms) = val.trim().parse::<u32>() {
+                    if ms > 0 {
+                        out[(tier - 1) as usize] = clamp_breath_cycle_ms(tier, ms);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Persist or clear (`None`) `BREATH_CYCLE_<bri>` in `/data/led.conf`, preserving all other keys.
+pub fn write_breath_cycle_ms(path: &Path, bri: u8, ms: Option<u32>) -> Result<u32, String> {
+    let tier = bri.clamp(1, 4);
+    let idx = (tier - 1) as usize;
+    let key_prefix = format!("BREATH_CYCLE_{tier}=");
+    let effective = ms
+        .map(|v| clamp_breath_cycle_ms(tier, v))
+        .unwrap_or(DEFAULT_BREATH_CYCLES_MS[idx]);
+
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in existing.lines() {
+        if line.trim_start().starts_with(&key_prefix) {
+            if let Some(_) = ms {
+                if !replaced {
+                    lines.push(format!("{key_prefix}{effective}"));
+                    replaced = true;
+                }
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if ms.is_some() && !replaced {
+        lines.push(format!("{key_prefix}{effective}"));
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+
+    let tmp = path.with_extension("conf.tmp");
+    if fs::write(&tmp, &out).is_ok() && fs::rename(&tmp, path).is_ok() {
+        return Ok(effective);
+    }
+    let _ = fs::remove_file(&tmp);
+    fs::write(path, &out).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(effective)
 }
 
 pub struct LedClient {
@@ -201,6 +275,28 @@ impl LedClient {
         match ms {
             Some(v) => self.send_raw(&format!("test_boot {}", clamp_boot_cycle_ms(v))),
             None => self.send_raw("test_boot"),
+        }
+    }
+
+    pub fn set_breath_cycle_ms(&self, bri: u8, ms: Option<u32>) {
+        let tier = bri.clamp(1, 4);
+        match ms {
+            Some(v) => self.send_raw(&format!(
+                "breath_cycle {tier} {}",
+                clamp_breath_cycle_ms(tier, v)
+            )),
+            None => self.send_raw(&format!("breath_cycle {tier} 0")),
+        }
+    }
+
+    pub fn test_switch(&self, bri: u8, ms: Option<u32>) {
+        let tier = bri.clamp(1, 4);
+        match ms {
+            Some(v) => self.send_raw(&format!(
+                "test_switch {tier} {}",
+                clamp_breath_cycle_ms(tier, v)
+            )),
+            None => self.send_raw(&format!("test_switch {tier}")),
         }
     }
 }
@@ -389,6 +485,16 @@ mod tests {
         assert_eq!(read_boot_cycle_ms(&conf), MIN_BOOT_CYCLE_MS);
         assert_eq!(write_boot_cycle_ms(&conf, 9999).unwrap(), MAX_BOOT_CYCLE_MS);
         assert_eq!(read_boot_cycle_ms(&conf), MAX_BOOT_CYCLE_MS);
+
+        assert_eq!(read_breath_cycles_ms(&conf), DEFAULT_BREATH_CYCLES_MS);
+        assert_eq!(write_breath_cycle_ms(&conf, 4, Some(5625)).unwrap(), 5625);
+        assert_eq!(read_breath_cycles_ms(&conf)[3], 5625);
+        assert_eq!(write_breath_cycle_ms(&conf, 4, Some(99999)).unwrap(), BREATH_CYCLE_MAX_MS[3]);
+        assert_eq!(write_breath_cycle_ms(&conf, 4, None).unwrap(), DEFAULT_BREATH_CYCLES_MS[3]);
+        assert_eq!(read_breath_cycles_ms(&conf)[3], DEFAULT_BREATH_CYCLES_MS[3]);
+        let content2 = fs::read_to_string(&conf).unwrap();
+        assert!(!content2.contains("BREATH_CYCLE_4="));
+        assert!(content2.contains("BOOT_CYCLE_MS="));
 
         let _ = fs::remove_dir_all(&dir);
     }
