@@ -1802,7 +1802,9 @@ impl AppState {
                 }
             }
             AccentColorMode::FollowLed => {
-                flux_led::led_preset_hex(self.active_led_color()).to_string()
+                let color = self.active_led_color();
+                let default_hex = flux_led::led_preset_hex(color);
+                self.user_prefs.effective_led_preset_hex(color, default_hex)
             }
             AccentColorMode::FollowPlatform => self.active_platform_color().0.to_string(),
         }
