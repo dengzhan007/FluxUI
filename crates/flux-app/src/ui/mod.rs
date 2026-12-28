@@ -370,7 +370,7 @@ fn enter_menu_sleep(
             if state.user_prefs.led_enabled {
                 led.brightness(state.user_prefs.effective_led_brightness());
                 let lcol = state.active_led_color().to_string();
-                led_state.set_color(led, &lcol);
+                led_state.sync_now(led, &lcol);
             }
             audio.resume();
             sync_theme_bgm(state, audio);
@@ -988,7 +988,7 @@ pub fn run_ui(
                 if state.user_prefs.led_enabled {
                     led.brightness(state.user_prefs.effective_led_brightness());
                     let lcol = state.active_led_color().to_string();
-                    led_state.set_color(&led, &lcol);
+                    led_state.sync_now(&led, &lcol);
                 }
                 audio.resume();
                 sync_theme_bgm(&state, &mut audio);
@@ -1052,9 +1052,24 @@ pub fn run_ui(
         }
         led_state.tick(&led);
         audio.tick_idle();
-        if let Some(spec) = audio.latest_spectrum() {
-            if led_throttler.should_send(Instant::now()) {
-                led.audio(spec.level, spec.bass, spec.mid, spec.treble);
+        if state.user_prefs.led_enabled {
+            match state.user_prefs.led_bgm_mode {
+                flux_mod::LedBgmMode::Off => {}
+                flux_mod::LedBgmMode::SinglePulse => {
+                    if let Some(spec) = audio.latest_spectrum() {
+                        if led_throttler.should_send(Instant::now()) {
+                            let lcol = state.active_led_color();
+                            led.audio_brightness(spec.level, lcol);
+                        }
+                    }
+                }
+                flux_mod::LedBgmMode::NeonSpectrum => {
+                    if let Some(spec) = audio.latest_spectrum() {
+                        if led_throttler.should_send(Instant::now()) {
+                            led.audio(spec.level, spec.bass, spec.mid, spec.treble);
+                        }
+                    }
+                }
             }
         }
 
@@ -1175,15 +1190,20 @@ pub fn run_ui(
         } else {
             0
         };
-        if next_overlay_key != state.active_overlay_key {
+        let prev_overlay_key = state.active_overlay_key;
+        if next_overlay_key != prev_overlay_key {
             state.active_overlay_key = next_overlay_key;
-            if next_overlay_key != 0 {
+            let same_overlay_family = prev_overlay_key != 0
+                && next_overlay_key != 0
+                && (prev_overlay_key & 0xFF00) != 0
+                && (prev_overlay_key & 0xFF00) == (next_overlay_key & 0xFF00);
+            if next_overlay_key != 0 && !same_overlay_family {
                 // Power menu slides down from the top; other modals slide up smoothly.
                 state
                     .popup_anim
                     .set_slide_px(if next_overlay_key == 12 { -28 } else { 28 });
                 state.popup_anim.trigger(now_tick);
-            } else {
+            } else if next_overlay_key == 0 {
                 state.popup_anim.clear();
             }
             dirty_frames = dirty_frames.max(2);
@@ -2956,7 +2976,7 @@ pub fn run_ui(
                                         led.set_enabled(state.user_prefs.led_enabled);
                                         if state.user_prefs.led_enabled {
                                             let lcol = state.active_led_color().to_string();
-                                            led_state.set_color(&led, &lcol);
+                                            led_state.sync_now(&led, &lcol);
                                         }
                                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                     } else {
@@ -2965,13 +2985,58 @@ pub fn run_ui(
                                         trigger_sfx(&state, &mut audio, SfxKind::Tick);
                                     }
                                 }
-                                SysMenuItem::LedEffect => {
-                                    state.cycle_led_effect(dir);
-                                    led.set_effect_code(state.user_prefs.led_effect.as_u8());
-                                    if state.user_prefs.led_enabled {
+                                SysMenuItem::LedBgmMode => {
+                                    state.cycle_led_bgm_mode(dir);
+                                    if state.user_prefs.led_enabled
+                                        && !state.user_prefs.led_bgm_mode.is_active()
+                                    {
                                         let lcol = state.active_led_color().to_string();
-                                        led.mode(&lcol);
+                                        led_state.sync_now(&led, &lcol);
                                     }
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::LedEffect => {
+                                    if state.is_led_effect_disabled() {
+                                        state.set_toast("已开启 BGM 节拍律动，基础灯效已禁用");
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    } else {
+                                        state.cycle_led_effect(dir);
+                                        led.set_effect_code(state.user_prefs.led_effect.as_u8());
+                                        if state.user_prefs.led_enabled {
+                                            let lcol = state.active_led_color().to_string();
+                                            led_state.sync_now(&led, &lcol);
+                                        }
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    }
+                                }
+                                SysMenuItem::LedColorSource => {
+                                    if state.is_led_color_source_disabled() {
+                                        state.set_toast("当前灯效为自动变色，无需指定灯色来源");
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    } else {
+                                        state.cycle_led_color_source(dir);
+                                        if state.user_prefs.led_enabled {
+                                            let lcol = state.active_led_color().to_string();
+                                            led_state.sync_now(&led, &lcol);
+                                        }
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    }
+                                }
+                                SysMenuItem::LedCustomColor => {
+                                    if state.is_led_custom_color_disabled() {
+                                        state.set_toast("请先将「灯色来源」切换为「固定颜色」");
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    } else {
+                                        state.cycle_led_custom_color(dir);
+                                        if state.user_prefs.led_enabled {
+                                            let lcol = state.active_led_color().to_string();
+                                            led_state.sync_now(&led, &lcol);
+                                        }
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    }
+                                }
+                                SysMenuItem::LedOffInGame => {
+                                    state.toggle_led_off_in_game();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::ModsManager if action == InputAction::Confirm => {
@@ -4724,9 +4789,9 @@ fn restore_menu_led_state(
     prefs: &flux_mod::UserPrefs,
     menu_led_color: &str,
 ) {
-    led_state.set_color(led, menu_led_color);
     if prefs.led_enabled {
         led.brightness(prefs.effective_led_brightness());
+        led_state.sync_now(led, menu_led_color);
     } else {
         led.brightness(0);
     }
