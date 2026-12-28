@@ -84,7 +84,7 @@ fi
 # Convert SDL2 KMSDRM's first same-mode DRM_IOCTL_MODE_SETCRTC into a VBlank-
 # synchronized page flip (or skip1/off via FLUX_DRM_HANDOFF_MODE) to avoid
 # Rockchip VOP2 single-frame flicker on bootlogo -> FluxUI handoff.
-export FLUX_DRM_HANDOFF_MODE="${FLUX_DRM_HANDOFF_MODE:-pageflip}"
+export FLUX_DRM_HANDOFF_MODE="${FLUX_DRM_HANDOFF_MODE:-skip1}"
 if [ "$FLUX_DRM_HANDOFF_MODE" != "off" ] && [ -r "$PKG_DIR/lib/libflux_drm_handoff.so" ]; then
   if [ -n "${LD_PRELOAD:-}" ]; then
     export LD_PRELOAD="$PKG_DIR/lib/libflux_drm_handoff.so:$LD_PRELOAD"
