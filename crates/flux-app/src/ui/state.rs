@@ -17,8 +17,9 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    AccentColorMode, AnimationSpeed, BrowseMode, DiscoveredCoreMod, LedColorSource, ListStyle,
-    LoadedTheme, ThemeScheme, UserPrefs, default_fonts_dir, default_mods_roots,
+    AccentColorMode, AnimationSpeed, BrowseMode, DiscoveredCoreMod, LedBgmMode, LedColorSource,
+    LedEffect, ListStyle, LoadedTheme, ThemeScheme, UserPrefs, cycle_led_custom_color,
+    default_fonts_dir, default_mods_roots,
     default_wallpapers_dir, discover_all_core_mods, discover_fonts, discover_themes,
     BUILTIN_ALT_CORE_MOD_ID,
     discover_wallpapers,
@@ -2277,6 +2278,46 @@ impl AppState {
         self.save_user_prefs();
     }
 
+    pub fn cycle_led_bgm_mode(&mut self, dir: i8) {
+        self.user_prefs.led_bgm_mode = self.user_prefs.led_bgm_mode.cycle(dir);
+        self.save_user_prefs();
+    }
+
+    pub fn cycle_led_color_source(&mut self, dir: i8) -> LedColorSource {
+        self.user_prefs.led_color_source = self.user_prefs.led_color_source.cycle(dir);
+        self.save_user_prefs();
+        self.user_prefs.led_color_source
+    }
+
+    pub fn cycle_led_custom_color(&mut self, dir: i8) {
+        self.user_prefs.led_custom_color =
+            cycle_led_custom_color(&self.user_prefs.led_custom_color, dir).to_string();
+        self.save_user_prefs();
+    }
+
+    pub fn toggle_led_off_in_game(&mut self) {
+        self.user_prefs.led_off_in_game = !self.user_prefs.led_off_in_game;
+        self.save_user_prefs();
+    }
+
+    pub fn is_led_effect_disabled(&self) -> bool {
+        self.user_prefs.led_bgm_mode.is_active()
+    }
+
+    pub fn is_led_color_source_disabled(&self) -> bool {
+        self.user_prefs.led_bgm_mode == LedBgmMode::NeonSpectrum
+            || (!self.user_prefs.led_bgm_mode.is_active()
+                && matches!(
+                    self.user_prefs.led_effect,
+                    LedEffect::Rainbow | LedEffect::RainbowBreath
+                ))
+    }
+
+    pub fn is_led_custom_color_disabled(&self) -> bool {
+        self.is_led_color_source_disabled()
+            || self.user_prefs.led_color_source != LedColorSource::Custom
+    }
+
     pub fn cycle_dpad_debounce(&mut self, dir: i8) {
         self.user_prefs.dpad_debounce = self.user_prefs.dpad_debounce.cycle(dir);
         self.save_user_prefs();
@@ -2885,12 +2926,16 @@ impl AppState {
     }
 
     pub fn active_led_color(&self) -> &str {
-        if self.user_prefs.led_color_source == LedColorSource::FollowWallpaper {
-            if let Some(c) = self.wallpaper_led_color {
-                return c;
+        match self.user_prefs.led_color_source {
+            LedColorSource::Custom => self.user_prefs.effective_led_custom_color(),
+            LedColorSource::FollowWallpaper => {
+                if let Some(c) = self.wallpaper_led_color {
+                    return c;
+                }
+                self.active_platform_color().1
             }
+            LedColorSource::FollowPlatform => self.active_platform_color().1,
         }
-        self.active_platform_color().1
     }
 
     fn active_wallpaper_spec(&self) -> Option<String> {
@@ -3011,19 +3056,11 @@ impl AppState {
     }
 
     pub fn toggle_led_color_source(&mut self) -> LedColorSource {
-        self.user_prefs.led_color_source = match self.user_prefs.led_color_source {
-            LedColorSource::FollowPlatform => LedColorSource::FollowWallpaper,
-            LedColorSource::FollowWallpaper => LedColorSource::FollowPlatform,
-        };
-        self.save_user_prefs();
-        self.user_prefs.led_color_source
+        self.cycle_led_color_source(1)
     }
 
     pub fn led_source_label(&self) -> &'static str {
-        match self.user_prefs.led_color_source {
-            LedColorSource::FollowPlatform => "跟随平台",
-            LedColorSource::FollowWallpaper => "跟随壁纸 (主色)",
-        }
+        self.user_prefs.led_color_source.label()
     }
 
     pub fn apply_hot_reload(&mut self, base_platforms_path: &Path, canvas: &mut Canvas) {
