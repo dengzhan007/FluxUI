@@ -515,6 +515,9 @@ struct HardwarePrefsPatch {
     led_brightness: Option<u8>,
     led_effect: Option<flux_mod::LedEffect>,
     led_boot_cycle_ms: Option<u32>,
+    led_breath_cycle_bri: Option<u8>,
+    led_breath_cycle_ms: Option<u32>,
+    led_breath_cycle_reset_bri: Option<u8>,
     dpad_debounce: Option<DpadDebounceTier>,
     trigger_digital: Option<bool>,
     perf_profile: Option<PerfProfile>,
@@ -617,6 +620,10 @@ fn hardware_json(prefs: &UserPrefs) -> serde_json::Value {
         "led_boot_cycle_default_ms": flux_led::DEFAULT_BOOT_CYCLE_MS,
         "led_boot_cycle_min_ms": flux_led::MIN_BOOT_CYCLE_MS,
         "led_boot_cycle_max_ms": flux_led::MAX_BOOT_CYCLE_MS,
+        "led_breath_cycles_ms": flux_led::read_breath_cycles_ms(&flux_led::led_conf_path()),
+        "led_breath_cycles_default_ms": flux_led::DEFAULT_BREATH_CYCLES_MS,
+        "led_breath_cycles_min_ms": flux_led::BREATH_CYCLE_MIN_MS,
+        "led_breath_cycles_max_ms": flux_led::BREATH_CYCLE_MAX_MS,
         "dpad_debounce": prefs.dpad_debounce,
         "trigger_digital": prefs.trigger_digital,
         "perf_profile": prefs.perf_profile,
@@ -1604,6 +1611,24 @@ fn handle_request(
                         }
                         flux_led::LedClient::from_env().set_boot_cycle_ms(clamped);
                     }
+                    if let Some(reset_bri) = patch.led_breath_cycle_reset_bri {
+                        let tier = reset_bri.clamp(1, 4);
+                        let conf_path = flux_led::led_conf_path();
+                        if conf_path.parent().is_some_and(|p| p.exists()) {
+                            let _ = flux_led::write_breath_cycle_ms(&conf_path, tier, None);
+                        }
+                        flux_led::LedClient::from_env().set_breath_cycle_ms(tier, None);
+                    } else if let (Some(bri), Some(ms)) =
+                        (patch.led_breath_cycle_bri, patch.led_breath_cycle_ms)
+                    {
+                        let tier = bri.clamp(1, 4);
+                        let clamped = flux_led::clamp_breath_cycle_ms(tier, ms);
+                        let conf_path = flux_led::led_conf_path();
+                        if conf_path.parent().is_some_and(|p| p.exists()) {
+                            let _ = flux_led::write_breath_cycle_ms(&conf_path, tier, Some(clamped));
+                        }
+                        flux_led::LedClient::from_env().set_breath_cycle_ms(tier, Some(clamped));
+                    }
                     if let Some(dd) = patch.dpad_debounce {
                         prefs.dpad_debounce = dd;
                     }
@@ -1700,6 +1725,43 @@ fn handle_request(
                         json_response(200, json!({ "ok": true, "boot_cycle_ms": effective }))
                     }
                     Err(e) => err_response(400, &format!("invalid test-boot json: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/system/led/test-switch") => match read_body_limited(&mut req, 4 * 1024) {
+            Ok(body) => {
+                #[derive(Deserialize, Default)]
+                struct LedTestSwitchReq {
+                    brightness: Option<u8>,
+                    cycle_ms: Option<u32>,
+                }
+                let parsed: Result<LedTestSwitchReq, _> = if body.is_empty() {
+                    Ok(LedTestSwitchReq::default())
+                } else {
+                    serde_json::from_slice(&body)
+                };
+                match parsed {
+                    Ok(req_body) => {
+                        let prefs = UserPrefs::load(&ctx.user_prefs_path);
+                        let bri = req_body
+                            .brightness
+                            .unwrap_or_else(|| prefs.effective_led_brightness())
+                            .clamp(1, 4);
+                        let effective = req_body
+                            .cycle_ms
+                            .map(|ms| flux_led::clamp_breath_cycle_ms(bri, ms))
+                            .unwrap_or_else(|| {
+                                flux_led::read_breath_cycles_ms(&flux_led::led_conf_path())
+                                    [(bri - 1) as usize]
+                            });
+                        flux_led::LedClient::from_env().test_switch(bri, Some(effective));
+                        json_response(
+                            200,
+                            json!({ "ok": true, "brightness": bri, "cycle_ms": effective }),
+                        )
+                    }
+                    Err(e) => err_response(400, &format!("invalid test-switch json: {e}")),
                 }
             }
             Err(e) => err_response(400, e),
@@ -4568,6 +4630,19 @@ args = ["--mod", "{mod_dir}", "{rom}"]
         let tb_v: serde_json::Value = serde_json::from_str(&tb_body).unwrap();
         assert_eq!(tb_v["ok"], true);
         assert_eq!(tb_v["boot_cycle_ms"], 4325);
+
+        let (code, ts_body) = http_call(
+            port,
+            "POST",
+            "/api/system/led/test-switch",
+            &[("Content-Type", "application/json")],
+            br#"{"brightness":4,"cycle_ms":5625}"#,
+        );
+        assert_eq!(code, 200);
+        let ts_v: serde_json::Value = serde_json::from_str(&ts_body).unwrap();
+        assert_eq!(ts_v["ok"], true);
+        assert_eq!(ts_v["brightness"], 4);
+        assert_eq!(ts_v["cycle_ms"], 5625);
 
         let png_bytes = make_solid_png(34, 197, 94);
         let (code, body) = http_call(
