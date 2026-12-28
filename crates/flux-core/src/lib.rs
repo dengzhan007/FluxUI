@@ -5,6 +5,7 @@ pub mod launcher;
 pub mod pegasus;
 pub mod platform;
 pub mod portmaster;
+pub mod save_guard;
 pub mod scanner;
 pub mod search;
 
@@ -45,6 +46,11 @@ pub use portmaster::{
     apply_portmaster_adaptation_in, detect_offline_portmaster_zip, detect_portmaster_dirs,
     inspect_portmaster_status, inspect_portmaster_status_in, is_portmaster_installed,
     portmaster_launch_env, preferred_portmaster_ports_dir, resolve_portmaster_download_url,
+};
+pub use save_guard::{
+    BATTERY_SAVE_EXTENSIONS, ResumeGuardDecision, SAVE_GUARD_VERSION, SaveGuardEntry,
+    SaveGuardMeta, collect_battery_save_paths, crc32_bytes, crc32_file, resume_guard_path,
+    retroarch_auto_state_path, verify_resume_guard, write_resume_guard,
 };
 pub use scanner::{
     GameEntry, PlatformLibrary, find_platform_dir, game_rel_dir, scan_library, scan_platform,
