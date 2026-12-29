@@ -22,9 +22,9 @@ use crate::canvas::{
 use flux_core::{MediaType, PlatformDef};
 use flux_libretro::AspectMode;
 use flux_mod::{
-    AnimationSpeed, BrowseMode, CategoryHighlightStyle, CoverMode, CoverPresentation, ElementKind,
-    GradientDir, ImageFit, LayoutElement, LedEffect, ListStyle, SelectionStyle, TextAlign,
-    ThemeLayout, ThemeScheme, ThemeVariant,
+    AnimationSpeed, BrowseMode, CategoryHighlightStyle, CoverMode, CoverPresentation,
+    ElementFocusKind, ElementKind, GradientDir, ImageFit, LayoutElement, LedEffect, ListStyle,
+    OsdPosition, SelectionStyle, TextAlign, ThemeLayout, ThemeScheme, ThemeVariant,
 };
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -960,15 +960,47 @@ fn render_frame_with_net_inner(
     let t_overlays = timing.as_ref().map(|_| Instant::now());
     // Shared toast notification (visible over both classic and declarative layouts)
     if let Some((msg, _)) = &state.status_msg {
+        let ov = theme.overlay.as_ref();
         let toast_sz = theme.scaled_font(20);
         let tw = canvas.measure_text(toast_sz, msg);
         let box_w = (tw + 48).clamp(220, 680);
         let bx = (SCREEN_W as i32 - box_w) / 2;
-        let by = 648;
-        canvas.draw_drop_shadow(bx, by, box_w, 46, 12, theme.shadow_strength);
-        canvas.fill_round_rect(bx, by, box_w, 46, 12, card_bg);
-        canvas.stroke_round_rect(bx, by, box_w, 46, 12, with_alpha(system_accent, 190));
-        canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 12, toast_sz, txt_main, box_w - 24, msg);
+        let by = ov.and_then(|o| o.toast_y).unwrap_or(648).clamp(12, 710);
+        let tr = ov.and_then(|o| o.toast_radius).unwrap_or(12).clamp(0, 23);
+        let t_bg = resolve_overlay_color(
+            ov.and_then(|o| o.toast_bg.as_deref()),
+            card_bg,
+            system_accent,
+            card_bg,
+            surface,
+            txt_main,
+            divider,
+            hairline,
+        );
+        let t_border = resolve_overlay_color(
+            ov.and_then(|o| o.toast_border.as_deref()),
+            with_alpha(system_accent, 190),
+            system_accent,
+            card_bg,
+            surface,
+            txt_main,
+            divider,
+            hairline,
+        );
+        let t_text = resolve_overlay_color(
+            ov.and_then(|o| o.toast_text.as_deref()),
+            txt_main,
+            system_accent,
+            card_bg,
+            surface,
+            txt_main,
+            divider,
+            hairline,
+        );
+        canvas.draw_drop_shadow(bx, by, box_w, 46, tr, theme.shadow_strength);
+        canvas.fill_round_rect(bx, by, box_w, 46, tr, t_bg);
+        canvas.stroke_round_rect(bx, by, box_w, 46, tr, t_border);
+        canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 12, toast_sz, t_text, box_w - 24, msg);
     }
 
     // Long-press Y hold progress pill on main screen
@@ -1736,17 +1768,59 @@ fn render_declarative_layout(
     let browse_items = state.active_browse_items();
     let tpl_ctx = build_layout_template_ctx(state, theme, sys, &browse_items);
     let order = layout.sorted_element_indices();
+    let anim_enabled = state.effective_anim_speed() != AnimationSpeed::Off;
+    let now_anim = Instant::now();
+    let enter_elapsed_ms = now_anim
+        .saturating_duration_since(state.page_entered_at)
+        .as_secs_f32()
+        * 1000.0;
+    let idle_elapsed_secs = now_anim
+        .saturating_duration_since(state.ui_started_at)
+        .as_secs_f32();
+    let motion_easing = theme.effective_motion().easing;
 
     for idx in order {
         let el = &layout.elements[idx];
         if !el.visible {
             continue;
         }
-        let (x, y, w, h) = el
+        let (base_x, y, w, h) = el
             .rect
             .scaled_to(layout.base_width, layout.base_height, SCREEN_W as i32, SCREEN_H as i32);
         if w <= 0 || h <= 0 {
             continue;
+        }
+
+        let mut anim_dx = 0i32;
+        let mut anim_dy = 0i32;
+        let mut anim_alpha = 1.0f32;
+        if anim_enabled {
+            if let Some(enter) = el.enter {
+                let (edx, edy, ea) = enter.sample(enter_elapsed_ms, motion_easing);
+                anim_dx += edx;
+                anim_dy += edy;
+                anim_alpha *= ea;
+            }
+            if let Some(idle) = el.idle {
+                let (idy, ia) = idle.sample(idle_elapsed_secs);
+                anim_dy += idy;
+                anim_alpha *= ia;
+            }
+        }
+        if let Some(focus) = el.focus {
+            if matches!(el.kind, ElementKind::GameList | ElementKind::MediaStage)
+                && focus.kind == ElementFocusKind::Lift
+            {
+                anim_dy -= focus.lift_px.clamp(-24, 24);
+            }
+        }
+        if anim_alpha <= 0.004 {
+            continue;
+        }
+        let x = base_x + anim_dx;
+        let has_transform = anim_dy != 0 || anim_alpha < 0.999;
+        if has_transform {
+            canvas.set_draw_transform(anim_dy, anim_alpha);
         }
 
         let t_el = timing.as_ref().map(|_| Instant::now());
@@ -1908,6 +1982,28 @@ fn render_declarative_layout(
                     ),
                 }
             }
+        }
+        if let Some(focus) = el.focus {
+            if matches!(el.kind, ElementKind::GameList | ElementKind::MediaStage) {
+                let r = el.radius.max(8);
+                match focus.kind {
+                    ElementFocusKind::Glow => {
+                        let a = (focus.intensity.clamp(0.05, 1.0) * 140.0).round() as u8;
+                        canvas.stroke_round_rect(x, y, w, h, r, with_alpha(pal.accent, a));
+                    }
+                    ElementFocusKind::Pulse => {
+                        let wave = 0.5 + 0.5 * (idle_elapsed_secs * 3.2).sin();
+                        let a = (focus.intensity.clamp(0.05, 1.0) * (70.0 + 110.0 * wave))
+                            .round()
+                            .clamp(16.0, 220.0) as u8;
+                        canvas.stroke_round_rect(x, y, w, h, r, with_alpha(pal.accent, a));
+                    }
+                    ElementFocusKind::None | ElementFocusKind::Lift => {}
+                }
+            }
+        }
+        if has_transform {
+            canvas.reset_draw_transform();
         }
         if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_el) {
             let ms = t0.elapsed().as_millis() as u64;
@@ -3380,8 +3476,9 @@ fn render_start_quick_modal(
     hairline: u32,
     is_light: bool,
 ) {
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD807_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(theme, with_alpha(card_bg, 248), _surface, txt_main, accent, divider, hairline, 18);
 
     let has_scale = sm.has_render_scale();
     let mw = 700;
@@ -3390,9 +3487,9 @@ fn render_start_quick_modal(
     let mh = 80 + row_count * row_h + 72;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, 18, with_alpha(card_bg, 248));
-    canvas.stroke_round_rect(mx, my, mw, mh, 18, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(26);
     let badge_sz = theme.scaled_font(18);
@@ -3624,16 +3721,17 @@ fn render_search_modal(
     hairline: u32,
     is_light: bool,
 ) {
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD807_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(theme, card_bg, surface, txt_main, accent, divider, hairline, theme.card_radius);
 
     let mw = 952;
     let mh = 676;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(26);
     let hint_sz = theme.scaled_font(18);
@@ -4835,16 +4933,17 @@ fn render_info_modal(
     hairline: u32,
     is_light: bool,
 ) {
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD807_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(theme, card_bg, surface, txt_main, accent, divider, hairline, theme.card_radius);
 
     let mw = 780;
     let mh = 540;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(28);
     let line_sz = theme.scaled_font(22);
@@ -4884,16 +4983,17 @@ fn render_emmc_hook_modal(
     hairline: u32,
     is_light: bool,
 ) {
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xDC07_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(theme, card_bg, surface, txt_main, accent, divider, hairline, theme.card_radius);
 
     let mw = 740;
     let mh = 430;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(28);
     let body_sz = theme.scaled_font(20);
@@ -5030,9 +5130,12 @@ fn render_trigger_test_modal(
     let mx: i32 = (SCREEN_W as i32 - mw) / 2;
     let my: i32 = (SCREEN_H as i32 - mh) / 2;
 
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, 0xB800_0000);
-    canvas.fill_round_rect(mx, my, mw, mh, 18, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, 18, with_alpha(accent, 150));
+    let scrim = resolve_overlay_scrim(theme, 0xB800_0000, 0xB800_0000, false);
+    let dlg = resolve_dialog_style(theme, card_bg, surface, txt_main, accent, divider, with_alpha(accent, 150), 18);
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(22);
     let body_sz = theme.scaled_font(16);
@@ -5125,16 +5228,17 @@ fn render_bios_alert_modal(
     hairline: u32,
     is_light: bool,
 ) {
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xDC07_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(theme, card_bg, surface, txt_main, accent, divider, hairline, theme.card_radius);
 
     let mw = 760;
     let mh = 476;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(26);
     let body_sz = theme.scaled_font(19);
@@ -5265,17 +5369,18 @@ pub(crate) fn render_power_menu_modal(
         (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
     );
 
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xDC07_090E };
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xDC07_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(theme, with_alpha(card_bg, 248), card_bg, txt_main, accent, divider, hairline, 18);
 
     let mw = 480;
     let row_h = 78;
     let mh = 76 + PowerAction::ALL.len() as i32 * row_h + 58;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, 18, with_alpha(card_bg, 248));
-    canvas.stroke_round_rect(mx, my, mw, mh, 18, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(28);
     let bat_sz = theme.scaled_font(20);
@@ -5348,16 +5453,17 @@ fn render_network_modal(
     hairline: u32,
     is_light: bool,
 ) {
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD407_090E };
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD407_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(theme, card_bg, surface, txt_main, accent, divider, hairline, theme.card_radius);
 
     let mw = 800;
     let mh = 610;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(26);
     let hint_sz = theme.scaled_font(18);
@@ -5742,6 +5848,108 @@ fn render_network_modal(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_overlay_color(
+    spec: Option<&str>,
+    fallback: u32,
+    accent: u32,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    divider: u32,
+    hairline: u32,
+) -> u32 {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "accent" | "platform" => accent,
+        "card" | "bg" => card_bg,
+        "surface" => surface,
+        "text" => txt_main,
+        "divider" => divider,
+        "hairline" => hairline,
+        "transparent" | "none" => 0x0000_0000,
+        _ => parse_hex_color(raw, fallback),
+    }
+}
+
+fn resolve_overlay_scrim(
+    theme: &ThemeScheme,
+    default_light: u32,
+    default_dark: u32,
+    is_light: bool,
+) -> u32 {
+    let base = if is_light { default_light } else { default_dark };
+    let Some(ov) = theme.overlay.as_ref() else {
+        return base;
+    };
+    let mut color = match ov.scrim_color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hex) => parse_hex_color(hex, base),
+        None => base,
+    };
+    if let Some(a) = ov.scrim_alpha {
+        let alpha_u8 = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        color = with_alpha(color, alpha_u8);
+    }
+    color
+}
+
+struct ResolvedDialogStyle {
+    bg: u32,
+    border: u32,
+    radius: i32,
+    shadow: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_dialog_style(
+    theme: &ThemeScheme,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    default_radius: i32,
+) -> ResolvedDialogStyle {
+    let dlg = theme.dialog.as_ref();
+    let bg = resolve_overlay_color(
+        dlg.and_then(|d| d.bg.as_deref()),
+        card_bg,
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        divider,
+        hairline,
+    );
+    let border = resolve_overlay_color(
+        dlg.and_then(|d| d.border.as_deref()),
+        hairline,
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        divider,
+        hairline,
+    );
+    let radius = dlg
+        .and_then(|d| d.radius)
+        .unwrap_or(default_radius)
+        .clamp(0, 32);
+    let shadow = dlg
+        .and_then(|d| d.shadow)
+        .unwrap_or(theme.shadow_strength)
+        .clamp(0.0, 1.0);
+    ResolvedDialogStyle {
+        bg,
+        border,
+        radius,
+        shadow,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_osd_bar(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
@@ -5754,33 +5962,93 @@ pub(crate) fn render_osd_bar(
     txt_subtle: u32,
     accent: u32,
 ) {
-    let bw = 340;
-    let bh = 46;
-    let bx = (SCREEN_W as i32 - bw) / 2;
-    let by = 14;
-    canvas.draw_drop_shadow(bx, by, bw, bh, 23, theme.shadow_strength);
-    canvas.fill_round_rect(bx, by, bw, bh, 23, card_bg);
-    canvas.stroke_round_rect(bx, by, bw, bh, 23, with_alpha(accent, 190));
+    let osd = theme.osd.as_ref();
+    let bw = osd.and_then(|o| o.width).unwrap_or(340).clamp(220, 640);
+    let bh = osd.and_then(|o| o.height).unwrap_or(46).clamp(32, 72);
+    let radius = osd
+        .and_then(|o| o.radius)
+        .unwrap_or(bh / 2)
+        .clamp(0, bh / 2);
+    let pos = osd.map(|o| o.position).unwrap_or(OsdPosition::Top);
+    let (bx, by) = match pos {
+        OsdPosition::Top => ((SCREEN_W as i32 - bw) / 2, 14),
+        OsdPosition::Bottom => ((SCREEN_W as i32 - bw) / 2, SCREEN_H as i32 - bh - 18),
+        OsdPosition::TopLeft => (18, 14),
+        OsdPosition::TopRight => (SCREEN_W as i32 - bw - 18, 14),
+    };
+    let o_bg = resolve_overlay_color(
+        osd.and_then(|o| o.bg.as_deref()),
+        card_bg,
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        surface,
+        with_alpha(accent, 190),
+    );
+    let o_border = resolve_overlay_color(
+        osd.and_then(|o| o.border.as_deref()),
+        with_alpha(accent, 190),
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        surface,
+        with_alpha(accent, 190),
+    );
+    let o_track = resolve_overlay_color(
+        osd.and_then(|o| o.track.as_deref()),
+        surface,
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        surface,
+        with_alpha(accent, 190),
+    );
+    let o_fill = resolve_overlay_color(
+        osd.and_then(|o| o.fill.as_deref()),
+        accent,
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        surface,
+        with_alpha(accent, 190),
+    );
+    let o_text = resolve_overlay_color(
+        osd.and_then(|o| o.text.as_deref()),
+        txt_main,
+        accent,
+        card_bg,
+        surface,
+        txt_main,
+        surface,
+        with_alpha(accent, 190),
+    );
+    canvas.draw_drop_shadow(bx, by, bw, bh, radius, theme.shadow_strength);
+    canvas.fill_round_rect(bx, by, bw, bh, radius, o_bg);
+    canvas.stroke_round_rect(bx, by, bw, bh, radius, o_border);
 
     let lbl_sz = theme.scaled_font(19);
     let ty = by + (bh - lbl_sz as i32) / 2;
     canvas.draw_text(bx + 20, ty, lbl_sz, txt_subtle, 60, label);
 
     let bar_x = bx + 76;
-    let bar_w = 186;
+    let bar_w = (bw - 154).max(80);
     let bar_h = 8;
     let bar_y = by + (bh - bar_h) / 2;
-    canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, 4, surface);
+    canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, 4, o_track);
     let clamped = display_val.clamp(0.0, 100.0);
     let fill_w = ((bar_w as f32 * clamped) / 100.0).round() as i32;
     let fill_w = fill_w.max(if clamped > 0.5 { 6 } else { 0 });
     if fill_w > 0 {
-        canvas.fill_round_rect(bar_x, bar_y, fill_w, bar_h, 4, accent);
+        canvas.fill_round_rect(bar_x, bar_y, fill_w, bar_h, 4, o_fill);
     }
 
     let pct_s = format!("{target_val}%");
     let pw = canvas.measure_text(lbl_sz, &pct_s);
-    canvas.draw_text(bx + bw - 20 - pw, ty, lbl_sz, txt_main, pw + 6, &pct_s);
+    canvas.draw_text(bx + bw - 20 - pw, ty, lbl_sz, o_text, pw + 6, &pct_s);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5821,7 +6089,9 @@ fn render_disc_select_modal(
     divider: u32,
     hairline: u32,
 ) {
-    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, with_alpha(0x0000_0000, 165));
+    let scrim = resolve_overlay_scrim(theme, with_alpha(0x0000_0000, 165), with_alpha(0x0000_0000, 165), false);
+    let dlg = resolve_dialog_style(theme, card_bg, _surface, txt_main, accent, divider, hairline, 18);
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
     let row_h = 56;
     let visible = ds.options.len().clamp(1, 6);
     let mw = 620;
@@ -5829,9 +6099,9 @@ fn render_disc_select_modal(
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
 
-    canvas.draw_drop_shadow(mx, my, mw, mh, 18, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, 18, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, 18, hairline);
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
 
     let title_sz = theme.scaled_font(26);
     let hint_sz = theme.scaled_font(18);
