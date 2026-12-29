@@ -2452,6 +2452,12 @@ pub struct UserPrefs {
     /// for calibrating screen accent colors against Pocket AIS physical joystick LED optics.
     #[serde(default)]
     pub led_preset_hex_overrides: BTreeMap<String, String>,
+    /// Per-platform UI accent hex overrides (`platform_id -> "#RRGGBB"`).
+    #[serde(default)]
+    pub platform_theme_colors: BTreeMap<String, String>,
+    /// Per-platform joystick LED preset overrides (`platform_id -> "cyan"|"blue"|...`).
+    #[serde(default)]
+    pub platform_led_colors: BTreeMap<String, String>,
     pub video_filter: VideoFilter,
     pub platform_filters: BTreeMap<String, VideoFilter>,
     #[serde(default)]
@@ -2581,6 +2587,8 @@ impl Default for UserPrefs {
             led_color_source: LedColorSource::default(),
             led_custom_color: default_led_custom_color(),
             led_preset_hex_overrides: BTreeMap::new(),
+            platform_theme_colors: BTreeMap::new(),
+            platform_led_colors: BTreeMap::new(),
             video_filter: VideoFilter::default(),
             platform_filters: BTreeMap::new(),
             frame_blend: FrameBlend::default(),
@@ -2819,6 +2827,36 @@ impl UserPrefs {
             }
         }
         out
+    }
+
+    /// Resolve per-platform UI accent hex (`#RRGGBB`), honoring user overrides in `UserPrefs`.
+    pub fn effective_platform_theme_color(&self, platform_id: &str, default_hex: &str) -> String {
+        if let Some(raw) = self.platform_theme_colors.get(platform_id) {
+            if let Some(norm) = normalize_hex_color(raw) {
+                return norm;
+            }
+        }
+        for (k, v) in &self.platform_theme_colors {
+            if k.eq_ignore_ascii_case(platform_id) {
+                if let Some(norm) = normalize_hex_color(v) {
+                    return norm;
+                }
+            }
+        }
+        normalize_hex_color(default_hex).unwrap_or_else(|| default_hex.to_string())
+    }
+
+    /// Resolve per-platform joystick LED preset color, honoring user overrides in `UserPrefs`.
+    pub fn effective_platform_led_color(&self, platform_id: &str, default_led: &str) -> String {
+        if let Some(raw) = self.platform_led_colors.get(platform_id) {
+            return normalize_led_custom_color(raw).to_string();
+        }
+        for (k, v) in &self.platform_led_colors {
+            if k.eq_ignore_ascii_case(platform_id) {
+                return normalize_led_custom_color(v).to_string();
+            }
+        }
+        normalize_led_custom_color(default_led).to_string()
     }
 
     /// Look up a non-`Auto` per-platform performance override (case-insensitive).
