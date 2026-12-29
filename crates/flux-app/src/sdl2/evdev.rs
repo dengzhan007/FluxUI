@@ -503,6 +503,10 @@ mod linux_impl {
             self.held.a
         }
 
+        pub fn home_held(&self) -> bool {
+            self.held.home
+        }
+
         pub fn y_hold_progress(&self) -> f32 {
             self.y_tracker.hold_progress(std::time::Instant::now())
         }
@@ -604,7 +608,8 @@ mod linux_impl {
                                 BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
                                     out.push(InputAction::Menu)
                                 }
-                                BTN_MODE if ev.value == 1 => out.push(InputAction::Home),
+                                // BTN_MODE (HOME) short-press is emitted on release in SdlVideo::poll_actions
+                                // when not consumed by a HOME + Vol+/Vol- brightness combo.
                                 BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
                                 BTN_SELECT if ev.value == 1 => {
                                     out.push(InputAction::ToggleFavorite)
@@ -906,17 +911,23 @@ impl EvdevDevice {
         false
     }
 
+    pub fn home_held(&self) -> bool {
+        false
+    }
+
     pub fn y_hold_progress(&self) -> f32 {
         0.0
     }
 }
 
-/// Background volume-key listener (`/dev/input/event*` `adc-keys`) active while an external
-/// emulator owns the display and joystick, so hardware Vol+/Vol- keep working in-game.
+/// Background volume & brightness key listener (`/dev/input/event*` `adc-keys` + gamepad)
+/// active while an external emulator owns the display and joystick, so hardware Vol+/Vol-
+/// (volume) and HOME + Vol+/Vol- (screen brightness) keep working in-game.
 pub struct InGameVolumeWatcher {
     #[cfg(target_os = "linux")]
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    brightness: std::sync::Arc<std::sync::atomic::AtomicU8>,
     force_exit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     handle: Option<std::thread::JoinHandle<()>>,
@@ -928,7 +939,7 @@ impl InGameVolumeWatcher {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn start(initial_ui_vol: u8) -> Self {
+    pub fn start(initial_ui_vol: u8, initial_brightness_pct: u8) -> Self {
         use std::ffi::CString;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -956,9 +967,11 @@ impl InGameVolumeWatcher {
 
         let stop = Arc::new(AtomicBool::new(false));
         let volume = Arc::new(AtomicU8::new(initial_ui_vol.min(100)));
+        let brightness = Arc::new(AtomicU8::new(initial_brightness_pct.clamp(5, 100)));
         let force_exit = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let vol_bg = Arc::clone(&volume);
+        let bri_bg = Arc::clone(&brightness);
         let force_bg = Arc::clone(&force_exit);
 
         let handle = std::thread::spawn(move || {
@@ -1024,10 +1037,17 @@ impl InGameVolumeWatcher {
                                 BTN_START => start_held = ev.value != 0,
                                 KEY_VOLUMEUP | KEY_VOLUMEDOWN if ev.value == 1 || ev.value == 2 => {
                                     let delta: i16 = if ev.code == KEY_VOLUMEUP { 5 } else { -5 };
-                                    let cur = vol_bg.load(Ordering::Relaxed) as i16;
-                                    let next = (cur + delta).clamp(0, 100) as u8;
-                                    vol_bg.store(next, Ordering::Relaxed);
-                                    crate::ui::sysinfo::apply_rk817_volume_async(next);
+                                    if home_held {
+                                        let cur = bri_bg.load(Ordering::Relaxed) as i16;
+                                        let next = (cur + delta).clamp(5, 100) as u8;
+                                        bri_bg.store(next, Ordering::Relaxed);
+                                        crate::ui::hwctrl::apply_backlight_pct(next);
+                                    } else {
+                                        let cur = vol_bg.load(Ordering::Relaxed) as i16;
+                                        let next = (cur + delta).clamp(0, 100) as u8;
+                                        vol_bg.store(next, Ordering::Relaxed);
+                                        crate::ui::sysinfo::apply_rk817_volume_async(next);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1048,21 +1068,25 @@ impl InGameVolumeWatcher {
         Self {
             stop,
             volume,
+            brightness,
             force_exit,
             handle: Some(handle),
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn start(initial_ui_vol: u8) -> Self {
+    pub fn start(initial_ui_vol: u8, initial_brightness_pct: u8) -> Self {
         Self {
             volume: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial_ui_vol.min(100))),
+            brightness: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                initial_brightness_pct.clamp(5, 100),
+            )),
             force_exit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    pub fn stop(mut self) -> u8 {
+    pub fn stop(mut self) -> (u8, u8) {
         #[cfg(target_os = "linux")]
         {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1070,7 +1094,10 @@ impl InGameVolumeWatcher {
                 let _ = h.join();
             }
         }
-        self.volume.load(std::sync::atomic::Ordering::Relaxed)
+        (
+            self.volume.load(std::sync::atomic::Ordering::Relaxed),
+            self.brightness.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 }
 
