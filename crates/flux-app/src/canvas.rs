@@ -1061,6 +1061,174 @@ impl Canvas {
         (ox, oy, dw, dh)
     }
 
+    /// Blit a source sub-rectangle `[sx0, sx0 + sw) x [sy0, sy0 + sh)` from `img` scaled into
+    /// destination rectangle `[dx0, dx0 + dw) x [dy0, dy0 + dh)` (already offset by `draw_y_offset`).
+    #[allow(clippy::too_many_arguments)]
+    fn blit_subrect_scaled(
+        &mut self,
+        img: &DecodedImage,
+        sx0: usize,
+        sy0: usize,
+        sw: usize,
+        sh: usize,
+        dx0: i32,
+        dy0: i32,
+        dw: i32,
+        dh: i32,
+        alpha_mul: u8,
+    ) {
+        if sw == 0 || sh == 0 || dw <= 0 || dh <= 0 || alpha_mul == 0 {
+            return;
+        }
+        let py0 = dy0.max(0);
+        let py1 = (dy0 + dh).min(SCREEN_H as i32);
+        let px0 = dx0.max(0);
+        let px1 = (dx0 + dw).min(SCREEN_W as i32);
+        if py0 >= py1 || px0 >= px1 {
+            return;
+        }
+
+        let step_x = (((sw as u64) << 16) / (dw as u64)).max(1);
+        let max_sx = (sx0 + sw - 1).min(img.width - 1);
+        let max_sy = (sy0 + sh - 1).min(img.height - 1);
+        let init_sx = ((px0 - dx0) as u64) * step_x;
+
+        for py in py0..py1 {
+            let dy = (py - dy0) as usize;
+            let sy = (sy0 + (dy * sh) / dh as usize).min(max_sy);
+            let row = py as usize * SCREEN_W;
+            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
+            let mut sx_acc = init_sx;
+            if alpha_mul == 255 {
+                for dst in dst_slice.iter_mut() {
+                    let sx = (sx0 + (sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    let sa = src >> 24;
+                    if sa == 255 {
+                        *dst = src;
+                    } else if sa > 0 {
+                        *dst = blend_pixel(*dst, src);
+                    }
+                }
+            } else {
+                for dst in dst_slice.iter_mut() {
+                    let sx = (sx0 + (sx_acc >> 16) as usize).min(max_sx);
+                    sx_acc += step_x;
+                    let src = src_row[sx];
+                    let sa = div255(((src >> 24) & 0xFF) * alpha_mul as u32);
+                    if sa > 0 {
+                        *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw a 9-slice (9-patch) stretchable border texture into `[x, x + w) x [y, y + h)`.
+    ///
+    /// - `slice`: `[left, top, right, bottom]` insets in source image pixels.
+    /// - `alpha`: opacity multiplier in `0.0..=1.0` (combined with active `draw_alpha_mul`).
+    /// - `fill_center`: when `false`, skips the center patch so only the border frame is drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_nine_slice(
+        &mut self,
+        img: &DecodedImage,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        slice: [u32; 4],
+        alpha: f32,
+        fill_center: bool,
+    ) {
+        if img.width == 0 || img.height == 0 || w <= 0 || h <= 0 || alpha <= 0.001 {
+            return;
+        }
+        let eff_alpha = ((alpha.clamp(0.0, 1.0) * self.draw_alpha_mul as f32).round() as u32)
+            .min(255) as u8;
+        if eff_alpha == 0 {
+            return;
+        }
+
+        let sw = img.width;
+        let sh = img.height;
+
+        // Clamp source insets proportionally if they exceed source dimensions.
+        let mut sl = slice[0] as usize;
+        let mut st = slice[1] as usize;
+        let mut sr = slice[2] as usize;
+        let mut sb = slice[3] as usize;
+        if sl + sr > sw {
+            let total = (sl + sr) as f32;
+            sl = ((sl as f32 / total) * sw as f32).floor() as usize;
+            sr = sw.saturating_sub(sl);
+        }
+        if st + sb > sh {
+            let total = (st + sb) as f32;
+            st = ((st as f32 / total) * sh as f32).floor() as usize;
+            sb = sh.saturating_sub(st);
+        }
+        let scw = sw.saturating_sub(sl + sr);
+        let sch = sh.saturating_sub(st + sb);
+
+        // Clamp destination corner sizes proportionally if destination rect is smaller than corners.
+        let mut dl = sl as i32;
+        let mut dr = sr as i32;
+        let mut dt = st as i32;
+        let mut db = sb as i32;
+        if dl + dr > w {
+            let total = (dl + dr) as f32;
+            dl = ((dl as f32 / total) * w as f32).floor() as i32;
+            dr = (w - dl).max(0);
+        }
+        if dt + db > h {
+            let total = (dt + db) as f32;
+            dt = ((dt as f32 / total) * h as f32).floor() as i32;
+            db = (h - dt).max(0);
+        }
+        let dcw = (w - dl - dr).max(0);
+        let dch = (h - dt - db).max(0);
+
+        let oy = y + self.draw_y_offset;
+        let sx = [0, sl, sl + scw];
+        let sws = [sl, scw, sr];
+        let sy = [0, st, st + sch];
+        let shs = [st, sch, sb];
+
+        let dx = [x, x + dl, x + dl + dcw];
+        let dws = [dl, dcw, dr];
+        let dy = [oy, oy + dt, oy + dt + dch];
+        let dhs = [dt, dch, db];
+
+        for row in 0..3 {
+            if shs[row] == 0 || dhs[row] <= 0 {
+                continue;
+            }
+            for col in 0..3 {
+                if row == 1 && col == 1 && !fill_center {
+                    continue;
+                }
+                if sws[col] == 0 || dws[col] <= 0 {
+                    continue;
+                }
+                self.blit_subrect_scaled(
+                    img,
+                    sx[col],
+                    sy[row],
+                    sws[col],
+                    shs[row],
+                    dx[col],
+                    dy[row],
+                    dws[col],
+                    dhs[row],
+                    eff_alpha,
+                );
+            }
+        }
+    }
+
     /// Draw image scaled to cover `[x, x + w) x [y, y + h)` with centered aspect-preserving crop.
     /// Uses 16.16 fixed-point horizontal stepping and an opaque fast path (zero inner-loop divisions).
     pub fn draw_image_cover(
@@ -2147,5 +2315,49 @@ mod tests {
             assert_eq!(f1.glyph_id('A'), vec_font.glyph_id('A'));
             assert_eq!(f2.glyph_id('A'), vec_font.glyph_id('A'));
         }
+    }
+
+    #[test]
+    fn draw_nine_slice_preserves_corners_stretches_edges_and_respects_fill_center() {
+        // Build a 6x6 test texture with distinct corner (red), edge (green), and center (blue) colors.
+        let red = 0xFFFF_0000;
+        let green = 0xFF00_FF00;
+        let blue = 0xFF00_00FF;
+        let mut pixels = vec![blue; 36];
+        for y in 0..6 {
+            for x in 0..6 {
+                let is_lr = x < 2 || x >= 4;
+                let is_tb = y < 2 || y >= 4;
+                pixels[y * 6 + x] = if is_lr && is_tb {
+                    red
+                } else if is_lr || is_tb {
+                    green
+                } else {
+                    blue
+                };
+            }
+        }
+        let img = DecodedImage::from_pixels(6, 6, pixels);
+
+        let mut canvas = Canvas::new();
+        canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, 0xFF10_1010);
+        canvas.draw_nine_slice(&img, 10, 20, 40, 30, [2, 2, 2, 2], 1.0, true);
+
+        // Top-left and bottom-right corners remain red
+        assert_eq!(canvas.pixels[20 * SCREEN_W + 10], red);
+        assert_eq!(canvas.pixels[49 * SCREEN_W + 49], red);
+        // Top stretched edge is green
+        assert_eq!(canvas.pixels[20 * SCREEN_W + 25], green);
+        // Center is blue
+        assert_eq!(canvas.pixels[35 * SCREEN_W + 25], blue);
+
+        // With fill_center = false, center pixel stays untouched background
+        canvas.fill_rect(100, 20, 40, 30, 0xFF10_1010);
+        canvas.draw_nine_slice(&img, 100, 20, 40, 30, [2, 2, 2, 2], 1.0, false);
+        assert_eq!(canvas.pixels[20 * SCREEN_W + 100], red);
+        assert_eq!(canvas.pixels[35 * SCREEN_W + 120], 0xFF10_1010);
+
+        // Tiny target smaller than corner sum should clamp cleanly without panicking
+        canvas.draw_nine_slice(&img, 200, 20, 3, 3, [2, 2, 2, 2], 0.5, true);
     }
 }
