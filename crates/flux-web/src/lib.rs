@@ -1623,6 +1623,12 @@ fn handle_request(
                     if let Some(s) = patch.sleep_timeout_secs {
                         prefs.sleep_timeout_secs = s;
                     }
+                    let led_mode_patched = patch.led_enabled.is_some()
+                        || patch.led_brightness.is_some()
+                        || patch.led_effect.is_some()
+                        || patch.led_bgm_mode.is_some()
+                        || patch.led_color_source.is_some()
+                        || patch.led_custom_color.is_some();
                     if let Some(on) = patch.led_enabled {
                         prefs.led_enabled = on;
                     }
@@ -1643,6 +1649,9 @@ fn handle_request(
                     }
                     if let Some(ref lc) = patch.led_custom_color {
                         prefs.led_custom_color = flux_mod::normalize_led_custom_color(lc).to_string();
+                    }
+                    if led_mode_patched {
+                        flux_led::release_preview_lock();
                     }
                     if let Some(overrides) = patch.led_preset_hex_overrides {
                         let mut clean = BTreeMap::new();
@@ -1775,7 +1784,10 @@ fn handle_request(
                                 flux_led::read_boot_cycle_ms(&flux_led::led_conf_path())
                             });
                         flux_led::LedClient::from_env().test_boot(Some(effective));
-                        json_response(200, json!({ "ok": true, "boot_cycle_ms": effective }))
+                        json_response(
+                            200,
+                            json!({ "ok": true, "boot_cycle_ms": effective, "preview_locked": true }),
+                        )
                     }
                     Err(e) => err_response(400, &format!("invalid test-boot json: {e}")),
                 }
@@ -1811,7 +1823,7 @@ fn handle_request(
                         flux_led::LedClient::from_env().test_switch(bri, Some(effective));
                         json_response(
                             200,
-                            json!({ "ok": true, "brightness": bri, "cycle_ms": effective }),
+                            json!({ "ok": true, "brightness": bri, "cycle_ms": effective, "preview_locked": true }),
                         )
                     }
                     Err(e) => err_response(400, &format!("invalid test-switch json: {e}")),
@@ -1835,8 +1847,12 @@ fn handle_request(
                 match parsed {
                     Ok(req_body) => {
                         if req_body.restore == Some(true) {
+                            flux_led::release_preview_lock();
                             ctx.reload_seq.fetch_add(1, Ordering::Release);
-                            json_response(200, json!({ "ok": true, "restored": true }))
+                            json_response(
+                                200,
+                                json!({ "ok": true, "restored": true, "preview_locked": false }),
+                            )
                         } else {
                             let prefs = UserPrefs::load(&ctx.user_prefs_path);
                             let bri = req_body
@@ -1847,12 +1863,16 @@ fn handle_request(
                                 req_body.color.as_deref().unwrap_or("white"),
                             );
                             let client = flux_led::LedClient::from_env();
-                            client.set_effect_code(0);
-                            client.brightness(bri);
-                            client.mode(color);
+                            client.preview_color(color, bri, flux_led::DEFAULT_COLOR_PREVIEW_LOCK_MS);
                             json_response(
                                 200,
-                                json!({ "ok": true, "color": color, "brightness": bri }),
+                                json!({
+                                    "ok": true,
+                                    "color": color,
+                                    "brightness": bri,
+                                    "preview_locked": true,
+                                    "lock_ms": flux_led::DEFAULT_COLOR_PREVIEW_LOCK_MS,
+                                }),
                             )
                         }
                     }
