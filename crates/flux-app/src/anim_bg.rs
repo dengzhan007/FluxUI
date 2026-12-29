@@ -769,13 +769,13 @@ mod tests {
         // Frame 1 pixels [1, 1, 1, 1]: clear(4), 1, 1, 1, 1, eoi(5):
         // 100 | 001 | 001 | 001 | 001 | 101 => LSB packed:
         // bits 0..8:  100 (0..3), 001 (3..6), 01 (6..8) -> 0x4C? Let's pack programmatically!
-        fn pack_3bit(codes: &[u16]) -> Vec<u8> {
+        fn pack_4bit(codes: &[u16]) -> Vec<u8> {
             let mut out = Vec::new();
             let mut buf: u32 = 0;
             let mut bits: u8 = 0;
             for &c in codes {
                 buf |= (c as u32) << bits;
-                bits += 3;
+                bits += 4;
                 while bits >= 8 {
                     out.push((buf & 0xFF) as u8);
                     buf >>= 8;
@@ -804,8 +804,8 @@ mod tests {
         gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 10, 0, 0, 0]);
         // Frame 0 Image Descriptor (0,0, 2x2)
         gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0]);
-        let lzw0 = pack_3bit(&[4, 0, 0, 0, 0, 5]);
-        gif.push(2); // min code size
+        let lzw0 = pack_4bit(&[8, 0, 0, 0, 0, 9]);
+        gif.push(3); // min code size (4-bit codes, clear=8, eoi=9)
         gif.push(lzw0.len() as u8);
         gif.extend_from_slice(&lzw0);
         gif.push(0); // block terminator
@@ -814,8 +814,8 @@ mod tests {
         gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 20, 0, 0, 0]);
         // Frame 1 Image Descriptor (0,0, 2x2)
         gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0]);
-        let lzw1 = pack_3bit(&[4, 1, 1, 1, 1, 5]);
-        gif.push(2);
+        let lzw1 = pack_4bit(&[8, 1, 1, 1, 1, 9]);
+        gif.push(3);
         gif.push(lzw1.len() as u8);
         gif.extend_from_slice(&lzw1);
         gif.push(0);
