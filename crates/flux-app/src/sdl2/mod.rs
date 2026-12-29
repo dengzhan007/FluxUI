@@ -265,8 +265,8 @@ pub enum InputAction {
     Back,           // B (BTN_SOUTH)
     Menu,           // BACK / FN (BTN_TRIGGER_HAPPY1 | KEY_BACK, keyboard M)
     Home,           // HOME (BTN_MODE)
-    PlatformMenu,   // Short-press Y (< 450ms)
-    CloudSync,      // Long-press Y (>= 1650ms; 450..1650ms release cancels)
+    PlatformMenu,   // Short-press Y (< 300ms)
+    CloudSync,      // Long-press Y (>= 1500ms; 300..1500ms release cancels)
     ToggleFavorite, // SELECT / F
     ToggleTheme,    // X / T
     PrevCat,        // L1

@@ -67,9 +67,9 @@ impl PowerButtonTracker {
 }
 
 /// Tracks physical `Y` (`BTN_WEST`) hold duration with three distinct zones:
-/// - Short press (`< 450ms` on release) -> `InputAction::PlatformMenu` (46-platform grid / modal Y)
-/// - Cancel zone (`450ms..1650ms`): progress bar ramps `0.0 -> 1.0`; releasing cancels silently (`None`)
-/// - Long press (`>= 1650ms` while held) -> `InputAction::CloudSync` (manual cloud save sync)
+/// - Short press (`< 300ms` on release) -> `InputAction::PlatformMenu` (46-platform grid / modal Y)
+/// - Cancel zone (`300ms..1500ms`): progress bar ramps `0.0 -> 1.0`; releasing cancels silently (`None`)
+/// - Long press (`>= 1500ms` while held) -> `InputAction::CloudSync` (manual cloud save sync)
 #[derive(Debug, Clone, Default)]
 pub struct YButtonTracker {
     down_at: Option<Instant>,
@@ -77,8 +77,8 @@ pub struct YButtonTracker {
 }
 
 impl YButtonTracker {
-    pub const SHORT_PRESS_MAX_MS: u64 = 450;
-    pub const LONG_PRESS_MS: u64 = 1650;
+    pub const SHORT_PRESS_MAX_MS: u64 = 300;
+    pub const LONG_PRESS_MS: u64 = 1500;
 
     pub fn on_press(&mut self, now: Instant) {
         if self.down_at.is_none() {
@@ -100,7 +100,7 @@ impl YButtonTracker {
         }
     }
 
-    /// Poll each frame while held; fires `InputAction::CloudSync` once at `>= 1650ms`.
+    /// Poll each frame while held; fires `InputAction::CloudSync` once at `>= 1500ms`.
     pub fn poll(&mut self, now: Instant) -> Option<InputAction> {
         let t0 = self.down_at?;
         if !self.long_fired && now.duration_since(t0) >= Duration::from_millis(Self::LONG_PRESS_MS)
@@ -1274,37 +1274,37 @@ mod tests {
         let mut tr = YButtonTracker::default();
         let t0 = Instant::now();
 
-        // Short press (< 450ms) -> no progress bar, PlatformMenu on release
+        // Short press (< 300ms) -> no progress bar, PlatformMenu on release
         tr.on_press(t0);
-        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(250)), 0.0);
-        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(449)), 0.0);
-        assert_eq!(tr.poll(t0 + Duration::from_millis(400)), None);
+        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(150)), 0.0);
+        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(299)), 0.0);
+        assert_eq!(tr.poll(t0 + Duration::from_millis(250)), None);
         assert_eq!(
-            tr.on_release(t0 + Duration::from_millis(400)),
+            tr.on_release(t0 + Duration::from_millis(250)),
             Some(InputAction::PlatformMenu)
         );
-        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(500)), 0.0);
+        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(350)), 0.0);
 
-        // Cancel zone (450ms..1650ms) -> progress ramps 0.0..1.0, releasing cancels silently
+        // Cancel zone (300ms..1500ms) -> progress ramps 0.0..1.0, releasing cancels silently
         let t_cancel = t0 + Duration::from_millis(600);
         tr.on_press(t_cancel);
-        assert_eq!(tr.hold_progress(t_cancel + Duration::from_millis(450)), 0.0);
-        assert!((tr.hold_progress(t_cancel + Duration::from_millis(1050)) - 0.5).abs() < 0.01);
-        assert_eq!(tr.poll(t_cancel + Duration::from_millis(1050)), None);
-        assert_eq!(tr.on_release(t_cancel + Duration::from_millis(1050)), None);
-        assert_eq!(tr.hold_progress(t_cancel + Duration::from_millis(1100)), 0.0);
+        assert_eq!(tr.hold_progress(t_cancel + Duration::from_millis(300)), 0.0);
+        assert!((tr.hold_progress(t_cancel + Duration::from_millis(900)) - 0.5).abs() < 0.01);
+        assert_eq!(tr.poll(t_cancel + Duration::from_millis(900)), None);
+        assert_eq!(tr.on_release(t_cancel + Duration::from_millis(900)), None);
+        assert_eq!(tr.hold_progress(t_cancel + Duration::from_millis(950)), 0.0);
 
-        // Long press (>= 1650ms) -> CloudSync once while held, None on release
+        // Long press (>= 1500ms) -> CloudSync once while held, None on release
         let t1 = t0 + Duration::from_millis(2000);
         tr.on_press(t1);
-        assert_eq!(tr.poll(t1 + Duration::from_millis(1649)), None);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(1499)), None);
         assert_eq!(
-            tr.poll(t1 + Duration::from_millis(1650)),
+            tr.poll(t1 + Duration::from_millis(1500)),
             Some(InputAction::CloudSync)
         );
-        assert_eq!(tr.hold_progress(t1 + Duration::from_millis(1700)), 0.0);
-        assert_eq!(tr.poll(t1 + Duration::from_millis(1900)), None);
-        assert_eq!(tr.on_release(t1 + Duration::from_millis(2000)), None);
+        assert_eq!(tr.hold_progress(t1 + Duration::from_millis(1550)), 0.0);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(1750)), None);
+        assert_eq!(tr.on_release(t1 + Duration::from_millis(1850)), None);
     }
 
     #[test]
