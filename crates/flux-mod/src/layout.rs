@@ -135,6 +135,33 @@ impl BgShaderPreset {
     pub const fn is_active(self) -> bool {
         !matches!(self, Self::None)
     }
+
+    pub const ALL: [Self; 6] = [
+        Self::Aurora,
+        Self::Waves,
+        Self::Starfield,
+        Self::Grid,
+        Self::Crt,
+        Self::None,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "关闭 (静态)",
+            Self::Aurora => "极光 · 随平台变色",
+            Self::Waves => "丝带波浪",
+            Self::Starfield => "视差星空",
+            Self::Grid => "合成波网格",
+            Self::Crt => "复古 CRT",
+        }
+    }
+
+    pub fn cycle(self, dir: i32) -> Self {
+        let len = Self::ALL.len() as i32;
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0) as i32;
+        let next = (idx + dir).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
 }
 
 /// Dynamic background configuration (`[background]` in `scheme.toml` or `layout.toml`).
