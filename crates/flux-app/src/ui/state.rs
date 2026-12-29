@@ -847,7 +847,7 @@ pub struct AppState {
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub platform_icons_dir: PathBuf,
     pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
-    pub theme_asset_cache: HashMap<PathBuf, Option<DecodedImage>>,
+    pub theme_asset_cache: HashMap<String, Option<DecodedImage>>,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Vec<BgCache>,
     pub fonts_dir: PathBuf,
@@ -3323,19 +3323,101 @@ impl AppState {
     }
 
     /// Load and cache an arbitrary PNG/JPG asset relative to the active theme directory.
+    /// Caches both hits and misses (cleared on theme switch) so per-frame lookups never hit disk.
     pub fn get_theme_asset(&mut self, rel: &str) -> Option<&DecodedImage> {
-        let path = self.themes.get(self.theme_idx)?.resolve_asset_path(rel)?;
-        if !self.theme_asset_cache.contains_key(&path) {
-            self.theme_asset_cache
-                .insert(path.clone(), load_image(&path));
+        let key = rel.trim();
+        if key.is_empty() {
+            return None;
         }
-        self.theme_asset_cache.get(&path).and_then(|o| o.as_ref())
+        if !self.theme_asset_cache.contains_key(key) {
+            let decoded = self
+                .themes
+                .get(self.theme_idx)
+                .and_then(|t| t.resolve_asset_path(key))
+                .and_then(|path| load_image(&path));
+            self.theme_asset_cache.insert(key.to_string(), decoded);
+        }
+        self.theme_asset_cache.get(key).and_then(|o| o.as_ref())
     }
 
-    /// Load optional CC0 / real console PNG icon for the `Y` platform selector grid from
-    /// `/mnt/sdcard/PlatformIcons/<id>.png` (or `<pkg_dir>/assets/platform_icons/<id>.png`).
+    /// Load an optional theme icon override from `assets/icons/<name>.(png|jpg)`.
+    pub fn get_theme_icon(&mut self, name: &str) -> Option<&DecodedImage> {
+        let key = name.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let png = format!("assets/icons/{key}.png");
+        if self.get_theme_asset(&png).is_some() {
+            return self.theme_asset_cache.get(&png).and_then(|o| o.as_ref());
+        }
+        let jpg = format!("assets/icons/{key}.jpg");
+        if self.get_theme_asset(&jpg).is_some() {
+            return self.theme_asset_cache.get(&jpg).and_then(|o| o.as_ref());
+        }
+        None
+    }
+
+    /// Load an optional theme keycap sprite override from `assets/keys/<key>.(png|jpg)`.
+    pub fn get_theme_key_icon(&mut self, key_label: &str) -> Option<&DecodedImage> {
+        let norm = key_label.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        let aliases: &[&str] = match norm.as_str() {
+            "sel" | "select" => &["select", "sel"],
+            "st" | "start" => &["start", "st"],
+            "back" | "menu" => &["back", "menu"],
+            _ => &[],
+        };
+        if !aliases.is_empty() {
+            for &alias in aliases {
+                let png = format!("assets/keys/{alias}.png");
+                if self.get_theme_asset(&png).is_some() {
+                    return self.theme_asset_cache.get(&png).and_then(|o| o.as_ref());
+                }
+                let jpg = format!("assets/keys/{alias}.jpg");
+                if self.get_theme_asset(&jpg).is_some() {
+                    return self.theme_asset_cache.get(&jpg).and_then(|o| o.as_ref());
+                }
+            }
+            return None;
+        }
+        let png = format!("assets/keys/{norm}.png");
+        if self.get_theme_asset(&png).is_some() {
+            return self.theme_asset_cache.get(&png).and_then(|o| o.as_ref());
+        }
+        let jpg = format!("assets/keys/{norm}.jpg");
+        if self.get_theme_asset(&jpg).is_some() {
+            return self.theme_asset_cache.get(&jpg).and_then(|o| o.as_ref());
+        }
+        None
+    }
+
+    /// Load optional console PNG icon: checks active theme `assets/icons/platform_<id>.png` /
+    /// `assets/icons/<id>.png` first, then `/mnt/sdcard/PlatformIcons/<id>.png` and package defaults.
     pub fn get_platform_icon(&mut self, platform_id: &str) -> Option<&DecodedImage> {
         let key = platform_id.trim().to_ascii_lowercase();
+        let pref = format!("platform_{key}");
+        if self.get_theme_icon(&pref).is_some() {
+            let png = format!("assets/icons/{pref}.png");
+            if let Some(Some(img)) = self.theme_asset_cache.get(&png) {
+                return Some(img);
+            }
+            let jpg = format!("assets/icons/{pref}.jpg");
+            if let Some(Some(img)) = self.theme_asset_cache.get(&jpg) {
+                return Some(img);
+            }
+        }
+        if self.get_theme_icon(&key).is_some() {
+            let png = format!("assets/icons/{key}.png");
+            if let Some(Some(img)) = self.theme_asset_cache.get(&png) {
+                return Some(img);
+            }
+            let jpg = format!("assets/icons/{key}.jpg");
+            if let Some(Some(img)) = self.theme_asset_cache.get(&jpg) {
+                return Some(img);
+            }
+        }
         if !self.platform_icon_cache.contains_key(&key) {
             let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
                 .map(PathBuf::from)
