@@ -67,7 +67,11 @@ fn render_frame_with_net_inner(
         t.theme_id = theme.id.clone();
         t.declarative = theme.layout.is_some();
     }
-    let marquee_secs = if theme.anim_speed == AnimationSpeed::Off {
+    // Option A: in GLES2 dynamic shader mode, render long titles with ellipsis so the CPU
+    // stays idle and `present_dynamic_bg_cached` holds a locked 30/60 FPS (`render=0.00ms`).
+    let marquee_secs = if state.has_active_dynamic_bg_shader() {
+        -1.0
+    } else if theme.anim_speed == AnimationSpeed::Off {
         0.0
     } else {
         state.marquee_start.elapsed().as_secs_f32()
@@ -107,6 +111,69 @@ fn render_frame_with_net_inner(
         (theme.hairline_alpha.clamp(0.0, 1.0) * 255.0) as u8,
     );
 
+    // Modal backdrop snapshot cache: while any modal overlay (e.g. sys_menu) is open and
+    // the underlying main UI is static, reuse the captured main-UI framebuffer (< 1ms memcpy)
+    // so modal scrolling and pop-in/out animations hit ~60 FPS on RK3562; freed immediately
+    // when all modals close (0 bytes idle RAM).
+    let modal_active = state.sys_menu.open
+        || state.power_menu.open
+        || state.show_grid
+        || state.network_page != NetworkPage::None
+        || state.info_modal.is_some()
+        || state.search_modal.is_some()
+        || state.disc_select.is_some()
+        || state.start_modal.is_some()
+        || state.game_detail.is_some()
+        || state.guide_reader.is_some()
+        || state.cloud_sync_overlay.is_some()
+        || state.emmc_hook_modal.is_some()
+        || state.bios_alert_modal.is_some()
+        || state.trigger_test_modal.is_some()
+        || state.closing_overlay_key != 0;
+    let can_cache_modal_backdrop = modal_active
+        && state.animated_bg.is_none()
+        && state.page_transition.is_none()
+        && !rapid_scrolling;
+    let modal_backdrop_key = if can_cache_modal_backdrop {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        state.theme_idx.hash(&mut h);
+        state.wallpaper_version.hash(&mut h);
+        state.cat_idx.hash(&mut h);
+        state.platform_idx.hash(&mut h);
+        state.game_idx.hash(&mut h);
+        target_accent.hash(&mut h);
+        state.has_active_dynamic_bg_shader().hash(&mut h);
+        state.effective_dynamic_bg_shader().as_uniform_id().hash(&mut h);
+        ((state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u32).hash(&mut h);
+        theme.scaled_font(20).hash(&mut h);
+        std::mem::discriminant(&state.user_prefs.cover_presentation).hash(&mut h);
+        std::mem::discriminant(&state.user_prefs.browse_mode).hash(&mut h);
+        state.user_prefs.show_recent_tab.hash(&mut h);
+        Some(h.finish())
+    } else {
+        if !modal_active {
+            state.modal_backdrop = None;
+        }
+        None
+    };
+
+    let backdrop_reused = if let (Some(key), Some((cached_key, cached_alpha, cached_px))) =
+        (modal_backdrop_key, state.modal_backdrop.as_ref())
+    {
+        if *cached_key == key && cached_px.len() == canvas.pixels.len() {
+            canvas.pixels.copy_from_slice(cached_px);
+            canvas.alpha_mode = *cached_alpha;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !backdrop_reused {
     if let Some(layout) = theme.layout.clone() {
         let palette = LayoutPalette {
             bg_top,
@@ -1020,6 +1087,10 @@ fn render_frame_with_net_inner(
         }
         if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_rest) {
             t.rest_ms += t0.elapsed().as_millis() as u64;
+        }
+    }
+        if let Some(key) = modal_backdrop_key {
+            state.modal_backdrop = Some((key, canvas.alpha_mode, canvas.pixels.clone()));
         }
     }
 
@@ -4463,6 +4534,11 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.stroke_round_rect(cx - 7, cy - 7, 14, 14, 7, color);
             canvas.fill_circle(cx, cy, 3, color);
         }
+        SysMenuItem::DynamicBg => {
+            canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 3, color);
+            canvas.fill_round_rect(cx - 5, cy - 3, 10, 2, 1, with_alpha(color, 190));
+            canvas.fill_round_rect(cx - 4, cy + 1, 8, 2, 1, color);
+        }
         SysMenuItem::Wallpaper | SysMenuItem::WallpaperDim => {
             canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
             canvas.fill_circle(cx - 3, cy - 2, 2, color);
@@ -4928,6 +5004,7 @@ fn sys_item_value_label(
         }
         SysMenuItem::ThemeSelect => format!("◀  {}  ▶", theme.name),
         SysMenuItem::AccentMode => format!("◀  {}  ▶", state.accent_mode_label()),
+        SysMenuItem::DynamicBg => format!("◀  {}  ▶", state.dynamic_bg_label()),
         SysMenuItem::Wallpaper => format!("◀  {}  ▶", state.wallpaper_label()),
         SysMenuItem::WallpaperDim => {
             let pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
