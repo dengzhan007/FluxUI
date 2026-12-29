@@ -201,3 +201,66 @@ type = "suspended_pill"
 rect = [724, 718, 272, 40]
 z_index = 50
 ```
+
+## 全要素主题一期：动效与弹窗主题化（Motion & Overlays）
+
+除了布局元素外，主题可在 `scheme.toml`（或 `layout.toml` 中的 `[motion]` 覆写）声明全局动效、元素级动画，以及弹窗 / OSD / Toast 样式。
+
+### 1. 全局动效 `[motion]`
+
+```toml
+[motion]
+page_transition = "slide"     # slide | fade | zoom | none
+easing = "ease_out"           # ease_out | linear | ease_in_out | spring | snap
+duration_ms = 280             # 可选：覆盖 Full 档翻页时长（40..=1200）
+cursor_glide = "smooth"       # smooth | spring | instant
+launch_transition = "auto"    # auto | crt | lcd | fade | none
+```
+
+### 2. 元素级动画（`[[elements]]` 字段）
+
+任意声明式元素均可选配以下三类动画（受全局「动画速度 = 关」约束）：
+
+- `enter`：切平台/翻页入场动画（`kind`: `none` | `fade` | `slide_up` | `slide_down` | `slide_left` | `slide_right` | `scale`；`delay_ms`、`duration_ms`、`distance_px`）。
+- `focus`：焦点强调（适用于 `game_list` / `media_stage`；`kind`: `none` | `glow` | `lift` | `pulse`；`intensity`、`lift_px`）。
+- `idle`：常驻微动效（`kind`: `none` | `float` | `breathe` | `shimmer`；`period_ms`、`amplitude`）。
+
+```toml
+[[elements]]
+id = "hero"
+type = "media_stage"
+rect = [520, 96, 460, 520]
+enter = { kind = "slide_up", delay_ms = 40, duration_ms = 220, distance_px = 24 }
+focus = { kind = "glow", intensity = 0.55 }
+idle  = { kind = "float", period_ms = 2400, amplitude = 4.0 }
+```
+
+### 3. 遮罩 / Toast / OSD / 弹窗主题化（`scheme.toml`）
+
+```toml
+[overlay]
+scrim_color = "#07090E"
+scrim_alpha = 0.82
+toast_bg = "card"
+toast_border = "accent"
+toast_text = "text"
+toast_radius = 12
+toast_y = 648
+
+[osd]
+position = "top"              # top | bottom | top_left | top_right
+bg = "card"
+track = "surface"
+fill = "accent"
+border = "accent"
+text = "text"
+radius = 23
+width = 340
+height = 46
+
+[dialog]
+bg = "card"
+border = "hairline"
+radius = 18
+shadow = 0.55
+```
