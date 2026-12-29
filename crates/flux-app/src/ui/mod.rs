@@ -217,7 +217,7 @@ fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
     audio.set_theme_sfx_dir(theme_sfx_dir);
 
     audio.set_bgm_volume(BGM_SYSTEM_FOLLOW_GAIN);
-    if !state.user_prefs.bgm_enabled {
+    if !state.user_prefs.bgm_enabled || state.user_prefs.effective_bgm_volume() == 0 {
         audio.stop_bgm();
         return;
     }
@@ -1395,9 +1395,11 @@ pub fn run_ui(
         if state.has_active_theme_idle_or_enter_anim(Instant::now()) {
             animating = true;
         }
-        if state.tick_dynamic_bg(Instant::now()) {
+        let dyn_bg_tick = state.tick_dynamic_bg_kind(Instant::now());
+        if dyn_bg_tick == state::DynamicBgTick::AnimatedImage {
             dirty_frames = dirty_frames.max(1);
         }
+        let shader_only_tick = dyn_bg_tick == state::DynamicBgTick::ShaderOnly;
         if !state.sys_menu.open
             && !state.power_menu.open
             && state.info_modal.is_none()
@@ -1517,6 +1519,33 @@ pub fn run_ui(
             }
             if dirty_frames > 0 {
                 dirty_frames -= 1;
+            }
+        } else if shader_only_tick {
+            // Pure GPU dynamic background tick: skip CPU `render_frame` and 3 MB
+            // `glTexSubImage2D` upload by recompositing the already-cached VRAM UI texture.
+            let frame_t0 = Instant::now();
+            frame_started = Some(frame_t0);
+            sdl_slot.as_mut().unwrap().present_dynamic_bg_cached(
+                &canvas.pixels,
+                state.dynamic_bg_uniforms(frame_t0),
+            )?;
+            if bench_fps {
+                bench_present_us += frame_t0.elapsed().as_micros() as u64;
+                bench_frames += 1;
+                if bench_frames >= 20 {
+                    let wall_ms = bench_window_start.elapsed().as_secs_f32() * 1000.0;
+                    let avg_render = bench_render_us as f32 / bench_frames as f32 / 1000.0;
+                    let avg_present = bench_present_us as f32 / bench_frames as f32 / 1000.0;
+                    let avg_frame = avg_render + avg_present;
+                    let fps = if avg_frame > 0.01 { 1000.0 / avg_frame } else { 0.0 };
+                    eprintln!(
+                        "FluxUI perf ({bench_frames}f): render={avg_render:.2}ms present={avg_present:.2}ms total={avg_frame:.2}ms (~{fps:.1} FPS, wall={wall_ms:.0}ms)"
+                    );
+                    bench_frames = 0;
+                    bench_render_us = 0;
+                    bench_present_us = 0;
+                    bench_window_start = Instant::now();
+                }
             }
         }
 
@@ -5065,6 +5094,12 @@ fn finish_ingame_return(
         }
     }
     let anim_ms = anim_t0.elapsed().as_secs_f32() * 1000.0;
+    // Reset any pending post-exit toast deadline (e.g. "已自动保存恢复存档") AFTER
+    // BGM restore and exit transition complete so it stays visible for the full 1800ms
+    // once the main UI actually appears.
+    if let Some((_, ref mut expires_at)) = state.status_msg {
+        *expires_at = Instant::now() + std::time::Duration::from_millis(1800);
+    }
     let perf_t0 = Instant::now();
     hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     let perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
