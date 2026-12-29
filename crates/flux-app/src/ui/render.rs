@@ -153,6 +153,7 @@ fn render_frame_with_net_inner(
                 );
             }
         } else if let Some(anim) = state.animated_bg.as_ref() {
+            canvas.alpha_mode = false;
             let dim = state.effective_dynamic_bg_dim();
             anim.blit_cover(
                 state.animated_bg_frame,
@@ -164,6 +165,7 @@ fn render_frame_with_net_inner(
             canvas.fill_rect(0, 0, SCREEN_W as i32, 58, with_alpha(0x0000_0000, 110));
             canvas.fill_rect(0, 706, SCREEN_W as i32, 62, with_alpha(0x0000_0000, 125));
         } else {
+            canvas.alpha_mode = false;
             let wallpaper_dim_pct =
                 (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
             let theme_idx = state.theme_idx;
@@ -743,18 +745,16 @@ fn render_frame_with_net_inner(
                             let grad_h = (706 - grad_top).max(1);
                             let tint_rgb = if is_light { 0x00F6_F4EE } else { 0x0008_0A0E };
                             let max_a: f32 = if is_light { 125.0 } else { 115.0 };
-                            let steps = 16;
-                            for s in 0..steps {
-                                let y0 = grad_top + (grad_h * s) / steps;
-                                let y1 = grad_top + (grad_h * (s + 1)) / steps;
-                                let t = (s as f32 + 0.5) / steps as f32;
+                            let denom = (grad_h - 1).max(1) as f32;
+                            for py in grad_top..706 {
+                                let t = ((py - grad_top) as f32 / denom).clamp(0.0, 1.0);
                                 let a = (t * t * max_a).round() as u8;
-                                if a > 0 && y1 > y0 {
+                                if a > 0 {
                                     canvas.fill_rect(
                                         right_x,
-                                        y0,
+                                        py,
                                         right_w,
-                                        y1 - y0,
+                                        1,
                                         with_alpha(tint_rgb, a),
                                     );
                                 }
@@ -1881,6 +1881,7 @@ fn render_declarative_layout(
                 );
             }
         } else if let Some(anim) = state.animated_bg.as_ref() {
+            canvas.alpha_mode = false;
             let dim = state.effective_dynamic_bg_dim();
             anim.blit_cover(
                 state.animated_bg_frame,
@@ -1890,6 +1891,7 @@ fn render_declarative_layout(
                 dim,
             );
         } else {
+            canvas.alpha_mode = false;
             let wallpaper_dim_pct =
                 (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
             let theme_idx = state.theme_idx;
@@ -2238,6 +2240,7 @@ fn render_layout_wallpaper(
     }
     if is_fullscreen {
         if let Some(anim) = state.animated_bg.as_ref() {
+            canvas.alpha_mode = false;
             let dyn_dim = el.dim.unwrap_or_else(|| state.effective_dynamic_bg_dim()).clamp(0.0, 0.95);
             anim.blit_cover(
                 state.animated_bg_frame,
@@ -2255,6 +2258,7 @@ fn render_layout_wallpaper(
     if is_fullscreen
         && state.bg_cache_get(theme_idx, target_accent, wp_ver, dim_pct, &mut canvas.pixels)
     {
+        canvas.alpha_mode = false;
         return;
     }
 
@@ -6636,23 +6640,41 @@ fn fill_horizontal_fade_rect(
         };
         *slot = a_f.round().clamp(0.0, 255.0) as u8;
     }
-    for py in y0..y1 {
-        let row = py * SCREEN_W;
-        let dst_row = &mut canvas.pixels[row + x0..row + x1];
-        for (dst, &a8) in dst_row.iter_mut().zip(col_alpha[x0..x1].iter()) {
-            if a8 == 0 {
-                continue;
+    if !canvas.alpha_mode {
+        for py in y0..y1 {
+            let row = py * SCREEN_W;
+            let dst_row = &mut canvas.pixels[row + x0..row + x1];
+            for (dst, &a8) in dst_row.iter_mut().zip(col_alpha[x0..x1].iter()) {
+                if a8 == 0 {
+                    continue;
+                }
+                if a8 == 255 {
+                    *dst = opaque_src;
+                } else {
+                    let a = a8 as u32;
+                    let inv = 255 - a;
+                    let d = *dst;
+                    let r = div255_fast(sr * a + ((d >> 16) & 0xFF) * inv);
+                    let g = div255_fast(sg * a + ((d >> 8) & 0xFF) * inv);
+                    let b = div255_fast(sb * a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
             }
-            if a8 == 255 {
-                *dst = opaque_src;
-            } else {
-                let a = a8 as u32;
-                let inv = 255 - a;
-                let d = *dst;
-                let r = div255_fast(sr * a + ((d >> 16) & 0xFF) * inv);
-                let g = div255_fast(sg * a + ((d >> 8) & 0xFF) * inv);
-                let b = div255_fast(sb * a + (d & 0xFF) * inv);
-                *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        }
+    } else {
+        let rgb = (sr << 16) | (sg << 8) | sb;
+        for py in y0..y1 {
+            let row = py * SCREEN_W;
+            let dst_row = &mut canvas.pixels[row + x0..row + x1];
+            for (dst, &a8) in dst_row.iter_mut().zip(col_alpha[x0..x1].iter()) {
+                if a8 == 0 {
+                    continue;
+                }
+                if a8 == 255 {
+                    *dst = opaque_src;
+                } else {
+                    *dst = blend_pixel(*dst, ((a8 as u32) << 24) | rgb);
+                }
             }
         }
     }
