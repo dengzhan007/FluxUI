@@ -2,7 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::os::unix::net::UnixDatagram;
@@ -12,6 +14,34 @@ pub const DEFAULT_LED_CONF_PATH: &str = "/data/led.conf";
 pub const DEFAULT_BOOT_CYCLE_MS: u32 = 2500;
 pub const MIN_BOOT_CYCLE_MS: u32 = 1100;
 pub const MAX_BOOT_CYCLE_MS: u32 = 4800;
+/// Default duration (5 min) a Web UI static color preview holds exclusive LED priority.
+pub const DEFAULT_COLOR_PREVIEW_LOCK_MS: u64 = 300_000;
+
+static PREVIEW_LOCK_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn now_mono_ms() -> u64 {
+    let elapsed = MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis();
+    (elapsed as u64).saturating_add(1)
+}
+
+/// Hold exclusive LED preview priority for `duration_ms` so background FluxUI platform-color
+/// and BGM spectrum syncs cannot overwrite an active Web UI preview.
+pub fn acquire_preview_lock(duration_ms: u64) {
+    let until = now_mono_ms().saturating_add(duration_ms.max(1));
+    PREVIEW_LOCK_UNTIL_MS.store(until, Ordering::Release);
+}
+
+/// Release any active LED preview lock immediately.
+pub fn release_preview_lock() {
+    PREVIEW_LOCK_UNTIL_MS.store(0, Ordering::Release);
+}
+
+/// Returns `true` while a Web UI LED preview holds exclusive priority.
+pub fn is_preview_locked() -> bool {
+    let until = PREVIEW_LOCK_UNTIL_MS.load(Ordering::Acquire);
+    until != 0 && now_mono_ms() < until
+}
 
 /// Hardware-calibrated native MCU breath periods for brightness levels 1..=4 (in ms).
 pub const DEFAULT_BREATH_CYCLES_MS: [u32; 4] = [1330, 2500, 4250, 5700];
@@ -189,8 +219,10 @@ impl LedClient {
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
         if enabled {
-            let bri = self.user_brightness.load(Ordering::Relaxed).clamp(1, 4);
-            self.send_raw(&format!("bri {bri}"));
+            if !is_preview_locked() {
+                let bri = self.user_brightness.load(Ordering::Relaxed).clamp(1, 4);
+                self.send_raw(&format!("bri {bri}"));
+            }
         } else {
             self.send_raw("bri 0");
         }
@@ -203,7 +235,7 @@ impl LedClient {
     pub fn set_user_brightness(&self, level_1_to_4: u8) {
         let bri = level_1_to_4.clamp(1, 4);
         self.user_brightness.store(bri, Ordering::Relaxed);
-        if self.is_enabled() {
+        if self.is_enabled() && !is_preview_locked() {
             self.send_raw(&format!("bri {bri}"));
         }
     }
@@ -226,7 +258,7 @@ impl LedClient {
     }
 
     pub fn mode(&self, name: &str) {
-        if self.is_enabled() {
+        if self.is_enabled() && !is_preview_locked() {
             let cmd_mode = match self.effect_code() {
                 1 => color_to_breath_mode(name),
                 2 => "rainbow",
@@ -238,19 +270,19 @@ impl LedClient {
     }
 
     pub fn brightness(&self, level_1_to_4: u8) {
-        if level_1_to_4 == 0 || self.is_enabled() {
+        if level_1_to_4 == 0 || (self.is_enabled() && !is_preview_locked()) {
             self.send_raw(&format!("bri {}", level_1_to_4.min(4)));
         }
     }
 
     pub fn beat(&self, level_1_to_4: u8, color: &str) {
-        if self.is_enabled() {
+        if self.is_enabled() && !is_preview_locked() {
             self.send_raw(&format!("beat {} {color}", level_1_to_4.clamp(1, 4)));
         }
     }
 
     pub fn audio(&self, level: u8, bass: u8, mid: u8, treble: u8) {
-        if self.is_enabled() {
+        if self.is_enabled() && !is_preview_locked() {
             self.send_raw(&format!(
                 "audio {} {} {} {}",
                 level.min(100),
@@ -262,15 +294,23 @@ impl LedClient {
     }
 
     pub fn audio_brightness(&self, level: u8, color: &str) {
-        if self.is_enabled() {
+        if self.is_enabled() && !is_preview_locked() {
             self.send_raw(&format!("audio_bri {} {color}", level.min(100)));
         }
     }
 
     pub fn restore(&self) {
-        if self.is_enabled() {
+        if self.is_enabled() && !is_preview_locked() {
             self.send_raw("restore");
         }
+    }
+
+    /// Hold exclusive LED preview priority and light a static preset color directly.
+    pub fn preview_color(&self, color: &str, brightness: u8, lock_ms: u64) {
+        let bri = brightness.clamp(1, 4);
+        acquire_preview_lock(lock_ms);
+        self.send_raw(&format!("bri {bri}"));
+        self.send_raw(&format!("mode {color}"));
     }
 
     pub fn set_boot_cycle_ms(&self, ms: u32) {
@@ -278,6 +318,8 @@ impl LedClient {
     }
 
     pub fn test_boot(&self, ms: Option<u32>) {
+        let effective = ms.map(clamp_boot_cycle_ms).unwrap_or(DEFAULT_BOOT_CYCLE_MS);
+        acquire_preview_lock((effective as u64).saturating_mul(2).max(4000));
         match ms {
             Some(v) => self.send_raw(&format!("test_boot {}", clamp_boot_cycle_ms(v))),
             None => self.send_raw("test_boot"),
@@ -297,6 +339,10 @@ impl LedClient {
 
     pub fn test_switch(&self, bri: u8, ms: Option<u32>) {
         let tier = bri.clamp(1, 4);
+        let effective = ms
+            .map(|v| clamp_breath_cycle_ms(tier, v))
+            .unwrap_or(DEFAULT_BREATH_CYCLES_MS[(tier - 1) as usize]);
+        acquire_preview_lock((effective as u64).saturating_mul(2).max(4000));
         match ms {
             Some(v) => self.send_raw(&format!(
                 "test_switch {tier} {}",
@@ -506,8 +552,13 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static TEST_PREVIEW_LOCK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn boot_cycle_and_test_boot_send_socket_commands() {
+        let _guard = TEST_PREVIEW_LOCK_MUTEX.lock().unwrap();
+        release_preview_lock();
         let dir = std::env::temp_dir().join(format!("flux_led_sock_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sock_path = dir.join("led.sock");
@@ -518,6 +569,7 @@ mod tests {
         let client = LedClient::new(&sock_path);
         client.set_boot_cycle_ms(4150);
         client.test_boot(Some(4325));
+        assert!(is_preview_locked());
         client.test_boot(None);
 
         let mut buf = [0u8; 64];
@@ -527,6 +579,50 @@ mod tests {
         assert_eq!(&buf[..n2], b"test_boot 4325");
         let n3 = server.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n3], b"test_boot");
+
+        release_preview_lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_lock_blocks_normal_sync_until_released() {
+        let _guard = TEST_PREVIEW_LOCK_MUTEX.lock().unwrap();
+        release_preview_lock();
+        let dir = std::env::temp_dir().join(format!("flux_led_preview_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock_path = dir.join("led.sock");
+        let _ = fs::remove_file(&sock_path);
+        let server = UnixDatagram::bind(&sock_path).unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        let client = LedClient::new(&sock_path);
+        client.preview_color("magenta", 4, 60_000);
+        assert!(is_preview_locked());
+
+        // Normal background syncs must be suppressed while locked.
+        client.mode("cyan");
+        client.brightness(2);
+        client.audio_brightness(80, "blue");
+        client.audio(80, 90, 50, 30);
+        // Sleep blackout (bri 0) must still go through.
+        client.brightness(0);
+
+        let mut buf = [0u8; 64];
+        let n1 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"bri 4");
+        let n2 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"mode magenta");
+        let n3 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"bri 0");
+        assert!(server.recv(&mut buf).is_err());
+
+        // Once released, normal mode sync works again.
+        release_preview_lock();
+        assert!(!is_preview_locked());
+        client.mode("cyan");
+        let n4 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n4], b"mode cyan");
 
         let _ = fs::remove_dir_all(&dir);
     }
