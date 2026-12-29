@@ -2475,6 +2475,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         loc_accent: c_int,
         loc_bcsh: c_int,
         loc_tint: c_int,
+        blit_program: c_uint,
+        blit_loc_pos: c_int,
+        blit_loc_uv: c_int,
+        blit_loc_tex: c_int,
+        fbo: c_uint,
+        fbo_tex: c_uint,
+        fbo_w: i32,
+        fbo_h: i32,
     }
 
     impl DynamicBgShader {
@@ -2515,6 +2523,37 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
             let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
 
+            let (blit_program, blit_cached) = match load_or_compile_cached_program(
+                lib,
+                gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
+                VERTEX_SHADER_SRC,
+                DYNAMIC_BG_BLIT_FRAGMENT_SHADER_SRC,
+                "dynamic_bg_blit_v1.bin",
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    (gl.delete_program)(program);
+                    return Err(e);
+                }
+            };
+            let blit_loc_pos = get_attrib(blit_program, b"a_pos\0".as_ptr() as *const c_char);
+            let blit_loc_uv = get_attrib(blit_program, b"a_uv\0".as_ptr() as *const c_char);
+            let blit_loc_tex = get_unif(blit_program, b"u_tex\0".as_ptr() as *const c_char);
+
+            let mut fbo: c_uint = 0;
+            let mut fbo_tex: c_uint = 0;
+            (gl.gen_framebuffers)(1, &mut fbo);
+            (gl.gen_textures)(1, &mut fbo_tex);
+            (gl.bind_texture)(GL_TEXTURE_2D, fbo_tex);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
             Ok((
                 Self {
                     program,
@@ -2528,13 +2567,59 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     loc_accent,
                     loc_bcsh,
                     loc_tint,
+                    blit_program,
+                    blit_loc_pos,
+                    blit_loc_uv,
+                    blit_loc_tex,
+                    fbo,
+                    fbo_tex,
+                    fbo_w: 0,
+                    fbo_h: 0,
                 },
-                cached,
+                cached && blit_cached,
             ))
+        }
+
+        unsafe fn ensure_fbo_size(&mut self, gl: &GlFns, w: i32, h: i32) -> bool {
+            if self.fbo_w == w && self.fbo_h == h {
+                return true;
+            }
+            let mut prev_fb: c_int = 0;
+            (gl.get_integerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.fbo_tex);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                w,
+                h,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                ptr::null(),
+            );
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+            (gl.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.fbo_tex,
+                0,
+            );
+            let ok = (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, prev_fb as c_uint);
+            if ok {
+                self.fbo_w = w;
+                self.fbo_h = h;
+            }
+            ok
         }
 
         unsafe fn destroy(&self, gl: &GlFns) {
             (gl.delete_program)(self.program);
+            (gl.delete_program)(self.blit_program);
+            (gl.delete_textures)(1, &self.fbo_tex);
+            (gl.delete_framebuffers)(1, &self.fbo);
         }
     }
 
@@ -3064,13 +3149,25 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             self.ensure_overlay_shader()?;
 
             self.reset_gl_state();
-            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
 
-            // Pass 1: Procedural dynamic background (opaque fullscreen quad).
+            // Pass 1: Render procedural dynamic background into downsampled offscreen FBO
+            // (`256x192` for soft presets, `512x384` for grid/CRT) to cut Mali-G52 fragment
+            // load 4x-16x, then upscale onto FBO 0 via `GL_LINEAR`.
+            let (fbo_w, fbo_h) = dynamic_bg_fbo_dimensions(bg.preset);
             let dbg = self
                 .dynamic_bg_shader
-                .as_ref()
+                .as_mut()
                 .expect("dynamic bg shader initialized");
+            let use_fbo = dbg.ensure_fbo_size(&self.gl, fbo_w, fbo_h);
+            if use_fbo {
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, dbg.fbo);
+                (self.gl.viewport)(0, 0, fbo_w, fbo_h);
+                (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+            } else {
+                (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            }
+
             (self.gl.use_program)(dbg.program);
             if dbg.loc_preset >= 0 {
                 (self.gl.uniform_1i)(dbg.loc_preset, bg.preset);
@@ -3110,6 +3207,20 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             }
             set_bcsh_tint_raw(&self.gl, dbg.loc_bcsh, dbg.loc_tint, color);
             draw_quad_raw(&self.gl, dbg.loc_pos, dbg.loc_uv, &FULLSCREEN_VERTS);
+
+            if use_fbo {
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+                (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+                (self.gl.use_program)(dbg.blit_program);
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, dbg.fbo_tex);
+                if dbg.blit_loc_tex >= 0 {
+                    (self.gl.uniform_1i)(dbg.blit_loc_tex, 0);
+                }
+                draw_quad_raw(&self.gl, dbg.blit_loc_pos, dbg.blit_loc_uv, &FBO_COPY_VERTS);
+            }
 
             // Pass 2: Bind (and optionally upload) the UI canvas ARGB8888 texture, then
             // alpha-blend it over the procedural background.
