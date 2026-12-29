@@ -688,6 +688,10 @@ pub fn run_ui(
     sdl_slot
         .as_mut()
         .unwrap()
+        .set_hotkey_modifiers(&state.user_prefs.hotkeys.modifiers);
+    sdl_slot
+        .as_mut()
+        .unwrap()
         .set_display_color(state.display_color_uniforms(None));
     let mut net_mgr = NetworkManager::new();
     let mut axis_state = (0i8, 0i8);
@@ -1045,6 +1049,10 @@ pub fn run_ui(
             sdl_slot
                 .as_mut()
                 .unwrap()
+                .set_hotkey_modifiers(&state.user_prefs.hotkeys.modifiers);
+            sdl_slot
+                .as_mut()
+                .unwrap()
                 .set_display_color(state.display_color_uniforms(None));
             let lcol = state.active_led_color().to_string();
             led_state.sync_now(&led, &lcol);
@@ -1213,12 +1221,29 @@ pub fn run_ui(
                 && (prev_overlay_key & 0xFF00) == (next_overlay_key & 0xFF00);
             if next_overlay_key != 0 && !same_overlay_family {
                 // Power menu slides down from the top; other modals slide up smoothly.
+                state.closing_overlay_key = 0;
                 state
                     .popup_anim
                     .set_slide_px(if next_overlay_key == 12 { -28 } else { 28 });
                 state.popup_anim.trigger(now_tick);
             } else if next_overlay_key == 0 {
-                state.popup_anim.clear();
+                let exit_key = if prev_overlay_key == 1 || prev_overlay_key == 12 {
+                    prev_overlay_key
+                } else if (prev_overlay_key & 0xFF00) == 0x0200 {
+                    2
+                } else {
+                    0
+                };
+                if exit_key != 0 {
+                    state.closing_overlay_key = exit_key;
+                    state
+                        .popup_anim
+                        .set_slide_px(if exit_key == 12 { -28 } else { 28 });
+                    state.popup_anim.trigger_exit(now_tick);
+                } else {
+                    state.closing_overlay_key = 0;
+                    state.popup_anim.clear();
+                }
             }
             dirty_frames = dirty_frames.max(2);
         }
@@ -1228,6 +1253,10 @@ pub fn run_ui(
         {
             animating = true;
             interactive_animating = true;
+        } else if state.closing_overlay_key != 0 {
+            state.closing_overlay_key = 0;
+            state.popup_anim.clear();
+            dirty_frames = dirty_frames.max(2);
         }
         let mut cloud_sfx: Option<SfxKind> = None;
         let mut cloud_finished = false;
@@ -2855,7 +2884,7 @@ pub fn run_ui(
                                             "START：核心 / 性能 / 云存档快捷菜单（按 Y 直接云同步）".to_string(),
                                             "L1 / R1：切换顶部平台分类标签 · L2 / R2：首字母快速跳转".to_string(),
                                             "BACK：唤出 / 关闭系统设置菜单".to_string(),
-                                            "HOME：关闭弹窗 / 秒回挂起游戏 · 音量键：音量 · HOME+音量键：亮度".to_string(),
+                                            "HOME：关闭弹窗 / 秒回挂起游戏 · 音量键：音量 · 引导键(HOME/SELECT)+音量键：亮度".to_string(),
                                             "短按电源：S3 待机休眠 · 长按电源 (0.9秒)：电源菜单".to_string(),
                                         ],
                                     ));
@@ -2904,7 +2933,7 @@ pub fn run_ui(
                                             "引导键 + 左 / 右：切换存档槽位 (0~9) · 引导键 + 上：画面比例".to_string(),
                                             "按住 L2：时光回溯 · 按住 R2：按住快进 · 双击 R2：锁定快进".to_string(),
                                             "引导键 + X / Y / A：攻略阅读器 / FPS 显示 / 实时画面面板".to_string(),
-                                            "音量键：调节音量 · HOME + 音量+ / 音量-：调节屏幕亮度".to_string(),
+                                            "音量键：调节音量 · 引导键 + 音量+ / 音量-：调节屏幕亮度".to_string(),
                                             "外部模拟器/PortMaster：长按 BACK (1.3秒) 或 HOME+START 强退".to_string(),
                                             "短按电源：休眠 · 长按电源 (0.9秒)：电源菜单（重启/关机/USB）".to_string(),
                                         ],
@@ -4565,6 +4594,7 @@ fn launch_game_now_opts(
     let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(
         state.system_volume,
         state.user_prefs.effective_brightness_pct(),
+        &state.user_prefs.hotkeys.modifiers,
     );
     let force_exit = vol_watcher.force_exit_flag();
     let play_start = Instant::now();
@@ -4705,6 +4735,10 @@ fn launch_game_now_opts(
         .as_mut()
         .unwrap()
         .set_trigger_digital(state.user_prefs.trigger_digital);
+    sdl_slot
+        .as_mut()
+        .unwrap()
+        .set_hotkey_modifiers(&state.user_prefs.hotkeys.modifiers);
     sdl_slot
         .as_mut()
         .unwrap()
