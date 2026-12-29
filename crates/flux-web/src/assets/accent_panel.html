@@ -933,6 +933,9 @@
     ['magenta', '洋红 (magenta)'],
     ['white', '白色 (white)']
   ];
+  let cachedPlatforms = [];
+  let gamePidSet = new Set();
+  let libraryLoaded = false;
   let draftTheme = {};
   let draftLed = {};
   let onlyWithGames = true;
@@ -956,6 +959,16 @@
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
+  function currentPlatforms() {
+    if (cachedPlatforms.length) return cachedPlatforms;
+    try {
+      if (typeof gPlatforms !== 'undefined' && Array.isArray(gPlatforms) && gPlatforms.length) {
+        return gPlatforms;
+      }
+    } catch (_) {}
+    return [];
+  }
+
   function mount() {
     const container = document.getElementById('sub-app-theme');
     if (!container || document.getElementById('flux-platform-colors-card')) return;
@@ -967,7 +980,7 @@
     card.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;font-size:15.5px;">各平台强调色 & 摇杆灯预设（统一入口）</h3>
+          <h3 style="margin:0;font-size:15.5px;">各平台强调色 & 摇杆灯预设</h3>
           <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">仅覆盖平台配色与摇杆灯，不影响核心与 ROM 目录；在全局强调色为「跟随平台色」或灯色为「跟随平台」时即时热生效。</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -1003,12 +1016,11 @@
     });
     card.querySelector('#plat-col-save').addEventListener('click', saveAll);
     card.querySelector('#plat-col-reset-all').addEventListener('click', resetAll);
-
-    renderPanel(true);
   }
 
   function syncDraftFromPlatforms(force) {
-    const list = Array.isArray(window.gPlatforms) ? window.gPlatforms : [];
+    const list = currentPlatforms();
+    if (!list.length) return;
     if (!force && dirty) return;
     draftTheme = {};
     draftLed = {};
@@ -1019,23 +1031,41 @@
     dirty = false;
   }
 
+  async function fetchPanelData(force) {
+    try {
+      const [pRes, lRes] = await Promise.all([
+        fetch('/api/platforms').then(r => r.ok ? r.json() : null).catch(() => null),
+        libraryLoaded ? Promise.resolve(null) : fetch('/api/library').then(r => r.ok ? r.json() : null).catch(() => null)
+      ]);
+      if (pRes && Array.isArray(pRes.platforms)) {
+        cachedPlatforms = pRes.platforms;
+      }
+      if (lRes && Array.isArray(lRes.platforms)) {
+        const nextSet = new Set();
+        for (const pl of lRes.platforms) {
+          if (pl && Array.isArray(pl.games) && pl.games.length > 0 && pl.platform_id) {
+            nextSet.add(pl.platform_id);
+          }
+        }
+        gamePidSet = nextSet;
+        libraryLoaded = true;
+      }
+      syncDraftFromPlatforms(!!force);
+      renderGrid();
+    } catch (_) {}
+  }
+
   function renderGrid() {
     const grid = document.getElementById('plat-col-grid');
     const summary = document.getElementById('plat-col-summary');
     if (!grid) return;
-    const list = Array.isArray(window.gPlatforms) ? window.gPlatforms : [];
+    const list = currentPlatforms();
     if (!list.length) {
       grid.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:8px">正在加载平台目录...</div>';
       if (summary) summary.textContent = '';
       return;
     }
 
-    const gamePidSet = new Set();
-    if (Array.isArray(window.gGames)) {
-      for (const g of window.gGames) {
-        if (g && g.platform_id) gamePidSet.add(g.platform_id);
-      }
-    }
     const useGameFilter = onlyWithGames && gamePidSet.size > 0;
     const filtered = list.filter((p) => {
       if (useGameFilter && !gamePidSet.has(p.id)) return false;
@@ -1136,7 +1166,7 @@
       dirty = false;
       if (typeof window.toast === 'function') window.toast('各平台强调色与摇杆灯预设已保存并热生效');
       if (typeof window.refreshAll === 'function') await window.refreshAll();
-      renderPanel(true);
+      await fetchPanelData(true);
     } catch (e) {
       if (typeof window.toast === 'function') window.toast('保存失败: ' + (e.message || e));
     }
@@ -1153,19 +1183,25 @@
       dirty = false;
       if (typeof window.toast === 'function') window.toast('已恢复全部平台默认配色与摇杆灯');
       if (typeof window.refreshAll === 'function') await window.refreshAll();
-      renderPanel(true);
+      await fetchPanelData(true);
     } catch (e) {
       if (typeof window.toast === 'function') window.toast('恢复默认失败: ' + (e.message || e));
     }
   }
 
-  function renderPanel(force) {
+  function renderPanel(force, list) {
     mount();
+    if (Array.isArray(list) && list.length) {
+      cachedPlatforms = list;
+    }
     syncDraftFromPlatforms(!!force);
     renderGrid();
+    if (!currentPlatforms().length || !libraryLoaded) {
+      fetchPanelData(!!force);
+    }
   }
 
-  window.renderPlatformColorPanel = () => renderPanel(false);
+  window.renderPlatformColorPanel = (list) => renderPanel(false, list);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => renderPanel(true));
