@@ -370,29 +370,30 @@ fn compute_sounds_fingerprint(sounds_dir: &Path, theme_sfx_dir: Option<&Path>) -
         *h = h.wrapping_mul(0x0100_0000_01b3);
     };
 
-    let mut stat_file = |path: PathBuf, tag: u64| {
-        mix(&mut hash, tag);
+    let stat_file = |h: &mut u64, path: PathBuf, tag: u64| {
+        mix(h, tag);
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.is_file() {
-                mix(&mut hash, 1);
-                mix(&mut hash, meta.len());
+                mix(h, 1);
+                mix(h, meta.len());
                 let mtime_ns = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                mix(&mut hash, mtime_ns);
+                mix(h, mtime_ns);
                 return;
             }
         }
-        mix(&mut hash, 0);
+        mix(h, 0);
     };
 
-    stat_file(sounds_dir.join("preset.txt"), 0x100);
+    stat_file(&mut hash, sounds_dir.join("preset.txt"), 0x100);
     for (idx, kind) in SfxKind::ALL.iter().enumerate() {
         for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
             stat_file(
+                &mut hash,
                 sounds_dir.join(format!("{}.{ext}", kind.key())),
                 ((idx as u64 + 1) << 4) | ext_idx as u64,
             );
@@ -406,6 +407,7 @@ fn compute_sounds_fingerprint(sounds_dir: &Path, theme_sfx_dir: Option<&Path>) -
         for (idx, kind) in SfxKind::ALL.iter().enumerate() {
             for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
                 stat_file(
+                    &mut hash,
                     tdir.join(format!("{}.{ext}", kind.key())),
                     0x200 | ((idx as u64 + 1) << 4) | ext_idx as u64,
                 );
