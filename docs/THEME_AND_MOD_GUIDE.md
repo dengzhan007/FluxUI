@@ -120,6 +120,17 @@ mods/my-awesome-mod/
 | `background_image` | `string`（可选） | 无 | 自定义主题壁纸（`.png` / `.jpg` / `.jpeg`） |
 | `bgm_file` | `string`（可选） | 无 | 主题背景音乐文件路径 |
 | `ui_sfx` | `bool` | `true` | 是否开启界面导航音效 |
+| `sfx_dir` | `string`（可选） | `"sfx"`（自动探测） | 主题音效覆写目录（支持 `.wav`/`.ogg`/`.mp3`，覆盖 `tick`/`confirm`/`back`/`toggle`/`cart_insert`/`arcade_coin`/`disc_spin`） |
+
+### 2.7 二期全要素覆写：图标 / 按键 / 音效 / 九宫格边框
+
+- **图标覆写（`assets/icons/`）**：放置同名 `.png`/`.jpg` 自动替换对应内置矢量图标（零配置生效，缺省平滑回退）：
+  - 状态栏：`wifi_connected` / `wifi`、`wifi_disconnected` / `wifi_off`、`battery_charging`、`battery_low`、`battery_full`、`battery_mid`、`battery`
+  - 设置分类：`cat_display`、`cat_main_ui`、`cat_game`、`cat_controls`、`cat_network`、`cat_system`
+  - 平台图标：`platform_<id>` 或 `<id>`（优先于 `/mnt/sdcard/PlatformIcons/<id>.png`）
+- **按键提示覆写（`assets/keys/`）**：放置 `a.png`、`b.png`、`x.png`、`y.png`、`select.png`（或 `sel.png`）、`start.png`（或 `st.png`）、`back.png`（或 `menu.png`）、`home.png`、`l1.png`、`r1.png`、`l2.png`、`r2.png` 替换底部按键胶囊。
+- **主题音效覆写（`sfx/`）**：在主题根目录创建 `sfx/`（或通过 `sfx_dir` 指定相对目录），放入 `tick.wav` / `confirm.wav` / `back.wav` / `toggle.wav` / `cart_insert.wav` / `arcade_coin.wav` / `disc_spin.wav`（亦支持 `.ogg`/`.mp3`，单文件 ≤ 4 MiB、≤ 4 秒），优先级：`主题 sfx/` ＞ `/mnt/sdcard/Sounds/` ＞ 内置合成预设。
+- **九宫格（9-slice）边框贴图**：支持在 `layout.toml` 的 `rect` 元素设置 `nine_slice = { src = "assets/frames/card.png", slice = [12, 12, 12, 12], alpha = 1.0, fill_center = true }`，或在 `scheme.toml` 的 `[dialog].frame`、`[osd].frame`、`[overlay].toast_frame` 以及 `[frames]`（`panel` / `osd` / `toast` / `selection` / `card`）中配置（`slice` 支持单值 `12`、双值 `[水平, 垂直]` 或四值 `[左, 上, 右, 下]`）。
 
 ---
 
