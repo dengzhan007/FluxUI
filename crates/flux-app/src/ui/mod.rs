@@ -1287,16 +1287,42 @@ pub fn run_ui(
             dirty_frames = dirty_frames.max(1);
         }
         let dy = target_row - state.cursor_y_anim;
-        if dy.abs() > linear_step {
-            state.cursor_y_anim += dy.signum() * linear_step;
-            animating = true;
-            interactive_animating = true;
-        } else if dy.abs() > 0.001 {
-            state.cursor_y_anim = target_row;
-            animating = true;
-            interactive_animating = true;
-        } else {
-            state.cursor_y_anim = target_row;
+        match state.theme().effective_motion().cursor_glide {
+            flux_mod::CursorGlideMode::Instant => {
+                if dy.abs() > 0.001 {
+                    state.cursor_y_anim = target_row;
+                    dirty_frames = dirty_frames.max(1);
+                } else {
+                    state.cursor_y_anim = target_row;
+                }
+            }
+            flux_mod::CursorGlideMode::Spring => {
+                let spring_step = (dy.abs() * 0.42).max(linear_step * 0.85);
+                if dy.abs() > spring_step {
+                    state.cursor_y_anim += dy.signum() * spring_step;
+                    animating = true;
+                    interactive_animating = true;
+                } else if dy.abs() > 0.001 {
+                    state.cursor_y_anim = target_row;
+                    animating = true;
+                    interactive_animating = true;
+                } else {
+                    state.cursor_y_anim = target_row;
+                }
+            }
+            flux_mod::CursorGlideMode::Smooth => {
+                if dy.abs() > linear_step {
+                    state.cursor_y_anim += dy.signum() * linear_step;
+                    animating = true;
+                    interactive_animating = true;
+                } else if dy.abs() > 0.001 {
+                    state.cursor_y_anim = target_row;
+                    animating = true;
+                    interactive_animating = true;
+                } else {
+                    state.cursor_y_anim = target_row;
+                }
+            }
         }
         if state.cover_fade < 0.99 {
             let fade_step = match state.effective_anim_speed() {
@@ -1323,6 +1349,9 @@ pub fn run_ui(
             } else {
                 dirty_frames = dirty_frames.max(1);
             }
+        }
+        if state.has_active_theme_idle_or_enter_anim(Instant::now()) {
+            animating = true;
         }
         if !state.sys_menu.open
             && !state.power_menu.open
@@ -3494,15 +3523,19 @@ pub fn run_ui(
                             &state,
                         );
                         let play_start = Instant::now();
-                        play_launch_transition_with_style(
-                            sdl_slot.as_mut().unwrap(),
-                            &mut canvas,
-                            LaunchTransitionStyle::HandheldLcd,
-                            state.effective_anim_speed(),
-                            LaunchTransitionDir::EnterGame,
-                            state.current_display_accent(Instant::now()),
-                            false,
-                        );
+                        if let Some(launch_style) =
+                            resolve_theme_launch_style(&state, LaunchTransitionStyle::HandheldLcd)
+                        {
+                            play_launch_transition_with_style(
+                                sdl_slot.as_mut().unwrap(),
+                                &mut canvas,
+                                launch_style,
+                                state.effective_anim_speed(),
+                                LaunchTransitionDir::EnterGame,
+                                state.current_display_accent(Instant::now()),
+                                false,
+                            );
+                        }
                         let run_res = run_ingame_loop(
                             sdl_slot.as_mut().unwrap(),
                             &mut canvas,
@@ -3661,15 +3694,19 @@ fn launch_or_resume_row(
                 state,
             );
             let play_start = Instant::now();
-            play_launch_transition_with_style(
-                sdl_slot.as_mut().unwrap(),
-                canvas,
-                LaunchTransitionStyle::HandheldLcd,
-                state.effective_anim_speed(),
-                LaunchTransitionDir::EnterGame,
-                state.current_display_accent(Instant::now()),
-                false,
-            );
+            if let Some(launch_style) =
+                resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
+            {
+                play_launch_transition_with_style(
+                    sdl_slot.as_mut().unwrap(),
+                    canvas,
+                    launch_style,
+                    state.effective_anim_speed(),
+                    LaunchTransitionDir::EnterGame,
+                    state.current_display_accent(Instant::now()),
+                    false,
+                );
+            }
             let run_res = run_ingame_loop(
                 sdl_slot.as_mut().unwrap(),
                 canvas,
@@ -4339,15 +4376,19 @@ fn launch_game_now_opts(
                         (core, pw)
                     });
                     let dim_t0 = Instant::now();
-                    play_launch_transition_with_duration_ms(
-                        sdl_slot.as_mut().unwrap(),
-                        canvas,
-                        LaunchTransitionStyle::HandheldLcd,
-                        launch_dim_out_duration_ms(anim_speed),
-                        LaunchTransitionDir::EnterGame,
-                        state.current_display_accent(Instant::now()),
-                        false,
-                    );
+                    if let Some(launch_style) =
+                        resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
+                    {
+                        play_launch_transition_with_duration_ms(
+                            sdl_slot.as_mut().unwrap(),
+                            canvas,
+                            launch_style,
+                            launch_dim_out_duration_ms(anim_speed),
+                            LaunchTransitionDir::EnterGame,
+                            state.current_display_accent(Instant::now()),
+                            false,
+                        );
+                    }
                     let dim_ms = dim_t0.elapsed().as_millis() as u64;
                     let join_t0 = Instant::now();
                     let (core, pw) = match prewarm_handle.join() {
@@ -4376,15 +4417,19 @@ fn launch_game_now_opts(
                     (core, Some(pw))
                 } else {
                     if !fast_resume_mode {
-                        play_launch_transition_with_duration_ms(
-                            sdl_slot.as_mut().unwrap(),
-                            canvas,
-                            LaunchTransitionStyle::HandheldLcd,
-                            launch_dim_out_duration_ms(anim_speed),
-                            LaunchTransitionDir::EnterGame,
-                            state.current_display_accent(Instant::now()),
-                            false,
-                        );
+                        if let Some(launch_style) =
+                            resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
+                        {
+                            play_launch_transition_with_duration_ms(
+                                sdl_slot.as_mut().unwrap(),
+                                canvas,
+                                launch_style,
+                                launch_dim_out_duration_ms(anim_speed),
+                                LaunchTransitionDir::EnterGame,
+                                state.current_display_accent(Instant::now()),
+                                false,
+                            );
+                        }
                     }
                     (core, None)
                 };
@@ -4494,15 +4539,19 @@ fn launch_game_now_opts(
     }
 
     if !fast_resume_mode {
-        play_launch_transition_with_style(
-            sdl_slot.as_mut().unwrap(),
-            canvas,
-            LaunchTransitionStyle::HandheldLcd,
-            anim_speed,
-            LaunchTransitionDir::EnterGame,
-            state.current_display_accent(Instant::now()),
-            false,
-        );
+        if let Some(launch_style) =
+            resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
+        {
+            play_launch_transition_with_style(
+                sdl_slot.as_mut().unwrap(),
+                canvas,
+                launch_style,
+                anim_speed,
+                LaunchTransitionDir::EnterGame,
+                state.current_display_accent(Instant::now()),
+                false,
+            );
+        }
     }
     audio.pause_and_release();
     clear_linux_fb0();
@@ -4682,19 +4731,37 @@ fn launch_game_now_opts(
     }
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
-        render_frame(canvas, state, sys);
-        play_launch_transition_with_style(
-            sdl_slot.as_mut().unwrap(),
-            canvas,
-            LaunchTransitionStyle::HandheldLcd,
-            exit_anim_speed,
-            LaunchTransitionDir::ExitGame,
-            state.current_display_accent(Instant::now()),
-            true,
-        );
+        if let Some(launch_style) =
+            resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
+        {
+            render_frame(canvas, state, sys);
+            play_launch_transition_with_style(
+                sdl_slot.as_mut().unwrap(),
+                canvas,
+                launch_style,
+                exit_anim_speed,
+                LaunchTransitionDir::ExitGame,
+                state.current_display_accent(Instant::now()),
+                true,
+            );
+        }
     }
     sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 400);
     Ok(false)
+}
+
+fn resolve_theme_launch_style(
+    state: &AppState,
+    fallback: LaunchTransitionStyle,
+) -> Option<LaunchTransitionStyle> {
+    match state.theme().effective_motion().launch_transition {
+        flux_mod::LaunchTransitionPref::Auto => Some(fallback),
+        flux_mod::LaunchTransitionPref::Crt => Some(LaunchTransitionStyle::Crt),
+        flux_mod::LaunchTransitionPref::Lcd | flux_mod::LaunchTransitionPref::Fade => {
+            Some(LaunchTransitionStyle::HandheldLcd)
+        }
+        flux_mod::LaunchTransitionPref::None => None,
+    }
 }
 
 /// Play a CRT or Handheld LCD transition using the current `canvas.pixels` as the snapshot.
@@ -4896,16 +4963,20 @@ fn finish_ingame_return(
     let anim_t0 = Instant::now();
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
-        render_frame(canvas, state, sys);
-        play_launch_transition_with_style(
-            sdl,
-            canvas,
-            LaunchTransitionStyle::HandheldLcd,
-            exit_anim_speed,
-            LaunchTransitionDir::ExitGame,
-            state.current_display_accent(Instant::now()),
-            true,
-        );
+        if let Some(launch_style) =
+            resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
+        {
+            render_frame(canvas, state, sys);
+            play_launch_transition_with_style(
+                sdl,
+                canvas,
+                launch_style,
+                exit_anim_speed,
+                LaunchTransitionDir::ExitGame,
+                state.current_display_accent(Instant::now()),
+                true,
+            );
+        }
     }
     sdl.drain_inputs(axis_state, 400);
     if bench_fps {
