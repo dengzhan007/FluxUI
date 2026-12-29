@@ -2748,11 +2748,13 @@ impl AppState {
             AnimationSpeed::Fast => 1.35,
             AnimationSpeed::Full => 1.0,
         };
-        let elapsed = now
+        const DYNAMIC_BG_TIME_WRAP_SECS: f64 = 3600.0;
+        let elapsed = (now
             .saturating_duration_since(self.dynamic_bg_epoch)
-            .as_secs_f32()
-            * bg.effective_speed()
-            * speed_mul;
+            .as_secs_f64()
+            * bg.effective_speed() as f64
+            * speed_mul as f64)
+            .rem_euclid(DYNAMIC_BG_TIME_WRAP_SECS) as f32;
         crate::sdl2::DynamicBgUniforms {
             preset: shader.as_uniform_id(),
             time_secs: elapsed,
@@ -2774,9 +2776,15 @@ impl AppState {
         let bg = self.theme().effective_background();
         if self.effective_dynamic_bg_shader().is_active() {
             let fps = bg.effective_shader_fps() as u64;
-            // Subtract 2ms slack so 30 FPS (31ms) aligns cleanly with 2x16.6ms VSync ticks
-            // instead of slipping to 3x16ms (~20 FPS) under idle delay(16).
-            let interval = Duration::from_millis((1000 / fps.max(1)).saturating_sub(2).max(15));
+            // At >=60 FPS let every VSync tick present a fresh shader frame without
+            // sub-frame jitter dropping 60 FPS down to 30 FPS.
+            let interval = if fps >= 60 {
+                Duration::ZERO
+            } else {
+                // Subtract 2ms slack so 30 FPS (31ms) aligns cleanly with 2x16.6ms VSync ticks
+                // instead of slipping to 3x16ms (~20 FPS) under idle delay(16).
+                Duration::from_millis((1000 / fps.max(1)).saturating_sub(2).max(15))
+            };
             if now.saturating_duration_since(self.dynamic_bg_last_tick) >= interval {
                 self.dynamic_bg_last_tick = now;
                 return DynamicBgTick::ShaderOnly;
