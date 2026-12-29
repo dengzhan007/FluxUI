@@ -847,7 +847,8 @@ pub struct AppState {
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
     pub platform_icons_dir: PathBuf,
     pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
-    pub theme_asset_cache: HashMap<PathBuf, Option<DecodedImage>>,
+    pub theme_asset_cache: HashMap<String, Option<DecodedImage>>,
+    pub theme_phase2_warmed: bool,
     pub bg_image: Option<DecodedImage>,
     pub bg_cache: Vec<BgCache>,
     pub fonts_dir: PathBuf,
@@ -1151,6 +1152,7 @@ impl AppState {
             platform_icons_dir,
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
+            theme_phase2_warmed: false,
             bg_image: None,
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir,
@@ -1362,6 +1364,7 @@ impl AppState {
             platform_icons_dir: PathBuf::from("/mnt/sdcard/PlatformIcons"),
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
+            theme_phase2_warmed: false,
             bg_image: None,
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
@@ -2611,6 +2614,7 @@ impl AppState {
             .resolved_background_path()
             .and_then(|p| load_png(&p));
         self.theme_asset_cache.clear();
+        self.theme_phase2_warmed = false;
         self.bg_cache.clear();
     }
 
@@ -3189,6 +3193,7 @@ impl AppState {
         self.cover_cache.clear();
         self.platform_icon_cache.clear();
         self.theme_asset_cache.clear();
+        self.theme_phase2_warmed = false;
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -3323,19 +3328,199 @@ impl AppState {
     }
 
     /// Load and cache an arbitrary PNG/JPG asset relative to the active theme directory.
+    /// Caches both hits and misses (cleared on theme switch) so per-frame lookups never hit disk.
     pub fn get_theme_asset(&mut self, rel: &str) -> Option<&DecodedImage> {
-        let path = self.themes.get(self.theme_idx)?.resolve_asset_path(rel)?;
-        if !self.theme_asset_cache.contains_key(&path) {
-            self.theme_asset_cache
-                .insert(path.clone(), load_image(&path));
+        let key = rel.trim();
+        if key.is_empty() {
+            return None;
         }
-        self.theme_asset_cache.get(&path).and_then(|o| o.as_ref())
+        if !self.theme_asset_cache.contains_key(key) {
+            let decoded = self
+                .themes
+                .get(self.theme_idx)
+                .and_then(|t| t.resolve_asset_path(key))
+                .and_then(|path| load_image(&path));
+            self.theme_asset_cache.insert(key.to_string(), decoded);
+        }
+        self.theme_asset_cache.get(key).and_then(|o| o.as_ref())
     }
 
-    /// Load optional CC0 / real console PNG icon for the `Y` platform selector grid from
-    /// `/mnt/sdcard/PlatformIcons/<id>.png` (or `<pkg_dir>/assets/platform_icons/<id>.png`).
+    /// Load an optional theme icon override from `assets/icons/<name>.(png|jpg)`.
+    pub fn get_theme_icon(&mut self, name: &str) -> Option<&DecodedImage> {
+        let key = name.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let png = format!("assets/icons/{key}.png");
+        if self.get_theme_asset(&png).is_some() {
+            return self.theme_asset_cache.get(&png).and_then(|o| o.as_ref());
+        }
+        let jpg = format!("assets/icons/{key}.jpg");
+        if self.get_theme_asset(&jpg).is_some() {
+            return self.theme_asset_cache.get(&jpg).and_then(|o| o.as_ref());
+        }
+        None
+    }
+
+    /// Load an optional theme keycap sprite override from `assets/keys/<key>.(png|jpg)`.
+    pub fn get_theme_key_icon(&mut self, key_label: &str) -> Option<&DecodedImage> {
+        let norm = key_label.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        let aliases: &[&str] = match norm.as_str() {
+            "sel" | "select" => &["select", "sel"],
+            "st" | "start" => &["start", "st"],
+            "back" | "menu" => &["back", "menu"],
+            _ => &[],
+        };
+        if !aliases.is_empty() {
+            for &alias in aliases {
+                let png = format!("assets/keys/{alias}.png");
+                if self.get_theme_asset(&png).is_some() {
+                    return self.theme_asset_cache.get(&png).and_then(|o| o.as_ref());
+                }
+                let jpg = format!("assets/keys/{alias}.jpg");
+                if self.get_theme_asset(&jpg).is_some() {
+                    return self.theme_asset_cache.get(&jpg).and_then(|o| o.as_ref());
+                }
+            }
+            return None;
+        }
+        let png = format!("assets/keys/{norm}.png");
+        if self.get_theme_asset(&png).is_some() {
+            return self.theme_asset_cache.get(&png).and_then(|o| o.as_ref());
+        }
+        let jpg = format!("assets/keys/{norm}.jpg");
+        if self.get_theme_asset(&jpg).is_some() {
+            return self.theme_asset_cache.get(&jpg).and_then(|o| o.as_ref());
+        }
+        None
+    }
+
+    /// Pre-warm Phase 2 theme override assets (`assets/keys/`, `assets/icons/`, and configured
+    /// 9-slice frame textures) once per active external theme so read-only `&AppState` renderers
+    /// can look them up in O(1) with zero per-frame disk I/O.
+    pub fn ensure_theme_phase2_assets_loaded(&mut self) {
+        if self.theme_phase2_warmed {
+            return;
+        }
+        self.theme_phase2_warmed = true;
+        let Some(theme) = self.themes.get(self.theme_idx) else {
+            return;
+        };
+        if theme.root_dir.is_none() {
+            return;
+        }
+        let s = &theme.scheme;
+        let frame_srcs: Vec<String> = [
+            s.dialog.frame.as_ref(),
+            s.frames.panel.as_ref(),
+            s.osd.frame.as_ref(),
+            s.frames.osd.as_ref(),
+            s.overlay.toast_frame.as_ref(),
+            s.frames.toast.as_ref(),
+            s.frames.card.as_ref(),
+            s.frames.selection.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|spec| spec.src.clone())
+        .collect();
+
+        for src in frame_srcs {
+            let _ = self.get_theme_asset(&src);
+        }
+        for key in ["A", "B", "X", "Y", "SEL", "ST", "BACK", "HOME", "L1", "R1", "L2", "R2"] {
+            let _ = self.get_theme_key_icon(key);
+        }
+        for icon in [
+            "wifi_connected",
+            "wifi",
+            "wifi_disconnected",
+            "wifi_off",
+            "battery_charging",
+            "battery_low",
+            "battery_full",
+            "battery_mid",
+            "battery",
+            "cat_display",
+            "cat_main_ui",
+            "cat_game",
+            "cat_controls",
+            "cat_network",
+            "cat_system",
+        ] {
+            let _ = self.get_theme_icon(icon);
+        }
+    }
+
+    /// Read-only O(1) lookup for a previously cached theme asset.
+    pub fn cached_theme_asset(&self, rel: &str) -> Option<&DecodedImage> {
+        let key = rel.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.theme_asset_cache.get(key).and_then(|o| o.as_ref())
+    }
+
+    /// Read-only O(1) lookup for a pre-warmed theme icon (`assets/icons/<name>.(png|jpg)`).
+    pub fn cached_theme_icon(&self, name: &str) -> Option<&DecodedImage> {
+        let key = name.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.cached_theme_asset(&format!("assets/icons/{key}.png"))
+            .or_else(|| self.cached_theme_asset(&format!("assets/icons/{key}.jpg")))
+    }
+
+    /// Read-only O(1) lookup for a pre-warmed theme keycap sprite (`assets/keys/<key>.(png|jpg)`).
+    pub fn cached_theme_key_icon(&self, key_label: &str) -> Option<&DecodedImage> {
+        let norm = key_label.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        let aliases: &[&str] = match norm.as_str() {
+            "sel" | "select" => &["select", "sel"],
+            "st" | "start" => &["start", "st"],
+            "back" | "menu" => &["back", "menu"],
+            _ => &[],
+        };
+        if !aliases.is_empty() {
+            for &alias in aliases {
+                if let Some(img) = self
+                    .cached_theme_asset(&format!("assets/keys/{alias}.png"))
+                    .or_else(|| self.cached_theme_asset(&format!("assets/keys/{alias}.jpg")))
+                {
+                    return Some(img);
+                }
+            }
+            return None;
+        }
+        self.cached_theme_asset(&format!("assets/keys/{norm}.png"))
+            .or_else(|| self.cached_theme_asset(&format!("assets/keys/{norm}.jpg")))
+    }
+
+    /// Load optional console PNG icon: checks active theme `assets/icons/platform_<id>.png` /
+    /// `assets/icons/<id>.png` first, then `/mnt/sdcard/PlatformIcons/<id>.png` and package defaults.
     pub fn get_platform_icon(&mut self, platform_id: &str) -> Option<&DecodedImage> {
         let key = platform_id.trim().to_ascii_lowercase();
+        let theme_candidates = [
+            format!("assets/icons/platform_{key}.png"),
+            format!("assets/icons/platform_{key}.jpg"),
+            format!("assets/icons/{key}.png"),
+            format!("assets/icons/{key}.jpg"),
+        ];
+        let mut matched_theme_rel: Option<String> = None;
+        for rel in &theme_candidates {
+            if self.get_theme_asset(rel).is_some() {
+                matched_theme_rel = Some(rel.clone());
+                break;
+            }
+        }
+        if let Some(rel) = matched_theme_rel {
+            return self.theme_asset_cache.get(&rel).and_then(|o| o.as_ref());
+        }
         if !self.platform_icon_cache.contains_key(&key) {
             let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
                 .map(PathBuf::from)

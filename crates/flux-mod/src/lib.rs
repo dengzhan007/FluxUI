@@ -19,8 +19,8 @@ pub use layout::{
     CategoryHighlightStyle, CoverMode, CursorGlideMode, DialogTheme, EasingCurve, ElementEnterAnim,
     ElementEnterKind, ElementFocusAnim, ElementFocusKind, ElementIdleAnim, ElementIdleKind,
     ElementKind, GradientDir, ImageFit, LaunchTransitionPref, LayoutElement, LayoutRect, ListStyle,
-    OsdPosition, OsdTheme, OverlayTheme, PageTransitionKind, SelectionStyle, TextAlign,
-    ThemeLayout, ThemeMotion, is_safe_theme_asset_rel,
+    NineSliceSpec, OsdPosition, OsdTheme, OverlayTheme, PageTransitionKind, SelectionStyle,
+    TextAlign, ThemeFrames, ThemeLayout, ThemeMotion, is_safe_theme_asset_rel,
 };
 pub use lua_sandbox::{
     ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
@@ -873,6 +873,8 @@ pub struct ThemeScheme {
     pub background_image: Option<String>,
     pub bgm_file: Option<String>,
     pub ui_sfx: bool,
+    /// Optional relative directory for theme SFX overrides (defaults to `<theme_root>/sfx/` if present).
+    pub sfx_dir: Option<String>,
 
     // Declarative free-layout engine (`layout.toml` or inline `[layout]` table)
     pub layout_file: Option<String>,
@@ -883,6 +885,9 @@ pub struct ThemeScheme {
     pub overlay: OverlayTheme,
     pub osd: OsdTheme,
     pub dialog: DialogTheme,
+
+    // Phase 2 Full-Element Theme: global 9-slice frame overrides (`[frames]`)
+    pub frames: ThemeFrames,
 }
 
 impl ThemeScheme {
@@ -926,12 +931,14 @@ impl ThemeScheme {
             background_image: None,
             bgm_file: None,
             ui_sfx: true,
+            sfx_dir: None,
             layout_file: None,
             layout: None,
             motion: ThemeMotion::default(),
             overlay: OverlayTheme::default(),
             osd: OsdTheme::default(),
             dialog: DialogTheme::default(),
+            frames: ThemeFrames::default(),
         }
     }
 
@@ -975,12 +982,14 @@ impl ThemeScheme {
             background_image: None,
             bgm_file: None,
             ui_sfx: true,
+            sfx_dir: None,
             layout_file: None,
             layout: None,
             motion: ThemeMotion::default(),
             overlay: OverlayTheme::default(),
             osd: OsdTheme::default(),
             dialog: DialogTheme::default(),
+            frames: ThemeFrames::default(),
         }
     }
 
@@ -1092,6 +1101,53 @@ impl LoadedTheme {
             return Some(canon_cand);
         }
         Some(candidate)
+    }
+
+    /// Safely resolve a relative subdirectory inside the theme root (rejecting traversal/symlink escape).
+    pub fn resolve_dir_path(&self, rel: &str) -> Option<PathBuf> {
+        if !is_safe_theme_asset_rel(rel) {
+            return None;
+        }
+        let dir = self.root_dir.as_ref()?;
+        let candidate = dir.join(rel.trim());
+        if !candidate.is_dir() {
+            return None;
+        }
+        if let (Ok(canon_root), Ok(canon_cand)) = (dir.canonicalize(), candidate.canonicalize()) {
+            if !canon_cand.starts_with(&canon_root) {
+                return None;
+            }
+            return Some(canon_cand);
+        }
+        Some(candidate)
+    }
+
+    /// Resolve optional theme SFX override directory (`scheme.sfx_dir` or default `<theme_root>/sfx/`).
+    pub fn resolve_sfx_dir(&self) -> Option<PathBuf> {
+        if let Some(rel) = self.scheme.sfx_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return self.resolve_dir_path(rel);
+        }
+        self.resolve_dir_path("sfx")
+    }
+
+    /// Resolve an optional theme icon override under `assets/icons/<name>.(png|jpg)`.
+    pub fn resolve_icon_path(&self, name: &str) -> Option<PathBuf> {
+        let key = name.trim();
+        if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
+            return None;
+        }
+        self.resolve_asset_path(&format!("assets/icons/{key}.png"))
+            .or_else(|| self.resolve_asset_path(&format!("assets/icons/{key}.jpg")))
+    }
+
+    /// Resolve an optional theme keycap override under `assets/keys/<name>.(png|jpg)`.
+    pub fn resolve_key_path(&self, name: &str) -> Option<PathBuf> {
+        let key = name.trim();
+        if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
+            return None;
+        }
+        self.resolve_asset_path(&format!("assets/keys/{key}.png"))
+            .or_else(|| self.resolve_asset_path(&format!("assets/keys/{key}.jpg")))
     }
 
     pub fn resolved_font_path(&self) -> Option<PathBuf> {
@@ -4068,5 +4124,34 @@ priority = 200
         prefs.platform_led_colors.insert("gba".into(), "rainbow".into());
         assert_eq!(prefs.effective_platform_led_color("gba", "blue"), "rainbow");
         assert_eq!(prefs.effective_platform_led_color("GBA", "blue"), "rainbow");
+    }
+
+    #[test]
+    fn loaded_theme_resolves_sfx_icons_keys_and_blocks_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "flux_mod_phase2_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sfx")).unwrap();
+        fs::create_dir_all(root.join("assets/icons")).unwrap();
+        fs::create_dir_all(root.join("assets/keys")).unwrap();
+        fs::write(root.join("assets/icons/wifi_connected.png"), b"png").unwrap();
+        fs::write(root.join("assets/keys/a.png"), b"png").unwrap();
+
+        let theme = LoadedTheme {
+            scheme: ThemeScheme::editorial_dark(),
+            root_dir: Some(root.clone()),
+        };
+
+        assert!(theme.resolve_sfx_dir().is_some());
+        assert!(theme.resolve_icon_path("wifi_connected").is_some());
+        assert!(theme.resolve_icon_path("missing").is_none());
+        assert!(theme.resolve_icon_path("../secret").is_none());
+        assert!(theme.resolve_key_path("a").is_some());
+        assert!(theme.resolve_key_path("b").is_none());
+        assert!(theme.resolve_key_path("../a").is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

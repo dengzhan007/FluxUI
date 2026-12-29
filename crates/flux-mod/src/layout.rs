@@ -601,6 +601,11 @@ pub struct LayoutElement {
     /// Optional continuous idle animation (`idle = { kind = "float", ... }`).
     #[serde(default)]
     pub idle: Option<ElementIdleAnim>,
+
+    // --- Nine-slice stretchable frame texture (Phase 2 Full-Element Theme) ---
+    /// Optional 9-slice border texture (`nine_slice = { src = "assets/frames/card.png", slice = [12, 12, 12, 12] }`).
+    #[serde(default)]
+    pub nine_slice: Option<NineSliceSpec>,
 }
 
 impl Default for LayoutElement {
@@ -648,6 +653,7 @@ impl Default for LayoutElement {
             enter: None,
             focus: None,
             idle: None,
+            nine_slice: None,
         }
     }
 }
@@ -983,6 +989,68 @@ impl ElementIdleAnim {
     }
 }
 
+fn default_nine_slice_insets() -> [u32; 4] {
+    [12, 12, 12, 12]
+}
+
+fn deserialize_nine_slice_insets<'de, D>(deserializer: D) -> Result<[u32; 4], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum InsetInput {
+        Uniform(u32),
+        List(Vec<u32>),
+    }
+    match InsetInput::deserialize(deserializer)? {
+        InsetInput::Uniform(v) => Ok([v, v, v, v]),
+        InsetInput::List(v) => match v.as_slice() {
+            [] => Ok(default_nine_slice_insets()),
+            [a] => Ok([*a, *a, *a, *a]),
+            [h, vt] => Ok([*h, *vt, *h, *vt]),
+            [l, t, r, b, ..] => Ok([*l, *t, *r, *b]),
+            [l, t, r] => Ok([*l, *t, *r, *t]),
+        },
+    }
+}
+
+/// Nine-slice (9-patch) stretchable border texture specification (Phase 2 Full-Element Theme).
+///
+/// - `src`: relative asset path under the theme directory (supports `{platform}` in layouts).
+/// - `slice`: `[left, top, right, bottom]` insets in source pixels (also accepts `u32`, `[all]`, or `[horiz, vert]`).
+/// - `alpha`: opacity multiplier in `0.0..=1.0` (default `1.0`).
+/// - `fill_center`: whether to draw the stretched center patch (default `true`; `false` for border-only frames).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NineSliceSpec {
+    pub src: String,
+    #[serde(
+        default = "default_nine_slice_insets",
+        deserialize_with = "deserialize_nine_slice_insets"
+    )]
+    pub slice: [u32; 4],
+    #[serde(default = "default_alpha")]
+    pub alpha: f32,
+    #[serde(default = "default_true")]
+    pub fill_center: bool,
+}
+
+/// Global 9-slice frame overrides (`[frames]` in `scheme.toml`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeFrames {
+    /// Optional 9-slice frame for cover/platform cards.
+    pub card: Option<NineSliceSpec>,
+    /// Optional 9-slice frame for game list selection highlight row.
+    pub selection: Option<NineSliceSpec>,
+    /// Optional fallback 9-slice frame for modal/dialog panels (overridden by `[dialog].frame`).
+    pub panel: Option<NineSliceSpec>,
+    /// Optional fallback 9-slice frame for OSD pills (overridden by `[osd].frame`).
+    pub osd: Option<NineSliceSpec>,
+    /// Optional fallback 9-slice frame for toast banners (overridden by `[overlay].toast_frame`).
+    pub toast: Option<NineSliceSpec>,
+}
+
 /// Overlay / scrim & toast theming (`[overlay]` in `scheme.toml`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -994,6 +1062,8 @@ pub struct OverlayTheme {
     pub toast_text: Option<String>,
     pub toast_radius: Option<i32>,
     pub toast_y: Option<i32>,
+    /// Optional 9-slice border texture for toast banners.
+    pub toast_frame: Option<NineSliceSpec>,
 }
 
 /// Screen anchor position for volume/brightness OSD bars (`[osd].position`).
@@ -1020,6 +1090,8 @@ pub struct OsdTheme {
     pub radius: Option<i32>,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    /// Optional 9-slice border texture for volume/brightness OSD pills.
+    pub frame: Option<NineSliceSpec>,
 }
 
 /// Modal / dialog card theming (`[dialog]` in `scheme.toml`).
@@ -1034,6 +1106,8 @@ pub struct DialogTheme {
     pub text_color: Option<String>,
     pub radius: Option<i32>,
     pub shadow: Option<f32>,
+    /// Optional 9-slice border texture for modal/dialog cards.
+    pub frame: Option<NineSliceSpec>,
 }
 
 /// Verify that a theme asset relative path cannot escape the theme directory.
@@ -1182,5 +1256,57 @@ idle = { kind = "float", period_ms = 2000, amplitude = 5.0 }
         assert!(EasingCurve::Snap.eval(0.5) > 0.9);
         assert_eq!(EasingCurve::EaseInOut.eval(0.0), 0.0);
         assert_eq!(EasingCurve::EaseInOut.eval(1.0), 1.0);
+    }
+
+    #[test]
+    fn nine_slice_spec_parses_uniform_pair_and_quad_insets() {
+        let a: NineSliceSpec = toml::from_str(
+            r#"
+src = "assets/frames/panel.png"
+slice = 16
+"#,
+        )
+        .expect("uniform slice");
+        assert_eq!(a.slice, [16, 16, 16, 16]);
+        assert!((a.alpha - 1.0).abs() < 0.001);
+        assert!(a.fill_center);
+
+        let b: NineSliceSpec = toml::from_str(
+            r#"
+src = "assets/frames/pill.png"
+slice = [14, 8]
+alpha = 0.85
+fill_center = false
+"#,
+        )
+        .expect("pair slice");
+        assert_eq!(b.slice, [14, 8, 14, 8]);
+        assert!((b.alpha - 0.85).abs() < 0.001);
+        assert!(!b.fill_center);
+
+        let c: NineSliceSpec = toml::from_str(
+            r#"
+src = "assets/frames/box.png"
+slice = [4, 6, 8, 10]
+"#,
+        )
+        .expect("quad slice");
+        assert_eq!(c.slice, [4, 6, 8, 10]);
+
+        let layout: ThemeLayout = toml::from_str(
+            r#"
+[[elements]]
+type = "rect"
+rect = [10, 20, 300, 180]
+nine_slice = { src = "assets/frames/card.png", slice = [12, 12, 12, 12] }
+"#,
+        )
+        .expect("layout element nine_slice");
+        let ns = layout.elements[0]
+            .nine_slice
+            .as_ref()
+            .expect("nine_slice present");
+        assert_eq!(ns.src, "assets/frames/card.png");
+        assert_eq!(ns.slice, [12, 12, 12, 12]);
     }
 }
