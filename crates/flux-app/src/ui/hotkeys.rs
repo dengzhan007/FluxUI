@@ -210,6 +210,28 @@ impl HotkeyStateMachine {
         self.masked_until_release[idx] = true;
     }
 
+    /// Mark any currently held configured hotkey modifier (e.g. `HOME` or `SELECT`) as consumed
+    /// by a hardware-level combo (`Modifier + Vol+/Vol-` brightness), preventing `SuspendHome`
+    /// on `HOME` release and preventing a spurious 2-frame `SELECT` tap pulse to the core.
+    pub fn consume_active_modifier_combo(&mut self, joy: JoypadState, sys: SystemButtons) {
+        let mut any = false;
+        for &m in &self.config.modifiers {
+            let idx = hotkey_button_index(m);
+            if is_hotkey_button_pressed(m, &joy, sys) || self.prev_pressed[idx] {
+                self.combo_consumed[idx] = true;
+                self.long_fired[idx] = true;
+                self.masked_until_release[idx] = true;
+                if matches!(self.tap_hold[idx], TapHoldState::Pending(_)) {
+                    self.tap_hold[idx] = TapHoldState::Consumed;
+                }
+                any = true;
+            }
+        }
+        if !any {
+            self.consume_home_combo();
+        }
+    }
+
     fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 13] {
         [
             (HotkeyCommand::PauseMenu, self.config.pause_menu.clone()),

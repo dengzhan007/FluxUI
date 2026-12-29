@@ -251,12 +251,13 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Unified lightweight popup entrance animation for menus, modals, and sub-pages.
+/// Unified lightweight popup entrance & exit animation for menus, modals, and sub-pages.
 /// Runs with zero allocations and stops ticking as soon as settled (`0%` idle CPU).
 #[derive(Debug, Clone)]
 pub struct PopupAnim {
     started_at: Option<Instant>,
     pub max_slide_px: i32,
+    exiting: bool,
 }
 
 impl Default for PopupAnim {
@@ -264,6 +265,7 @@ impl Default for PopupAnim {
         Self {
             started_at: None,
             max_slide_px: 28,
+            exiting: false,
         }
     }
 }
@@ -273,6 +275,7 @@ impl PopupAnim {
         Self {
             started_at: None,
             max_slide_px,
+            exiting: false,
         }
     }
 
@@ -282,10 +285,17 @@ impl PopupAnim {
 
     pub fn trigger(&mut self, now: Instant) {
         self.started_at = Some(now);
+        self.exiting = false;
+    }
+
+    pub fn trigger_exit(&mut self, now: Instant) {
+        self.started_at = Some(now);
+        self.exiting = true;
     }
 
     pub fn clear(&mut self) {
         self.started_at = None;
+        self.exiting = false;
     }
 
     pub fn duration_ms(speed: AnimationSpeed, ingame: bool) -> u64 {
@@ -298,11 +308,33 @@ impl PopupAnim {
         }
     }
 
+    pub fn exit_duration_ms(speed: AnimationSpeed, ingame: bool) -> u64 {
+        match (speed, ingame) {
+            (AnimationSpeed::Off, _) => 0,
+            (AnimationSpeed::Fast, false) => 90,
+            (AnimationSpeed::Fast, true) => 85,
+            (AnimationSpeed::Full, false) => 180,
+            (AnimationSpeed::Full, true) => 160,
+        }
+    }
+
     /// Returns `(eased_alpha, offset_y_px, still_animating)` for the current timestamp.
     pub fn sample(&self, now: Instant, speed: AnimationSpeed, ingame: bool) -> (f32, i32, bool) {
         let Some(started) = self.started_at else {
             return (1.0, 0, false);
         };
+        if self.exiting {
+            let dur_ms = Self::exit_duration_ms(speed, ingame);
+            if dur_ms == 0 {
+                return (0.0, self.max_slide_px, false);
+            }
+            let elapsed_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+            let raw_t = (elapsed_ms / dur_ms as f32).clamp(0.0, 1.0);
+            let eased = ease_out_cubic(raw_t);
+            let alpha = 1.0 - eased;
+            let dy = (eased * self.max_slide_px as f32).round() as i32;
+            return (alpha, dy, raw_t < 1.0);
+        }
         let dur_ms = Self::duration_ms(speed, ingame);
         if dur_ms == 0 {
             return (1.0, 0, false);
@@ -801,6 +833,7 @@ pub struct AppState {
     pub brightness_osd_anim: OsdAnim,
     pub popup_anim: PopupAnim,
     pub active_overlay_key: u16,
+    pub closing_overlay_key: u16,
     pub user_prefs: UserPrefs,
     pub user_prefs_path: Option<PathBuf>,
     pub play_stats: PlayStatsStore,
@@ -1104,6 +1137,7 @@ impl AppState {
             brightness_osd_anim: OsdAnim::default(),
             popup_anim: PopupAnim::default(),
             active_overlay_key: 0,
+            closing_overlay_key: 0,
             user_prefs,
             user_prefs_path,
             play_stats,
@@ -1314,6 +1348,7 @@ impl AppState {
             brightness_osd_anim: OsdAnim::default(),
             popup_anim: PopupAnim::default(),
             active_overlay_key: 0,
+            closing_overlay_key: 0,
             user_prefs: UserPrefs::default(),
             user_prefs_path: None,
             play_stats: PlayStatsStore::default(),
