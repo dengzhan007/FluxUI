@@ -24,7 +24,7 @@ FluxUI/
 │  └─ flux-app/                主入口（KMSDRM/GLES2 渲染循环、内置 libretro 与诊断 CLI）
 ├─ docs/
 │  ├─ ARCHITECTURE.md          三层解耦架构与 FluxOS / Pocket AIS 适配规范
-│  ├─ BACKLOG.md               需求清单与里程碑路线图
+│  ├─ BACKLOG.md               待办已统一迁至 FluxOS/docs/TODO.md（重定向占位）
 │  ├─ BEZEL_GUIDE.md           遮罩（Bezel）PNG 制作与自动镂空对齐规范
 │  └─ THEME_AND_MOD_GUIDE.md   面向社区的 scheme.toml / mod.toml 字段速查与示例
 ├─ packaging/baseos/           FluxOS 打包清单与兼容启动脚本
