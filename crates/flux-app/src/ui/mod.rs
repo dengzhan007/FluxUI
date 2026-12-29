@@ -941,6 +941,7 @@ pub fn run_ui(
     let mut last_tick = Instant::now();
     let mut menu_anim_boosted = false;
     let mut menu_anim_hold_until: Option<Instant> = None;
+    let mut was_led_preview_locked = false;
     loop {
         if state.sleeping {
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
@@ -1050,6 +1051,17 @@ pub fn run_ui(
         if let Ok(mut guard) = web_suspended.lock() {
             *guard = state.suspended_game.as_ref().map(|g| g.game_title.clone());
         }
+        let led_preview_locked = flux_led::is_preview_locked();
+        if was_led_preview_locked && !led_preview_locked {
+            led.set_effect_code(state.user_prefs.led_effect.as_u8());
+            led.set_user_brightness(state.user_prefs.effective_led_brightness());
+            led.set_enabled(state.user_prefs.led_enabled);
+            if state.user_prefs.led_enabled {
+                let lcol = state.active_led_color().to_string();
+                led_state.sync_now(&led, &lcol);
+            }
+        }
+        was_led_preview_locked = led_preview_locked;
         led_state.tick(&led);
         audio.tick_idle();
         if state.user_prefs.led_enabled {
@@ -2971,6 +2983,7 @@ pub fn run_ui(
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::LedControl => {
+                                    flux_led::release_preview_lock();
                                     if action == InputAction::Confirm {
                                         state.toggle_led_enabled();
                                         led.set_enabled(state.user_prefs.led_enabled);
@@ -2986,6 +2999,7 @@ pub fn run_ui(
                                     }
                                 }
                                 SysMenuItem::LedBgmMode => {
+                                    flux_led::release_preview_lock();
                                     state.cycle_led_bgm_mode(dir);
                                     if state.user_prefs.led_enabled
                                         && !state.user_prefs.led_bgm_mode.is_active()
@@ -3000,6 +3014,7 @@ pub fn run_ui(
                                         state.set_toast("已开启 BGM 节拍律动，基础灯效已禁用");
                                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                                     } else {
+                                        flux_led::release_preview_lock();
                                         state.cycle_led_effect(dir);
                                         led.set_effect_code(state.user_prefs.led_effect.as_u8());
                                         if state.user_prefs.led_enabled {
@@ -3014,6 +3029,7 @@ pub fn run_ui(
                                         state.set_toast("当前灯效为自动变色，无需指定灯色来源");
                                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                                     } else {
+                                        flux_led::release_preview_lock();
                                         state.cycle_led_color_source(dir);
                                         if state.user_prefs.led_enabled {
                                             let lcol = state.active_led_color().to_string();
@@ -3027,6 +3043,7 @@ pub fn run_ui(
                                         state.set_toast("请先将「灯色来源」切换为「固定颜色」");
                                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                                     } else {
+                                        flux_led::release_preview_lock();
                                         state.cycle_led_custom_color(dir);
                                         if state.user_prefs.led_enabled {
                                             let lcol = state.active_led_color().to_string();
