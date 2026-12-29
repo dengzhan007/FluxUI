@@ -864,6 +864,8 @@ pub struct AppState {
     pub bg_cache: Vec<BgCache>,
     /// Cached main-UI framebuffer snapshot reused while a modal overlay is open (`(key, alpha_mode, pixels)`).
     pub modal_backdrop: Option<(u64, bool, Vec<u32>)>,
+    /// Cached static `sys_menu` card + top bar chrome snapshot (`(key, pixels)`).
+    pub sys_menu_chrome: Option<(u64, Vec<u32>)>,
     pub fonts_dir: PathBuf,
     pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
@@ -1173,6 +1175,7 @@ impl AppState {
             dynamic_bg_last_tick: Instant::now(),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             modal_backdrop: None,
+            sys_menu_chrome: None,
             fonts_dir,
             fonts,
             wallpapers_dir,
@@ -1390,6 +1393,7 @@ impl AppState {
             dynamic_bg_last_tick: Instant::now(),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             modal_backdrop: None,
+            sys_menu_chrome: None,
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
             fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
