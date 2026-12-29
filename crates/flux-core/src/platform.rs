@@ -259,6 +259,72 @@ mod tests {
     }
 
     #[test]
+    fn default_platforms_use_only_seven_presets_and_no_adjacent_duplicates() {
+        const PRESETS: [(&str, &str); 7] = [
+            ("red", "#FF0000"),
+            ("yellow", "#FFE814"),
+            ("green", "#1DFF35"),
+            ("cyan", "#00D2D2"),
+            ("blue", "#007AFF"),
+            ("magenta", "#FF40B9"),
+            ("white", "#F0F3FF"),
+        ];
+        let src = include_str!("../../../config/platforms.toml");
+        let catalog = PlatformCatalog::from_toml_str(src).expect("valid platforms.toml");
+        assert!(!catalog.platforms.is_empty());
+
+        for p in &catalog.platforms {
+            let expected_hex = PRESETS
+                .iter()
+                .find(|(name, _)| *name == p.led_color)
+                .map(|(_, hex)| *hex)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "platform {} has non-preset led_color '{}'",
+                        p.id, p.led_color
+                    )
+                });
+            assert_eq!(
+                p.theme_color, expected_hex,
+                "platform {} theme_color '{}' does not match preset '{}' ('{}')",
+                p.id, p.theme_color, p.led_color, expected_hex
+            );
+        }
+
+        let check_no_adjacent = |label: &str, list: &[&PlatformDef]| {
+            for w in list.windows(2) {
+                assert_ne!(
+                    w[0].led_color, w[1].led_color,
+                    "{label}: adjacent platforms '{}' and '{}' share color '{}'",
+                    w[0].id, w[1].id, w[0].led_color
+                );
+            }
+            if list.len() > 1 {
+                let first = list[0];
+                let last = list[list.len() - 1];
+                assert_ne!(
+                    first.led_color, last.led_color,
+                    "{label}: wrap-around platforms '{}' and '{}' share color '{}'",
+                    last.id, first.id, first.led_color
+                );
+            }
+        };
+
+        let all_refs: Vec<&PlatformDef> = catalog.platforms.iter().collect();
+        check_no_adjacent("all", &all_refs);
+        for cat in [
+            PlatformCategory::Handheld,
+            PlatformCategory::CartConsole,
+            PlatformCategory::DiscConsole,
+            PlatformCategory::Arcade,
+            PlatformCategory::Ports,
+        ] {
+            let sub = catalog.by_category(cat);
+            check_no_adjacent(&format!("{cat:?}"), &sub);
+        }
+    }
+
+    #[test]
     fn deserializes_legacy_arcade_ports_category_as_arcade() {
         let legacy = r##"
 [[platforms]]
