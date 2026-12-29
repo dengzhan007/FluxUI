@@ -3,7 +3,7 @@
 //! and verified Pocket AIS D-pad / dual-stick / face-button / FN mappings.
 
 use super::{InputAction, SystemButtons};
-use flux_mod::DpadDebounceTier;
+use flux_mod::{DpadDebounceTier, HotkeyButton};
 use std::time::{Duration, Instant};
 
 /// Live Hall-effect linear trigger telemetry snapshot for the Controls test modal.
@@ -507,6 +507,33 @@ mod linux_impl {
             self.held.home
         }
 
+        pub fn select_held(&self) -> bool {
+            self.held.select
+        }
+
+        pub fn hotkey_button_held(&self, btn: super::HotkeyButton) -> bool {
+            match btn {
+                super::HotkeyButton::Home => self.held.home,
+                super::HotkeyButton::Back => self.held.back,
+                super::HotkeyButton::Select => self.held.select,
+                super::HotkeyButton::Start => self.held.start,
+                super::HotkeyButton::L1 => self.held.l,
+                super::HotkeyButton::R1 => self.held.r,
+                super::HotkeyButton::L2 => self.held.l2,
+                super::HotkeyButton::R2 => self.held.r2,
+                super::HotkeyButton::L3 => self.held.l3,
+                super::HotkeyButton::R3 => self.held.r3,
+                super::HotkeyButton::A => self.held.a,
+                super::HotkeyButton::B => self.held.b,
+                super::HotkeyButton::X => self.held.x,
+                super::HotkeyButton::Y => self.held.y,
+                super::HotkeyButton::Up => self.held.dpad_up,
+                super::HotkeyButton::Down => self.held.dpad_down,
+                super::HotkeyButton::Left => self.held.dpad_left,
+                super::HotkeyButton::Right => self.held.dpad_right,
+            }
+        }
+
         pub fn y_hold_progress(&self) -> f32 {
             self.y_tracker.hold_progress(std::time::Instant::now())
         }
@@ -611,9 +638,8 @@ mod linux_impl {
                                 // BTN_MODE (HOME) short-press is emitted on release in SdlVideo::poll_actions
                                 // when not consumed by a HOME + Vol+/Vol- brightness combo.
                                 BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
-                                BTN_SELECT if ev.value == 1 => {
-                                    out.push(InputAction::ToggleFavorite)
-                                }
+                                // BTN_SELECT (ToggleFavorite) is emitted in SdlVideo::poll_actions
+                                // so SELECT + Vol+/Vol- can adjust brightness without toggling favorite.
                                 BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
                                 BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
                                 BTN_TL2 if ev.value == 1 => out.push(InputAction::JumpPrev),
@@ -915,6 +941,14 @@ impl EvdevDevice {
         false
     }
 
+    pub fn select_held(&self) -> bool {
+        false
+    }
+
+    pub fn hotkey_button_held(&self, _btn: HotkeyButton) -> bool {
+        false
+    }
+
     pub fn y_hold_progress(&self) -> f32 {
         0.0
     }
@@ -939,21 +973,72 @@ impl InGameVolumeWatcher {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn start(initial_ui_vol: u8, initial_brightness_pct: u8) -> Self {
+    pub fn start(
+        initial_ui_vol: u8,
+        initial_brightness_pct: u8,
+        modifiers: &[HotkeyButton],
+    ) -> Self {
         use std::ffi::CString;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
         use std::time::{Duration, Instant};
 
         const EV_KEY: u16 = 0x01;
+        const KEY_UP: u16 = 103;
+        const KEY_LEFT: u16 = 105;
+        const KEY_RIGHT: u16 = 106;
+        const KEY_DOWN: u16 = 108;
         const KEY_VOLUMEDOWN: u16 = 114;
         const KEY_VOLUMEUP: u16 = 115;
         const KEY_BACK: u16 = 158;
         const BTN_SOUTH: u16 = 0x130;
+        const BTN_EAST: u16 = 0x131;
+        const BTN_NORTH: u16 = 0x133;
+        const BTN_WEST: u16 = 0x134;
+        const BTN_TL: u16 = 0x136;
+        const BTN_TR: u16 = 0x137;
+        const BTN_TL2: u16 = 0x138;
+        const BTN_TR2: u16 = 0x139;
+        const BTN_SELECT: u16 = 0x13a;
         const BTN_START: u16 = 0x13b;
         const BTN_MODE: u16 = 0x13c;
+        const BTN_THUMBL: u16 = 0x13d;
+        const BTN_THUMBR: u16 = 0x13e;
+        const BTN_DPAD_UP: u16 = 0x220;
+        const BTN_DPAD_DOWN: u16 = 0x221;
+        const BTN_DPAD_LEFT: u16 = 0x222;
+        const BTN_DPAD_RIGHT: u16 = 0x223;
         const BTN_TRIGGER_HAPPY1: u16 = 0x2c0;
         const EVIOCGBIT_KEY_96: libc::c_ulong = 0x8060_4521;
+
+        fn evdev_key_matches_hotkey(code: u16, btn: HotkeyButton) -> bool {
+            match btn {
+                HotkeyButton::Home => code == BTN_MODE,
+                HotkeyButton::Back => code == BTN_TRIGGER_HAPPY1 || code == KEY_BACK,
+                HotkeyButton::Select => code == BTN_SELECT,
+                HotkeyButton::Start => code == BTN_START,
+                HotkeyButton::A => code == BTN_EAST,
+                HotkeyButton::B => code == BTN_SOUTH,
+                HotkeyButton::X => code == BTN_NORTH,
+                HotkeyButton::Y => code == BTN_WEST,
+                HotkeyButton::L1 => code == BTN_TL,
+                HotkeyButton::R1 => code == BTN_TR,
+                HotkeyButton::L2 => code == BTN_TL2,
+                HotkeyButton::R2 => code == BTN_TR2,
+                HotkeyButton::L3 => code == BTN_THUMBL,
+                HotkeyButton::R3 => code == BTN_THUMBR,
+                HotkeyButton::Up => code == BTN_DPAD_UP || code == KEY_UP,
+                HotkeyButton::Down => code == BTN_DPAD_DOWN || code == KEY_DOWN,
+                HotkeyButton::Left => code == BTN_DPAD_LEFT || code == KEY_LEFT,
+                HotkeyButton::Right => code == BTN_DPAD_RIGHT || code == KEY_RIGHT,
+            }
+        }
+
+        let mods: Vec<HotkeyButton> = if modifiers.is_empty() {
+            vec![HotkeyButton::Home]
+        } else {
+            modifiers.to_vec()
+        };
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -1021,6 +1106,8 @@ impl InGameVolumeWatcher {
             let mut back_held = false;
             let mut home_held = false;
             let mut start_held = false;
+            let mut mod_states: Vec<(HotkeyButton, bool)> =
+                mods.iter().copied().map(|m| (m, false)).collect();
             let mut exit_tracker = ExternalExitTracker::default();
 
             while !stop_bg.load(Ordering::Relaxed) {
@@ -1031,13 +1118,18 @@ impl InGameVolumeWatcher {
                             break;
                         }
                         if ev.ev_type == EV_KEY {
+                            for (btn, held) in &mut mod_states {
+                                if evdev_key_matches_hotkey(ev.code, *btn) {
+                                    *held = ev.value != 0;
+                                }
+                            }
                             match ev.code {
                                 BTN_TRIGGER_HAPPY1 | KEY_BACK => back_held = ev.value != 0,
                                 BTN_MODE => home_held = ev.value != 0,
                                 BTN_START => start_held = ev.value != 0,
                                 KEY_VOLUMEUP | KEY_VOLUMEDOWN if ev.value == 1 || ev.value == 2 => {
                                     let delta: i16 = if ev.code == KEY_VOLUMEUP { 5 } else { -5 };
-                                    if home_held {
+                                    if mod_states.iter().any(|&(_, held)| held) {
                                         let cur = bri_bg.load(Ordering::Relaxed) as i16;
                                         let next = (cur + delta).clamp(5, 100) as u8;
                                         bri_bg.store(next, Ordering::Relaxed);
@@ -1075,7 +1167,11 @@ impl InGameVolumeWatcher {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn start(initial_ui_vol: u8, initial_brightness_pct: u8) -> Self {
+    pub fn start(
+        initial_ui_vol: u8,
+        initial_brightness_pct: u8,
+        _modifiers: &[HotkeyButton],
+    ) -> Self {
         Self {
             volume: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial_ui_vol.min(100))),
             brightness: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
