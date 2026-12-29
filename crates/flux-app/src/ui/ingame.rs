@@ -1227,6 +1227,7 @@ pub fn run_ingame_loop_with_prewarm(
     let mut prev_rewinding = false;
     let mut prev_toast_text: Option<String> = None;
     let mut prev_vol_val: Option<u8> = None;
+    let mut prev_bri_val: Option<u8> = None;
 
     let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
     let mut bench_frames: u32 = 0;
@@ -1472,6 +1473,24 @@ pub fn run_ingame_loop_with_prewarm(
                     }
                     InputAction::VolumeDown => {
                         state.adjust_volume(-5);
+                        if power_menu.open {
+                            power_dirty = power_dirty.max(2);
+                        } else if paused {
+                            pause_dirty = pause_dirty.max(2);
+                        }
+                    }
+                    InputAction::BrightnessUp => {
+                        state.adjust_brightness(5);
+                        hotkeys.consume_home_combo();
+                        if power_menu.open {
+                            power_dirty = power_dirty.max(2);
+                        } else if paused {
+                            pause_dirty = pause_dirty.max(2);
+                        }
+                    }
+                    InputAction::BrightnessDown => {
+                        state.adjust_brightness(-5);
+                        hotkeys.consume_home_combo();
                         if power_menu.open {
                             power_dirty = power_dirty.max(2);
                         } else if paused {
@@ -1752,7 +1771,13 @@ pub fn run_ingame_loop_with_prewarm(
                 if let Some(ref mut reader) = guide_reader {
                     let mut should_close = false;
                     for &action in &actions {
-                        if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
+                        if matches!(
+                            action,
+                            InputAction::VolumeUp
+                                | InputAction::VolumeDown
+                                | InputAction::BrightnessUp
+                                | InputAction::BrightnessDown
+                        ) {
                             continue;
                         }
                         if action == InputAction::Menu {
@@ -1816,7 +1841,13 @@ pub fn run_ingame_loop_with_prewarm(
                     } else {
                         let mut should_close = false;
                         for &action in &actions {
-                            if matches!(action, InputAction::VolumeUp | InputAction::VolumeDown) {
+                            if matches!(
+                                action,
+                                InputAction::VolumeUp
+                                    | InputAction::VolumeDown
+                                    | InputAction::BrightnessUp
+                                    | InputAction::BrightnessDown
+                            ) {
                                 continue;
                             }
                             if action == InputAction::Menu {
@@ -3363,17 +3394,20 @@ pub fn run_ingame_loop_with_prewarm(
             let has_overlay = ingame_toast.is_some()
                 || state.volume_osd.is_some()
                 || state.volume_osd_anim.is_visible()
+                || state.brightness_osd.is_some()
                 || state.brightness_osd_anim.is_visible()
                 || state.user_prefs.show_fps
                 || rewinding
                 || shader_panel.open;
             let cur_toast_text = ingame_toast.as_ref().map(|(m, _)| m.as_str());
             let cur_vol_val = state.volume_osd.map(|(v, _)| v);
+            let cur_bri_val = state.brightness_osd.map(|(v, _)| v);
             if has_overlay != prev_has_overlay
                 || rewinding != prev_rewinding
                 || cur_rewind_hud_key != prev_rewind_hud_key
                 || cur_toast_text != prev_toast_text.as_deref()
                 || cur_vol_val != prev_vol_val
+                || cur_bri_val != prev_bri_val
                 || cur_shader_panel_key != prev_shader_panel_key
             {
                 overlay_dirty = true;
@@ -3382,6 +3416,7 @@ pub fn run_ingame_loop_with_prewarm(
                 prev_rewind_hud_key = cur_rewind_hud_key;
                 prev_toast_text = cur_toast_text.map(str::to_string);
                 prev_vol_val = cur_vol_val;
+                prev_bri_val = cur_bri_val;
                 prev_shader_panel_key = cur_shader_panel_key;
             }
 
@@ -4765,7 +4800,7 @@ fn render_hotkey_overview_submenu(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 780;
-    let mh = 610;
+    let mh = 620;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
@@ -4786,7 +4821,7 @@ fn render_hotkey_overview_submenu(
     canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
 
     let mods = &cfg.modifiers;
-    let rows: [(&str, String); 12] = [
+    let rows: [(&str, String); 13] = [
         ("呼出/关闭游戏菜单", format_hotkey_trigger(&cfg.pause_menu, mods)),
         ("保存并退出游戏", format_hotkey_trigger(&cfg.exit_game, mods)),
         ("挂起回主界面 (0ms)", format_hotkey_trigger(&cfg.suspend_home, mods)),
@@ -4813,9 +4848,10 @@ fn render_hotkey_overview_submenu(
         ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
         ("切换 FPS 显示", format_hotkey_trigger(&cfg.toggle_fps, mods)),
         ("实时画面预览", format_hotkey_trigger(&cfg.shader_panel, mods)),
+        ("调节屏幕亮度", "HOME + 音量+ / 音量-".to_string()),
     ];
 
-    let row_h = 38;
+    let row_h = 35;
     let start_y = my + 92;
     let lbl_sz = theme.scaled_font(19);
     let val_sz = theme.scaled_font(18);
