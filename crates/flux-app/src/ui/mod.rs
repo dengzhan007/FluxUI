@@ -1627,6 +1627,7 @@ pub fn run_ui(
                     return Ok(());
                 }
                 InputAction::PowerButton => {
+                    let allow_deep_sleep = !hwctrl::is_external_power_or_charging();
                     enter_menu_sleep(
                         &mut state,
                         sdl_slot.as_mut().unwrap(),
@@ -1636,12 +1637,13 @@ pub fn run_ui(
                         suspended_session.as_ref(),
                         &mut axis_state,
                         &mut dirty_frames,
-                        true,
+                        allow_deep_sleep,
                     );
                     menu_anim_boosted = false;
                     menu_anim_hold_until = None;
                     if state.sleeping {
-                        sleep_was_on_external_power = hwctrl::is_external_power_or_charging();
+                        sleep_was_on_external_power =
+                            !allow_deep_sleep || hwctrl::is_external_power_or_charging();
                         last_sleep_power_poll = Instant::now();
                     }
                     break;
@@ -1766,6 +1768,7 @@ pub fn run_ui(
                                 return Ok(());
                             }
                             PowerAction::Sleep => {
+                                let allow_deep_sleep = !hwctrl::is_external_power_or_charging();
                                 enter_menu_sleep(
                                     &mut state,
                                     sdl_slot.as_mut().unwrap(),
@@ -1775,12 +1778,13 @@ pub fn run_ui(
                                     suspended_session.as_ref(),
                                     &mut axis_state,
                                     &mut dirty_frames,
-                                    true,
+                                    allow_deep_sleep,
                                 );
                                 menu_anim_boosted = false;
                                 menu_anim_hold_until = None;
                                 if state.sleeping {
-                                    sleep_was_on_external_power = hwctrl::is_external_power_or_charging();
+                                    sleep_was_on_external_power =
+                                        !allow_deep_sleep || hwctrl::is_external_power_or_charging();
                                     last_sleep_power_poll = Instant::now();
                                 }
                                 break;
