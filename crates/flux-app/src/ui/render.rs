@@ -960,15 +960,15 @@ fn render_frame_with_net_inner(
     let t_overlays = timing.as_ref().map(|_| Instant::now());
     // Shared toast notification (visible over both classic and declarative layouts)
     if let Some((msg, _)) = &state.status_msg {
-        let ov = theme.overlay.as_ref();
+        let ov = &theme.overlay;
         let toast_sz = theme.scaled_font(20);
         let tw = canvas.measure_text(toast_sz, msg);
         let box_w = (tw + 48).clamp(220, 680);
         let bx = (SCREEN_W as i32 - box_w) / 2;
-        let by = ov.and_then(|o| o.toast_y).unwrap_or(648).clamp(12, 710);
-        let tr = ov.and_then(|o| o.toast_radius).unwrap_or(12).clamp(0, 23);
+        let by = ov.toast_y.unwrap_or(648).clamp(12, 710);
+        let tr = ov.toast_radius.unwrap_or(12).clamp(0, 23);
         let t_bg = resolve_overlay_color(
-            ov.and_then(|o| o.toast_bg.as_deref()),
+            ov.toast_bg.as_deref(),
             card_bg,
             system_accent,
             card_bg,
@@ -978,7 +978,7 @@ fn render_frame_with_net_inner(
             hairline,
         );
         let t_border = resolve_overlay_color(
-            ov.and_then(|o| o.toast_border.as_deref()),
+            ov.toast_border.as_deref(),
             with_alpha(system_accent, 190),
             system_accent,
             card_bg,
@@ -988,7 +988,7 @@ fn render_frame_with_net_inner(
             hairline,
         );
         let t_text = resolve_overlay_color(
-            ov.and_then(|o| o.toast_text.as_deref()),
+            ov.toast_text.as_deref(),
             txt_main,
             system_accent,
             card_bg,
@@ -5880,9 +5880,7 @@ fn resolve_overlay_scrim(
     is_light: bool,
 ) -> u32 {
     let base = if is_light { default_light } else { default_dark };
-    let Some(ov) = theme.overlay.as_ref() else {
-        return base;
-    };
+    let ov = &theme.overlay;
     let mut color = match ov.scrim_color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(hex) => parse_hex_color(hex, base),
         None => base,
@@ -5912,9 +5910,9 @@ fn resolve_dialog_style(
     hairline: u32,
     default_radius: i32,
 ) -> ResolvedDialogStyle {
-    let dlg = theme.dialog.as_ref();
+    let dlg = &theme.dialog;
     let bg = resolve_overlay_color(
-        dlg.and_then(|d| d.bg.as_deref()),
+        dlg.bg.as_deref(),
         card_bg,
         accent,
         card_bg,
@@ -5924,7 +5922,7 @@ fn resolve_dialog_style(
         hairline,
     );
     let border = resolve_overlay_color(
-        dlg.and_then(|d| d.border.as_deref()),
+        dlg.border.as_deref(),
         hairline,
         accent,
         card_bg,
@@ -5933,14 +5931,8 @@ fn resolve_dialog_style(
         divider,
         hairline,
     );
-    let radius = dlg
-        .and_then(|d| d.radius)
-        .unwrap_or(default_radius)
-        .clamp(0, 32);
-    let shadow = dlg
-        .and_then(|d| d.shadow)
-        .unwrap_or(theme.shadow_strength)
-        .clamp(0.0, 1.0);
+    let radius = dlg.radius.unwrap_or(default_radius).clamp(0, 32);
+    let shadow = dlg.shadow.unwrap_or(theme.shadow_strength).clamp(0.0, 1.0);
     ResolvedDialogStyle {
         bg,
         border,
@@ -5962,22 +5954,18 @@ pub(crate) fn render_osd_bar(
     txt_subtle: u32,
     accent: u32,
 ) {
-    let osd = theme.osd.as_ref();
-    let bw = osd.and_then(|o| o.width).unwrap_or(340).clamp(220, 640);
-    let bh = osd.and_then(|o| o.height).unwrap_or(46).clamp(32, 72);
-    let radius = osd
-        .and_then(|o| o.radius)
-        .unwrap_or(bh / 2)
-        .clamp(0, bh / 2);
-    let pos = osd.map(|o| o.position).unwrap_or(OsdPosition::Top);
-    let (bx, by) = match pos {
+    let osd = &theme.osd;
+    let bw = osd.width.unwrap_or(340).clamp(220, 640);
+    let bh = osd.height.unwrap_or(46).clamp(32, 72);
+    let radius = osd.radius.unwrap_or(bh / 2).clamp(0, bh / 2);
+    let (bx, by) = match osd.position {
         OsdPosition::Top => ((SCREEN_W as i32 - bw) / 2, 14),
         OsdPosition::Bottom => ((SCREEN_W as i32 - bw) / 2, SCREEN_H as i32 - bh - 18),
         OsdPosition::TopLeft => (18, 14),
         OsdPosition::TopRight => (SCREEN_W as i32 - bw - 18, 14),
     };
     let o_bg = resolve_overlay_color(
-        osd.and_then(|o| o.bg.as_deref()),
+        osd.bg.as_deref(),
         card_bg,
         accent,
         card_bg,
@@ -5987,7 +5975,7 @@ pub(crate) fn render_osd_bar(
         with_alpha(accent, 190),
     );
     let o_border = resolve_overlay_color(
-        osd.and_then(|o| o.border.as_deref()),
+        osd.border.as_deref(),
         with_alpha(accent, 190),
         accent,
         card_bg,
@@ -5997,7 +5985,7 @@ pub(crate) fn render_osd_bar(
         with_alpha(accent, 190),
     );
     let o_track = resolve_overlay_color(
-        osd.and_then(|o| o.track.as_deref()),
+        osd.track.as_deref(),
         surface,
         accent,
         card_bg,
@@ -6007,7 +5995,7 @@ pub(crate) fn render_osd_bar(
         with_alpha(accent, 190),
     );
     let o_fill = resolve_overlay_color(
-        osd.and_then(|o| o.fill.as_deref()),
+        osd.fill.as_deref(),
         accent,
         accent,
         card_bg,
@@ -6017,7 +6005,7 @@ pub(crate) fn render_osd_bar(
         with_alpha(accent, 190),
     );
     let o_text = resolve_overlay_color(
-        osd.and_then(|o| o.text.as_deref()),
+        osd.text.as_deref(),
         txt_main,
         accent,
         card_bg,
@@ -6447,6 +6435,7 @@ mod tests {
             base_width: 1024,
             base_height: 768,
             ambient_glow: false,
+            motion: None,
             elements: vec![
                 LayoutElement {
                     kind: ElementKind::GameList,
