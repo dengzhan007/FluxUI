@@ -46,6 +46,16 @@ pub(crate) fn dynamic_bg_fbo_dimensions(preset: i32) -> (i32, i32) {
     }
 }
 
+/// Minimal passthrough blit shader for upscaling the downsampled dynamic-bg FBO
+/// (`GL_LINEAR`) without re-applying R/B swizzle or BCSH/tint.
+pub const DYNAMIC_BG_BLIT_FRAGMENT_SHADER_SRC: &str = "\
+precision mediump float;\n\
+uniform sampler2D u_tex;\n\
+varying vec2 v_uv;\n\
+void main() {\n\
+  gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);\n\
+}\n";
+
 /// Split `outer \ inner` into up to 4 strictly non-overlapping pixel strips
 /// (top, bottom, left, right). Used to skip shaded interior pixels for both
 /// `GlowPass::draw_reflect` (outside game rect) and bezel overlays (around a
