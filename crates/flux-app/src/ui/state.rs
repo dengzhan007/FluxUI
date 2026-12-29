@@ -3412,15 +3412,16 @@ impl AppState {
         if theme.root_dir.is_none() {
             return;
         }
+        let s = &theme.scheme;
         let frame_srcs: Vec<String> = [
-            theme.dialog.frame.as_ref(),
-            theme.frames.panel.as_ref(),
-            theme.osd.frame.as_ref(),
-            theme.frames.osd.as_ref(),
-            theme.overlay.toast_frame.as_ref(),
-            theme.frames.toast.as_ref(),
-            theme.frames.card.as_ref(),
-            theme.frames.selection.as_ref(),
+            s.dialog.frame.as_ref(),
+            s.frames.panel.as_ref(),
+            s.osd.frame.as_ref(),
+            s.frames.osd.as_ref(),
+            s.overlay.toast_frame.as_ref(),
+            s.frames.toast.as_ref(),
+            s.frames.card.as_ref(),
+            s.frames.selection.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -3504,26 +3505,21 @@ impl AppState {
     /// `assets/icons/<id>.png` first, then `/mnt/sdcard/PlatformIcons/<id>.png` and package defaults.
     pub fn get_platform_icon(&mut self, platform_id: &str) -> Option<&DecodedImage> {
         let key = platform_id.trim().to_ascii_lowercase();
-        let pref = format!("platform_{key}");
-        if self.get_theme_icon(&pref).is_some() {
-            let png = format!("assets/icons/{pref}.png");
-            if let Some(Some(img)) = self.theme_asset_cache.get(&png) {
-                return Some(img);
-            }
-            let jpg = format!("assets/icons/{pref}.jpg");
-            if let Some(Some(img)) = self.theme_asset_cache.get(&jpg) {
-                return Some(img);
+        let theme_candidates = [
+            format!("assets/icons/platform_{key}.png"),
+            format!("assets/icons/platform_{key}.jpg"),
+            format!("assets/icons/{key}.png"),
+            format!("assets/icons/{key}.jpg"),
+        ];
+        let mut matched_theme_rel: Option<String> = None;
+        for rel in &theme_candidates {
+            if self.get_theme_asset(rel).is_some() {
+                matched_theme_rel = Some(rel.clone());
+                break;
             }
         }
-        if self.get_theme_icon(&key).is_some() {
-            let png = format!("assets/icons/{key}.png");
-            if let Some(Some(img)) = self.theme_asset_cache.get(&png) {
-                return Some(img);
-            }
-            let jpg = format!("assets/icons/{key}.jpg");
-            if let Some(Some(img)) = self.theme_asset_cache.get(&jpg) {
-                return Some(img);
-            }
+        if let Some(rel) = matched_theme_rel {
+            return self.theme_asset_cache.get(&rel).and_then(|o| o.as_ref());
         }
         if !self.platform_icon_cache.contains_key(&key) {
             let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
