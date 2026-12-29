@@ -16,11 +16,12 @@ pub use fan::{
 };
 pub use flux_libretro::{FrameBlend, LcdResponse, VideoFilter};
 pub use layout::{
-    CategoryHighlightStyle, CoverMode, CursorGlideMode, DialogTheme, EasingCurve, ElementEnterAnim,
-    ElementEnterKind, ElementFocusAnim, ElementFocusKind, ElementIdleAnim, ElementIdleKind,
-    ElementKind, GradientDir, ImageFit, LaunchTransitionPref, LayoutElement, LayoutRect, ListStyle,
-    NineSliceSpec, OsdPosition, OsdTheme, OverlayTheme, PageTransitionKind, SelectionStyle,
-    TextAlign, ThemeFrames, ThemeLayout, ThemeMotion, is_safe_theme_asset_rel,
+    BgShaderPreset, CategoryHighlightStyle, CoverMode, CursorGlideMode, DialogTheme, EasingCurve,
+    ElementEnterAnim, ElementEnterKind, ElementFocusAnim, ElementFocusKind, ElementIdleAnim,
+    ElementIdleKind, ElementKind, GradientDir, ImageFit, LaunchTransitionPref, LayoutElement,
+    LayoutRect, ListStyle, NineSliceSpec, OsdPosition, OsdTheme, OverlayTheme, PageTransitionKind,
+    SelectionStyle, TextAlign, ThemeBackground, ThemeFrames, ThemeLayout, ThemeMotion,
+    is_safe_theme_asset_rel,
 };
 pub use lua_sandbox::{
     ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
