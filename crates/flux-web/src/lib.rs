@@ -1403,13 +1403,14 @@ fn handle_request(
                         .find(|l| l.platform.id.eq_ignore_ascii_case(pid))
                 })
                 .or_else(|| libs.first());
-            let led_color = match prefs.led_color_source {
-                LedColorSource::Custom => prefs.effective_led_custom_color(),
-                LedColorSource::FollowWallpaper if prefs.wallpaper.is_some() => led_name,
+            let led_color_owned: String = match prefs.led_color_source {
+                LedColorSource::Custom => prefs.effective_led_custom_color().to_string(),
+                LedColorSource::FollowWallpaper if prefs.wallpaper.is_some() => led_name.to_string(),
                 _ => active_lib
-                    .map(|l| l.platform.led_color.as_str())
-                    .unwrap_or("cyan"),
+                    .map(|l| prefs.effective_platform_led_color(&l.platform.id, &l.platform.led_color))
+                    .unwrap_or_else(|| "cyan".to_string()),
             };
+            let led_color = led_color_owned.as_str();
             let led_color_hex =
                 prefs.effective_led_preset_hex(led_color, led_preset_hex(led_color));
             json_response(
@@ -2361,6 +2362,7 @@ fn handle_request(
             let custom_path = ctx.platforms_overlay_dir.join("custom.toml");
             let custom = PlatformCatalog::load_file(&custom_path).unwrap_or_default();
             let eff = load_effective_catalog(ctx).unwrap_or_else(|_| base.clone());
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
             let list: Vec<serde_json::Value> = eff
                 .platforms
                 .into_iter()
@@ -2372,15 +2374,101 @@ fn handle_request(
                     } else {
                         "overlay"
                     };
+                    let default_theme = flux_mod::normalize_hex_color(&p.theme_color)
+                        .unwrap_or_else(|| p.theme_color.clone());
+                    let default_led = flux_mod::normalize_led_custom_color(&p.led_color).to_string();
+                    let eff_theme = prefs.effective_platform_theme_color(&p.id, &default_theme);
+                    let eff_led = prefs.effective_platform_led_color(&p.id, &default_led);
+                    let color_overridden = !eff_theme.eq_ignore_ascii_case(&default_theme)
+                        || !eff_led.eq_ignore_ascii_case(&default_led);
                     let mut val = serde_json::to_value(&p).unwrap_or_default();
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("source".into(), json!(source));
+                        obj.insert("default_theme_color".into(), json!(default_theme));
+                        obj.insert("default_led_color".into(), json!(default_led));
+                        obj.insert("theme_color".into(), json!(eff_theme));
+                        obj.insert("led_color".into(), json!(eff_led));
+                        obj.insert("color_overridden".into(), json!(color_overridden));
                     }
                     val
                 })
                 .collect();
             json_response(200, json!({ "platforms": list }))
         }
+        (Method::Post, "/api/appearance/platform-colors") => match read_body_limited(&mut req, 128 * 1024) {
+            Ok(body) => {
+                #[derive(Deserialize, Default)]
+                struct PlatformColorsPatch {
+                    #[serde(default)]
+                    platform_theme_colors: Option<BTreeMap<String, String>>,
+                    #[serde(default)]
+                    platform_led_colors: Option<BTreeMap<String, String>>,
+                    #[serde(default)]
+                    reset_all: Option<bool>,
+                }
+                match serde_json::from_slice::<PlatformColorsPatch>(&body) {
+                    Ok(patch) => {
+                        let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                        let eff = load_effective_catalog(ctx).unwrap_or_default();
+                        if patch.reset_all == Some(true) {
+                            prefs.platform_theme_colors.clear();
+                            prefs.platform_led_colors.clear();
+                        } else {
+                            if let Some(map) = patch.platform_theme_colors {
+                                let mut clean = BTreeMap::new();
+                                for (pid, raw) in map {
+                                    let pid_trim = pid.trim();
+                                    if pid_trim.is_empty() {
+                                        continue;
+                                    }
+                                    if let Some(hex) = flux_mod::normalize_hex_color(&raw) {
+                                        let def = eff
+                                            .by_id(pid_trim)
+                                            .and_then(|p| flux_mod::normalize_hex_color(&p.theme_color));
+                                        if def.as_deref().map(|d| !d.eq_ignore_ascii_case(&hex)).unwrap_or(true) {
+                                            clean.insert(pid_trim.to_string(), hex);
+                                        }
+                                    }
+                                }
+                                prefs.platform_theme_colors = clean;
+                            }
+                            if let Some(map) = patch.platform_led_colors {
+                                let mut clean = BTreeMap::new();
+                                for (pid, raw) in map {
+                                    let pid_trim = pid.trim();
+                                    if pid_trim.is_empty() {
+                                        continue;
+                                    }
+                                    let led = flux_mod::normalize_led_custom_color(&raw);
+                                    let def = eff
+                                        .by_id(pid_trim)
+                                        .map(|p| flux_mod::normalize_led_custom_color(&p.led_color));
+                                    if def.map(|d| d != led).unwrap_or(true) {
+                                        clean.insert(pid_trim.to_string(), led.to_string());
+                                    }
+                                }
+                                prefs.platform_led_colors = clean;
+                            }
+                        }
+                        if let Err(e) = prefs.save(&ctx.user_prefs_path) {
+                            err_response(500, &e)
+                        } else {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            json_response(
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "platform_theme_colors": prefs.platform_theme_colors,
+                                    "platform_led_colors": prefs.platform_led_colors,
+                                }),
+                            )
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid platform-colors json: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
         (Method::Post, "/api/platforms") => match read_body_limited(&mut req, 512 * 1024) {
             Ok(body) => match serde_json::from_slice::<PlatformDef>(&body) {
                 Ok(plat) => {

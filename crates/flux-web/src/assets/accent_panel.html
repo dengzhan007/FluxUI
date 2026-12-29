@@ -922,3 +922,255 @@
   }
 })();
 </script>
+<script>
+(function initPlatformColorPanel() {
+  const LED_OPTIONS = [
+    ['cyan', '青色 (cyan)'],
+    ['blue', '蓝色 (blue)'],
+    ['red', '红色 (red)'],
+    ['yellow', '黄色 (yellow)'],
+    ['green', '绿色 (green)'],
+    ['magenta', '洋红 (magenta)'],
+    ['white', '白色 (white)']
+  ];
+  let draftTheme = {};
+  let draftLed = {};
+  let onlyWithGames = true;
+  let searchQuery = '';
+  let dirty = false;
+
+  function normHex(raw, fb) {
+    const t = String(raw || '').trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{3}$/.test(t)) {
+      return '#' + t.split('').map(c => (c + c).toUpperCase()).join('');
+    }
+    if (/^[0-9a-fA-F]{6}$/.test(t)) {
+      return '#' + t.toUpperCase();
+    }
+    return fb || '#38BDF8';
+  }
+
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function mount() {
+    const container = document.getElementById('sub-app-theme');
+    if (!container || document.getElementById('flux-platform-colors-card')) return;
+
+    const card = document.createElement('section');
+    card.id = 'flux-platform-colors-card';
+    card.className = 'card';
+    card.style.marginBottom = '16px';
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <h3 style="margin:0;font-size:15.5px;">各平台强调色 & 摇杆灯预设（统一入口）</h3>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">仅覆盖平台配色与摇杆灯，不影响核心与 ROM 目录；在全局强调色为「跟随平台色」或灯色为「跟随平台」时即时热生效。</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="plat-col-reset-all" class="btn-sm">全部恢复默认</button>
+          <button type="button" id="plat-col-save" class="btn-sm btn-primary">保存平台配色</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;margin:0;cursor:pointer;">
+          <input type="checkbox" id="plat-col-only-games" checked>
+          <span>仅显示有游戏的平台</span>
+        </label>
+        <input type="text" id="plat-col-search" placeholder="搜索平台名或 ID..." style="max-width:220px;padding:6px 10px;font-size:12.5px;">
+        <span id="plat-col-summary" style="font-size:12px;color:var(--text-muted);"></span>
+      </div>
+      <div id="plat-col-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;"></div>
+    `;
+
+    const accentCard = document.getElementById('flux-accent-card');
+    if (accentCard && accentCard.parentNode === container) {
+      accentCard.insertAdjacentElement('afterend', card);
+    } else {
+      container.insertBefore(card, container.firstChild);
+    }
+
+    card.querySelector('#plat-col-only-games').addEventListener('change', (e) => {
+      onlyWithGames = !!e.target.checked;
+      renderGrid();
+    });
+    card.querySelector('#plat-col-search').addEventListener('input', (e) => {
+      searchQuery = String(e.target.value || '').trim().toLowerCase();
+      renderGrid();
+    });
+    card.querySelector('#plat-col-save').addEventListener('click', saveAll);
+    card.querySelector('#plat-col-reset-all').addEventListener('click', resetAll);
+
+    renderPanel(true);
+  }
+
+  function syncDraftFromPlatforms(force) {
+    const list = Array.isArray(window.gPlatforms) ? window.gPlatforms : [];
+    if (!force && dirty) return;
+    draftTheme = {};
+    draftLed = {};
+    for (const p of list) {
+      draftTheme[p.id] = normHex(p.theme_color || p.default_theme_color, '#38BDF8');
+      draftLed[p.id] = String(p.led_color || p.default_led_color || 'cyan').toLowerCase();
+    }
+    dirty = false;
+  }
+
+  function renderGrid() {
+    const grid = document.getElementById('plat-col-grid');
+    const summary = document.getElementById('plat-col-summary');
+    if (!grid) return;
+    const list = Array.isArray(window.gPlatforms) ? window.gPlatforms : [];
+    if (!list.length) {
+      grid.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:8px">正在加载平台目录...</div>';
+      if (summary) summary.textContent = '';
+      return;
+    }
+
+    const gamePidSet = new Set();
+    if (Array.isArray(window.gGames)) {
+      for (const g of window.gGames) {
+        if (g && g.platform_id) gamePidSet.add(g.platform_id);
+      }
+    }
+    const useGameFilter = onlyWithGames && gamePidSet.size > 0;
+    const filtered = list.filter((p) => {
+      if (useGameFilter && !gamePidSet.has(p.id)) return false;
+      if (searchQuery) {
+        const hay = (String(p.name || '') + ' ' + String(p.id || '')).toLowerCase();
+        if (!hay.includes(searchQuery)) return false;
+      }
+      return true;
+    });
+
+    const ovCount = list.filter((p) => {
+      const defT = normHex(p.default_theme_color || p.theme_color, '#38BDF8');
+      const defL = String(p.default_led_color || p.led_color || 'cyan').toLowerCase();
+      return normHex(draftTheme[p.id], defT) !== defT || (draftLed[p.id] || defL) !== defL;
+    }).length;
+    if (summary) {
+      summary.textContent = `显示 ${filtered.length} / ${list.length} 个平台 · 已自定义 ${ovCount} 个`;
+    }
+
+    grid.innerHTML = filtered.map((p) => {
+      const defT = normHex(p.default_theme_color || p.theme_color, '#38BDF8');
+      const defL = String(p.default_led_color || p.led_color || 'cyan').toLowerCase();
+      const curT = normHex(draftTheme[p.id], defT);
+      const curL = draftLed[p.id] || defL;
+      const isOv = curT !== defT || curL !== defL;
+      const opts = LED_OPTIONS.map(([val, lbl]) =>
+        `<option value="${val}" ${curL === val ? 'selected' : ''}>${lbl}</option>`
+      ).join('');
+      return `
+        <div style="background:var(--surface);border:1px solid ${isOv ? 'var(--accent)' : 'var(--hairline)'};border-radius:var(--radius-sm);padding:10px;" data-pid="${escHtml(p.id)}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;">
+            <strong style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(p.name)}">${escHtml(p.name)} <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">${escHtml(p.id)}</span></strong>
+            <span style="font-size:11px;color:${isOv ? 'var(--accent)' : 'var(--text-muted)'};flex-shrink:0;">${isOv ? '已自定义' : '默认'}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
+            <input type="color" class="pc-pick" data-pid="${escHtml(p.id)}" value="${curT}" style="width:36px;height:30px;padding:2px;flex:0 0 36px;cursor:pointer;">
+            <input type="text" class="pc-hex" data-pid="${escHtml(p.id)}" value="${curT}" maxlength="7" style="font-family:var(--font-mono);font-size:12px;flex:1;min-width:74px;padding:5px 8px;">
+            <button type="button" class="btn-sm pc-reset" data-pid="${escHtml(p.id)}" data-deft="${defT}" data-defl="${defL}">重置</button>
+          </div>
+          <div>
+            <select class="pc-led" data-pid="${escHtml(p.id)}" style="width:100%;font-size:12px;padding:5px 8px;">${opts}</select>
+          </div>
+        </div>
+      `;
+    }).join('') || '<div style="font-size:12px;color:var(--text-muted);padding:8px">没有匹配的平台</div>';
+
+    grid.querySelectorAll('.pc-pick').forEach((el) => {
+      el.addEventListener('input', () => {
+        const pid = el.dataset.pid;
+        const hex = normHex(el.value, '#38BDF8');
+        draftTheme[pid] = hex;
+        dirty = true;
+        const txt = grid.querySelector(`.pc-hex[data-pid="${CSS.escape(pid)}"]`);
+        if (txt) txt.value = hex;
+      });
+    });
+    grid.querySelectorAll('.pc-hex').forEach((el) => {
+      el.addEventListener('input', () => {
+        const pid = el.dataset.pid;
+        const raw = el.value.trim();
+        if (/^#?[0-9a-fA-F]{6}$/.test(raw)) {
+          const hex = normHex(raw, '#38BDF8');
+          draftTheme[pid] = hex;
+          dirty = true;
+          const pick = grid.querySelector(`.pc-pick[data-pid="${CSS.escape(pid)}"]`);
+          if (pick) pick.value = hex;
+        }
+      });
+    });
+    grid.querySelectorAll('.pc-led').forEach((el) => {
+      el.addEventListener('change', () => {
+        draftLed[el.dataset.pid] = el.value;
+        dirty = true;
+      });
+    });
+    grid.querySelectorAll('.pc-reset').forEach((el) => {
+      el.addEventListener('click', () => {
+        const pid = el.dataset.pid;
+        draftTheme[pid] = el.dataset.deft;
+        draftLed[pid] = el.dataset.defl;
+        dirty = true;
+        renderGrid();
+      });
+    });
+  }
+
+  async function saveAll() {
+    try {
+      const res = await fetch('/api/appearance/platform-colors', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          platform_theme_colors: draftTheme,
+          platform_led_colors: draftLed
+        })
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      dirty = false;
+      if (typeof window.toast === 'function') window.toast('各平台强调色与摇杆灯预设已保存并热生效');
+      if (typeof window.refreshAll === 'function') await window.refreshAll();
+      renderPanel(true);
+    } catch (e) {
+      if (typeof window.toast === 'function') window.toast('保存失败: ' + (e.message || e));
+    }
+  }
+
+  async function resetAll() {
+    try {
+      const res = await fetch('/api/appearance/platform-colors', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reset_all: true })
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      dirty = false;
+      if (typeof window.toast === 'function') window.toast('已恢复全部平台默认配色与摇杆灯');
+      if (typeof window.refreshAll === 'function') await window.refreshAll();
+      renderPanel(true);
+    } catch (e) {
+      if (typeof window.toast === 'function') window.toast('恢复默认失败: ' + (e.message || e));
+    }
+  }
+
+  function renderPanel(force) {
+    mount();
+    syncDraftFromPlatforms(!!force);
+    renderGrid();
+  }
+
+  window.renderPlatformColorPanel = () => renderPanel(false);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => renderPanel(true));
+  } else {
+    renderPanel(true);
+  }
+})();
+</script>

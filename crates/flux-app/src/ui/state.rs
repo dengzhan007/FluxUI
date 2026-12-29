@@ -989,11 +989,31 @@ impl AppState {
     /// `discover_all_core_mods`, `CloudSyncConfig::load`, `read_rk817_volume`,
     /// `discover_wallpapers`, and `discover_fonts` when `user_prefs.font_file` is set)
     /// to `finish_deferred_boot_init()` right after the first frame is visible.
-    pub fn new_for_boot(catalog: PlatformCatalog, games_dir: PathBuf) -> (Self, AppStateBootTiming) {
+    fn apply_platform_color_overrides(
+        catalog: &mut PlatformCatalog,
+        libraries: &mut [PlatformLibrary],
+        prefs: &UserPrefs,
+    ) {
+        if prefs.platform_theme_colors.is_empty() && prefs.platform_led_colors.is_empty() {
+            return;
+        }
+        for p in &mut catalog.platforms {
+            p.theme_color = prefs.effective_platform_theme_color(&p.id, &p.theme_color);
+            p.led_color = prefs.effective_platform_led_color(&p.id, &p.led_color);
+        }
+        for lib in libraries {
+            lib.platform.theme_color =
+                prefs.effective_platform_theme_color(&lib.platform.id, &lib.platform.theme_color);
+            lib.platform.led_color =
+                prefs.effective_platform_led_color(&lib.platform.id, &lib.platform.led_color);
+        }
+    }
+
+    pub fn new_for_boot(mut catalog: PlatformCatalog, games_dir: PathBuf) -> (Self, AppStateBootTiming) {
         let t_all = Instant::now();
 
         let t0 = Instant::now();
-        let libraries = scan_library(&catalog, &games_dir);
+        let mut libraries = scan_library(&catalog, &games_dir);
         let scan_ms = t0.elapsed().as_millis() as u64;
 
         let t0 = Instant::now();
@@ -1011,6 +1031,7 @@ impl AppState {
             .as_deref()
             .map(UserPrefs::load)
             .unwrap_or_default();
+        Self::apply_platform_color_overrides(&mut catalog, &mut libraries, &user_prefs);
         let prefs_ms = t0.elapsed().as_millis() as u64;
 
         let t0 = Instant::now();
@@ -3108,9 +3129,15 @@ impl AppState {
 
         let mut overlays = vec![flux_core::default_platforms_overlay_dir()];
         overlays.extend(mods_roots);
-        if let Ok(new_catalog) = PlatformCatalog::load_with_overlays(base_platforms_path, &overlays) {
+        if let Ok(mut new_catalog) = PlatformCatalog::load_with_overlays(base_platforms_path, &overlays) {
+            let mut new_libraries = scan_library(&new_catalog, &self.games_dir);
+            Self::apply_platform_color_overrides(
+                &mut new_catalog,
+                &mut new_libraries,
+                &self.user_prefs,
+            );
             self.catalog = new_catalog;
-            self.libraries = scan_library(&self.catalog, &self.games_dir);
+            self.libraries = new_libraries;
             ensure_platform_media_dirs(
                 &flux_libretro::default_cheats_dir(),
                 &super::ingame::default_bezels_dir(),
