@@ -3995,6 +3995,16 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_bg_fbo_dimensions_scales_by_preset() {
+        assert_eq!(dynamic_bg_fbo_dimensions(1), (256, 192));
+        assert_eq!(dynamic_bg_fbo_dimensions(3), (256, 192));
+        assert_eq!(dynamic_bg_fbo_dimensions(4), (256, 192));
+        assert_eq!(dynamic_bg_fbo_dimensions(2), (512, 384));
+        assert_eq!(dynamic_bg_fbo_dimensions(5), (512, 384));
+        assert_eq!(dynamic_bg_fbo_dimensions(0), (256, 192));
+    }
+
+    #[test]
     fn glow_margin_rects_and_subrect_quad_skip_game_interior() {
         // GBA 240x160 on 1024x768 -> rect = (0, 42, 1024, 683), only top & bottom strips
         let gba_strips = glow_margin_rects((0, 42, 1024, 683), 1024, 768, 96.0);
