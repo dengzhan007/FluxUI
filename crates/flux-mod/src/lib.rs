@@ -989,6 +989,9 @@ pub struct ThemeScheme {
 
     // Phase 2 Full-Element Theme: global 9-slice frame overrides (`[frames]`)
     pub frames: ThemeFrames,
+
+    // Phase 3 Full-Element Theme: dynamic background shader or animated GIF/APNG (`[background]`)
+    pub background: ThemeBackground,
 }
 
 impl ThemeScheme {
@@ -1040,6 +1043,7 @@ impl ThemeScheme {
             osd: OsdTheme::default(),
             dialog: DialogTheme::default(),
             frames: ThemeFrames::default(),
+            background: ThemeBackground::default(),
         }
     }
 
@@ -1091,6 +1095,7 @@ impl ThemeScheme {
             osd: OsdTheme::default(),
             dialog: DialogTheme::default(),
             frames: ThemeFrames::default(),
+            background: ThemeBackground::default(),
         }
     }
 
