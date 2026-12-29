@@ -2325,8 +2325,8 @@ fn render_layout_text(
     w: i32,
     h: i32,
 ) {
-    if el.fill.is_some() || el.stroke.is_some() {
-        render_layout_rect(canvas, theme, el, pal, x, y, w, h);
+    if el.fill.is_some() || el.stroke.is_some() || el.nine_slice.is_some() {
+        render_layout_rect(canvas, state, theme, el, pal, ctx, x, y, w, h);
     }
     let raw = el.text.as_deref().unwrap_or("");
     if raw.is_empty() {
