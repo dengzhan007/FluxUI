@@ -68,6 +68,9 @@ pub struct ThemeLayout {
     /// Whether to draw the theme's ambient radial accent glows over the base background.
     #[serde(default = "default_true")]
     pub ambient_glow: bool,
+    /// Optional layout-level `[motion]` override (takes precedence over `scheme.toml` `[motion]`).
+    #[serde(default)]
+    pub motion: Option<ThemeMotion>,
     /// Ordered list of declarative UI elements; sorted stably by `z_index` at render time.
     #[serde(default)]
     pub elements: Vec<LayoutElement>,
@@ -80,6 +83,7 @@ impl Default for ThemeLayout {
             base_width: DEFAULT_BASE_WIDTH,
             base_height: DEFAULT_BASE_HEIGHT,
             ambient_glow: true,
+            motion: None,
             elements: Vec::new(),
         }
     }
@@ -139,6 +143,7 @@ impl ThemeLayout {
             base_width: DEFAULT_BASE_WIDTH,
             base_height: DEFAULT_BASE_HEIGHT,
             ambient_glow: true,
+            motion: None,
             elements: vec![
                 // 1. Full-bleed wallpaper backdrop
                 LayoutElement {
@@ -585,6 +590,17 @@ pub struct LayoutElement {
     /// Draw readability gradient backdrop behind `spec_plate` over wallpapers.
     #[serde(default = "default_true")]
     pub show_backdrop: bool,
+
+    // --- Element-level animations (Phase 1 Full-Element Theme) ---
+    /// Optional entrance animation triggered on page/platform turn (`enter = { kind = "slide_up", ... }`).
+    #[serde(default)]
+    pub enter: Option<ElementEnterAnim>,
+    /// Optional focus accent behavior (`focus = { kind = "lift", ... }`).
+    #[serde(default)]
+    pub focus: Option<ElementFocusAnim>,
+    /// Optional continuous idle animation (`idle = { kind = "float", ... }`).
+    #[serde(default)]
+    pub idle: Option<ElementIdleAnim>,
 }
 
 impl Default for LayoutElement {
@@ -629,6 +645,9 @@ impl Default for LayoutElement {
             show_suspended_badge: true,
             show_hardware_spec: true,
             show_backdrop: true,
+            enter: None,
+            focus: None,
+            idle: None,
         }
     }
 }
@@ -637,6 +656,384 @@ impl LayoutElement {
     pub fn effective_font_size(&self, fallback: u16) -> u16 {
         self.font_size.unwrap_or(fallback).max(default_font_size().min(10))
     }
+}
+
+fn default_enter_duration_ms() -> u32 {
+    220
+}
+
+fn default_enter_distance_px() -> i32 {
+    24
+}
+
+fn default_focus_intensity() -> f32 {
+    0.45
+}
+
+fn default_focus_lift_px() -> i32 {
+    4
+}
+
+fn default_idle_period_ms() -> u32 {
+    2400
+}
+
+fn default_idle_amplitude() -> f32 {
+    4.0
+}
+
+/// Global page-turn transition style under `[motion]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageTransitionKind {
+    /// Directional slide with subtle parallax and accent interpolation (default).
+    #[default]
+    Slide,
+    /// In-place crossfade without positional slide.
+    Fade,
+    /// Subtle focal zoom settle with fast opacity ramp.
+    Zoom,
+    /// Disable page-turn transitions regardless of global animation speed.
+    None,
+}
+
+/// Easing curve for theme motion (`[motion].easing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EasingCurve {
+    /// Blended quad/cubic ease-out (default FluxUI curve).
+    #[default]
+    EaseOut,
+    /// Constant velocity linear ramp.
+    Linear,
+    /// Smooth cubic ease-in-out.
+    EaseInOut,
+    /// Snappy lightly-underdamped spring settle.
+    Spring,
+    /// Fast quartic ease-out snap.
+    Snap,
+}
+
+impl EasingCurve {
+    /// Evaluate eased progress for normalized input `t` in `0.0..=1.0`.
+    pub fn eval(self, t: f32) -> f32 {
+        let p = t.clamp(0.0, 1.0);
+        if p <= 0.0 {
+            return 0.0;
+        }
+        if p >= 1.0 {
+            return 1.0;
+        }
+        match self {
+            Self::Linear => p,
+            Self::EaseOut => {
+                let inv = 1.0 - p;
+                1.0 - (0.4 * inv * inv + 0.6 * inv * inv * inv)
+            }
+            Self::EaseInOut => {
+                if p < 0.5 {
+                    4.0 * p * p * p
+                } else {
+                    1.0 - (-2.0 * p + 2.0).powi(3) * 0.5
+                }
+            }
+            Self::Spring => {
+                // Smooth damped overshoot peaking near ~1.04 and settling cleanly to 1.0.
+                let decay = (-6.0 * p).exp();
+                let osc = (p * std::f32::consts::PI * 2.2).cos();
+                (1.0 - decay * osc).clamp(0.0, 1.08)
+            }
+            Self::Snap => {
+                let inv = 1.0 - p;
+                1.0 - inv * inv * inv * inv
+            }
+        }
+    }
+}
+
+/// Cursor movement feel for vertical game lists (`[motion].cursor_glide`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorGlideMode {
+    /// Smooth constant-step glide (default).
+    #[default]
+    Smooth,
+    /// Snappy exponential spring-like glide.
+    Spring,
+    /// Instant snap to target row with zero glide delay.
+    Instant,
+}
+
+/// Game launch / exit transition style preference (`[motion].launch_transition`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchTransitionPref {
+    /// Follow per-platform default (CRT for consoles/arcade, LCD for handhelds).
+    #[default]
+    Auto,
+    /// Force CRT power-on/off beam collapse transition.
+    Crt,
+    /// Force handheld LCD backlight fade transition.
+    Lcd,
+    /// Alias for clean backlight fade transition.
+    Fade,
+    /// Skip launch/exit transition animations.
+    None,
+}
+
+/// Global theme motion configuration (`[motion]` in `scheme.toml` or `layout.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeMotion {
+    pub page_transition: PageTransitionKind,
+    pub easing: EasingCurve,
+    /// Optional page-turn duration override in milliseconds (`0..=1200`).
+    pub duration_ms: Option<u32>,
+    pub cursor_glide: CursorGlideMode,
+    pub launch_transition: LaunchTransitionPref,
+}
+
+impl ThemeMotion {
+    /// Resolve effective page-turn duration given the baseline duration for the active speed.
+    pub fn effective_page_duration_ms(self, default_ms: u32) -> u32 {
+        if default_ms == 0 || self.page_transition == PageTransitionKind::None {
+            return 0;
+        }
+        match self.duration_ms {
+            Some(ms) => ms.min(1200),
+            None => default_ms,
+        }
+    }
+}
+
+/// Element-level entrance animation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementEnterKind {
+    #[default]
+    None,
+    Fade,
+    SlideUp,
+    SlideDown,
+    SlideLeft,
+    SlideRight,
+    Scale,
+}
+
+/// Declarative element entrance animation (`enter = { kind = "slide_up", delay_ms = 40, duration_ms = 220 }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElementEnterAnim {
+    pub kind: ElementEnterKind,
+    pub delay_ms: u32,
+    #[serde(default = "default_enter_duration_ms")]
+    pub duration_ms: u32,
+    #[serde(default = "default_enter_distance_px")]
+    pub distance_px: i32,
+}
+
+impl Default for ElementEnterAnim {
+    fn default() -> Self {
+        Self {
+            kind: ElementEnterKind::None,
+            delay_ms: 0,
+            duration_ms: default_enter_duration_ms(),
+            distance_px: default_enter_distance_px(),
+        }
+    }
+}
+
+impl ElementEnterAnim {
+    /// Returns `true` if this entrance animation is still in progress at `elapsed_ms`.
+    pub fn is_active(&self, elapsed_ms: f32) -> bool {
+        if self.kind == ElementEnterKind::None || self.duration_ms == 0 {
+            return false;
+        }
+        elapsed_ms < (self.delay_ms.saturating_add(self.duration_ms)) as f32
+    }
+
+    /// Sample `(dx, dy, alpha_mul)` at `elapsed_ms` since page entry.
+    pub fn sample(&self, elapsed_ms: f32, easing: EasingCurve) -> (i32, i32, f32) {
+        if self.kind == ElementEnterKind::None || self.duration_ms == 0 {
+            return (0, 0, 1.0);
+        }
+        let local = elapsed_ms - self.delay_ms as f32;
+        if local <= 0.0 {
+            let d = self.distance_px.clamp(0, 240);
+            return match self.kind {
+                ElementEnterKind::None => (0, 0, 1.0),
+                ElementEnterKind::Fade => (0, 0, 0.0),
+                ElementEnterKind::SlideUp => (0, d, 0.0),
+                ElementEnterKind::SlideDown => (0, -d, 0.0),
+                ElementEnterKind::SlideLeft => (d, 0, 0.0),
+                ElementEnterKind::SlideRight => (-d, 0, 0.0),
+                ElementEnterKind::Scale => (0, (d / 3).max(4), 0.15),
+            };
+        }
+        let raw_t = (local / self.duration_ms as f32).clamp(0.0, 1.0);
+        if raw_t >= 1.0 {
+            return (0, 0, 1.0);
+        }
+        let eased = easing.eval(raw_t);
+        let rem = 1.0 - eased;
+        let d = self.distance_px.clamp(0, 240) as f32;
+        let alpha = eased.clamp(0.0, 1.0);
+        match self.kind {
+            ElementEnterKind::None => (0, 0, 1.0),
+            ElementEnterKind::Fade => (0, 0, alpha),
+            ElementEnterKind::SlideUp => (0, (d * rem).round() as i32, alpha),
+            ElementEnterKind::SlideDown => (0, (-d * rem).round() as i32, alpha),
+            ElementEnterKind::SlideLeft => ((d * rem).round() as i32, 0, alpha),
+            ElementEnterKind::SlideRight => ((-d * rem).round() as i32, 0, alpha),
+            ElementEnterKind::Scale => (0, ((d * 0.35) * rem).round() as i32, 0.15 + 0.85 * alpha),
+        }
+    }
+}
+
+/// Element-level focus styling / emphasis kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementFocusKind {
+    #[default]
+    None,
+    Glow,
+    Lift,
+    Pulse,
+}
+
+/// Declarative element focus emphasis (`focus = { kind = "glow", intensity = 0.5 }`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElementFocusAnim {
+    pub kind: ElementFocusKind,
+    #[serde(default = "default_focus_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_focus_lift_px")]
+    pub lift_px: i32,
+}
+
+impl Default for ElementFocusAnim {
+    fn default() -> Self {
+        Self {
+            kind: ElementFocusKind::None,
+            intensity: default_focus_intensity(),
+            lift_px: default_focus_lift_px(),
+        }
+    }
+}
+
+/// Element-level continuous idle motion kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementIdleKind {
+    #[default]
+    None,
+    Float,
+    Breathe,
+    Shimmer,
+}
+
+/// Declarative element idle animation (`idle = { kind = "float", period_ms = 2400, amplitude = 4.0 }`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElementIdleAnim {
+    pub kind: ElementIdleKind,
+    #[serde(default = "default_idle_period_ms")]
+    pub period_ms: u32,
+    #[serde(default = "default_idle_amplitude")]
+    pub amplitude: f32,
+}
+
+impl Default for ElementIdleAnim {
+    fn default() -> Self {
+        Self {
+            kind: ElementIdleKind::None,
+            period_ms: default_idle_period_ms(),
+            amplitude: default_idle_amplitude(),
+        }
+    }
+}
+
+impl ElementIdleAnim {
+    /// Sample `(dy, alpha_mul)` for continuous idle motion at `elapsed_secs`.
+    pub fn sample(&self, elapsed_secs: f32) -> (i32, f32) {
+        if self.kind == ElementIdleKind::None {
+            return (0, 1.0);
+        }
+        let period_secs = (self.period_ms.clamp(400, 12_000) as f32) / 1000.0;
+        let phase = (elapsed_secs / period_secs) * std::f32::consts::TAU;
+        let wave = phase.sin();
+        match self.kind {
+            ElementIdleKind::None => (0, 1.0),
+            ElementIdleKind::Float => {
+                let amp = self.amplitude.clamp(0.0, 24.0);
+                ((wave * amp).round() as i32, 1.0)
+            }
+            ElementIdleKind::Breathe => {
+                let depth = (self.amplitude / 10.0).clamp(0.05, 0.45);
+                let alpha = (1.0 - depth * 0.5 + depth * 0.5 * wave).clamp(0.35, 1.0);
+                (0, alpha)
+            }
+            ElementIdleKind::Shimmer => {
+                let depth = (self.amplitude / 16.0).clamp(0.04, 0.25);
+                let alpha = (1.0 - depth * 0.5 + depth * 0.5 * wave).clamp(0.55, 1.0);
+                (0, alpha)
+            }
+        }
+    }
+}
+
+/// Overlay / scrim & toast theming (`[overlay]` in `scheme.toml`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayTheme {
+    pub scrim_color: Option<String>,
+    pub scrim_alpha: Option<f32>,
+    pub toast_bg: Option<String>,
+    pub toast_border: Option<String>,
+    pub toast_text: Option<String>,
+    pub toast_radius: Option<i32>,
+    pub toast_y: Option<i32>,
+}
+
+/// Screen anchor position for volume/brightness OSD bars (`[osd].position`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdPosition {
+    #[default]
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+}
+
+/// OSD pill theming (`[osd]` in `scheme.toml`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsdTheme {
+    pub position: OsdPosition,
+    pub bg: Option<String>,
+    pub track: Option<String>,
+    pub fill: Option<String>,
+    pub border: Option<String>,
+    pub text: Option<String>,
+    pub radius: Option<i32>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+}
+
+/// Modal / dialog card theming (`[dialog]` in `scheme.toml`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogTheme {
+    pub bg: Option<String>,
+    pub surface: Option<String>,
+    pub border: Option<String>,
+    pub divider: Option<String>,
+    pub title_color: Option<String>,
+    pub text_color: Option<String>,
+    pub radius: Option<i32>,
+    pub shadow: Option<f32>,
 }
 
 /// Verify that a theme asset relative path cannot escape the theme directory.
@@ -736,5 +1133,54 @@ align = "center"
         assert!(!is_safe_theme_asset_rel("../secret.png"));
         assert!(!is_safe_theme_asset_rel("assets/../../secret.png"));
         assert!(!is_safe_theme_asset_rel(r"C:\Windows\win.ini"));
+    }
+
+    #[test]
+    fn parses_motion_element_animations_and_overlay_themes() {
+        let raw = r##"
+version = 1
+
+[motion]
+page_transition = "fade"
+easing = "spring"
+duration_ms = 280
+cursor_glide = "spring"
+launch_transition = "crt"
+
+[[elements]]
+id = "hero"
+type = "media_stage"
+rect = [520, 96, 460, 520]
+enter = { kind = "slide_up", delay_ms = 40, duration_ms = 200, distance_px = 30 }
+focus = { kind = "glow", intensity = 0.6, lift_px = 6 }
+idle = { kind = "float", period_ms = 2000, amplitude = 5.0 }
+"##;
+        let layout: ThemeLayout = toml::from_str(raw).expect("motion layout should parse");
+        let motion = layout.motion.expect("motion block should be present");
+        assert_eq!(motion.page_transition, PageTransitionKind::Fade);
+        assert_eq!(motion.easing, EasingCurve::Spring);
+        assert_eq!(motion.effective_page_duration_ms(360), 280);
+        assert_eq!(motion.cursor_glide, CursorGlideMode::Spring);
+        assert_eq!(motion.launch_transition, LaunchTransitionPref::Crt);
+
+        let el = &layout.elements[0];
+        let enter = el.enter.expect("enter anim");
+        assert!(enter.is_active(100.0));
+        assert!(!enter.is_active(260.0));
+        let (_, dy0, a0) = enter.sample(10.0, EasingCurve::EaseOut);
+        assert_eq!(dy0, 30);
+        assert_eq!(a0, 0.0);
+        let (_, dy1, a1) = enter.sample(300.0, EasingCurve::EaseOut);
+        assert_eq!((dy1, a1), (0, 1.0));
+
+        let idle = el.idle.expect("idle anim");
+        let (idy, ialpha) = idle.sample(0.5);
+        assert_eq!(idy, 5);
+        assert!((ialpha - 1.0).abs() < 0.001);
+
+        assert!((EasingCurve::Linear.eval(0.5) - 0.5).abs() < 0.001);
+        assert!(EasingCurve::Snap.eval(0.5) > 0.9);
+        assert_eq!(EasingCurve::EaseInOut.eval(0.0), 0.0);
+        assert_eq!(EasingCurve::EaseInOut.eval(1.0), 1.0);
     }
 }

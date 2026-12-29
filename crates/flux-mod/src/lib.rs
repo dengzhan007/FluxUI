@@ -16,8 +16,11 @@ pub use fan::{
 };
 pub use flux_libretro::{FrameBlend, LcdResponse, VideoFilter};
 pub use layout::{
-    CategoryHighlightStyle, CoverMode, ElementKind, GradientDir, ImageFit, LayoutElement,
-    LayoutRect, ListStyle, SelectionStyle, TextAlign, ThemeLayout, is_safe_theme_asset_rel,
+    CategoryHighlightStyle, CoverMode, CursorGlideMode, DialogTheme, EasingCurve, ElementEnterAnim,
+    ElementEnterKind, ElementFocusAnim, ElementFocusKind, ElementIdleAnim, ElementIdleKind,
+    ElementKind, GradientDir, ImageFit, LaunchTransitionPref, LayoutElement, LayoutRect, ListStyle,
+    OsdPosition, OsdTheme, OverlayTheme, PageTransitionKind, SelectionStyle, TextAlign,
+    ThemeLayout, ThemeMotion, is_safe_theme_asset_rel,
 };
 pub use lua_sandbox::{
     ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
@@ -874,6 +877,12 @@ pub struct ThemeScheme {
     // Declarative free-layout engine (`layout.toml` or inline `[layout]` table)
     pub layout_file: Option<String>,
     pub layout: Option<ThemeLayout>,
+
+    // Phase 1 Full-Element Theme: global motion & overlay/OSD/dialog styling
+    pub motion: ThemeMotion,
+    pub overlay: OverlayTheme,
+    pub osd: OsdTheme,
+    pub dialog: DialogTheme,
 }
 
 impl ThemeScheme {
@@ -919,6 +928,10 @@ impl ThemeScheme {
             ui_sfx: true,
             layout_file: None,
             layout: None,
+            motion: ThemeMotion::default(),
+            overlay: OverlayTheme::default(),
+            osd: OsdTheme::default(),
+            dialog: DialogTheme::default(),
         }
     }
 
@@ -964,6 +977,10 @@ impl ThemeScheme {
             ui_sfx: true,
             layout_file: None,
             layout: None,
+            motion: ThemeMotion::default(),
+            overlay: OverlayTheme::default(),
+            osd: OsdTheme::default(),
+            dialog: DialogTheme::default(),
         }
     }
 
@@ -1013,6 +1030,14 @@ impl ThemeScheme {
             return global;
         }
         fallback_color
+    }
+
+    /// Return effective theme motion settings (`layout.motion` overrides `scheme.motion` when set).
+    pub fn effective_motion(&self) -> ThemeMotion {
+        self.layout
+            .as_ref()
+            .and_then(|l| l.motion)
+            .unwrap_or(self.motion)
     }
 
     pub fn clamped_font_scale(&self) -> f32 {

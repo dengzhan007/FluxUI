@@ -12,7 +12,9 @@
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W, blend_pixel};
 use flux_core::PlatformCategory;
-use flux_mod::AnimationSpeed;
+use flux_mod::{
+    AnimationSpeed, EasingCurve, LaunchTransitionPref, PageTransitionKind, ThemeMotion,
+};
 use std::time::Instant;
 
 /// Axis along which a page-turn transition slides.
@@ -31,6 +33,8 @@ pub struct PageTransitionState {
     /// `+1` = next platform/category (slides in from right/bottom), `-1` = previous (from left/top).
     pub dir: i8,
     pub axis: TransitionAxis,
+    pub kind: PageTransitionKind,
+    pub easing: EasingCurve,
     pub started_at: Instant,
     pub duration_ms: u32,
     /// ARGB accent color captured at the moment the transition started (supports mid-flight interruption).
@@ -130,13 +134,46 @@ impl PageTransitionState {
         speed: AnimationSpeed,
         now: Instant,
     ) -> Option<Self> {
-        let duration_ms = Self::duration_for(speed);
+        Self::new_at_with_motion(dir, axis, from_accent, speed, &ThemeMotion::default(), now)
+    }
+
+    pub fn new_with_motion(
+        dir: i8,
+        axis: TransitionAxis,
+        from_accent: u32,
+        speed: AnimationSpeed,
+        motion: &ThemeMotion,
+    ) -> Option<Self> {
+        Self::new_at_with_motion(dir, axis, from_accent, speed, motion, Instant::now())
+    }
+
+    pub fn new_at_with_motion(
+        dir: i8,
+        axis: TransitionAxis,
+        from_accent: u32,
+        speed: AnimationSpeed,
+        motion: &ThemeMotion,
+        now: Instant,
+    ) -> Option<Self> {
+        if motion.page_transition == PageTransitionKind::None {
+            return None;
+        }
+        let duration_ms = match (speed, motion.duration_ms) {
+            (AnimationSpeed::Off, _) => 0,
+            (AnimationSpeed::Full, Some(ms)) => ms.clamp(40, 1200),
+            (AnimationSpeed::Fast, Some(ms)) => {
+                ((ms.clamp(40, 1200) as f32) * 0.56).round().max(40.0) as u32
+            }
+            (s, None) => Self::duration_for(s),
+        };
         if duration_ms == 0 {
             return None;
         }
         Some(Self {
             dir: if dir < 0 { -1 } else { 1 },
             axis,
+            kind: motion.page_transition,
+            easing: motion.easing,
             started_at: now,
             duration_ms,
             from_accent,
@@ -158,9 +195,15 @@ impl PageTransitionState {
     /// Smooth blended quad/cubic ease-out remaining offset (`dir * max_px` at `t=0` -> `0` at `t=1`).
     /// Keeps mid-flight motion visibly legible across the full 360 ms window with a gentle zero-velocity landing.
     pub fn slide_offset_px(&self, progress: f32, max_px: f32) -> i32 {
-        let inv = 1.0 - progress.clamp(0.0, 1.0);
-        let inv2 = inv * inv;
-        let rem = 0.4 * inv2 + 0.6 * inv2 * inv;
+        let p = progress.clamp(0.0, 1.0);
+        let rem = match self.easing {
+            EasingCurve::EaseOut => {
+                let inv = 1.0 - p;
+                let inv2 = inv * inv;
+                0.4 * inv2 + 0.6 * inv2 * inv
+            }
+            curve => 1.0 - curve.eval(p),
+        };
         (self.dir as f32 * max_px * rem).round() as i32
     }
 
@@ -179,22 +222,38 @@ impl PageTransitionState {
 
     pub fn sample_at(&self, now: Instant, target_accent: u32) -> PageTransitionFrame {
         let p = self.progress_at(now);
-        if p >= 1.0 {
+        if p >= 1.0 || self.kind == PageTransitionKind::None {
             return PageTransitionFrame::resting(target_accent);
         }
-        let (list_dx, stage_dx, list_dy, stage_dy) = match self.axis {
-            TransitionAxis::Horizontal => (
-                self.slide_offset_px(p, Self::LIST_SLIDE_PX),
-                self.slide_offset_px(p, Self::STAGE_SLIDE_PX),
-                0,
-                0,
-            ),
-            TransitionAxis::Vertical => (
-                0,
-                0,
-                self.slide_offset_px(p, Self::VERTICAL_LIST_SLIDE_PX),
-                self.slide_offset_px(p, Self::VERTICAL_STAGE_SLIDE_PX),
-            ),
+        let (list_dx, stage_dx, list_dy, stage_dy, sweep_dir) = match self.kind {
+            PageTransitionKind::None => return PageTransitionFrame::resting(target_accent),
+            PageTransitionKind::Fade => (0, 0, 0, 0, 0),
+            PageTransitionKind::Zoom => {
+                let rem = (1.0 - self.easing.eval(p)).clamp(-0.15, 1.0);
+                (
+                    0,
+                    0,
+                    (14.0 * rem).round() as i32,
+                    (26.0 * rem).round() as i32,
+                    self.dir,
+                )
+            }
+            PageTransitionKind::Slide => match self.axis {
+                TransitionAxis::Horizontal => (
+                    self.slide_offset_px(p, Self::LIST_SLIDE_PX),
+                    self.slide_offset_px(p, Self::STAGE_SLIDE_PX),
+                    0,
+                    0,
+                    self.dir,
+                ),
+                TransitionAxis::Vertical => (
+                    0,
+                    0,
+                    self.slide_offset_px(p, Self::VERTICAL_LIST_SLIDE_PX),
+                    self.slide_offset_px(p, Self::VERTICAL_STAGE_SLIDE_PX),
+                    self.dir,
+                ),
+            },
         };
         PageTransitionFrame {
             active: true,
@@ -205,7 +264,7 @@ impl PageTransitionState {
             list_dy,
             stage_dy,
             content_alpha: Self::content_alpha(p),
-            sweep_dir: self.dir,
+            sweep_dir,
             sweep_progress: p,
         }
     }
@@ -271,6 +330,18 @@ impl LaunchTransitionStyle {
             | PlatformCategory::DiscConsole
             | PlatformCategory::Arcade
             | PlatformCategory::Ports => Self::Crt,
+        }
+    }
+
+    pub fn resolve_with_pref(
+        category: PlatformCategory,
+        pref: LaunchTransitionPref,
+    ) -> Option<Self> {
+        match pref {
+            LaunchTransitionPref::Auto => Some(Self::for_platform_category(category)),
+            LaunchTransitionPref::Crt => Some(Self::Crt),
+            LaunchTransitionPref::Lcd | LaunchTransitionPref::Fade => Some(Self::HandheldLcd),
+            LaunchTransitionPref::None => None,
         }
     }
 }
@@ -887,5 +958,62 @@ mod tests {
         let cy = SCREEN_H / 2;
         assert_ne!(canvas.pixels[(cy - 80) * SCREEN_W + cx], 0xFF00_0000);
         assert_eq!(canvas.pixels[cy * SCREEN_W + (cx - 120)], 0xFF00_0000);
+    }
+
+    #[test]
+    fn motion_config_controls_page_transition_and_launch_pref() {
+        let t0 = Instant::now();
+        let none_motion = ThemeMotion {
+            page_transition: PageTransitionKind::None,
+            ..ThemeMotion::default()
+        };
+        assert!(
+            PageTransitionState::new_at_with_motion(
+                1,
+                TransitionAxis::Horizontal,
+                0xFF11_2233,
+                AnimationSpeed::Full,
+                &none_motion,
+                t0,
+            )
+            .is_none()
+        );
+
+        let fade_motion = ThemeMotion {
+            page_transition: PageTransitionKind::Fade,
+            easing: EasingCurve::Linear,
+            duration_ms: Some(240),
+            ..ThemeMotion::default()
+        };
+        let st = PageTransitionState::new_at_with_motion(
+            1,
+            TransitionAxis::Horizontal,
+            0xFF11_2233,
+            AnimationSpeed::Full,
+            &fade_motion,
+            t0,
+        )
+        .expect("fade transition should start");
+        assert_eq!(st.duration_ms, 240);
+        let mid = st.sample_at(t0 + std::time::Duration::from_millis(120), 0xFFAA_BBCC);
+        assert!(mid.active);
+        assert_eq!(mid.list_dx, 0);
+        assert_eq!(mid.stage_dx, 0);
+        assert_eq!(mid.sweep_dir, 0);
+
+        assert_eq!(
+            LaunchTransitionStyle::resolve_with_pref(
+                PlatformCategory::Handheld,
+                LaunchTransitionPref::Crt
+            ),
+            Some(LaunchTransitionStyle::Crt)
+        );
+        assert_eq!(
+            LaunchTransitionStyle::resolve_with_pref(
+                PlatformCategory::CartConsole,
+                LaunchTransitionPref::None
+            ),
+            None
+        );
     }
 }
