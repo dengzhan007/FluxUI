@@ -1779,6 +1779,10 @@ impl Canvas {
         if max_w <= 0 {
             return false;
         }
+        if elapsed_secs < 0.0 {
+            self.draw_text_ellipsis(x, y, size, color, max_w, text);
+            return false;
+        }
         let tw = self.measure_text(size, text);
         if tw <= max_w {
             self.draw_text(x, y, size, color, max_w, text);
