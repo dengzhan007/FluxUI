@@ -537,9 +537,19 @@ fn render_frame_with_net_inner(
                         let cy = content_y + 24;
                         let cw = right_w - 24;
                         let ch = 370;
-                        canvas.draw_drop_shadow(cx, cy, cw, ch, theme.card_radius, theme.shadow_strength);
-                        canvas.fill_round_rect(cx, cy, cw, ch, theme.card_radius, card_bg);
-                        canvas.stroke_round_rect(cx, cy, cw, ch, theme.card_radius, hairline);
+                        draw_panel_surface(
+                            canvas,
+                            state,
+                            theme.frames.card.as_ref(),
+                            cx,
+                            cy,
+                            cw,
+                            ch,
+                            theme.card_radius,
+                            card_bg,
+                            hairline,
+                            theme.shadow_strength,
+                        );
                         canvas.fill_round_rect(cx + 28, cy + 28, 52, 6, 3, accent);
                         canvas.draw_text(cx + 28, cy + 56, theme.scaled_font(56), accent, 90, "📁");
                         canvas.draw_text_ellipsis(
@@ -883,9 +893,19 @@ fn render_frame_with_net_inner(
             let cy = content_y + 32;
             let cw = right_w - 48;
             let ch = 410;
-            canvas.draw_drop_shadow(cx, cy, cw, ch, theme.card_radius, theme.shadow_strength);
-            canvas.fill_round_rect(cx, cy, cw, ch, theme.card_radius, card_bg);
-            canvas.stroke_round_rect(cx, cy, cw, ch, theme.card_radius, hairline);
+            draw_panel_surface(
+                canvas,
+                state,
+                theme.frames.card.as_ref(),
+                cx,
+                cy,
+                cw,
+                ch,
+                theme.card_radius,
+                card_bg,
+                hairline,
+                theme.shadow_strength,
+            );
             canvas.fill_round_rect(cx + 28, cy + 28, 44, 6, 3, accent);
             canvas.draw_text(cx + 28, cy + 64, theme.scaled_font(36), page_txt_main, cw - 56, "FluxOS");
             canvas.draw_text_ellipsis(
@@ -4521,9 +4541,19 @@ fn render_platform_grid(
     let my = 46;
     let mw = 928;
     let mh = 676;
-    canvas.draw_drop_shadow(mx, my, mw, mh, card_radius, shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, card_radius, card_bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, card_radius, hairline);
+    draw_panel_surface(
+        canvas,
+        state,
+        theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref()),
+        mx,
+        my,
+        mw,
+        mh,
+        card_radius,
+        card_bg,
+        hairline,
+        shadow_strength,
+    );
 
     let title_sz = theme.scaled_font(32);
     let hint_sz = theme.scaled_font(21);
@@ -4568,21 +4598,30 @@ fn render_platform_grid(
             0xFF38_BDF8,
         );
 
-        let fill = if selected { pcol } else { surface };
-        if selected {
-            canvas.draw_drop_shadow(cx, cy, card_w, card_h, 12, shadow_strength * 0.55);
-        }
-        canvas.fill_round_rect(cx, cy, card_w, card_h, 12, fill);
         let (sel_title, sel_sub, sel_bar) = if color_luminance(pcol) < 165 {
             (0xFFFF_FFFF, 0xFFE2_E8F0, 0xFFFF_FFFF)
         } else {
             (0xFF0A_0D12, 0xFF1A_202C, 0xFF0A_0D12)
         };
-        if !selected {
-            canvas.stroke_round_rect(cx, cy, card_w, card_h, 12, hairline);
-            canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, pcol);
-        } else {
+        if selected {
+            canvas.draw_drop_shadow(cx, cy, card_w, card_h, 12, shadow_strength * 0.55);
+            canvas.fill_round_rect(cx, cy, card_w, card_h, 12, pcol);
             canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, sel_bar);
+        } else {
+            draw_panel_surface(
+                canvas,
+                state,
+                theme.frames.card.as_ref(),
+                cx,
+                cy,
+                card_w,
+                card_h,
+                12,
+                surface,
+                hairline,
+                0.0,
+            );
+            canvas.fill_round_rect(cx + 8, cy + 18, 4, card_h - 36, 2, pcol);
         }
 
         // Prefer real CC0 console PNG icon from /mnt/sdcard/PlatformIcons/<id>.png, else vector badge
