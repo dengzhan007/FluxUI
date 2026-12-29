@@ -1481,7 +1481,7 @@ pub fn run_ingame_loop_with_prewarm(
                     }
                     InputAction::BrightnessUp => {
                         state.adjust_brightness(5);
-                        hotkeys.consume_home_combo();
+                        hotkeys.consume_active_modifier_combo(joy, sys_btns);
                         if power_menu.open {
                             power_dirty = power_dirty.max(2);
                         } else if paused {
@@ -1490,7 +1490,7 @@ pub fn run_ingame_loop_with_prewarm(
                     }
                     InputAction::BrightnessDown => {
                         state.adjust_brightness(-5);
-                        hotkeys.consume_home_combo();
+                        hotkeys.consume_active_modifier_combo(joy, sys_btns);
                         if power_menu.open {
                             power_dirty = power_dirty.max(2);
                         } else if paused {
@@ -1815,6 +1815,7 @@ pub fn run_ingame_loop_with_prewarm(
                                 state.save_user_prefs();
                                 if hotkeys_changed {
                                     hotkeys.set_config(state.user_prefs.hotkeys.clone());
+                                    sdl.set_hotkey_modifiers(&state.user_prefs.hotkeys.modifiers);
                                 }
                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                 ingame_toast =
@@ -1862,6 +1863,7 @@ pub fn run_ingame_loop_with_prewarm(
                                 state.save_user_prefs();
                                 if out.hotkeys_changed {
                                     hotkeys.set_config(state.user_prefs.hotkeys.clone());
+                                    sdl.set_hotkey_modifiers(&state.user_prefs.hotkeys.modifiers);
                                 }
                                 trigger_sfx(state, audio, SfxKind::Toggle);
                             } else if out.closed {
@@ -4848,7 +4850,20 @@ fn render_hotkey_overview_submenu(
         ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
         ("切换 FPS 显示", format_hotkey_trigger(&cfg.toggle_fps, mods)),
         ("实时画面预览", format_hotkey_trigger(&cfg.shader_panel, mods)),
-        ("调节屏幕亮度", "HOME + 音量+ / 音量-".to_string()),
+        (
+            "调节屏幕亮度",
+            format!(
+                "{} + 音量+ / 音量-",
+                if mods.is_empty() {
+                    "HOME".to_string()
+                } else {
+                    mods.iter()
+                        .map(|b| button_label(*b))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                }
+            ),
+        ),
     ];
 
     let row_h = 35;
