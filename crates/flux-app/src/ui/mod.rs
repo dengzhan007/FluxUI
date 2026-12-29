@@ -4532,7 +4532,6 @@ fn launch_game_now_opts(
                 );
                 let bgm_t0 = Instant::now();
                 sync_theme_bgm(state, audio);
-                sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 0);
                 if std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1") {
                     eprintln!(
                         "FluxUI perf: post-exit sync_theme_bgm={:.2}ms",
@@ -4746,7 +4745,7 @@ fn launch_game_now_opts(
         .as_mut()
         .unwrap()
         .set_display_color(state.display_color_uniforms(None));
-    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::MenuAnim);
     state.selected_resume_cache = None;
     audio.resume();
     sync_theme_bgm(state, audio);
@@ -4766,6 +4765,9 @@ fn launch_game_now_opts(
             state.set_toast(format!("启动失败: {err}"));
         }
     }
+    // Flush stale emulator inputs before the main UI fades in; do not drain again after
+    // the transition so Menu/paging presses while the exit toast is visible take effect immediately.
+    sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 0);
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
         if let Some(launch_style) =
@@ -4783,7 +4785,7 @@ fn launch_game_now_opts(
             );
         }
     }
-    sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 400);
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     Ok(false)
 }
 
@@ -4892,11 +4894,15 @@ fn play_launch_transition_with_duration_ms_rotated(
     let mut last_frame = Instant::now();
     loop {
         let frame_t0 = Instant::now();
-        let dt_ms = frame_t0
+        let raw_dt_ms = frame_t0
             .duration_since(last_frame)
             .as_secs_f32()
-            .mul_add(1000.0, 0.0)
-            .clamp(0.0, 33.4);
+            .mul_add(1000.0, 0.0);
+        let dt_ms = if matches!(dir, LaunchTransitionDir::ExitGame) {
+            raw_dt_ms.max(0.0)
+        } else {
+            raw_dt_ms.clamp(0.0, 33.4)
+        };
         last_frame = frame_t0;
         elapsed_ms += dt_ms;
         let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
@@ -4955,7 +4961,7 @@ fn finish_ingame_return(
 ) {
     let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
     let ret_t0 = Instant::now();
-    let _ = sdl.poll_actions(axis_state);
+    sdl.drain_inputs(axis_state, 0);
     sdl.set_display_color(state.display_color_uniforms(None));
     state.selected_resume_cache = None;
     state.last_activity = Instant::now();
@@ -4993,11 +4999,11 @@ fn finish_ingame_return(
         }
     }
     let drop_ms = drop_t0.elapsed().as_secs_f32() * 1000.0;
-    // Keep full game clocks during core unload & play-stats save; drop to Menu PowerSave afterward.
-    let perf_t0 = Instant::now();
-    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
-    let perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
+    // Keep MenuAnim clocks through the exit transition so it finishes on time without
+    // stalling; drop to Menu PowerSave only after the transition completes, and avoid
+    // draining fresh post-exit inputs (confirm_guard already prevents accidental A re-launch).
     let anim_t0 = Instant::now();
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::MenuAnim);
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
         if let Some(launch_style) =
@@ -5015,7 +5021,9 @@ fn finish_ingame_return(
             );
         }
     }
-    sdl.drain_inputs(axis_state, 400);
+    let perf_t0 = Instant::now();
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    let perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
     if bench_fps {
         eprintln!(
             "FluxUI perf: finish_ingame_return total={:.2}ms (stats={stats_ms:.2}ms drop={drop_ms:.2}ms perf_menu={perf_ms:.2}ms exit_anim={:.2}ms)",
