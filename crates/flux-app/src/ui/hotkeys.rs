@@ -201,6 +201,15 @@ impl HotkeyStateMachine {
         }
     }
 
+    /// Mark physical `HOME` as consumed by a hardware-level combo (e.g. `HOME + Vol+/Vol-`
+    /// screen brightness adjustment) so releasing `HOME` does not fire `SuspendHome`.
+    pub fn consume_home_combo(&mut self) {
+        let idx = hotkey_button_index(HotkeyButton::Home);
+        self.combo_consumed[idx] = true;
+        self.long_fired[idx] = true;
+        self.masked_until_release[idx] = true;
+    }
+
     fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 13] {
         [
             (HotkeyCommand::PauseMenu, self.config.pause_menu.clone()),
@@ -809,6 +818,35 @@ mod tests {
             JoypadState::default(),
             SystemButtons::default(),
             t0 + Duration::from_millis(280),
+        );
+        assert_eq!(u4.commands, vec![HotkeyCommand::SuspendHome]);
+    }
+
+    #[test]
+    fn consume_home_combo_suppresses_suspend_on_release() {
+        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
+        let t0 = Instant::now();
+        let home_held = SystemButtons {
+            back: false,
+            home: true,
+        };
+        let u1 = sm.update(JoypadState::default(), home_held, t0);
+        assert!(u1.commands.is_empty());
+        // Simulate HOME + Vol+ brightness combo handled at InputAction layer.
+        sm.consume_home_combo();
+        let u2 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t0 + Duration::from_millis(80),
+        );
+        assert!(u2.commands.is_empty());
+
+        // Subsequent plain HOME short-press still works normally.
+        let _ = sm.update(JoypadState::default(), home_held, t0 + Duration::from_millis(160));
+        let u4 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t0 + Duration::from_millis(240),
         );
         assert_eq!(u4.commands, vec![HotkeyCommand::SuspendHome]);
     }
