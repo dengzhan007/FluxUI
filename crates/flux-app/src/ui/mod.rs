@@ -1311,7 +1311,10 @@ pub fn run_ui(
         } else {
             0.0
         };
-        if (y_prog - state.y_hold_progress).abs() > 0.01 {
+        if y_prog == 0.0 && state.y_hold_progress > 0.0 {
+            state.y_hold_progress = 0.0;
+            dirty_frames = dirty_frames.max(2);
+        } else if (y_prog - state.y_hold_progress).abs() > 0.01 {
             state.y_hold_progress = y_prog;
             dirty_frames = dirty_frames.max(1);
         }

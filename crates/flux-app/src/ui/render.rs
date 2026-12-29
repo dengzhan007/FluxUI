@@ -1003,8 +1003,8 @@ fn render_frame_with_net_inner(
         canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 12, toast_sz, t_text, box_w - 24, msg);
     }
 
-    // Long-press Y hold progress pill on main screen
-    if state.y_hold_progress > 0.08
+    // Long-press Y hold progress pill on main screen (deadzone handled by YButtonTracker)
+    if state.y_hold_progress > 0.0
         && !state.sys_menu.open
         && !state.power_menu.open
         && !state.show_grid
