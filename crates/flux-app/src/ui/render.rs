@@ -1043,6 +1043,8 @@ fn render_frame_with_net_inner(
     // Determine active overlay key for popup animation transform (applied to topmost overlay only).
     let top_overlay_key: u16 = if state.power_menu.open {
         12
+    } else if state.trigger_test_modal.is_some() {
+        14
     } else if state.bios_alert_modal.is_some() {
         13
     } else if state.emmc_hook_modal.is_some() {
@@ -1316,6 +1318,51 @@ fn render_frame_with_net_inner(
             sys.battery_pct,
             system_accent,
         );
+        canvas.reset_draw_transform();
+    }
+
+    // 7.9. Smooth Exit Animation for Closing Menus/Overlays (non-blocking reverse slide+fade)
+    if top_overlay_key == 0 && state.closing_overlay_key != 0 && pop_alpha > 0.004 {
+        canvas.set_draw_transform(pop_dy, pop_alpha);
+        match state.closing_overlay_key {
+            1 => render_platform_grid(
+                canvas,
+                &theme,
+                state,
+                card_bg,
+                surface,
+                txt_main,
+                txt_subtle,
+                hairline,
+                theme.shadow_strength,
+                theme.card_radius,
+                is_light,
+            ),
+            2 => render_system_menu(
+                canvas,
+                &theme,
+                state,
+                sys,
+                net,
+                card_bg,
+                surface,
+                badge_bg,
+                txt_main,
+                txt_subtle,
+                system_accent,
+                divider,
+                hairline,
+                is_light,
+            ),
+            12 => render_power_menu_modal(
+                canvas,
+                &theme,
+                state.power_menu.selected_idx,
+                sys.battery_pct,
+                system_accent,
+            ),
+            _ => {}
+        }
         canvas.reset_draw_transform();
     }
 
