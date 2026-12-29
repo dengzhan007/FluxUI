@@ -361,8 +361,9 @@ pub fn read_sounds_preset(sounds_dir: &Path) -> SfxPreset {
     }
 }
 
-/// Fast FNV-1a fingerprint over `<sounds_dir>/preset.txt` and `<sounds_dir>/<kind>.wav` metadata.
-fn compute_sounds_fingerprint(sounds_dir: &Path) -> u64 {
+/// Fast FNV-1a fingerprint over `<sounds_dir>/preset.txt` and custom SFX metadata
+/// in both global `sounds_dir` and optional active theme `theme_sfx_dir`.
+fn compute_sounds_fingerprint(sounds_dir: &Path, theme_sfx_dir: Option<&Path>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
@@ -390,20 +391,42 @@ fn compute_sounds_fingerprint(sounds_dir: &Path) -> u64 {
 
     stat_file(sounds_dir.join("preset.txt"), 0x100);
     for (idx, kind) in SfxKind::ALL.iter().enumerate() {
-        stat_file(sounds_dir.join(format!("{}.wav", kind.key())), idx as u64 + 1);
+        for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
+            stat_file(
+                sounds_dir.join(format!("{}.{ext}", kind.key())),
+                ((idx as u64 + 1) << 4) | ext_idx as u64,
+            );
+        }
+    }
+    if let Some(tdir) = theme_sfx_dir {
+        mix(&mut hash, 0x200);
+        for b in tdir.to_string_lossy().as_bytes() {
+            mix(&mut hash, *b as u64);
+        }
+        for (idx, kind) in SfxKind::ALL.iter().enumerate() {
+            for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
+                stat_file(
+                    tdir.join(format!("{}.{ext}", kind.key())),
+                    0x200 | ((idx as u64 + 1) << 4) | ext_idx as u64,
+                );
+            }
+        }
+    } else {
+        mix(&mut hash, 0x2FF);
     }
     hash
 }
 
 /// Non-blocking audio engine with lazy open, idle auto-suspend (prevents RK817 amp hiss),
-/// live custom SFX hot-reload from `/mnt/sdcard/Sounds/`, graceful silent fallback,
-/// and emulator handoff release/resume.
+/// live custom SFX hot-reload from `/mnt/sdcard/Sounds/` and active theme `sfx/`,
+/// graceful silent fallback, and emulator handoff release/resume.
 pub struct AudioEngine {
     enabled: bool,
     mixer: Arc<Mutex<MixerState>>,
     backend: Option<SdlAudioBackend>,
     last_activity: Option<Instant>,
     sounds_dir: PathBuf,
+    theme_sfx_dir: Option<PathBuf>,
     sfx_fingerprint: u64,
     sfx_last_check: Instant,
 }
@@ -417,8 +440,8 @@ impl AudioEngine {
 
     pub fn open_with_sounds_dir(enabled: bool, sounds_dir: PathBuf) -> Self {
         let preset = read_sounds_preset(&sounds_dir);
-        let bank = SfxBank::load(preset, Some(&sounds_dir));
-        let fp = compute_sounds_fingerprint(&sounds_dir);
+        let bank = SfxBank::load_layered(preset, Some(&sounds_dir), None);
+        let fp = compute_sounds_fingerprint(&sounds_dir, None);
         let mixer = Arc::new(Mutex::new(MixerState::new_with_sfx(bank)));
         Self {
             enabled,
@@ -426,6 +449,7 @@ impl AudioEngine {
             backend: None,
             last_activity: None,
             sounds_dir,
+            theme_sfx_dir: None,
             sfx_fingerprint: fp,
             sfx_last_check: Instant::now(),
         }
@@ -443,22 +467,37 @@ impl AudioEngine {
         self.enabled && self.backend.is_some()
     }
 
-    /// Hot-reload the UI SFX bank from a procedural preset plus optional custom WAV overrides in `sounds_dir`.
+    /// Hot-reload the UI SFX bank from a procedural preset, global `sounds_dir`, and active `theme_sfx_dir`.
     pub fn reload_sfx(&mut self, preset: SfxPreset, sounds_dir: &Path) {
-        let bank = SfxBank::load(preset, Some(sounds_dir));
+        let bank = SfxBank::load_layered(preset, Some(sounds_dir), self.theme_sfx_dir.as_deref());
         if let Ok(mut guard) = self.mixer.lock() {
             guard.sfx = bank;
             guard.voices = [None; MAX_VOICES];
         }
     }
 
-    /// Lightweight throttled check on `sounds_dir` so Web UI SFX preset/WAV edits take effect live.
+    /// Switch the active theme SFX override directory (e.g., `<theme_root>/sfx/`).
+    /// Reloads the SFX bank immediately when the path changes.
+    pub fn set_theme_sfx_dir(&mut self, dir: Option<PathBuf>) {
+        if self.theme_sfx_dir == dir {
+            return;
+        }
+        self.theme_sfx_dir = dir;
+        self.sfx_fingerprint =
+            compute_sounds_fingerprint(&self.sounds_dir, self.theme_sfx_dir.as_deref());
+        self.sfx_last_check = Instant::now();
+        let preset = read_sounds_preset(&self.sounds_dir);
+        let sdir = self.sounds_dir.clone();
+        self.reload_sfx(preset, &sdir);
+    }
+
+    /// Lightweight throttled check on `sounds_dir` and `theme_sfx_dir` so edits take effect live.
     pub fn check_sfx_hot_reload(&mut self, force: bool) -> bool {
         if !force && self.sfx_last_check.elapsed() < SFX_WATCH_INTERVAL {
             return false;
         }
         self.sfx_last_check = Instant::now();
-        let fp = compute_sounds_fingerprint(&self.sounds_dir);
+        let fp = compute_sounds_fingerprint(&self.sounds_dir, self.theme_sfx_dir.as_deref());
         if fp == self.sfx_fingerprint {
             return false;
         }
@@ -822,6 +861,18 @@ mod tests {
         assert!(engine.check_sfx_hot_reload(true));
         let tick_len = engine.mixer.lock().unwrap().sfx.samples(SfxKind::Tick).len();
         assert_eq!(tick_len, 4);
+
+        let theme_sfx = dir.join("theme_sfx");
+        std::fs::create_dir_all(&theme_sfx).unwrap();
+        let theme_tick = encode_mono_wav(&[0.5, -0.5, 0.5, -0.5, 0.25, -0.25]);
+        std::fs::write(theme_sfx.join("tick.wav"), &theme_tick).unwrap();
+        engine.set_theme_sfx_dir(Some(theme_sfx.clone()));
+        let tick_len_theme = engine.mixer.lock().unwrap().sfx.samples(SfxKind::Tick).len();
+        assert_eq!(tick_len_theme, 6);
+
+        engine.set_theme_sfx_dir(None);
+        let tick_len_reverted = engine.mixer.lock().unwrap().sfx.samples(SfxKind::Tick).len();
+        assert_eq!(tick_len_reverted, 4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
