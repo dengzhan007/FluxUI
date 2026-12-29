@@ -6996,6 +6996,7 @@ mod tests {
         let catalog = PlatformCatalog::from_toml_str(include_str!("../../../../config/platforms.toml"))
             .expect("valid platforms.toml");
         let mut state = AppState::new_for_snapshot(catalog);
+        state.user_prefs.dynamic_bg_shader = Some(flux_mod::BgShaderPreset::None);
         let mut canvas = Canvas::new();
         let sys = SystemStatus::snapshot_mock();
         let target_accent = parse_hex_color(&state.resolved_accent_hex(), 0xFF38_BDF8);
