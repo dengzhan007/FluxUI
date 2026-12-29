@@ -17,8 +17,9 @@ use flux_core::{
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
-    AccentColorMode, AnimationSpeed, BrowseMode, DiscoveredCoreMod, LedBgmMode, LedColorSource,
-    LedEffect, ListStyle, LoadedTheme, ThemeScheme, UserPrefs, cycle_led_custom_color,
+    AccentColorMode, AnimationSpeed, BlueLightFilter, BrowseMode, DiscoveredCoreMod, LedBgmMode,
+    LedColorSource, LedEffect, ListStyle, LoadedTheme, ThemeScheme, UserPrefs,
+    cycle_led_custom_color,
     default_fonts_dir, default_mods_roots,
     default_wallpapers_dir, discover_all_core_mods, discover_fonts, discover_themes,
     BUILTIN_ALT_CORE_MOD_ID,
@@ -1809,7 +1810,10 @@ impl AppState {
     }
 
     /// Resolve active UI accent color hex (`#RRGGBB`) honoring Web-managed `accent_mode`.
+    /// For joystick-LED-linked modes (`FollowLed` / `FollowPlatform`), applies ratio-preserving
+    /// inverse compensation against `blue_light` so accents stay true to the physical LED ring.
     pub fn resolved_accent_hex(&self) -> String {
+        let bl = self.user_prefs.display_color.blue_light;
         match self.user_prefs.accent_mode {
             AccentColorMode::Custom => self
                 .user_prefs
@@ -1825,9 +1829,12 @@ impl AppState {
             AccentColorMode::FollowLed => {
                 let color = self.active_led_color();
                 let default_hex = flux_led::led_preset_hex(color);
-                self.user_prefs.effective_led_preset_hex(color, default_hex)
+                let hex = self.user_prefs.effective_led_preset_hex(color, default_hex);
+                compensate_hex_for_blue_light(&hex, bl)
             }
-            AccentColorMode::FollowPlatform => self.active_platform_color().0.to_string(),
+            AccentColorMode::FollowPlatform => {
+                compensate_hex_for_blue_light(self.active_platform_color().0, bl)
+            }
         }
     }
 
@@ -3520,6 +3527,34 @@ pub fn run_emmc_hook_action(action: &str) -> Result<String, String> {
     }
 }
 
+/// Ratio-preserving inverse pre-compensation for `UI_FRAGMENT_SHADER_SRC`'s multiplicative
+/// `blue_light` tint so joystick-LED-calibrated accent colors keep their exact hue across
+/// eye-care tiers without clipping channels or adding any GPU shader cost.
+pub fn compensate_hex_for_blue_light(hex: &str, blue_light: BlueLightFilter) -> String {
+    let tint = blue_light.rgb_tint();
+    if (tint[0] - 1.0).abs() < 1e-4
+        && (tint[1] - 1.0).abs() < 1e-4
+        && (tint[2] - 1.0).abs() < 1e-4
+    {
+        return hex.to_string();
+    }
+    let Some(rgb) = flux_mod::normalize_hex_color(hex) else {
+        return hex.to_string();
+    };
+    let r = u8::from_str_radix(&rgb[1..3], 16).unwrap_or(0) as f32 / 255.0;
+    let g = u8::from_str_radix(&rgb[3..5], 16).unwrap_or(0) as f32 / 255.0;
+    let b = u8::from_str_radix(&rgb[5..7], 16).unwrap_or(0) as f32 / 255.0;
+    let cr = r / tint[0].max(1e-3);
+    let cg = g / tint[1].max(1e-3);
+    let cb = b / tint[2].max(1e-3);
+    let max_c = cr.max(cg).max(cb);
+    let scale = if max_c > 1.0 { 1.0 / max_c } else { 1.0 };
+    let fr = (cr * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    let fg = (cg * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    let fb = (cb * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{fr:02X}{fg:02X}{fb:02X}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3857,6 +3892,57 @@ mod tests {
             flux_led::led_preset_hex(state.active_led_color())
         );
         assert_eq!(state.accent_mode_label(), "跟随摇杆灯");
+    }
+
+    #[test]
+    fn compensate_hex_for_blue_light_preserves_hue_and_off_brightness() {
+        // Off is an exact identity, keeping non-max colors like cyan #00D2D2 intact.
+        assert_eq!(
+            compensate_hex_for_blue_light("#00D2D2", BlueLightFilter::Off),
+            "#00D2D2"
+        );
+        assert_eq!(
+            compensate_hex_for_blue_light("#FF0000", BlueLightFilter::Strong),
+            "#FF0000"
+        );
+
+        // Under Light ([1.0, 0.94, 0.84]), cyan #00D2D2 has headroom so shader output matches exactly.
+        let light_cyan = compensate_hex_for_blue_light("#00D2D2", BlueLightFilter::Light);
+        let t_l = BlueLightFilter::Light.rgb_tint();
+        let lr = u8::from_str_radix(&light_cyan[1..3], 16).unwrap() as f32 * t_l[0];
+        let lg = u8::from_str_radix(&light_cyan[3..5], 16).unwrap() as f32 * t_l[1];
+        let lb = u8::from_str_radix(&light_cyan[5..7], 16).unwrap() as f32 * t_l[2];
+        assert!(lr < 1.0);
+        assert!((lg - 210.0).abs() <= 1.5, "lg={lg}");
+        assert!((lb - 210.0).abs() <= 1.5, "lb={lb}");
+
+        // Under Medium ([1.0, 0.87, 0.70]) and Strong ([1.0, 0.78, 0.54]), channel ratios stay exact.
+        for tier in [BlueLightFilter::Medium, BlueLightFilter::Strong] {
+            let comp = compensate_hex_for_blue_light("#007AFF", tier);
+            let t = tier.rgb_tint();
+            let g = u8::from_str_radix(&comp[3..5], 16).unwrap() as f32 * t[1];
+            let b = u8::from_str_radix(&comp[5..7], 16).unwrap() as f32 * t[2];
+            let ratio = g / b;
+            let expected = 122.0 / 255.0;
+            assert!(
+                (ratio - expected).abs() < 0.015,
+                "tier={tier:?} comp={comp} ratio={ratio} expected={expected}"
+            );
+        }
+
+        // FollowLed / FollowPlatform compensate, while Custom stays untouched.
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.user_prefs.display_color.blue_light = BlueLightFilter::Medium;
+        state.user_prefs.accent_mode = AccentColorMode::FollowLed;
+        let expected_led = compensate_hex_for_blue_light(
+            flux_led::led_preset_hex(state.active_led_color()),
+            BlueLightFilter::Medium,
+        );
+        assert_eq!(state.resolved_accent_hex(), expected_led);
+
+        state.user_prefs.accent_mode = AccentColorMode::Custom;
+        state.user_prefs.accent_color = Some("#007AFF".into());
+        assert_eq!(state.resolved_accent_hex(), "#007AFF");
     }
 
     #[test]

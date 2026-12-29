@@ -368,15 +368,17 @@ pub fn color_to_breath_mode(name: &str) -> &'static str {
     }
 }
 
+/// Hardware-calibrated default UI accent hex values matching Pocket AIS's 7 fixed
+/// joystick LED presets under `blue_light = "off"`.
 pub fn led_preset_hex(name: &str) -> &'static str {
     match name {
-        "red" => "#EF4444",
-        "yellow" => "#FACC15",
-        "green" => "#22C55E",
-        "cyan" => "#06B6D4",
-        "blue" => "#3B82F6",
-        "magenta" => "#D946EF",
-        _ => "#F8FAFC",
+        "red" => "#FF0000",
+        "yellow" => "#FFE814",
+        "green" => "#1DFF35",
+        "cyan" => "#00D2D2",
+        "blue" => "#007AFF",
+        "magenta" => "#FF40B9",
+        _ => "#F0F3FF",
     }
 }
 
@@ -625,5 +627,17 @@ mod tests {
         assert_eq!(&buf[..n4], b"mode cyan");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn led_preset_hex_matches_calibrated_pocket_ais_defaults() {
+        assert_eq!(led_preset_hex("red"), "#FF0000");
+        assert_eq!(led_preset_hex("yellow"), "#FFE814");
+        assert_eq!(led_preset_hex("green"), "#1DFF35");
+        assert_eq!(led_preset_hex("cyan"), "#00D2D2");
+        assert_eq!(led_preset_hex("blue"), "#007AFF");
+        assert_eq!(led_preset_hex("magenta"), "#FF40B9");
+        assert_eq!(led_preset_hex("white"), "#F0F3FF");
+        assert_eq!(led_preset_hex("unknown"), "#F0F3FF");
     }
 }
