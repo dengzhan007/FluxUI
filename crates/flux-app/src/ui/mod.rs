@@ -843,7 +843,10 @@ pub fn run_ui(
             );
             boot_timing.mark_crossfade();
         } else {
-            sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
+            sdl_slot
+                .as_mut()
+                .unwrap()
+                .present_with_dynamic_bg(&canvas.pixels, state.dynamic_bg_uniforms(Instant::now()))?;
             boot_timing.mark_first_present();
         }
         boot_fx::trace_display_state(
@@ -1392,6 +1395,9 @@ pub fn run_ui(
         if state.has_active_theme_idle_or_enter_anim(Instant::now()) {
             animating = true;
         }
+        if state.tick_dynamic_bg(Instant::now()) {
+            dirty_frames = dirty_frames.max(1);
+        }
         if !state.sys_menu.open
             && !state.power_menu.open
             && state.info_modal.is_none()
@@ -1454,7 +1460,10 @@ pub fn run_ui(
                 menu_open_render_ms = s1.duration_since(s0).as_secs_f32() * 1000.0;
             }
             let pres_t0 = Instant::now();
-            sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
+            sdl_slot
+                .as_mut()
+                .unwrap()
+                .present_with_dynamic_bg(&canvas.pixels, state.dynamic_bg_uniforms(pres_t0))?;
             if bench_fps {
                 if let Some((ret_t0, ref mut frame_logged)) = post_exit_diag {
                     if !*frame_logged {
