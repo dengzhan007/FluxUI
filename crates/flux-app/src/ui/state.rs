@@ -799,6 +799,13 @@ pub struct SuspendedGameBadge {
     pub cover_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicBgTick {
+    None,
+    ShaderOnly,
+    AnimatedImage,
+}
+
 pub struct AppState {
     pub catalog: PlatformCatalog,
     pub libraries: Vec<PlatformLibrary>,
@@ -2622,21 +2629,25 @@ impl AppState {
             .resolve_user_font_path()
             .or_else(|| loaded.resolved_font_path());
         canvas.set_custom_font(font_path.as_deref());
-        self.bg_image = loaded
-            .resolved_background_path()
-            .and_then(|p| load_png(&p));
-        self.animated_bg = loaded
-            .resolve_animated_bg_path()
-            .and_then(|(path, require_multi_frame)| {
-                crate::anim_bg::AnimatedBg::load_from_file(&path, require_multi_frame)
-            });
+        // Release old decoded background/theme assets BEFORE decoding the replacement so
+        // hot-reloading a large GIF/APNG or switching animation_speed never double-buffers
+        // two ~36 MiB frame sets simultaneously in RAM.
+        let bg_path = loaded.resolved_background_path();
+        let anim_spec = loaded.resolve_animated_bg_path();
+        self.bg_image = None;
+        self.animated_bg = None;
+        self.theme_asset_cache.clear();
+        self.theme_phase2_warmed = false;
+        self.bg_cache.clear();
+
+        self.bg_image = bg_path.and_then(|p| load_png(&p));
+        self.animated_bg = anim_spec.and_then(|(path, require_multi_frame)| {
+            crate::anim_bg::AnimatedBg::load_from_file(&path, require_multi_frame)
+        });
         self.animated_bg_frame = 0;
         let now = Instant::now();
         self.dynamic_bg_epoch = now;
         self.dynamic_bg_last_tick = now;
-        self.theme_asset_cache.clear();
-        self.theme_phase2_warmed = false;
-        self.bg_cache.clear();
     }
 
     /// Returns `true` when the active theme requests a GPU dynamic background shader
@@ -2701,27 +2712,29 @@ impl AppState {
         }
     }
 
-    /// Advance dynamic background timing (GLES2 shader cadence or GIF/APNG frame index).
-    /// Returns `true` when a new frame should be presented. Guaranteed `false` (0% idle CPU)
-    /// when disabled or when `AnimationSpeed::Off`.
-    pub fn tick_dynamic_bg(&mut self, now: Instant) -> bool {
+    /// Advance dynamic background timing (GLES2 shader cadence or GIF/APNG frame index)
+    /// and distinguish GPU shader-only ticks (which can reuse the cached VRAM UI texture
+    /// with zero CPU `render_frame`) from animated image frame flips (which need a CPU blit).
+    pub fn tick_dynamic_bg_kind(&mut self, now: Instant) -> DynamicBgTick {
         if self.effective_anim_speed() == AnimationSpeed::Off {
             self.animated_bg_frame = 0;
-            return false;
+            return DynamicBgTick::None;
         }
         let bg = self.theme().effective_background();
         if bg.shader.is_active() {
             let fps = bg.effective_shader_fps() as u64;
-            let interval = Duration::from_millis((1000 / fps.max(1)).max(16));
+            // Subtract 2ms slack so 30 FPS (31ms) aligns cleanly with 2x16.6ms VSync ticks
+            // instead of slipping to 3x16ms (~20 FPS) under idle delay(16).
+            let interval = Duration::from_millis((1000 / fps.max(1)).saturating_sub(2).max(15));
             if now.saturating_duration_since(self.dynamic_bg_last_tick) >= interval {
                 self.dynamic_bg_last_tick = now;
-                return true;
+                return DynamicBgTick::ShaderOnly;
             }
-            return false;
+            return DynamicBgTick::None;
         }
         if let Some(anim) = self.animated_bg.as_ref() {
             if anim.frame_count() <= 1 {
-                return false;
+                return DynamicBgTick::None;
             }
             let fps_cap = bg.effective_anim_image_fps();
             let elapsed_ms = now
@@ -2731,10 +2744,17 @@ impl AppState {
             if next_frame != self.animated_bg_frame {
                 self.animated_bg_frame = next_frame;
                 self.dynamic_bg_last_tick = now;
-                return true;
+                return DynamicBgTick::AnimatedImage;
             }
         }
-        false
+        DynamicBgTick::None
+    }
+
+    /// Advance dynamic background timing (GLES2 shader cadence or GIF/APNG frame index).
+    /// Returns `true` when a new frame should be presented. Guaranteed `false` (0% idle CPU)
+    /// when disabled or when `AnimationSpeed::Off`.
+    pub fn tick_dynamic_bg(&mut self, now: Instant) -> bool {
+        self.tick_dynamic_bg_kind(now) != DynamicBgTick::None
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {

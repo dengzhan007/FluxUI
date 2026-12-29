@@ -33,6 +33,23 @@ fn div255(v: u32) -> u32 {
     (v + 1 + (v >> 8)) >> 8
 }
 
+const RECIP_U22: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    let mut d = 1usize;
+    while d < 256 {
+        lut[d] = ((1u32 << 22) + (d as u32 / 2)) / d as u32;
+        d += 1;
+    }
+    lut
+};
+
+/// Fast rounded integer division `round(num / den)` for `1 <= den <= 255` and `num <= 255 * den`,
+/// avoiding slow hardware `udiv` inside per-pixel alpha-compositing loops on Cortex-A53.
+#[inline(always)]
+fn div_by_u8(num: u32, den: u32) -> u32 {
+    ((num * RECIP_U22[den as usize] + (1 << 21)) >> 22).min(255)
+}
+
 #[inline(always)]
 pub fn blend_pixel(dst: u32, src: u32) -> u32 {
     let a = (src >> 24) & 0xFF;
@@ -59,9 +76,9 @@ pub fn blend_pixel(dst: u32, src: u32) -> u32 {
     if out_a == 0 {
         return 0;
     }
-    let r = (((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * da_inv) / out_a;
-    let g = (((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * da_inv) / out_a;
-    let b = ((src & 0xFF) * a + (dst & 0xFF) * da_inv) / out_a;
+    let r = div_by_u8(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * da_inv, out_a);
+    let g = div_by_u8(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * da_inv, out_a);
+    let b = div_by_u8((src & 0xFF) * a + (dst & 0xFF) * da_inv, out_a);
     (out_a << 24) | (r << 16) | (g << 8) | b
 }
 
@@ -331,6 +348,10 @@ pub struct Canvas {
     draw_y_offset: i32,
     /// Optional scoped alpha multiplier `0..=255` applied to modal/OSD draw calls (255 when inactive).
     draw_alpha_mul: u8,
+    /// `true` when the canvas was cleared transparent for GPU dynamic background shader
+    /// compositing; `false` on standard opaque frames so hot pixel loops stay branchless
+    /// and LLVM NEON auto-vectorizable at 60 FPS on RK3562.
+    pub alpha_mode: bool,
 }
 
 impl Canvas {
@@ -352,6 +373,7 @@ impl Canvas {
     /// can render underneath alpha-composited UI elements.
     pub fn clear_transparent(&mut self) {
         self.pixels.fill(0);
+        self.alpha_mode = true;
     }
 
     #[inline]
@@ -402,6 +424,7 @@ impl Canvas {
             glyph_cache: HashMap::with_capacity(512),
             draw_y_offset: 0,
             draw_alpha_mul: 255,
+            alpha_mode: false,
         };
         canvas.rebuild_fallback_fonts();
         canvas.prewarm_boot_glyphs(extra_boot_text);
@@ -655,6 +678,7 @@ impl Canvas {
     }
 
     pub fn clear_gradient(&mut self, top: u32, bottom: u32) {
+        self.alpha_mode = false;
         let tr = ((top >> 16) & 0xFF) as i32;
         let tg = ((top >> 8) & 0xFF) as i32;
         let tb = (top & 0xFF) as i32;
@@ -756,7 +780,17 @@ impl Canvas {
 
     /// Fast black-shadow darken blend (src RGB = 0, so only dst * inv_a).
     #[inline(always)]
-    fn darken_span(slice: &mut [u32], inv: u32) {
+    fn darken_span(slice: &mut [u32], inv: u32, alpha_mode: bool) {
+        if !alpha_mode {
+            for dst in slice.iter_mut() {
+                let d = *dst;
+                let r = div255(((d >> 16) & 0xFF) * inv);
+                let g = div255(((d >> 8) & 0xFF) * inv);
+                let b = div255((d & 0xFF) * inv);
+                *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+            return;
+        }
         let sa = 255 - inv;
         for dst in slice.iter_mut() {
             let d = *dst;
@@ -770,13 +804,13 @@ impl Canvas {
                 *dst = sa << 24;
             } else {
                 let da_inv = div255(da * inv);
-                let out_a = sa + da_inv;
+                let out_a = (sa + da_inv).min(255);
                 if out_a == 0 {
                     *dst = 0;
                 } else {
-                    let r = (((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
-                    let g = (((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
-                    let b = ((d & 0xFF) * da_inv + out_a / 2) / out_a;
+                    let r = div_by_u8(((d >> 16) & 0xFF) * da_inv, out_a);
+                    let g = div_by_u8(((d >> 8) & 0xFF) * da_inv, out_a);
+                    let b = div_by_u8((d & 0xFF) * da_inv, out_a);
                     *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
                 }
             }
@@ -845,16 +879,18 @@ impl Canvas {
                 }
                 let row = py as usize * SCREEN_W;
                 if has_cut && py >= cut_y0 && py < cut_y1 {
+                    let alpha_mode = self.alpha_mode;
                     if sx0 < cut_x0 {
                         let end = sx1.min(cut_x0);
-                        Self::darken_span(&mut self.pixels[row + sx0..row + end], inv);
+                        Self::darken_span(&mut self.pixels[row + sx0..row + end], inv, alpha_mode);
                     }
                     if sx1 > cut_x1 {
                         let start = sx0.max(cut_x1);
-                        Self::darken_span(&mut self.pixels[row + start..row + sx1], inv);
+                        Self::darken_span(&mut self.pixels[row + start..row + sx1], inv, alpha_mode);
                     }
                 } else {
-                    Self::darken_span(&mut self.pixels[row + sx0..row + sx1], inv);
+                    let alpha_mode = self.alpha_mode;
+                    Self::darken_span(&mut self.pixels[row + sx0..row + sx1], inv, alpha_mode);
                 }
             }
         }
@@ -890,25 +926,38 @@ impl Canvas {
             let sr_a = ((color >> 16) & 0xFF) * a;
             let sg_a = ((color >> 8) & 0xFF) * a;
             let sb_a = (color & 0xFF) * a;
-            for py in y0..y1 {
-                let row = py * SCREEN_W;
-                for dst in &mut self.pixels[row + x0..row + x1] {
-                    let d = *dst;
-                    let da = d >> 24;
-                    if da == 255 {
+            if !self.alpha_mode {
+                for py in y0..y1 {
+                    let row = py * SCREEN_W;
+                    for dst in &mut self.pixels[row + x0..row + x1] {
+                        let d = *dst;
                         let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
                         let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
                         let b = div255(sb_a + (d & 0xFF) * inv);
                         *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                    } else if da == 0 {
-                        *dst = color;
-                    } else {
-                        let da_inv = div255(da * inv);
-                        let out_a = (255 - inv) + da_inv;
-                        let r = (sr_a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
-                        let g = (sg_a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
-                        let b = (sb_a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
-                        *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                }
+            } else {
+                for py in y0..y1 {
+                    let row = py * SCREEN_W;
+                    for dst in &mut self.pixels[row + x0..row + x1] {
+                        let d = *dst;
+                        let da = d >> 24;
+                        if da == 255 {
+                            let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                            let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                            let b = div255(sb_a + (d & 0xFF) * inv);
+                            *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                        } else if da == 0 {
+                            *dst = color;
+                        } else {
+                            let da_inv = div255(da * inv);
+                            let out_a = (a + da_inv).min(255);
+                            let r = div_by_u8(sr_a + ((d >> 16) & 0xFF) * da_inv, out_a);
+                            let g = div_by_u8(sg_a + ((d >> 8) & 0xFF) * da_inv, out_a);
+                            let b = div_by_u8(sb_a + (d & 0xFF) * da_inv, out_a);
+                            *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
+                        }
                     }
                 }
             }
@@ -959,6 +1008,14 @@ impl Canvas {
             let slice = &mut self.pixels[row + sx0..row + sx1];
             if opaque {
                 slice.fill(color);
+            } else if !self.alpha_mode {
+                for dst in slice.iter_mut() {
+                    let d = *dst;
+                    let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                    let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                    let cb = div255(sb_a + (d & 0xFF) * inv);
+                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                }
             } else {
                 for dst in slice.iter_mut() {
                     let d = *dst;
@@ -972,10 +1029,10 @@ impl Canvas {
                         *dst = color;
                     } else {
                         let da_inv = div255(da * inv);
-                        let out_a = (255 - inv) + da_inv;
-                        let cr = (sr_a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
-                        let cg = (sg_a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
-                        let cb = (sb_a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
+                        let out_a = (a + da_inv).min(255);
+                        let cr = div_by_u8(sr_a + ((d >> 16) & 0xFF) * da_inv, out_a);
+                        let cg = div_by_u8(sg_a + ((d >> 8) & 0xFF) * da_inv, out_a);
+                        let cb = div_by_u8(sb_a + (d & 0xFF) * da_inv, out_a);
                         *dst = (out_a << 24) | (cr << 16) | (cg << 8) | cb;
                     }
                 }
@@ -1806,23 +1863,32 @@ impl Canvas {
                             self.pixels[dst_idx] = opaque_color;
                         } else if a > 0 {
                             let d = self.pixels[dst_idx];
-                            let da = d >> 24;
                             let inv = 255 - a;
-                            if da == 255 {
+                            if !self.alpha_mode {
                                 let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
                                 let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
                                 let b = div255(cb * a + (d & 0xFF) * inv);
                                 self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
-                            } else if da == 0 {
-                                self.pixels[dst_idx] = (a << 24) | (cr << 16) | (cg << 8) | cb;
                             } else {
-                                let da_inv = div255(da * inv);
-                                let out_a = a + da_inv;
-                                let r = (cr * a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
-                                let g_ch =
-                                    (cg * a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
-                                let b = (cb * a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
-                                self.pixels[dst_idx] = (out_a << 24) | (r << 16) | (g_ch << 8) | b;
+                                let da = d >> 24;
+                                if da == 255 {
+                                    let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
+                                    let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                                    let b = div255(cb * a + (d & 0xFF) * inv);
+                                    self.pixels[dst_idx] =
+                                        0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
+                                } else if da == 0 {
+                                    self.pixels[dst_idx] = (a << 24) | (cr << 16) | (cg << 8) | cb;
+                                } else {
+                                    let da_inv = div255(da * inv);
+                                    let out_a = (a + da_inv).min(255);
+                                    let r = div_by_u8(cr * a + ((d >> 16) & 0xFF) * da_inv, out_a);
+                                    let g_ch =
+                                        div_by_u8(cg * a + ((d >> 8) & 0xFF) * da_inv, out_a);
+                                    let b = div_by_u8(cb * a + (d & 0xFF) * da_inv, out_a);
+                                    self.pixels[dst_idx] =
+                                        (out_a << 24) | (r << 16) | (g_ch << 8) | b;
+                                }
                             }
                         }
                     }
@@ -1915,22 +1981,29 @@ impl Canvas {
                         self.pixels[dst_idx] = opaque_color;
                     } else if a > 0 {
                         let d = self.pixels[dst_idx];
-                        let da = d >> 24;
                         let inv = 255 - a;
-                        if da == 255 {
+                        if !self.alpha_mode {
                             let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
                             let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
                             let b = div255(cb * a + (d & 0xFF) * inv);
                             self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
-                        } else if da == 0 {
-                            self.pixels[dst_idx] = (a << 24) | (cr << 16) | (cg << 8) | cb;
                         } else {
-                            let da_inv = div255(da * inv);
-                            let out_a = a + da_inv;
-                            let r = (cr * a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
-                            let g_ch = (cg * a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
-                            let b = (cb * a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
-                            self.pixels[dst_idx] = (out_a << 24) | (r << 16) | (g_ch << 8) | b;
+                            let da = d >> 24;
+                            if da == 255 {
+                                let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
+                                let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                                let b = div255(cb * a + (d & 0xFF) * inv);
+                                self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
+                            } else if da == 0 {
+                                self.pixels[dst_idx] = (a << 24) | (cr << 16) | (cg << 8) | cb;
+                            } else {
+                                let da_inv = div255(da * inv);
+                                let out_a = (a + da_inv).min(255);
+                                let r = div_by_u8(cr * a + ((d >> 16) & 0xFF) * da_inv, out_a);
+                                let g_ch = div_by_u8(cg * a + ((d >> 8) & 0xFF) * da_inv, out_a);
+                                let b = div_by_u8(cb * a + (d & 0xFF) * da_inv, out_a);
+                                self.pixels[dst_idx] = (out_a << 24) | (r << 16) | (g_ch << 8) | b;
+                            }
                         }
                     }
                 }

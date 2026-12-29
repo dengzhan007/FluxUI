@@ -1097,7 +1097,35 @@ impl SdlVideo {
             .as_mut()
             .ok_or_else(|| "GL render target is currently detached".to_string())?;
         unsafe {
-            target.gles.draw_argb_with_dynamic_bg(argb, ui_color, bg)?;
+            target
+                .gles
+                .draw_argb_with_dynamic_bg(argb, ui_color, bg, true)?;
+            (target.swap_window)(target.window);
+        }
+        Ok(())
+    }
+
+    /// Re-render only the GPU dynamic background shader and alpha-composite the
+    /// already-uploaded VRAM UI texture on top (zero CPU `render_frame`, zero 3 MB
+    /// `glTexSubImage2D` upload). Falls back to uploading `argb` if no UI texture
+    /// has been uploaded yet.
+    pub fn present_dynamic_bg_cached(
+        &mut self,
+        argb: &[u32],
+        bg: DynamicBgUniforms,
+    ) -> Result<(), String> {
+        if !bg.is_active() {
+            return Ok(());
+        }
+        let ui_color = self.ui_color;
+        let target = self
+            .gl_target
+            .as_mut()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        unsafe {
+            target
+                .gles
+                .draw_argb_with_dynamic_bg(argb, ui_color, bg, false)?;
             (target.swap_window)(target.window);
         }
         Ok(())
@@ -1847,6 +1875,14 @@ impl SdlVideo {
     }
 
     pub fn present_with_dynamic_bg(
+        &mut self,
+        _argb: &[u32],
+        _bg: DynamicBgUniforms,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn present_dynamic_bg_cached(
         &mut self,
         _argb: &[u32],
         _bg: DynamicBgUniforms,

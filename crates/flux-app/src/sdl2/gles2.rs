@@ -2548,6 +2548,10 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         // Alpha-blended bezel & overlay pipeline (lazily compiled)
         overlay_shader: Option<OverlayShader>,
         dynamic_bg_shader: Option<DynamicBgShader>,
+        /// Tracks whether the most recently uploaded UI canvas texture (`tex_ids[tex_idx ^ 1]`)
+        /// contains valid ARGB pixels that can be recomposited over an advancing dynamic bg
+        /// shader without re-running CPU `render_frame` or re-uploading 3 MB via `tex_sub_image_2d`.
+        ui_tex_valid: Cell<bool>,
         bezel_tex_id: c_uint,
         bezel_w: i32,
         bezel_h: i32,
@@ -2732,6 +2736,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 game_shader: None,
                 overlay_shader: None,
                 dynamic_bg_shader: None,
+                ui_tex_valid: Cell::new(false),
                 bezel_tex_id,
                 bezel_w: 0,
                 bezel_h: 0,
@@ -3007,6 +3012,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 GL_UNSIGNED_BYTE,
                 argb.as_ptr() as *const c_void,
             );
+            self.ui_tex_valid.set(true);
             if self.loc_tex >= 0 {
                 (self.gl.uniform_1i)(self.loc_tex, 0);
             }
@@ -3017,16 +3023,20 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
         /// Draw a procedural dynamic background shader quad followed by the UI ARGB canvas
         /// alpha-composited on top via `OverlayShader`. Delegates to `draw_argb` when inactive.
+        /// When `reupload_ui` is `false` and a valid UI texture is already in VRAM, skips
+        /// `glTexSubImage2D` and recomposites the cached UI texture over the updated shader.
         pub unsafe fn draw_argb_with_dynamic_bg(
             &mut self,
             argb: &[u32],
             color: DisplayColorUniforms,
             bg: crate::sdl2::dynamic_bg::DynamicBgUniforms,
+            reupload_ui: bool,
         ) -> Result<(), String> {
             if !bg.is_active() {
                 return self.draw_argb(argb, color);
             }
-            if argb.len() < (self.width * self.height) as usize {
+            let need_upload = reupload_ui || !self.ui_tex_valid.get();
+            if need_upload && argb.len() < (self.width * self.height) as usize {
                 return Err("framebuffer smaller than texture dimensions".into());
             }
 
@@ -3081,22 +3091,29 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             set_bcsh_tint_raw(&self.gl, dbg.loc_bcsh, dbg.loc_tint, color);
             draw_quad_raw(&self.gl, dbg.loc_pos, dbg.loc_uv, &FULLSCREEN_VERTS);
 
-            // Pass 2: Upload UI canvas ARGB8888 texture and alpha-blend over the background.
+            // Pass 2: Bind (and optionally upload) the UI canvas ARGB8888 texture, then
+            // alpha-blend it over the procedural background.
             (self.gl.active_texture)(GL_TEXTURE0);
-            let idx = self.tex_idx.get();
-            self.tex_idx.set(idx ^ 1);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
-            (self.gl.tex_sub_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                0,
-                self.width,
-                self.height,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                argb.as_ptr() as *const c_void,
-            );
+            if need_upload {
+                let idx = self.tex_idx.get();
+                self.tex_idx.set(idx ^ 1);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    argb.as_ptr() as *const c_void,
+                );
+                self.ui_tex_valid.set(true);
+            } else {
+                let last_idx = self.tex_idx.get() ^ 1;
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[last_idx]);
+            }
 
             let ov = self
                 .overlay_shader
