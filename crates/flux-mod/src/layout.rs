@@ -183,7 +183,7 @@ pub struct ThemeBackground {
     pub color_a: Option<String>,
     /// Optional secondary shader color (`#RRGGBB`, defaults to theme `bg_bottom`).
     pub color_b: Option<String>,
-    /// Optional target FPS cap (`1..=60`; default `30` for GLES2 shaders, `15` for GIF/APNG).
+    /// Optional target FPS cap (`1..=60`; default `60` for GLES2 shaders, `15` for GIF/APNG).
     pub fps: Option<u8>,
     /// Optional relative path to an animated GIF or APNG background inside the theme directory.
     pub animated_image: Option<String>,
@@ -216,7 +216,7 @@ impl ThemeBackground {
     }
 
     pub fn effective_shader_fps(&self) -> u8 {
-        self.fps.unwrap_or(30).clamp(1, 60)
+        self.fps.unwrap_or(60).clamp(1, 60)
     }
 
     pub fn effective_anim_image_fps(&self) -> u8 {
