@@ -850,6 +850,10 @@ pub struct AppState {
     pub theme_asset_cache: HashMap<String, Option<DecodedImage>>,
     pub theme_phase2_warmed: bool,
     pub bg_image: Option<DecodedImage>,
+    pub animated_bg: Option<crate::anim_bg::AnimatedBg>,
+    pub animated_bg_frame: usize,
+    pub dynamic_bg_epoch: Instant,
+    pub dynamic_bg_last_tick: Instant,
     pub bg_cache: Vec<BgCache>,
     pub fonts_dir: PathBuf,
     pub fonts: Vec<PathBuf>,
@@ -1154,6 +1158,10 @@ impl AppState {
             theme_asset_cache: HashMap::new(),
             theme_phase2_warmed: false,
             bg_image: None,
+            animated_bg: None,
+            animated_bg_frame: 0,
+            dynamic_bg_epoch: Instant::now(),
+            dynamic_bg_last_tick: Instant::now(),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir,
             fonts,
@@ -1366,6 +1374,10 @@ impl AppState {
             theme_asset_cache: HashMap::new(),
             theme_phase2_warmed: false,
             bg_image: None,
+            animated_bg: None,
+            animated_bg_frame: 0,
+            dynamic_bg_epoch: Instant::now(),
+            dynamic_bg_last_tick: Instant::now(),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
             fonts: Vec::new(),
@@ -2613,9 +2625,116 @@ impl AppState {
         self.bg_image = loaded
             .resolved_background_path()
             .and_then(|p| load_png(&p));
+        self.animated_bg = loaded
+            .resolve_animated_bg_path()
+            .and_then(|(path, require_multi_frame)| {
+                crate::anim_bg::AnimatedBg::load_from_file(&path, require_multi_frame)
+            });
+        self.animated_bg_frame = 0;
+        let now = Instant::now();
+        self.dynamic_bg_epoch = now;
+        self.dynamic_bg_last_tick = now;
         self.theme_asset_cache.clear();
         self.theme_phase2_warmed = false;
         self.bg_cache.clear();
+    }
+
+    /// Returns `true` when the active theme requests a GPU dynamic background shader
+    /// and global animations are not disabled (`AnimationSpeed::Off`).
+    pub fn has_active_dynamic_bg_shader(&self) -> bool {
+        self.effective_anim_speed() != AnimationSpeed::Off
+            && self.theme().effective_background().shader.is_active()
+    }
+
+    /// Darkening veil opacity (`0.0..=0.9`) applied over animated backgrounds for UI contrast.
+    pub fn effective_dynamic_bg_dim(&self) -> f32 {
+        self.theme().effective_background().effective_dim()
+    }
+
+    /// Build GLES2 uniform snapshot for the active dynamic background shader at `now`.
+    /// Returns an inactive (`preset = 0`) struct when disabled or `AnimationSpeed::Off`.
+    pub fn dynamic_bg_uniforms(&self, now: Instant) -> crate::sdl2::DynamicBgUniforms {
+        let bg = self.theme().effective_background();
+        if self.effective_anim_speed() == AnimationSpeed::Off || !bg.shader.is_active() {
+            return crate::sdl2::DynamicBgUniforms::default();
+        }
+        let to_rgb = |hex: &str, fallback: u32| -> [f32; 3] {
+            let argb = parse_hex_color(hex, fallback);
+            [
+                ((argb >> 16) & 0xFF) as f32 / 255.0,
+                ((argb >> 8) & 0xFF) as f32 / 255.0,
+                (argb & 0xFF) as f32 / 255.0,
+            ]
+        };
+        let color_a = bg
+            .color_a
+            .as_deref()
+            .map(|h| to_rgb(h, 0xFF0D_1018))
+            .unwrap_or_else(|| to_rgb(&self.theme().bg_color, 0xFF0D_1018));
+        let color_b = bg
+            .color_b
+            .as_deref()
+            .map(|h| to_rgb(h, 0xFF08_0A10))
+            .unwrap_or([
+                (color_a[0] * 0.55).clamp(0.0, 1.0),
+                (color_a[1] * 0.58).clamp(0.0, 1.0),
+                (color_a[2] * 0.68).clamp(0.0, 1.0),
+            ]);
+        let accent = to_rgb(&self.resolved_accent_hex(), 0xFF38_BDF8);
+        let speed_mul = match self.effective_anim_speed() {
+            AnimationSpeed::Off => 0.0,
+            AnimationSpeed::Fast => 1.35,
+            AnimationSpeed::Full => 1.0,
+        };
+        let elapsed = now
+            .saturating_duration_since(self.dynamic_bg_epoch)
+            .as_secs_f32()
+            * bg.effective_speed()
+            * speed_mul;
+        crate::sdl2::DynamicBgUniforms {
+            preset: bg.shader.as_uniform_id(),
+            time_secs: elapsed,
+            intensity: bg.effective_intensity(),
+            color_a,
+            color_b,
+            accent,
+        }
+    }
+
+    /// Advance dynamic background timing (GLES2 shader cadence or GIF/APNG frame index).
+    /// Returns `true` when a new frame should be presented. Guaranteed `false` (0% idle CPU)
+    /// when disabled or when `AnimationSpeed::Off`.
+    pub fn tick_dynamic_bg(&mut self, now: Instant) -> bool {
+        if self.effective_anim_speed() == AnimationSpeed::Off {
+            self.animated_bg_frame = 0;
+            return false;
+        }
+        let bg = self.theme().effective_background();
+        if bg.shader.is_active() {
+            let fps = bg.effective_shader_fps() as u64;
+            let interval = Duration::from_millis((1000 / fps.max(1)).max(16));
+            if now.saturating_duration_since(self.dynamic_bg_last_tick) >= interval {
+                self.dynamic_bg_last_tick = now;
+                return true;
+            }
+            return false;
+        }
+        if let Some(anim) = self.animated_bg.as_ref() {
+            if anim.frame_count() <= 1 {
+                return false;
+            }
+            let fps_cap = bg.effective_anim_image_fps();
+            let elapsed_ms = now
+                .saturating_duration_since(self.dynamic_bg_epoch)
+                .as_millis() as u64;
+            let next_frame = anim.frame_index_at(elapsed_ms, fps_cap);
+            if next_frame != self.animated_bg_frame {
+                self.animated_bg_frame = next_frame;
+                self.dynamic_bg_last_tick = now;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -4538,5 +4657,61 @@ mod tests {
         assert!(state.deferred_boot_init_done);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dynamic_bg_shader_and_animated_image_respect_animation_speed() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        let t0 = Instant::now();
+        state.dynamic_bg_epoch = t0;
+        state.dynamic_bg_last_tick = t0;
+
+        // Default theme has no dynamic background: zero ticks, inactive uniforms.
+        assert!(!state.has_active_dynamic_bg_shader());
+        assert!(!state.dynamic_bg_uniforms(t0 + Duration::from_secs(1)).is_active());
+        assert!(!state.tick_dynamic_bg(t0 + Duration::from_secs(1)));
+
+        // Enable Aurora shader at 20 FPS -> ticks every 50ms.
+        state.themes[state.theme_idx].scheme.background.shader = flux_mod::BgShaderPreset::Aurora;
+        state.themes[state.theme_idx].scheme.background.fps = Some(20);
+        state.themes[state.theme_idx].scheme.anim_speed = AnimationSpeed::Full;
+        assert!(state.has_active_dynamic_bg_shader());
+        let u = state.dynamic_bg_uniforms(t0 + Duration::from_millis(500));
+        assert_eq!(u.preset, 1);
+        assert!(u.is_active());
+        assert!(u.time_secs > 0.4);
+        assert!(!state.tick_dynamic_bg(t0 + Duration::from_millis(20)));
+        assert!(state.tick_dynamic_bg(t0 + Duration::from_millis(60)));
+
+        // AnimationSpeed::Off disables shader & ticking completely.
+        state.user_prefs.animation_speed = Some(AnimationSpeed::Off);
+        assert!(!state.has_active_dynamic_bg_shader());
+        assert!(!state.dynamic_bg_uniforms(t0 + Duration::from_secs(2)).is_active());
+        assert!(!state.tick_dynamic_bg(t0 + Duration::from_secs(2)));
+
+        // Animated image advances frames when enabled and resets to frame 0 when Off.
+        state.themes[state.theme_idx].scheme.background.shader = flux_mod::BgShaderPreset::None;
+        state.user_prefs.animation_speed = Some(AnimationSpeed::Full);
+        state.animated_bg = crate::anim_bg::AnimatedBg::from_frames(
+            2,
+            2,
+            vec![
+                crate::anim_bg::AnimatedBgFrame {
+                    pixels: vec![0xFFFF_0000; 4],
+                    delay_ms: 100,
+                },
+                crate::anim_bg::AnimatedBgFrame {
+                    pixels: vec![0xFF00_00FF; 4],
+                    delay_ms: 100,
+                },
+            ],
+        );
+        state.animated_bg_frame = 0;
+        assert!(!state.tick_dynamic_bg(t0 + Duration::from_millis(50)));
+        assert!(state.tick_dynamic_bg(t0 + Duration::from_millis(120)));
+        assert_eq!(state.animated_bg_frame, 1);
+        state.user_prefs.animation_speed = Some(AnimationSpeed::Off);
+        assert!(!state.tick_dynamic_bg(t0 + Duration::from_millis(240)));
+        assert_eq!(state.animated_bg_frame, 0);
     }
 }
