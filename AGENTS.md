@@ -51,3 +51,8 @@ FluxUI 采用 **Gemini-Web（上游架构/验收）+ Antigravity（本地主程/
   - `fluxui/launch.sh`
 - 任何面向桌面调试的新增工具/字体回退/PNG 导出功能，必须保证在 Pocket AIS `aarch64` 交叉编译下不引入重型 C 依赖、不破坏零依赖静态/动态库加载原则。
 - 面向真机的 PowerShell 调试命令保持单行、单引号风格（如 `adb shell '...'`）。
+
+## 4. 双仓单一真相源（SSOT）硬性规定
+
+- **唯一待办文档**：`FluxOS` 与 `FluxUI` 双仓所有待办、功能规划与已完成归档**只看且只改** [`dengzhan007/FluxOS/docs/TODO.md`](https://github.com/dengzhan007/FluxOS/blob/main/docs/TODO.md)。禁止在本仓库 `docs/BACKLOG.md` 或其它文档中另起、维护待办。
+- **唯一实机交接文档**：所有 Pocket AIS 实机部署与验收交接单**只看且只改** [`dengzhan007/FluxOS/docs/HANDOFF.md`](https://github.com/dengzhan007/FluxOS/blob/main/docs/HANDOFF.md)。
