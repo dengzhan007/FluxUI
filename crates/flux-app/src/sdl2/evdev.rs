@@ -66,9 +66,10 @@ impl PowerButtonTracker {
     }
 }
 
-/// Tracks physical `Y` (`BTN_WEST`) hold duration to align with linkSlot:
-/// - Short press (`< 1000ms` on release) -> `InputAction::PlatformMenu` (46-platform grid / modal Y)
-/// - Long press (`>= 1000ms` while held) -> `InputAction::CloudSync` (manual cloud save sync)
+/// Tracks physical `Y` (`BTN_WEST`) hold duration with three distinct zones:
+/// - Short press (`< 300ms` on release) -> `InputAction::PlatformMenu` (46-platform grid / modal Y)
+/// - Cancel zone (`300ms..1500ms`): progress bar ramps `0.0 -> 1.0`; releasing cancels silently (`None`)
+/// - Long press (`>= 1500ms` while held) -> `InputAction::CloudSync` (manual cloud save sync)
 #[derive(Debug, Clone, Default)]
 pub struct YButtonTracker {
     down_at: Option<Instant>,
@@ -76,7 +77,8 @@ pub struct YButtonTracker {
 }
 
 impl YButtonTracker {
-    pub const LONG_PRESS_MS: u64 = 1000;
+    pub const SHORT_PRESS_MAX_MS: u64 = 300;
+    pub const LONG_PRESS_MS: u64 = 1500;
 
     pub fn on_press(&mut self, now: Instant) {
         if self.down_at.is_none() {
@@ -85,19 +87,20 @@ impl YButtonTracker {
         }
     }
 
-    /// Call on `BTN_WEST` release. Emits `InputAction::PlatformMenu` if long-press has not fired.
+    /// Call on `BTN_WEST` release. Emits `InputAction::PlatformMenu` only for short presses
+    /// before the cloud-sync hold indicator appears; releasing during the progress ramp cancels.
     pub fn on_release(&mut self, now: Instant) -> Option<InputAction> {
         let t0 = self.down_at.take()?;
         let was_long = self.long_fired;
         self.long_fired = false;
-        if !was_long && now.duration_since(t0) < Duration::from_millis(Self::LONG_PRESS_MS) {
+        if !was_long && now.duration_since(t0) < Duration::from_millis(Self::SHORT_PRESS_MAX_MS) {
             Some(InputAction::PlatformMenu)
         } else {
             None
         }
     }
 
-    /// Poll each frame while held; fires `InputAction::CloudSync` once at `>= 1000ms`.
+    /// Poll each frame while held; fires `InputAction::CloudSync` once at `>= 1500ms`.
     pub fn poll(&mut self, now: Instant) -> Option<InputAction> {
         let t0 = self.down_at?;
         if !self.long_fired && now.duration_since(t0) >= Duration::from_millis(Self::LONG_PRESS_MS)
@@ -108,7 +111,8 @@ impl YButtonTracker {
         None
     }
 
-    /// Normalized `[0.0, 1.0]` hold progress while `Y` is held before long-press fires.
+    /// Normalized `[0.0, 1.0]` hold progress while `Y` is held in the cancel/sync ramp zone.
+    /// Returns `0.0` during the short-press window so quick taps never flash the progress bar.
     pub fn hold_progress(&self, now: Instant) -> f32 {
         if self.long_fired {
             return 0.0;
@@ -116,7 +120,13 @@ impl YButtonTracker {
         let Some(t0) = self.down_at else {
             return 0.0;
         };
-        (now.duration_since(t0).as_millis() as f32 / Self::LONG_PRESS_MS as f32).clamp(0.0, 1.0)
+        let elapsed_ms = now.duration_since(t0).as_millis() as f32;
+        let start_ms = Self::SHORT_PRESS_MAX_MS as f32;
+        if elapsed_ms < start_ms {
+            return 0.0;
+        }
+        let span_ms = (Self::LONG_PRESS_MS - Self::SHORT_PRESS_MAX_MS) as f32;
+        ((elapsed_ms - start_ms) / span_ms).clamp(0.0, 1.0)
     }
 }
 
@@ -1264,27 +1274,37 @@ mod tests {
         let mut tr = YButtonTracker::default();
         let t0 = Instant::now();
 
-        // Short press (< 1000ms) -> PlatformMenu on release
+        // Short press (< 300ms) -> no progress bar, PlatformMenu on release
         tr.on_press(t0);
-        assert!((tr.hold_progress(t0 + Duration::from_millis(500)) - 0.5).abs() < 0.01);
-        assert_eq!(tr.poll(t0 + Duration::from_millis(500)), None);
+        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(150)), 0.0);
+        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(299)), 0.0);
+        assert_eq!(tr.poll(t0 + Duration::from_millis(250)), None);
         assert_eq!(
-            tr.on_release(t0 + Duration::from_millis(550)),
+            tr.on_release(t0 + Duration::from_millis(250)),
             Some(InputAction::PlatformMenu)
         );
-        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(600)), 0.0);
+        assert_eq!(tr.hold_progress(t0 + Duration::from_millis(350)), 0.0);
 
-        // Long press (>= 1000ms) -> CloudSync once while held, None on release
-        let t1 = t0 + Duration::from_millis(1200);
+        // Cancel zone (300ms..1500ms) -> progress ramps 0.0..1.0, releasing cancels silently
+        let t_cancel = t0 + Duration::from_millis(600);
+        tr.on_press(t_cancel);
+        assert_eq!(tr.hold_progress(t_cancel + Duration::from_millis(300)), 0.0);
+        assert!((tr.hold_progress(t_cancel + Duration::from_millis(900)) - 0.5).abs() < 0.01);
+        assert_eq!(tr.poll(t_cancel + Duration::from_millis(900)), None);
+        assert_eq!(tr.on_release(t_cancel + Duration::from_millis(900)), None);
+        assert_eq!(tr.hold_progress(t_cancel + Duration::from_millis(950)), 0.0);
+
+        // Long press (>= 1500ms) -> CloudSync once while held, None on release
+        let t1 = t0 + Duration::from_millis(2000);
         tr.on_press(t1);
-        assert_eq!(tr.poll(t1 + Duration::from_millis(999)), None);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(1499)), None);
         assert_eq!(
-            tr.poll(t1 + Duration::from_millis(1000)),
+            tr.poll(t1 + Duration::from_millis(1500)),
             Some(InputAction::CloudSync)
         );
-        assert_eq!(tr.hold_progress(t1 + Duration::from_millis(1100)), 0.0);
-        assert_eq!(tr.poll(t1 + Duration::from_millis(1300)), None);
-        assert_eq!(tr.on_release(t1 + Duration::from_millis(1400)), None);
+        assert_eq!(tr.hold_progress(t1 + Duration::from_millis(1550)), 0.0);
+        assert_eq!(tr.poll(t1 + Duration::from_millis(1750)), None);
+        assert_eq!(tr.on_release(t1 + Duration::from_millis(1850)), None);
     }
 
     #[test]
