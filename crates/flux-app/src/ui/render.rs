@@ -6939,6 +6939,7 @@ mod tests {
         l_off.pixels.fill(0xFF00_0000);
         render_layout_status_bar(
             &mut l_off,
+            &state,
             &theme,
             &make_sys(false, false),
             &status_el,
@@ -6957,6 +6958,7 @@ mod tests {
         l_disc.pixels.fill(0xFF00_0000);
         render_layout_status_bar(
             &mut l_disc,
+            &state,
             &theme,
             &make_sys(true, false),
             &status_el,
@@ -6970,6 +6972,7 @@ mod tests {
         l_conn.pixels.fill(0xFF00_0000);
         render_layout_status_bar(
             &mut l_conn,
+            &state,
             &theme,
             &make_sys(true, true),
             &status_el,
