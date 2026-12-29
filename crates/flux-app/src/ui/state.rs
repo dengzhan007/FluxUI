@@ -1666,14 +1666,18 @@ impl AppState {
         let Some(layout) = self.theme().layout.as_ref() else {
             return false;
         };
-        let elapsed_ms = now.saturating_duration_since(self.page_entered_at).as_millis();
+        let elapsed_ms = now.saturating_duration_since(self.page_entered_at).as_secs_f32() * 1000.0;
         layout.elements.iter().any(|el| {
-            if el.idle.kind != flux_mod::ElementIdleKind::None {
-                return true;
+            if !el.visible {
+                return false;
             }
-            if el.enter.kind != flux_mod::ElementEnterKind::None {
-                let total_ms = (el.enter.delay_ms.saturating_add(el.enter.duration_ms)) as u128;
-                if elapsed_ms < total_ms {
+            if let Some(idle) = el.idle {
+                if idle.kind != flux_mod::ElementIdleKind::None {
+                    return true;
+                }
+            }
+            if let Some(enter) = el.enter {
+                if enter.is_active(elapsed_ms) {
                     return true;
                 }
             }
