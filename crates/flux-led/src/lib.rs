@@ -275,6 +275,13 @@ impl LedClient {
         }
     }
 
+    /// Show the dimmest white slow-breath indicator during USB soft sleep, bypassing
+    /// user `enabled` and Web UI preview locks so the device clearly signals sleep.
+    pub fn set_soft_sleep_indicator(&self) {
+        self.send_raw("bri 1");
+        self.send_raw("mode breath_w");
+    }
+
     pub fn beat(&self, level_1_to_4: u8, color: &str) {
         if self.is_enabled() && !is_preview_locked() {
             self.send_raw(&format!("beat {} {color}", level_1_to_4.clamp(1, 4)));
@@ -626,6 +633,36 @@ mod tests {
         let n4 = server.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n4], b"mode cyan");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn soft_sleep_indicator_bypasses_disable_and_preview_lock() {
+        let _guard = TEST_PREVIEW_LOCK_MUTEX.lock().unwrap();
+        release_preview_lock();
+        let dir = std::env::temp_dir().join(format!("flux_led_softsleep_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock_path = dir.join("led.sock");
+        let _ = fs::remove_file(&sock_path);
+        let server = UnixDatagram::bind(&sock_path).unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        let client = LedClient::new(&sock_path);
+        client.set_enabled(false);
+        acquire_preview_lock(60_000);
+        // Drain bri 0 from set_enabled(false)
+        let mut buf = [0u8; 64];
+        let n0 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n0], b"bri 0");
+
+        client.set_soft_sleep_indicator();
+        let n1 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"bri 1");
+        let n2 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"mode breath_w");
+
+        release_preview_lock();
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1272,6 +1272,34 @@ fn render_frame_with_net_inner(
         );
         canvas.reset_draw_transform();
     } else if state.sys_menu.open {
+        let chrome_cached = if top_overlay_key == 2 && pop_alpha >= 0.999 && pop_dy == 0 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&modal_backdrop_key, &mut hasher);
+            std::hash::Hash::hash(&is_light, &mut hasher);
+            std::hash::Hash::hash(&card_bg, &mut hasher);
+            std::hash::Hash::hash(&divider, &mut hasher);
+            std::hash::Hash::hash(&hairline, &mut hasher);
+            std::hash::Hash::hash(&theme.card_radius, &mut hasher);
+            std::hash::Hash::hash(&theme.shadow_strength.to_bits(), &mut hasher);
+            std::hash::Hash::hash(&canvas.alpha_mode, &mut hasher);
+            let chrome_key = std::hash::Hasher::finish(&hasher);
+            let hit = state
+                .sys_menu_chrome
+                .as_ref()
+                .map(|(k, px)| *k == chrome_key && px.len() == canvas.pixels.len())
+                .unwrap_or(false);
+            if hit {
+                if let Some((_, ref px)) = state.sys_menu_chrome {
+                    canvas.pixels.copy_from_slice(px);
+                }
+            } else {
+                draw_sys_menu_chrome(canvas, &theme, state, card_bg, divider, hairline, is_light);
+                state.sys_menu_chrome = Some((chrome_key, canvas.pixels.clone()));
+            }
+            true
+        } else {
+            false
+        };
         apply_top_popup(canvas, 2);
         render_system_menu(
             canvas,
@@ -1288,6 +1316,7 @@ fn render_frame_with_net_inner(
             divider,
             hairline,
             is_light,
+            chrome_cached,
         );
         canvas.reset_draw_transform();
     }
@@ -1474,6 +1503,10 @@ fn render_frame_with_net_inner(
     }
 
     // 7.9. Smooth Exit Animation for Closing Menus/Overlays (non-blocking reverse slide+fade)
+    if !state.sys_menu.open {
+        state.sys_menu_chrome = None;
+    }
+
     if top_overlay_key == 0 && state.closing_overlay_key != 0 && pop_alpha > 0.004 {
         canvas.set_draw_transform(pop_dy, pop_alpha);
         match state.closing_overlay_key {
@@ -1505,6 +1538,7 @@ fn render_frame_with_net_inner(
                 divider,
                 hairline,
                 is_light,
+                false,
             ),
             12 => render_power_menu_modal(
                 canvas,
@@ -5173,6 +5207,46 @@ fn sys_item_value_label(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_sys_menu_chrome(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    state: &AppState,
+    card_bg: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    // Opaque dark top status bar (y = 0..56) so underlying main UI bar never bleeds through.
+    let top_bar_bg = if is_light {
+        with_alpha(card_bg, 244)
+    } else {
+        0xFF0B_0E14
+    };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, 56, top_bar_bg);
+    canvas.fill_rect(0, 56, SCREEN_W as i32, 1, with_alpha(divider, 180));
+
+    // Scrim below top status bar
+    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
+    canvas.fill_rect(0, 57, SCREEN_W as i32, SCREEN_H as i32 - 57, scrim);
+
+    // Main settings panel: 952 x 676 at y = 60..736
+    let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
+    draw_panel_surface(
+        canvas,
+        state,
+        dlg_frame,
+        36,
+        60,
+        952,
+        676,
+        theme.card_radius,
+        with_alpha(card_bg, 238),
+        hairline,
+        theme.shadow_strength,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_system_menu(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
@@ -5188,15 +5262,11 @@ fn render_system_menu(
     divider: u32,
     hairline: u32,
     is_light: bool,
+    chrome_cached: bool,
 ) {
-    // Keep persistent top status bar (y = 0..56) visible above the settings panel
-    let top_bar_bg = if is_light {
-        with_alpha(card_bg, 244)
-    } else {
-        0xF00B_0E14
-    };
-    canvas.fill_rect(0, 0, SCREEN_W as i32, 56, top_bar_bg);
-    canvas.fill_rect(0, 56, SCREEN_W as i32, 1, with_alpha(divider, 180));
+    if !chrome_cached {
+        draw_sys_menu_chrome(canvas, theme, state, card_bg, divider, hairline, is_light);
+    }
 
     let hdr_sz = theme.scaled_font(26);
     canvas.fill_circle(34, 28, 6, accent);
@@ -5207,29 +5277,11 @@ fn render_system_menu(
     canvas.draw_text(50, 15, hdr_sz, txt_main, 460, &top_title);
     render_status_cluster(canvas, theme, state, sys, badge_bg, txt_main, txt_subtle, accent);
 
-    // Scrim below top status bar
-    let scrim = if is_light { 0xC8F0_ECE4 } else { 0xD807_090E };
-    canvas.fill_rect(0, 57, SCREEN_W as i32, SCREEN_H as i32 - 57, scrim);
-
     // Main settings panel: 952 x 676 at y = 60..736
     let mx = 36;
     let my = 60;
     let mw = 952;
     let mh = 676;
-    let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
-    draw_panel_surface(
-        canvas,
-        state,
-        dlg_frame,
-        mx,
-        my,
-        mw,
-        mh,
-        theme.card_radius,
-        with_alpha(card_bg, 238),
-        hairline,
-        theme.shadow_strength,
-    );
 
     let hint_sz = theme.scaled_font(19);
     let bt_available = net.map(|n| n.bt_available).unwrap_or(true);

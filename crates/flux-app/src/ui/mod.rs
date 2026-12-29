@@ -348,17 +348,18 @@ fn enter_menu_sleep(
         None,
         hwctrl::PerfContext::Sleep,
     );
-    led.brightness(0);
     audio.pause_and_release();
 
     if !allow_deep_sleep {
         eprintln!(
             "FluxUI sleep: charging/USB power detected, using soft sleep to keep ADB connected"
         );
+        led.set_soft_sleep_indicator();
         state.sleeping = true;
         return;
     }
 
+    led.brightness(0);
     std::thread::sleep(std::time::Duration::from_millis(250));
     let _ = sdl.poll_actions(axis_state);
 
@@ -375,10 +376,14 @@ fn enter_menu_sleep(
                 None,
                 hwctrl::PerfContext::Menu,
             );
+            led.set_effect_code(state.user_prefs.led_effect.as_u8());
+            led.set_user_brightness(state.user_prefs.effective_led_brightness());
+            led.set_enabled(state.user_prefs.led_enabled);
             if state.user_prefs.led_enabled {
-                led.brightness(state.user_prefs.effective_led_brightness());
                 let lcol = state.active_led_color().to_string();
                 led_state.sync_now(led, &lcol);
+            } else {
+                led.brightness(0);
             }
             audio.resume();
             sync_theme_bgm(state, audio);
@@ -386,6 +391,7 @@ fn enter_menu_sleep(
         }
         Err(err) => {
             eprintln!("FluxUI sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep");
+            led.set_soft_sleep_indicator();
             state.sleeping = true;
         }
     }
@@ -1002,10 +1008,14 @@ pub fn run_ui(
                 state.last_activity = Instant::now();
                 hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
                 hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+                led.set_effect_code(state.user_prefs.led_effect.as_u8());
+                led.set_user_brightness(state.user_prefs.effective_led_brightness());
+                led.set_enabled(state.user_prefs.led_enabled);
                 if state.user_prefs.led_enabled {
-                    led.brightness(state.user_prefs.effective_led_brightness());
                     let lcol = state.active_led_color().to_string();
                     led_state.sync_now(&led, &lcol);
+                } else {
+                    led.brightness(0);
                 }
                 audio.resume();
                 sync_theme_bgm(&state, &mut audio);
@@ -1492,13 +1502,6 @@ pub fn run_ui(
                     );
                 }
             }
-            if let Some(ref slot) = debug_screenshot {
-                if let Ok(png) = canvas.encode_png() {
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = Some(png);
-                    }
-                }
-            }
             if let (Some(s0), Some(s1)) = (t0, t1) {
                 bench_render_us += s1.duration_since(s0).as_micros() as u64;
                 bench_present_us += s1.elapsed().as_micros() as u64;
@@ -1516,6 +1519,13 @@ pub fn run_ui(
                     bench_render_us = 0;
                     bench_present_us = 0;
                     bench_window_start = Instant::now();
+                }
+            }
+            if let Some(ref slot) = debug_screenshot {
+                if let Ok(png) = canvas.encode_png() {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(png);
+                    }
                 }
             }
             if dirty_frames > 0 {
