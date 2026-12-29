@@ -36,6 +36,16 @@ pub(crate) fn glow_blur_dimensions(src_w: i32, src_h: i32) -> (i32, i32) {
     (w, h)
 }
 
+/// Downsampled offscreen FBO dimensions for procedural dynamic backgrounds:
+/// `256x192` for soft gradient/ambient presets (`1=Aurora`, `3=Starfield`, `4=Waves`),
+/// and `512x384` for sharp line/scanline presets (`2=Grid`, `5=Crt`).
+pub(crate) fn dynamic_bg_fbo_dimensions(preset: i32) -> (i32, i32) {
+    match preset {
+        2 | 5 => (512, 384),
+        _ => (256, 192),
+    }
+}
+
 /// Split `outer \ inner` into up to 4 strictly non-overlapping pixel strips
 /// (top, bottom, left, right). Used to skip shaded interior pixels for both
 /// `GlowPass::draw_reflect` (outside game rect) and bezel overlays (around a
