@@ -757,12 +757,29 @@ impl Canvas {
     /// Fast black-shadow darken blend (src RGB = 0, so only dst * inv_a).
     #[inline(always)]
     fn darken_span(slice: &mut [u32], inv: u32) {
+        let sa = 255 - inv;
         for dst in slice.iter_mut() {
             let d = *dst;
-            let r = div255(((d >> 16) & 0xFF) * inv);
-            let g = div255(((d >> 8) & 0xFF) * inv);
-            let b = div255((d & 0xFF) * inv);
-            *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            let da = d >> 24;
+            if da == 255 {
+                let r = div255(((d >> 16) & 0xFF) * inv);
+                let g = div255(((d >> 8) & 0xFF) * inv);
+                let b = div255((d & 0xFF) * inv);
+                *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            } else if da == 0 {
+                *dst = sa << 24;
+            } else {
+                let da_inv = div255(da * inv);
+                let out_a = sa + da_inv;
+                if out_a == 0 {
+                    *dst = 0;
+                } else {
+                    let r = (((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
+                    let g = (((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
+                    let b = ((d & 0xFF) * da_inv + out_a / 2) / out_a;
+                    *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
         }
     }
 
@@ -877,10 +894,22 @@ impl Canvas {
                 let row = py * SCREEN_W;
                 for dst in &mut self.pixels[row + x0..row + x1] {
                     let d = *dst;
-                    let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
-                    let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
-                    let b = div255(sb_a + (d & 0xFF) * inv);
-                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    let da = d >> 24;
+                    if da == 255 {
+                        let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                        let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                        let b = div255(sb_a + (d & 0xFF) * inv);
+                        *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    } else if da == 0 {
+                        *dst = color;
+                    } else {
+                        let da_inv = div255(da * inv);
+                        let out_a = (255 - inv) + da_inv;
+                        let r = (sr_a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
+                        let g = (sg_a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
+                        let b = (sb_a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
+                        *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
+                    }
                 }
             }
         }
@@ -933,10 +962,22 @@ impl Canvas {
             } else {
                 for dst in slice.iter_mut() {
                     let d = *dst;
-                    let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
-                    let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
-                    let cb = div255(sb_a + (d & 0xFF) * inv);
-                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                    let da = d >> 24;
+                    if da == 255 {
+                        let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                        let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                        let cb = div255(sb_a + (d & 0xFF) * inv);
+                        *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                    } else if da == 0 {
+                        *dst = color;
+                    } else {
+                        let da_inv = div255(da * inv);
+                        let out_a = (255 - inv) + da_inv;
+                        let cr = (sr_a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
+                        let cg = (sg_a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
+                        let cb = (sb_a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
+                        *dst = (out_a << 24) | (cr << 16) | (cg << 8) | cb;
+                    }
                 }
             }
         }
@@ -1765,11 +1806,24 @@ impl Canvas {
                             self.pixels[dst_idx] = opaque_color;
                         } else if a > 0 {
                             let d = self.pixels[dst_idx];
+                            let da = d >> 24;
                             let inv = 255 - a;
-                            let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
-                            let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
-                            let b = div255(cb * a + (d & 0xFF) * inv);
-                            self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
+                            if da == 255 {
+                                let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
+                                let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                                let b = div255(cb * a + (d & 0xFF) * inv);
+                                self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
+                            } else if da == 0 {
+                                self.pixels[dst_idx] = (a << 24) | (cr << 16) | (cg << 8) | cb;
+                            } else {
+                                let da_inv = div255(da * inv);
+                                let out_a = a + da_inv;
+                                let r = (cr * a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
+                                let g_ch =
+                                    (cg * a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
+                                let b = (cb * a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
+                                self.pixels[dst_idx] = (out_a << 24) | (r << 16) | (g_ch << 8) | b;
+                            }
                         }
                     }
                 }
@@ -1861,11 +1915,23 @@ impl Canvas {
                         self.pixels[dst_idx] = opaque_color;
                     } else if a > 0 {
                         let d = self.pixels[dst_idx];
+                        let da = d >> 24;
                         let inv = 255 - a;
-                        let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
-                        let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
-                        let b = div255(cb * a + (d & 0xFF) * inv);
-                        self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
+                        if da == 255 {
+                            let r = div255(cr * a + ((d >> 16) & 0xFF) * inv);
+                            let g_ch = div255(cg * a + ((d >> 8) & 0xFF) * inv);
+                            let b = div255(cb * a + (d & 0xFF) * inv);
+                            self.pixels[dst_idx] = 0xFF00_0000 | (r << 16) | (g_ch << 8) | b;
+                        } else if da == 0 {
+                            self.pixels[dst_idx] = (a << 24) | (cr << 16) | (cg << 8) | cb;
+                        } else {
+                            let da_inv = div255(da * inv);
+                            let out_a = a + da_inv;
+                            let r = (cr * a + ((d >> 16) & 0xFF) * da_inv + out_a / 2) / out_a;
+                            let g_ch = (cg * a + ((d >> 8) & 0xFF) * da_inv + out_a / 2) / out_a;
+                            let b = (cb * a + (d & 0xFF) * da_inv + out_a / 2) / out_a;
+                            self.pixels[dst_idx] = (out_a << 24) | (r << 16) | (g_ch << 8) | b;
+                        }
                     }
                 }
             }
