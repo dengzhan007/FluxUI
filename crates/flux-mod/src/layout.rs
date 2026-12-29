@@ -71,6 +71,9 @@ pub struct ThemeLayout {
     /// Optional layout-level `[motion]` override (takes precedence over `scheme.toml` `[motion]`).
     #[serde(default)]
     pub motion: Option<ThemeMotion>,
+    /// Optional layout-level `[background]` override (takes precedence over `scheme.toml` `[background]`).
+    #[serde(default)]
+    pub background: Option<ThemeBackground>,
     /// Ordered list of declarative UI elements; sorted stably by `z_index` at render time.
     #[serde(default)]
     pub elements: Vec<LayoutElement>,
@@ -84,8 +87,125 @@ impl Default for ThemeLayout {
             base_height: DEFAULT_BASE_HEIGHT,
             ambient_glow: true,
             motion: None,
+            background: None,
             elements: Vec::new(),
         }
+    }
+}
+
+fn default_bg_speed() -> f32 {
+    1.0
+}
+
+fn default_bg_intensity() -> f32 {
+    0.75
+}
+
+/// Built-in lightweight GLES2 dynamic background shader presets (Phase 3 Full-Element Theme).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgShaderPreset {
+    /// Disabled (zero GPU/CPU overhead; uses static gradient/wallpaper or animated image).
+    #[default]
+    None,
+    /// Flowing multi-band northern lights curtains.
+    Aurora,
+    /// Retro synthwave perspective horizon grid.
+    Grid,
+    /// 3-layer parallax twinkling starfield.
+    Starfield,
+    /// Layered smooth sine-ribbon waves with accent rim highlights.
+    Waves,
+    /// Subtle phosphor scanline + rolling sync bar + vignette ambient glow.
+    Crt,
+}
+
+impl BgShaderPreset {
+    pub const fn as_uniform_id(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::Aurora => 1,
+            Self::Grid => 2,
+            Self::Starfield => 3,
+            Self::Waves => 4,
+            Self::Crt => 5,
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Dynamic background configuration (`[background]` in `scheme.toml` or `layout.toml`).
+///
+/// Supports either a lightweight GPU GLES2 shader preset (`shader = "aurora" | "grid" |
+/// "starfield" | "waves" | "crt"`) or a low-FPS animated image (`animated_image = "assets/bg.gif"`
+/// / APNG `"assets/bg.png"`). Both respect `AnimationSpeed::Off` (0% idle CPU).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeBackground {
+    pub shader: BgShaderPreset,
+    /// Animation speed multiplier in `0.1..=4.0` (default `1.0`).
+    #[serde(default = "default_bg_speed")]
+    pub speed: f32,
+    /// Shader visual intensity in `0.0..=1.0` (default `0.75`).
+    #[serde(default = "default_bg_intensity")]
+    pub intensity: f32,
+    /// Optional primary shader color (`#RRGGBB`, defaults to theme `bg_top`).
+    pub color_a: Option<String>,
+    /// Optional secondary shader color (`#RRGGBB`, defaults to theme `bg_bottom`).
+    pub color_b: Option<String>,
+    /// Optional target FPS cap (`1..=60`; default `30` for GLES2 shaders, `15` for GIF/APNG).
+    pub fps: Option<u8>,
+    /// Optional relative path to an animated GIF or APNG background inside the theme directory.
+    pub animated_image: Option<String>,
+    /// Optional darkening veil opacity `0.0..=0.9` applied over animated image backgrounds (default `0.35`).
+    pub dim: Option<f32>,
+}
+
+impl Default for ThemeBackground {
+    fn default() -> Self {
+        Self {
+            shader: BgShaderPreset::None,
+            speed: default_bg_speed(),
+            intensity: default_bg_intensity(),
+            color_a: None,
+            color_b: None,
+            fps: None,
+            animated_image: None,
+            dim: None,
+        }
+    }
+}
+
+impl ThemeBackground {
+    pub fn effective_speed(&self) -> f32 {
+        self.speed.clamp(0.1, 4.0)
+    }
+
+    pub fn effective_intensity(&self) -> f32 {
+        self.intensity.clamp(0.0, 1.0)
+    }
+
+    pub fn effective_shader_fps(&self) -> u8 {
+        self.fps.unwrap_or(30).clamp(1, 60)
+    }
+
+    pub fn effective_anim_image_fps(&self) -> u8 {
+        self.fps.unwrap_or(15).clamp(1, 30)
+    }
+
+    pub fn effective_dim(&self) -> f32 {
+        self.dim.unwrap_or(0.35).clamp(0.0, 0.9)
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.shader.is_active()
+            || self
+                .animated_image
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
     }
 }
 
@@ -144,6 +264,7 @@ impl ThemeLayout {
             base_height: DEFAULT_BASE_HEIGHT,
             ambient_glow: true,
             motion: None,
+            background: None,
             elements: vec![
                 // 1. Full-bleed wallpaper backdrop
                 LayoutElement {
