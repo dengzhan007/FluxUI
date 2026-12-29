@@ -21,7 +21,7 @@ use flux_mod::{
     LedColorSource, LedEffect, ListStyle, LoadedTheme, ThemeScheme, UserPrefs,
     cycle_led_custom_color,
     default_fonts_dir, default_mods_roots,
-    default_wallpapers_dir, discover_all_core_mods, discover_fonts, discover_themes,
+    default_wallpapers_dir, discover_all_core_mods, discover_fonts, discover_themes_in_roots,
     BUILTIN_ALT_CORE_MOD_ID,
     discover_wallpapers,
 };
@@ -1058,7 +1058,7 @@ impl AppState {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
-        let themes = discover_themes(&pkg_dir.join("themes"), &mods_roots[0]);
+        let themes = discover_themes_in_roots(&pkg_dir.join("themes"), &mods_roots);
         let themes_ms = t0.elapsed().as_millis() as u64;
 
         let t0 = Instant::now();
@@ -3198,7 +3198,7 @@ impl AppState {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
-        self.themes = discover_themes(&pkg_dir.join("themes"), &mods_roots[0]);
+        self.themes = discover_themes_in_roots(&pkg_dir.join("themes"), &mods_roots);
         self.core_mods = discover_all_core_mods(&mods_roots);
 
         if let Some(tid) = self.user_prefs.theme_id.as_deref() {
