@@ -1155,6 +1155,15 @@ impl ThemeScheme {
             .unwrap_or(self.motion)
     }
 
+    /// Return effective Phase 3 dynamic background configuration (`layout.background` overrides
+    /// `scheme.background` when present).
+    pub fn effective_background(&self) -> ThemeBackground {
+        self.layout
+            .as_ref()
+            .and_then(|l| l.background.clone())
+            .unwrap_or_else(|| self.background.clone())
+    }
+
     pub fn clamped_font_scale(&self) -> f32 {
         self.font_scale.clamp(0.80, 1.60)
     }
@@ -1264,6 +1273,38 @@ impl LoadedTheme {
     pub fn resolved_background_path(&self) -> Option<PathBuf> {
         let rel = self.scheme.background_image.as_deref()?;
         self.root_dir.as_ref().map(|d| d.join(rel))
+    }
+
+    /// Resolve an optional Phase 3 animated background image (`.gif` or multi-frame APNG `.png`).
+    /// Returns `(canonical_path, require_multi_frame)`: explicit `[background].animated_image`
+    /// sets `require_multi_frame = false`, whereas a `.png` in `scheme.background_image` sets
+    /// `require_multi_frame = true` so static PNG wallpapers stay on the static `bg_image` path.
+    pub fn resolve_animated_bg_path(&self) -> Option<(PathBuf, bool)> {
+        let bg = self.scheme.effective_background();
+        if let Some(rel) = bg
+            .animated_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self.resolve_asset_path(rel).map(|p| (p, false));
+        }
+        if let Some(rel) = self
+            .scheme
+            .background_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = rel.to_ascii_lowercase();
+            if lower.ends_with(".gif") {
+                return self.resolve_asset_path(rel).map(|p| (p, false));
+            }
+            if lower.ends_with(".png") {
+                return self.resolve_asset_path(rel).map(|p| (p, true));
+            }
+        }
+        None
     }
 }
 
