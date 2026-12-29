@@ -42,11 +42,27 @@ pub fn blend_pixel(dst: u32, src: u32) -> u32 {
     if a == 255 {
         return src;
     }
+    let da = (dst >> 24) & 0xFF;
+    if da == 255 {
+        let inv = 255 - a;
+        let r = div255(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv);
+        let g = div255(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv);
+        let b = div255((src & 0xFF) * a + (dst & 0xFF) * inv);
+        return 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    }
+    if da == 0 {
+        return src;
+    }
     let inv = 255 - a;
-    let r = div255(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv);
-    let g = div255(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv);
-    let b = div255((src & 0xFF) * a + (dst & 0xFF) * inv);
-    0xFF00_0000 | (r << 16) | (g << 8) | b
+    let da_inv = div255(da * inv);
+    let out_a = (a + da_inv).min(255);
+    if out_a == 0 {
+        return 0;
+    }
+    let r = (((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * da_inv) / out_a;
+    let g = (((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * da_inv) / out_a;
+    let b = ((src & 0xFF) * a + (dst & 0xFF) * da_inv) / out_a;
+    (out_a << 24) | (r << 16) | (g << 8) | b
 }
 
 #[derive(Clone)]
