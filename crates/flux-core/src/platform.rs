@@ -274,6 +274,11 @@ mod tests {
         assert!(!catalog.platforms.is_empty());
 
         for p in &catalog.platforms {
+            if p.id == "ports" {
+                assert_eq!(p.led_color, "rainbow");
+                assert_eq!(p.theme_color, "#F0F3FF");
+                continue;
+            }
             let expected_hex = PRESETS
                 .iter()
                 .find(|(name, _)| *name == p.led_color)
