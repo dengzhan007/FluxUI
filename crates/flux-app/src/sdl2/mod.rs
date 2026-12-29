@@ -289,30 +289,54 @@ pub struct SystemButtons {
     pub home: bool,
 }
 
-/// Resolve cross-evdev `HOME + Vol+/Vol-` screen brightness shortcuts and emit
-/// `InputAction::Home` on release only when `HOME` was not consumed by a combo.
+/// Resolve cross-evdev `<HotkeyModifier> + Vol+/Vol-` screen brightness shortcuts.
+/// - `HOME` short-press (`InputAction::Home`) is emitted on release unless consumed by a combo.
+/// - When `SELECT` is configured as a hotkey modifier, `InputAction::ToggleFavorite` is
+///   deferred to release and suppressed if `SELECT + Vol+/Vol-` was triggered; otherwise
+///   `ToggleFavorite` fires immediately on press.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn resolve_home_volume_combo(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_hotkey_volume_combo(
     actions: &mut Vec<InputAction>,
+    any_modifier_held: bool,
     home_held: bool,
     prev_home_held: &mut bool,
     home_combo_used: &mut bool,
+    select_is_modifier: bool,
+    select_held: bool,
+    prev_select_held: &mut bool,
+    select_combo_used: &mut bool,
 ) {
     if home_held && !*prev_home_held {
         *home_combo_used = false;
     }
-    if home_held {
+    if select_held && !*prev_select_held {
+        *select_combo_used = false;
+        if !select_is_modifier {
+            actions.push(InputAction::ToggleFavorite);
+        }
+    }
+    if any_modifier_held {
+        let mut rewritten = false;
         for act in actions.iter_mut() {
             match *act {
                 InputAction::VolumeUp => {
                     *act = InputAction::BrightnessUp;
-                    *home_combo_used = true;
+                    rewritten = true;
                 }
                 InputAction::VolumeDown => {
                     *act = InputAction::BrightnessDown;
-                    *home_combo_used = true;
+                    rewritten = true;
                 }
                 _ => {}
+            }
+        }
+        if rewritten {
+            if home_held {
+                *home_combo_used = true;
+            }
+            if select_held {
+                *select_combo_used = true;
             }
         }
     }
@@ -322,7 +346,14 @@ pub(crate) fn resolve_home_volume_combo(
         }
         *home_combo_used = false;
     }
+    if !select_held && *prev_select_held {
+        if select_is_modifier && !*select_combo_used {
+            actions.push(InputAction::ToggleFavorite);
+        }
+        *select_combo_used = false;
+    }
     *prev_home_held = home_held;
+    *prev_select_held = select_held;
 }
 
 #[cfg(unix)]
@@ -484,8 +515,11 @@ pub struct SdlVideo {
     sdl_delay: Option<unsafe extern "C" fn(u32)>,
     joysticks: Vec<*mut c_void>,
     evdevs: Vec<EvdevDevice>,
+    hotkey_modifiers: Vec<flux_mod::HotkeyButton>,
     prev_home_held: bool,
     home_combo_used: bool,
+    prev_select_held: bool,
+    select_combo_used: bool,
     open_timing: SdlOpenTiming,
 }
 
@@ -806,8 +840,11 @@ impl SdlVideo {
                 sdl_delay,
                 joysticks,
                 evdevs,
+                hotkey_modifiers: flux_mod::HotkeyConfig::default().modifiers,
                 prev_home_held: false,
                 home_combo_used: false,
+                prev_select_held: false,
+                select_combo_used: false,
                 open_timing: SdlOpenTiming {
                     dlopen_ms,
                     sdl_init_ms,
@@ -1319,11 +1356,27 @@ impl SdlVideo {
             dev.poll(&mut actions);
         }
         let home_held = self.evdevs.iter().any(EvdevDevice::home_held);
-        resolve_home_volume_combo(
+        let select_held = self.evdevs.iter().any(EvdevDevice::select_held);
+        let select_is_modifier = self
+            .hotkey_modifiers
+            .contains(&flux_mod::HotkeyButton::Select);
+        let any_modifier_held = if self.hotkey_modifiers.is_empty() {
+            home_held
+        } else {
+            self.hotkey_modifiers.iter().any(|&m| {
+                self.evdevs.iter().any(|dev| dev.hotkey_button_held(m))
+            })
+        };
+        resolve_hotkey_volume_combo(
             &mut actions,
+            any_modifier_held,
             home_held,
             &mut self.prev_home_held,
             &mut self.home_combo_used,
+            select_is_modifier,
+            select_held,
+            &mut self.prev_select_held,
+            &mut self.select_combo_used,
         );
 
         let mut ev = SdlEventRaw::zeroed();
@@ -1450,6 +1503,14 @@ impl SdlVideo {
         for dev in &mut self.evdevs {
             dev.set_trigger_digital(digital);
         }
+    }
+
+    pub fn set_hotkey_modifiers(&mut self, modifiers: &[flux_mod::HotkeyButton]) {
+        self.hotkey_modifiers = if modifiers.is_empty() {
+            vec![flux_mod::HotkeyButton::Home]
+        } else {
+            modifiers.to_vec()
+        };
     }
 
     pub fn trigger_telemetry(&self) -> evdev::TriggerTelemetry {
@@ -1875,6 +1936,8 @@ impl SdlVideo {
 
     pub fn set_trigger_digital(&mut self, _digital: bool) {}
 
+    pub fn set_hotkey_modifiers(&mut self, _modifiers: &[flux_mod::HotkeyButton]) {}
+
     pub fn trigger_telemetry(&self) -> evdev::TriggerTelemetry {
         evdev::TriggerTelemetry::default()
     }
@@ -1999,34 +2062,165 @@ mod tests {
     }
 
     #[test]
-    fn home_plus_volume_rewrites_to_brightness_and_suppresses_home_release() {
+    fn hotkey_modifier_plus_volume_rewrites_to_brightness_for_home_and_select() {
         let mut prev_home = false;
-        let mut combo_used = false;
+        let mut home_combo = false;
+        let mut prev_select = false;
+        let mut select_combo = false;
 
         // 1. Plain HOME press + release emits InputAction::Home on release.
         let mut a1 = Vec::new();
-        resolve_home_volume_combo(&mut a1, true, &mut prev_home, &mut combo_used);
+        resolve_hotkey_volume_combo(
+            &mut a1,
+            true,
+            true,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
         assert!(a1.is_empty());
         let mut a2 = Vec::new();
-        resolve_home_volume_combo(&mut a2, false, &mut prev_home, &mut combo_used);
+        resolve_hotkey_volume_combo(
+            &mut a2,
+            false,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
         assert_eq!(a2, vec![InputAction::Home]);
 
-        // 2. HOME held + Vol+/Vol- rewrites to BrightnessUp/BrightnessDown and suppresses Home on release.
+        // 2. HOME held + Vol+/Vol- rewrites to BrightnessUp/BrightnessDown and suppresses Home.
         let mut a3 = vec![InputAction::VolumeUp];
-        resolve_home_volume_combo(&mut a3, true, &mut prev_home, &mut combo_used);
+        resolve_hotkey_volume_combo(
+            &mut a3,
+            true,
+            true,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
         assert_eq!(a3, vec![InputAction::BrightnessUp]);
+        let mut a4 = Vec::new();
+        resolve_hotkey_volume_combo(
+            &mut a4,
+            false,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert!(a4.is_empty());
 
-        let mut a4 = vec![InputAction::VolumeDown];
-        resolve_home_volume_combo(&mut a4, true, &mut prev_home, &mut combo_used);
-        assert_eq!(a4, vec![InputAction::BrightnessDown]);
+        // 3. SELECT (when modifier) + Vol- rewrites to BrightnessDown and suppresses ToggleFavorite.
+        let mut a5 = vec![InputAction::VolumeDown];
+        resolve_hotkey_volume_combo(
+            &mut a5,
+            true,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            true,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert_eq!(a5, vec![InputAction::BrightnessDown]);
+        let mut a6 = Vec::new();
+        resolve_hotkey_volume_combo(
+            &mut a6,
+            false,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert!(a6.is_empty());
 
-        let mut a5 = Vec::new();
-        resolve_home_volume_combo(&mut a5, false, &mut prev_home, &mut combo_used);
-        assert!(a5.is_empty());
+        // 4. Bare SELECT tap (when modifier) emits ToggleFavorite on release.
+        let mut a7 = Vec::new();
+        resolve_hotkey_volume_combo(
+            &mut a7,
+            true,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            true,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert!(a7.is_empty());
+        let mut a8 = Vec::new();
+        resolve_hotkey_volume_combo(
+            &mut a8,
+            false,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert_eq!(a8, vec![InputAction::ToggleFavorite]);
 
-        // 3. Volume without HOME stays VolumeUp/VolumeDown.
-        let mut a6 = vec![InputAction::VolumeUp, InputAction::VolumeDown];
-        resolve_home_volume_combo(&mut a6, false, &mut prev_home, &mut combo_used);
-        assert_eq!(a6, vec![InputAction::VolumeUp, InputAction::VolumeDown]);
+        // 5. SELECT when NOT a modifier emits ToggleFavorite immediately on press.
+        let mut a9 = Vec::new();
+        resolve_hotkey_volume_combo(
+            &mut a9,
+            false,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            false,
+            true,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert_eq!(a9, vec![InputAction::ToggleFavorite]);
+        let mut a10 = Vec::new();
+        resolve_hotkey_volume_combo(
+            &mut a10,
+            false,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            false,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert!(a10.is_empty());
+
+        // 6. Volume without any modifier stays VolumeUp/VolumeDown.
+        let mut a11 = vec![InputAction::VolumeUp, InputAction::VolumeDown];
+        resolve_hotkey_volume_combo(
+            &mut a11,
+            false,
+            false,
+            &mut prev_home,
+            &mut home_combo,
+            true,
+            false,
+            &mut prev_select,
+            &mut select_combo,
+        );
+        assert_eq!(a11, vec![InputAction::VolumeUp, InputAction::VolumeDown]);
     }
 }
