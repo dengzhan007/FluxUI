@@ -192,6 +192,8 @@ pub(crate) fn parse_debug_input_action(raw: &str) -> Option<InputAction> {
         "home" => Some(InputAction::Home),
         "volume_up" | "vol_up" => Some(InputAction::VolumeUp),
         "volume_down" | "vol_down" => Some(InputAction::VolumeDown),
+        "brightness_up" | "bri_up" => Some(InputAction::BrightnessUp),
+        "brightness_down" | "bri_down" => Some(InputAction::BrightnessDown),
         "power" | "power_button" => Some(InputAction::PowerButton),
         "power_long" => Some(InputAction::PowerLongPress),
         _ => None,
@@ -1516,6 +1518,14 @@ pub fn run_ui(
                     state.adjust_volume(-5);
                     continue;
                 }
+                InputAction::BrightnessUp => {
+                    state.adjust_brightness(5);
+                    continue;
+                }
+                InputAction::BrightnessDown => {
+                    state.adjust_brightness(-5);
+                    continue;
+                }
                 _ => {}
             }
 
@@ -2808,16 +2818,16 @@ pub fn run_ui(
                                     state.info_modal = Some((
                                         "主界面按键说明".to_string(),
                                         vec![
-                                            "A：启动 / 继续挂起游戏 / 进入文件夹".to_string(),
+                                            "A：启动 / 继续挂起游戏 / 进入文件夹（长按 A 跳过自动存档）".to_string(),
                                             "B：返回上级目录 / 清除平台筛选 / 关闭弹窗".to_string(),
                                             "X：打开全库即时搜索（支持拼音首字母）".to_string(),
                                             "Y：短按打开当前分类平台网格 · 长按 (1秒) 手动云同步".to_string(),
                                             "SELECT：一键收藏 / 取消收藏当前游戏".to_string(),
-                                            "START：核心与云存档快捷菜单（按 Y 可直接云同步）".to_string(),
-                                            "L1 / R1：切换顶部平台分类标签".to_string(),
-                                            "L2 / R2：按首字母快速跳转列表".to_string(),
+                                            "START：核心 / 性能 / 云存档快捷菜单（按 Y 直接云同步）".to_string(),
+                                            "L1 / R1：切换顶部平台分类标签 · L2 / R2：首字母快速跳转".to_string(),
                                             "BACK：唤出 / 关闭系统设置菜单".to_string(),
-                                            "HOME：秒回后台挂起中的游戏  ·  长按电源：电源菜单".to_string(),
+                                            "HOME：关闭弹窗 / 秒回挂起游戏 · 音量键：音量 · HOME+音量键：亮度".to_string(),
+                                            "短按电源：S3 待机休眠 · 长按电源 (0.9秒)：电源菜单".to_string(),
                                         ],
                                     ));
                                 }
@@ -2859,15 +2869,15 @@ pub fn run_ui(
                                     state.info_modal = Some((
                                         "游戏内快捷键一览".to_string(),
                                         vec![
-                                            "短按 BACK：打开 / 关闭游戏内暂停菜单".to_string(),
-                                            "长按 BACK (1秒)：自动存档并退出游戏".to_string(),
-                                            "短按 HOME：挂起游戏回主界面（再按 HOME 0ms 秒回）".to_string(),
-                                            "SELECT + START：紧急退出当前核心".to_string(),
-                                            "组合键 + R1 / L1：快速即时存档 / 读档".to_string(),
-                                            "组合键 + 左 / 右：切换存档槽位 (0~9)".to_string(),
-                                            "组合键 + L2 / R2：按住回溯 / 按住快进".to_string(),
-                                            "组合键 + X / Y：切换画面比例 / 锁定快进".to_string(),
-                                            "长按电源键 (0.9秒)：唤出电源菜单（重启/关机/休眠/USB 存储）".to_string(),
+                                            "短按 BACK：打开 / 关闭暂停菜单 · 长按 BACK (0.7秒)：存档并退出".to_string(),
+                                            "短按 HOME：挂起回主界面 (0ms 秒回) · SELECT + START：紧急退出".to_string(),
+                                            "引导键 (HOME / SELECT) + R1 / L1：快速即时存档 / 读档".to_string(),
+                                            "引导键 + 左 / 右：切换存档槽位 (0~9) · 引导键 + 上：画面比例".to_string(),
+                                            "按住 L2：时光回溯 · 按住 R2：按住快进 · 双击 R2：锁定快进".to_string(),
+                                            "引导键 + X / Y / A：攻略阅读器 / FPS 显示 / 实时画面面板".to_string(),
+                                            "音量键：调节音量 · HOME + 音量+ / 音量-：调节屏幕亮度".to_string(),
+                                            "外部模拟器/PortMaster：长按 BACK (1.3秒) 或 HOME+START 强退".to_string(),
+                                            "短按电源：休眠 · 长按电源 (0.9秒)：电源菜单（重启/关机/USB）".to_string(),
                                         ],
                                     ));
                                 }
@@ -3598,6 +3608,8 @@ pub fn run_ui(
                 InputAction::Quit
                 | InputAction::VolumeUp
                 | InputAction::VolumeDown
+                | InputAction::BrightnessUp
+                | InputAction::BrightnessDown
                 | InputAction::PowerButton
                 | InputAction::PowerLongPress => {}
             }
@@ -4501,7 +4513,10 @@ fn launch_game_now_opts(
         plan.command.program.display(),
         plan.command.args.join(" ")
     );
-    let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(state.system_volume);
+    let vol_watcher = crate::sdl2::evdev::InGameVolumeWatcher::start(
+        state.system_volume,
+        state.user_prefs.effective_brightness_pct(),
+    );
     let force_exit = vol_watcher.force_exit_flag();
     let play_start = Instant::now();
     let bezel_png = if state.user_prefs.bezel_enabled {
@@ -4624,7 +4639,12 @@ fn launch_game_now_opts(
     }
     clear_fast_resume(&default_fast_resume_dir());
     let play_secs = play_start.elapsed().as_secs();
-    state.system_volume = vol_watcher.stop();
+    let (final_vol, final_bri) = vol_watcher.stop();
+    state.system_volume = final_vol;
+    if state.user_prefs.effective_brightness_pct() != final_bri {
+        state.user_prefs.brightness_pct = Some(final_bri);
+        state.save_user_prefs();
+    }
     std::thread::sleep(std::time::Duration::from_millis(60));
     clear_linux_fb0();
     *sdl_slot = Some(SdlVideo::open("FluxOS", SCREEN_W as i32, SCREEN_H as i32)?);
@@ -5110,6 +5130,14 @@ mod tests {
         assert_eq!(
             parse_debug_input_action("Y_LONG"),
             Some(InputAction::CloudSync)
+        );
+        assert_eq!(
+            parse_debug_input_action("brightness_up"),
+            Some(InputAction::BrightnessUp)
+        );
+        assert_eq!(
+            parse_debug_input_action("bri_down"),
+            Some(InputAction::BrightnessDown)
         );
         assert_eq!(parse_debug_input_action("quit"), Some(InputAction::Quit));
         assert_eq!(parse_debug_input_action("unknown_btn"), None);
