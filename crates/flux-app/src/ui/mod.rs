@@ -210,6 +210,12 @@ fn trigger_sfx(state: &AppState, audio: &mut AudioEngine, kind: SfxKind) {
 const BGM_SYSTEM_FOLLOW_GAIN: u8 = 75;
 
 fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
+    let theme_sfx_dir = state
+        .themes
+        .get(state.theme_idx)
+        .and_then(|t| t.resolve_sfx_dir());
+    audio.set_theme_sfx_dir(theme_sfx_dir);
+
     audio.set_bgm_volume(BGM_SYSTEM_FOLLOW_GAIN);
     if !state.user_prefs.bgm_enabled {
         audio.stop_bgm();
