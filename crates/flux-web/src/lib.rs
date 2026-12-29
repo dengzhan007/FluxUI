@@ -2376,7 +2376,7 @@ fn handle_request(
                     };
                     let default_theme = flux_mod::normalize_hex_color(&p.theme_color)
                         .unwrap_or_else(|| p.theme_color.clone());
-                    let default_led = flux_mod::normalize_led_custom_color(&p.led_color).to_string();
+                    let default_led = flux_mod::normalize_platform_led_color(&p.led_color).to_string();
                     let eff_theme = prefs.effective_platform_theme_color(&p.id, &default_theme);
                     let eff_led = prefs.effective_platform_led_color(&p.id, &default_led);
                     let color_overridden = !eff_theme.eq_ignore_ascii_case(&default_theme)
@@ -2439,10 +2439,10 @@ fn handle_request(
                                     if pid_trim.is_empty() {
                                         continue;
                                     }
-                                    let led = flux_mod::normalize_led_custom_color(&raw);
+                                    let led = flux_mod::normalize_platform_led_color(&raw);
                                     let def = eff
                                         .by_id(pid_trim)
-                                        .map(|p| flux_mod::normalize_led_custom_color(&p.led_color));
+                                        .map(|p| flux_mod::normalize_platform_led_color(&p.led_color));
                                     if def.map(|d| d != led).unwrap_or(true) {
                                         clean.insert(pid_trim.to_string(), led.to_string());
                                     }

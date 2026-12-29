@@ -2133,6 +2133,15 @@ pub fn normalize_led_custom_color(raw: &str) -> &'static str {
     }
 }
 
+/// Normalize a per-platform joystick LED color preset, allowing `"rainbow"` in addition to the 7 solid colors.
+pub fn normalize_platform_led_color(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("rainbow") {
+        "rainbow"
+    } else {
+        normalize_led_custom_color(raw)
+    }
+}
+
 pub fn led_custom_color_label(raw: &str) -> &'static str {
     let norm = normalize_led_custom_color(raw);
     LED_CUSTOM_COLOR_PRESETS
@@ -2846,17 +2855,17 @@ impl UserPrefs {
         normalize_hex_color(default_hex).unwrap_or_else(|| default_hex.to_string())
     }
 
-    /// Resolve per-platform joystick LED preset color, honoring user overrides in `UserPrefs`.
+    /// Resolve per-platform joystick LED preset color, honoring user overrides in `UserPrefs` (supports `"rainbow"`).
     pub fn effective_platform_led_color(&self, platform_id: &str, default_led: &str) -> String {
         if let Some(raw) = self.platform_led_colors.get(platform_id) {
-            return normalize_led_custom_color(raw).to_string();
+            return normalize_platform_led_color(raw).to_string();
         }
         for (k, v) in &self.platform_led_colors {
             if k.eq_ignore_ascii_case(platform_id) {
-                return normalize_led_custom_color(v).to_string();
+                return normalize_platform_led_color(v).to_string();
             }
         }
-        normalize_led_custom_color(default_led).to_string()
+        normalize_platform_led_color(default_led).to_string()
     }
 
     /// Look up a non-`Auto` per-platform performance override (case-insensitive).
@@ -4019,5 +4028,20 @@ priority = 200
             psp.entry.args,
             vec!["--pause-menu-exit".to_string(), "{chroot_rom}".to_string()]
         );
+    }
+
+    #[test]
+    fn platform_led_color_supports_rainbow_default_and_override() {
+        assert_eq!(normalize_platform_led_color("rainbow"), "rainbow");
+        assert_eq!(normalize_platform_led_color(" RAINBOW "), "rainbow");
+        assert_eq!(normalize_platform_led_color("cyan"), "cyan");
+        assert_eq!(normalize_platform_led_color("unknown"), "white");
+
+        let mut prefs = UserPrefs::default();
+        assert_eq!(prefs.effective_platform_led_color("ports", "rainbow"), "rainbow");
+        assert_eq!(prefs.effective_platform_led_color("gba", "blue"), "blue");
+        prefs.platform_led_colors.insert("gba".into(), "rainbow".into());
+        assert_eq!(prefs.effective_platform_led_color("gba", "blue"), "rainbow");
+        assert_eq!(prefs.effective_platform_led_color("GBA", "blue"), "rainbow");
     }
 }
