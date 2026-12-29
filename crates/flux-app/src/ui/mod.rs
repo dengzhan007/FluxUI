@@ -954,6 +954,7 @@ pub fn run_ui(
     let mut menu_anim_boosted = false;
     let mut menu_anim_hold_until: Option<Instant> = None;
     let mut was_led_preview_locked = false;
+    let mut post_exit_diag: Option<(Instant, bool)> = None;
     loop {
         if state.sleeping {
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
@@ -1454,6 +1455,22 @@ pub fn run_ui(
             }
             let pres_t0 = Instant::now();
             sdl_slot.as_mut().unwrap().present(&canvas.pixels)?;
+            if bench_fps {
+                if let Some((ret_t0, ref mut frame_logged)) = post_exit_diag {
+                    if !*frame_logged {
+                        let pres_ms = pres_t0.elapsed().as_secs_f32() * 1000.0;
+                        let render_ms = t0
+                            .zip(t1)
+                            .map(|(s0, s1)| s1.duration_since(s0).as_secs_f32() * 1000.0)
+                            .unwrap_or(0.0);
+                        eprintln!(
+                            "FluxUI perf: post-exit first frame present=+{:.2}ms (render={render_ms:.2}ms swap={pres_ms:.2}ms)",
+                            ret_t0.elapsed().as_secs_f32() * 1000.0
+                        );
+                        *frame_logged = true;
+                    }
+                }
+            }
             if state.sys_menu.open {
                 if let Some(t0) = menu_open_latency_t0.take() {
                     let pres_ms = pres_t0.elapsed().as_secs_f32() * 1000.0;
@@ -1503,6 +1520,14 @@ pub fn run_ui(
             }
         }
         if !actions.is_empty() {
+            if bench_fps {
+                if let Some((ret_t0, _)) = post_exit_diag.take() {
+                    eprintln!(
+                        "FluxUI perf: post-exit first input at +{:.2}ms actions={actions:?}",
+                        ret_t0.elapsed().as_secs_f32() * 1000.0
+                    );
+                }
+            }
             state.last_activity = Instant::now();
         } else if state.user_prefs.sleep_timeout_secs > 0
             && state.last_activity.elapsed()
@@ -3601,6 +3626,7 @@ pub fn run_ui(
                             &mut state,
                             sdl_slot.as_mut().unwrap(),
                             &mut canvas,
+                            &mut audio,
                             &sys,
                             &mut axis_state,
                             &mut led_throttler,
@@ -3611,6 +3637,9 @@ pub fn run_ui(
                         menu_anim_boosted = false;
                         menu_anim_hold_until = None;
                         confirm_guard.arm(Instant::now(), 500);
+                        if bench_fps {
+                            post_exit_diag = Some((Instant::now(), false));
+                        }
                     }
                 }
                 InputAction::Confirm => {
@@ -3640,6 +3669,9 @@ pub fn run_ui(
                             menu_anim_boosted = false;
                             menu_anim_hold_until = None;
                             confirm_guard.arm(Instant::now(), 500);
+                            if bench_fps {
+                                post_exit_diag = Some((Instant::now(), false));
+                            }
                         }
                         None if !state.is_virtual_tab() => {
                             if state.grid_platforms().is_empty() {
@@ -3772,6 +3804,7 @@ fn launch_or_resume_row(
                 state,
                 sdl_slot.as_mut().unwrap(),
                 canvas,
+                audio,
                 sys,
                 axis_state,
                 led_throttler,
@@ -4529,6 +4562,7 @@ fn launch_game_now_opts(
                     state,
                     sdl_slot.as_mut().unwrap(),
                     canvas,
+                    audio,
                     sys,
                     axis_state,
                     led_throttler,
@@ -4536,14 +4570,6 @@ fn launch_game_now_opts(
                     led,
                     dirty_frames,
                 );
-                let bgm_t0 = Instant::now();
-                sync_theme_bgm(state, audio);
-                if std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1") {
-                    eprintln!(
-                        "FluxUI perf: post-exit sync_theme_bgm={:.2}ms",
-                        bgm_t0.elapsed().as_secs_f32() * 1000.0
-                    );
-                }
                 return Ok(false);
             }
             Err(err) => {
@@ -4904,11 +4930,7 @@ fn play_launch_transition_with_duration_ms_rotated(
             .duration_since(last_frame)
             .as_secs_f32()
             .mul_add(1000.0, 0.0);
-        let dt_ms = if matches!(dir, LaunchTransitionDir::ExitGame) {
-            raw_dt_ms.max(0.0)
-        } else {
-            raw_dt_ms.clamp(0.0, 33.4)
-        };
+        let dt_ms = raw_dt_ms.max(0.0);
         last_frame = frame_t0;
         elapsed_ms += dt_ms;
         let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
@@ -4950,6 +4972,7 @@ fn restore_menu_led_state(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_ingame_return(
     run_res: Result<InGameExit, String>,
     play_secs: u64,
@@ -4958,6 +4981,7 @@ fn finish_ingame_return(
     state: &mut AppState,
     sdl: &mut SdlVideo,
     canvas: &mut Canvas,
+    audio: &mut AudioEngine,
     sys: &SystemStatus,
     axis_state: &mut (i8, i8),
     led_throttler: &mut LedAudioThrottler,
@@ -4968,11 +4992,12 @@ fn finish_ingame_return(
     let bench_fps = std::env::var("FLUXUI_BENCH_FPS").is_ok_and(|v| v == "1");
     let ret_t0 = Instant::now();
     sdl.drain_inputs(axis_state, 0);
+    sdl.set_swap_interval(1);
     sdl.set_display_color(state.display_color_uniforms(None));
     state.selected_resume_cache = None;
     state.last_activity = Instant::now();
     led_throttler.reset();
-    *dirty_frames = 2;
+    *dirty_frames = 1;
     state.reset_marquee();
     let lcol = state.active_led_color().to_string();
     restore_menu_led_state(led, led_state, &state.user_prefs, &lcol);
@@ -5005,11 +5030,14 @@ fn finish_ingame_return(
         }
     }
     let drop_ms = drop_t0.elapsed().as_secs_f32() * 1000.0;
-    // Keep MenuAnim clocks through the exit transition so it finishes on time without
-    // stalling; drop to Menu PowerSave only after the transition completes, and avoid
-    // draining fresh post-exit inputs (confirm_guard already prevents accidental A re-launch).
-    let anim_t0 = Instant::now();
+    // Keep MenuAnim clocks through BGM restore and the exit transition so MP3 decoding
+    // never runs at 408 MHz PowerSave after the main UI + save toast are already on screen.
+    // Once the UI fades in, return immediately to the main loop with zero blocking work left.
     hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::MenuAnim);
+    let bgm_t0 = Instant::now();
+    sync_theme_bgm(state, audio);
+    let bgm_ms = bgm_t0.elapsed().as_secs_f32() * 1000.0;
+    let anim_t0 = Instant::now();
     let exit_anim_speed = state.effective_anim_speed();
     if launch_transition_duration_ms(exit_anim_speed) > 0 {
         if let Some(launch_style) =
@@ -5027,14 +5055,14 @@ fn finish_ingame_return(
             );
         }
     }
+    let anim_ms = anim_t0.elapsed().as_secs_f32() * 1000.0;
     let perf_t0 = Instant::now();
     hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
     let perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
     if bench_fps {
         eprintln!(
-            "FluxUI perf: finish_ingame_return total={:.2}ms (stats={stats_ms:.2}ms drop={drop_ms:.2}ms perf_menu={perf_ms:.2}ms exit_anim={:.2}ms)",
-            ret_t0.elapsed().as_secs_f32() * 1000.0,
-            anim_t0.elapsed().as_secs_f32() * 1000.0
+            "FluxUI perf: finish_ingame_return total={:.2}ms (stats={stats_ms:.2}ms drop={drop_ms:.2}ms bgm={bgm_ms:.2}ms exit_anim={anim_ms:.2}ms perf_menu={perf_ms:.2}ms)",
+            ret_t0.elapsed().as_secs_f32() * 1000.0
         );
     }
     let _ = platform_category;

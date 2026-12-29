@@ -32,7 +32,7 @@ use flux_mod::{
     ALL_PERMISSIONS, BlueLightFilter, DEFAULT_LUA_TIMEOUT_MS, DpadDebounceTier, GbPalette,
     HandheldColorMode, HotkeyConfig, LedColorSource, ModPermissionsStore, PerfProfile, RewindMode,
     SandboxRuntimePaths, UserPrefs, discover_all_core_mods, discover_fonts, discover_script_mods,
-    discover_themes, discover_wallpapers, is_supported_font_ext, is_supported_wallpaper_ext,
+    discover_themes_in_roots, discover_wallpapers, is_supported_font_ext, is_supported_wallpaper_ext,
     run_script_hook, trigger_hook_for_enabled_mods,
 };
 use serde::{Deserialize, Serialize};
@@ -2317,8 +2317,8 @@ fn handle_request(
             }
         }
         (Method::Get, "/api/themes") => {
-            let mods_root = ctx.mods_roots.first().map(PathBuf::as_path).unwrap_or(Path::new("."));
-            let themes: Vec<serde_json::Value> = discover_themes(&ctx.themes_root, mods_root)
+            let themes: Vec<serde_json::Value> =
+                discover_themes_in_roots(&ctx.themes_root, &ctx.mods_roots)
                 .into_iter()
                 .map(|t| {
                     json!({

@@ -32,6 +32,106 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Discover all available themes across `themes_root` and every directory in `mods_roots`
+/// (e.g. both `/opt/fluxui/mods` and `/mnt/sdcard/Mods`), preserving override order.
+pub fn discover_themes_in_roots(themes_root: &Path, mods_roots: &[PathBuf]) -> Vec<LoadedTheme> {
+    let mut out = vec![
+        LoadedTheme::builtin(ThemeScheme::editorial_dark()),
+        LoadedTheme::builtin(ThemeScheme::editorial_paper()),
+        LoadedTheme::builtin(ThemeScheme::cover_gallery()),
+    ];
+
+    if let Ok(entries) = fs::read_dir(themes_root) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let scheme_path = dir.join("scheme.toml");
+            if let Some(loaded) = load_theme_with_layout(&dir, &scheme_path) {
+                if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == loaded.scheme.id) {
+                    *existing = loaded;
+                } else {
+                    out.push(loaded);
+                }
+            }
+        }
+    }
+
+    for mods_root in mods_roots {
+        for m in discover_mods(mods_root) {
+            if !m.manifest.enabled {
+                continue;
+            }
+            if let Some(scheme_rel) = &m.manifest.scheme_file {
+                let scheme_path = m.root.join(scheme_rel);
+                if let Some(loaded) = load_theme_with_layout(&m.root, &scheme_path) {
+                    if let Some(existing) = out.iter_mut().find(|t| t.scheme.id == loaded.scheme.id)
+                    {
+                        *existing = loaded;
+                    } else {
+                        out.push(loaded);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod theme_roots_tests {
+    use super::*;
+
+    #[test]
+    fn discover_themes_in_roots_scans_all_mods_roots() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_theme_multi_mods_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let themes_dir = root.join("themes");
+        let mods_primary = root.join("opt_mods");
+        let mods_sd = root.join("sdcard_mods");
+        let mod_a = mods_primary.join("theme-primary");
+        let mod_b = mods_sd.join("theme-sd");
+        fs::create_dir_all(&themes_dir).unwrap();
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::create_dir_all(&mod_b).unwrap();
+
+        fs::write(
+            mod_a.join("mod.toml"),
+            "id = \"theme-primary\"\nname = \"Primary\"\nversion = \"1.0.0\"\nscheme_file = \"scheme.toml\"\nenabled = true\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_a.join("scheme.toml"),
+            "id = \"theme-primary\"\nname = \"Primary Theme\"\nvariant = \"dark\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            mod_b.join("mod.toml"),
+            "id = \"theme-sd\"\nname = \"SD Theme\"\nversion = \"1.0.0\"\nscheme_file = \"scheme.toml\"\nenabled = true\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_b.join("scheme.toml"),
+            "id = \"theme-sd\"\nname = \"SD Card Theme\"\nvariant = \"dark\"\n",
+        )
+        .unwrap();
+
+        let themes = discover_themes_in_roots(&themes_dir, &[mods_primary, mods_sd]);
+        assert!(themes.iter().any(|t| t.scheme.id == "theme-primary"));
+        assert!(themes.iter().any(|t| t.scheme.id == "theme-sd"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnimationSpeed {
