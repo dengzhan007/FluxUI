@@ -2441,6 +2441,83 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         }
     }
 
+    /// Lazily compiled procedural dynamic background shader (`DYNAMIC_BG_FRAGMENT_SHADER_SRC`,
+    /// cached separately in `dynamic_bg_v1.bin` so default themes pay zero boot cost).
+    struct DynamicBgShader {
+        program: c_uint,
+        loc_pos: c_int,
+        loc_uv: c_int,
+        loc_preset: c_int,
+        loc_time: c_int,
+        loc_intensity: c_int,
+        loc_color_a: c_int,
+        loc_color_b: c_int,
+        loc_accent: c_int,
+        loc_bcsh: c_int,
+        loc_tint: c_int,
+    }
+
+    impl DynamicBgShader {
+        unsafe fn new(
+            lib: &Library,
+            gl: &GlFns,
+            proc_addr: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+            gpu_vendor: &str,
+            gpu_renderer: &str,
+            gpu_version: &str,
+        ) -> Result<(Self, bool), String> {
+            type GlGetAttribLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            type GlGetUniformLocFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
+            let get_attrib: Symbol<GlGetAttribLocFn> =
+                lib.get(b"glGetAttribLocation\0").map_err(|e| e.to_string())?;
+            let get_unif: Symbol<GlGetUniformLocFn> =
+                lib.get(b"glGetUniformLocation\0").map_err(|e| e.to_string())?;
+
+            let (program, cached) = load_or_compile_cached_program(
+                lib,
+                gl,
+                proc_addr,
+                gpu_vendor,
+                gpu_renderer,
+                gpu_version,
+                VERTEX_SHADER_SRC,
+                crate::sdl2::dynamic_bg::DYNAMIC_BG_FRAGMENT_SHADER_SRC,
+                crate::sdl2::dynamic_bg::DYNAMIC_BG_SHADER_CACHE_NAME,
+            )?;
+            let loc_pos = get_attrib(program, b"a_pos\0".as_ptr() as *const c_char);
+            let loc_uv = get_attrib(program, b"a_uv\0".as_ptr() as *const c_char);
+            let loc_preset = get_unif(program, b"u_preset\0".as_ptr() as *const c_char);
+            let loc_time = get_unif(program, b"u_time\0".as_ptr() as *const c_char);
+            let loc_intensity = get_unif(program, b"u_intensity\0".as_ptr() as *const c_char);
+            let loc_color_a = get_unif(program, b"u_color_a\0".as_ptr() as *const c_char);
+            let loc_color_b = get_unif(program, b"u_color_b\0".as_ptr() as *const c_char);
+            let loc_accent = get_unif(program, b"u_accent\0".as_ptr() as *const c_char);
+            let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
+
+            Ok((
+                Self {
+                    program,
+                    loc_pos,
+                    loc_uv,
+                    loc_preset,
+                    loc_time,
+                    loc_intensity,
+                    loc_color_a,
+                    loc_color_b,
+                    loc_accent,
+                    loc_bcsh,
+                    loc_tint,
+                },
+                cached,
+            ))
+        }
+
+        unsafe fn destroy(&self, gl: &GlFns) {
+            (gl.delete_program)(self.program);
+        }
+    }
+
     pub struct Gles2Pipeline {
         lib: Library,
         gl: GlFns,
@@ -2470,6 +2547,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         game_shader: Option<GameShader>,
         // Alpha-blended bezel & overlay pipeline (lazily compiled)
         overlay_shader: Option<OverlayShader>,
+        dynamic_bg_shader: Option<DynamicBgShader>,
         bezel_tex_id: c_uint,
         bezel_w: i32,
         bezel_h: i32,
@@ -2653,6 +2731,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 game_tex_dims: [(0, 0), (0, 0)],
                 game_shader: None,
                 overlay_shader: None,
+                dynamic_bg_shader: None,
                 bezel_tex_id,
                 bezel_w: 0,
                 bezel_h: 0,
@@ -2713,6 +2792,27 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     if cached { "hit" } else { "miss" }
                 );
                 self.overlay_shader = Some(shader);
+            }
+            Ok(())
+        }
+
+        unsafe fn ensure_dynamic_bg_shader(&mut self) -> Result<(), String> {
+            if self.dynamic_bg_shader.is_none() {
+                let t0 = std::time::Instant::now();
+                let (shader, cached) = DynamicBgShader::new(
+                    &self.lib,
+                    &self.gl,
+                    self.proc_addr,
+                    &self.gpu_vendor,
+                    &self.gpu_renderer,
+                    &self.gpu_version,
+                )?;
+                eprintln!(
+                    "FluxUI GPU: lazy DynamicBgShader loaded in {}ms (cache={})",
+                    t0.elapsed().as_millis(),
+                    if cached { "hit" } else { "miss" }
+                );
+                self.dynamic_bg_shader = Some(shader);
             }
             Ok(())
         }
@@ -2912,6 +3012,105 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             }
             set_bcsh_tint_raw(&self.gl, self.loc_bcsh, self.loc_tint, color);
             draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+            Ok(())
+        }
+
+        /// Draw a procedural dynamic background shader quad followed by the UI ARGB canvas
+        /// alpha-composited on top via `OverlayShader`. Delegates to `draw_argb` when inactive.
+        pub unsafe fn draw_argb_with_dynamic_bg(
+            &mut self,
+            argb: &[u32],
+            color: DisplayColorUniforms,
+            bg: crate::sdl2::dynamic_bg::DynamicBgUniforms,
+        ) -> Result<(), String> {
+            if !bg.is_active() {
+                return self.draw_argb(argb, color);
+            }
+            if argb.len() < (self.width * self.height) as usize {
+                return Err("framebuffer smaller than texture dimensions".into());
+            }
+
+            self.ensure_dynamic_bg_shader()?;
+            self.ensure_overlay_shader()?;
+
+            self.reset_gl_state();
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+
+            // Pass 1: Procedural dynamic background (opaque fullscreen quad).
+            let dbg = self
+                .dynamic_bg_shader
+                .as_ref()
+                .expect("dynamic bg shader initialized");
+            (self.gl.use_program)(dbg.program);
+            if dbg.loc_preset >= 0 {
+                (self.gl.uniform_1i)(dbg.loc_preset, bg.preset);
+            }
+            if dbg.loc_time >= 0 {
+                (self.gl.uniform_1f)(dbg.loc_time, bg.time_secs);
+            }
+            if dbg.loc_intensity >= 0 {
+                (self.gl.uniform_1f)(dbg.loc_intensity, bg.intensity);
+            }
+            if dbg.loc_color_a >= 0 {
+                (self.gl.uniform_4f)(
+                    dbg.loc_color_a,
+                    bg.color_a[0],
+                    bg.color_a[1],
+                    bg.color_a[2],
+                    1.0,
+                );
+            }
+            if dbg.loc_color_b >= 0 {
+                (self.gl.uniform_4f)(
+                    dbg.loc_color_b,
+                    bg.color_b[0],
+                    bg.color_b[1],
+                    bg.color_b[2],
+                    1.0,
+                );
+            }
+            if dbg.loc_accent >= 0 {
+                (self.gl.uniform_4f)(
+                    dbg.loc_accent,
+                    bg.accent[0],
+                    bg.accent[1],
+                    bg.accent[2],
+                    1.0,
+                );
+            }
+            set_bcsh_tint_raw(&self.gl, dbg.loc_bcsh, dbg.loc_tint, color);
+            draw_quad_raw(&self.gl, dbg.loc_pos, dbg.loc_uv, &FULLSCREEN_VERTS);
+
+            // Pass 2: Upload UI canvas ARGB8888 texture and alpha-blend over the background.
+            (self.gl.active_texture)(GL_TEXTURE0);
+            let idx = self.tex_idx.get();
+            self.tex_idx.set(idx ^ 1);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
+            (self.gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                argb.as_ptr() as *const c_void,
+            );
+
+            let ov = self
+                .overlay_shader
+                .as_ref()
+                .expect("overlay shader initialized");
+            (self.gl.enable)(GL_BLEND);
+            (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl.use_program)(ov.program);
+            if ov.loc_tex >= 0 {
+                (self.gl.uniform_1i)(ov.loc_tex, 0);
+            }
+            set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
+            draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
+            (self.gl.disable)(GL_BLEND);
             Ok(())
         }
 
@@ -3611,6 +3810,9 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 }
                 if let Some(ov) = self.overlay_shader.take() {
                     ov.destroy(&self.gl);
+                }
+                if let Some(dbg) = self.dynamic_bg_shader.take() {
+                    dbg.destroy(&self.gl);
                 }
                 (self.gl.delete_program)(self.program);
                 let texs = [

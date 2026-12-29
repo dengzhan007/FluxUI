@@ -3,10 +3,12 @@
 //! so it compiles without target sysroot `-dev` headers, flips cleanly on RK3562 KMSDRM,
 //! and reads D-pad, both analog sticks, SELECT, START, and face buttons accurately.
 
+mod dynamic_bg;
 pub mod evdev;
 mod gles2;
 mod hw_present;
 
+pub use dynamic_bg::DynamicBgUniforms;
 pub use gles2::DisplayColorUniforms;
 pub use hw_present::HwAsyncPresenter;
 
@@ -1079,6 +1081,28 @@ impl SdlVideo {
         Ok(())
     }
 
+    /// Present the UI canvas composited over an optional GPU dynamic background
+    /// shader (`bg`). When `!bg.is_active()`, delegates directly to `present()`.
+    pub fn present_with_dynamic_bg(
+        &mut self,
+        argb: &[u32],
+        bg: DynamicBgUniforms,
+    ) -> Result<(), String> {
+        if !bg.is_active() {
+            return self.present(argb);
+        }
+        let ui_color = self.ui_color;
+        let target = self
+            .gl_target
+            .as_mut()
+            .ok_or_else(|| "GL render target is currently detached".to_string())?;
+        unsafe {
+            target.gles.draw_argb_with_dynamic_bg(argb, ui_color, bg)?;
+            (target.swap_window)(target.window);
+        }
+        Ok(())
+    }
+
     /// GPU-blended boot-to-UI crossfade using the already-cached UI shader and
     /// GLES2 `glBlendColor(GL_CONSTANT_ALPHA)`: uploads `from` and `to` once into
     /// the ping-pong UI textures and blends them in VRAM with zero CPU pixel blend
@@ -1819,6 +1843,14 @@ impl SdlVideo {
     }
 
     pub fn present(&self, _argb: &[u32]) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn present_with_dynamic_bg(
+        &mut self,
+        _argb: &[u32],
+        _bg: DynamicBgUniforms,
+    ) -> Result<(), String> {
         Ok(())
     }
 

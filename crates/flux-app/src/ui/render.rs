@@ -140,46 +140,73 @@ fn render_frame_with_net_inner(
         // 1. Cached static gradient canvas + wallpaper (custom, per-platform, or built-in default).
         // Keyed on `target_accent` (not interpolated `display_accent`) so page-turn transitions
         // hit the memcpy fast path on every frame and hold a steady 60 FPS on RK3562.
-        let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
-        let theme_idx = state.theme_idx;
-        let wp_ver = state.wallpaper_version;
-        if !state.bg_cache_get(
-            theme_idx,
-            target_accent,
-            wp_ver,
-            wallpaper_dim_pct,
-            &mut canvas.pixels,
-        ) {
-            if let Some(wp) = state.wallpaper_image.as_ref() {
-                canvas.draw_image_cover(wp, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
-                let dim_alpha = (state.user_prefs.effective_wallpaper_dim() * 255.0).round() as u8;
-                if dim_alpha > 0 {
-                    canvas.fill_rect(
-                        0,
-                        0,
-                        SCREEN_W as i32,
-                        SCREEN_H as i32,
-                        with_alpha(0x0000_0000, dim_alpha),
-                    );
-                }
-                // Extra top/bottom readability bands for status bar and keycap bar over bright wallpapers
-                canvas.fill_rect(0, 0, SCREEN_W as i32, 58, with_alpha(0x0000_0000, 110));
-                canvas.fill_rect(0, 706, SCREEN_W as i32, 62, with_alpha(0x0000_0000, 125));
-            } else {
-                canvas.clear_gradient(bg_top, bg_bot);
-                if let Some(bg) = state.bg_image.as_ref() {
-                    canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
-                }
+        if state.has_active_dynamic_bg_shader() {
+            canvas.clear_transparent();
+            let dim_alpha = (state.effective_dynamic_bg_dim() * 255.0).round() as u8;
+            if dim_alpha > 0 {
+                canvas.fill_rect(
+                    0,
+                    0,
+                    SCREEN_W as i32,
+                    SCREEN_H as i32,
+                    with_alpha(0x0000_0000, dim_alpha),
+                );
             }
-            canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
-            canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
-            state.bg_cache_put(
+        } else if let Some(anim) = state.animated_bg.as_ref() {
+            let dim = state.effective_dynamic_bg_dim();
+            anim.blit_cover(
+                state.animated_bg_frame,
+                &mut canvas.pixels,
+                SCREEN_W,
+                SCREEN_H,
+                dim,
+            );
+            canvas.fill_rect(0, 0, SCREEN_W as i32, 58, with_alpha(0x0000_0000, 110));
+            canvas.fill_rect(0, 706, SCREEN_W as i32, 62, with_alpha(0x0000_0000, 125));
+        } else {
+            let wallpaper_dim_pct =
+                (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
+            let theme_idx = state.theme_idx;
+            let wp_ver = state.wallpaper_version;
+            if !state.bg_cache_get(
                 theme_idx,
                 target_accent,
                 wp_ver,
                 wallpaper_dim_pct,
-                &canvas.pixels,
-            );
+                &mut canvas.pixels,
+            ) {
+                if let Some(wp) = state.wallpaper_image.as_ref() {
+                    canvas.draw_image_cover(wp, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+                    let dim_alpha =
+                        (state.user_prefs.effective_wallpaper_dim() * 255.0).round() as u8;
+                    if dim_alpha > 0 {
+                        canvas.fill_rect(
+                            0,
+                            0,
+                            SCREEN_W as i32,
+                            SCREEN_H as i32,
+                            with_alpha(0x0000_0000, dim_alpha),
+                        );
+                    }
+                    // Extra top/bottom readability bands for status bar and keycap bar over bright wallpapers
+                    canvas.fill_rect(0, 0, SCREEN_W as i32, 58, with_alpha(0x0000_0000, 110));
+                    canvas.fill_rect(0, 706, SCREEN_W as i32, 62, with_alpha(0x0000_0000, 125));
+                } else {
+                    canvas.clear_gradient(bg_top, bg_bot);
+                    if let Some(bg) = state.bg_image.as_ref() {
+                        canvas.draw_image_fit(bg, 0, 0, SCREEN_W as i32, SCREEN_H as i32);
+                    }
+                }
+                canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
+                canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
+                state.bg_cache_put(
+                    theme_idx,
+                    target_accent,
+                    wp_ver,
+                    wallpaper_dim_pct,
+                    &canvas.pixels,
+                );
+            }
         }
 
         if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_bg) {
@@ -1841,29 +1868,55 @@ fn render_declarative_layout(
     // Cache static declarative gradient + radial ambient glow in `state.bg_cache` LRU keyed on
     // `target_accent`, avoiding per-frame 1024x768 radial glow recomputation during paging.
     if !has_wallpaper_el {
-        let wallpaper_dim_pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
-        let theme_idx = state.theme_idx;
-        let wp_ver = state.wallpaper_version;
-        if !state.bg_cache_get(
-            theme_idx,
-            target_accent,
-            wp_ver,
-            wallpaper_dim_pct,
-            &mut canvas.pixels,
-        ) {
-            canvas.clear_gradient(pal.bg_top, pal.bg_bot);
-            if layout.ambient_glow && theme.ambient_glow > 0.005 {
-                canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
-                canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
+        if state.has_active_dynamic_bg_shader() {
+            canvas.clear_transparent();
+            let dim_alpha = (state.effective_dynamic_bg_dim() * 255.0).round() as u8;
+            if dim_alpha > 0 {
+                canvas.fill_rect(
+                    0,
+                    0,
+                    SCREEN_W as i32,
+                    SCREEN_H as i32,
+                    with_alpha(0x0000_0000, dim_alpha),
+                );
             }
-            state.bg_cache_put(
+        } else if let Some(anim) = state.animated_bg.as_ref() {
+            let dim = state.effective_dynamic_bg_dim();
+            anim.blit_cover(
+                state.animated_bg_frame,
+                &mut canvas.pixels,
+                SCREEN_W,
+                SCREEN_H,
+                dim,
+            );
+        } else {
+            let wallpaper_dim_pct =
+                (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
+            let theme_idx = state.theme_idx;
+            let wp_ver = state.wallpaper_version;
+            if !state.bg_cache_get(
                 theme_idx,
                 target_accent,
                 wp_ver,
                 wallpaper_dim_pct,
-                &canvas.pixels,
-            );
+                &mut canvas.pixels,
+            ) {
+                canvas.clear_gradient(pal.bg_top, pal.bg_bot);
+                if layout.ambient_glow && theme.ambient_glow > 0.005 {
+                    canvas.draw_radial_glow(820, 180, 440, target_accent, theme.ambient_glow);
+                    canvas.draw_radial_glow(160, 680, 280, target_accent, theme.ambient_glow * 0.35);
+                }
+                state.bg_cache_put(
+                    theme_idx,
+                    target_accent,
+                    wp_ver,
+                    wallpaper_dim_pct,
+                    &canvas.pixels,
+                );
+            }
         }
+    } else if state.has_active_dynamic_bg_shader() {
+        canvas.clear_transparent();
     } else {
         canvas.clear_gradient(pal.bg_top, pal.bg_bot);
     }
@@ -2173,6 +2226,29 @@ fn render_layout_wallpaper(
         .clamp(0.0, 0.95);
     let dim_pct = (dim * 100.0).round() as u8;
     let is_fullscreen = x == 0 && y == 0 && w == SCREEN_W as i32 && h == SCREEN_H as i32 && el.radius <= 0;
+
+    if is_fullscreen && state.has_active_dynamic_bg_shader() {
+        canvas.clear_transparent();
+        let dyn_dim = el.dim.unwrap_or_else(|| state.effective_dynamic_bg_dim()).clamp(0.0, 0.95);
+        let dim_alpha = (dyn_dim * 255.0).round() as u8;
+        if dim_alpha > 0 {
+            canvas.fill_rect(0, 0, w, h, with_alpha(0x0000_0000, dim_alpha));
+        }
+        return;
+    }
+    if is_fullscreen {
+        if let Some(anim) = state.animated_bg.as_ref() {
+            let dyn_dim = el.dim.unwrap_or_else(|| state.effective_dynamic_bg_dim()).clamp(0.0, 0.95);
+            anim.blit_cover(
+                state.animated_bg_frame,
+                &mut canvas.pixels,
+                SCREEN_W,
+                SCREEN_H,
+                dyn_dim,
+            );
+            return;
+        }
+    }
 
     let theme_idx = state.theme_idx;
     let wp_ver = state.wallpaper_version;
@@ -6789,6 +6865,7 @@ mod tests {
 
         // Also test a custom Grid cover-wall layout
         state.themes[2].scheme.layout = Some(ThemeLayout {
+            background: None,
             version: 1,
             base_width: 1024,
             base_height: 768,

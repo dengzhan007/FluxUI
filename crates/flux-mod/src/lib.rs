@@ -16,11 +16,12 @@ pub use fan::{
 };
 pub use flux_libretro::{FrameBlend, LcdResponse, VideoFilter};
 pub use layout::{
-    CategoryHighlightStyle, CoverMode, CursorGlideMode, DialogTheme, EasingCurve, ElementEnterAnim,
-    ElementEnterKind, ElementFocusAnim, ElementFocusKind, ElementIdleAnim, ElementIdleKind,
-    ElementKind, GradientDir, ImageFit, LaunchTransitionPref, LayoutElement, LayoutRect, ListStyle,
-    NineSliceSpec, OsdPosition, OsdTheme, OverlayTheme, PageTransitionKind, SelectionStyle,
-    TextAlign, ThemeFrames, ThemeLayout, ThemeMotion, is_safe_theme_asset_rel,
+    BgShaderPreset, CategoryHighlightStyle, CoverMode, CursorGlideMode, DialogTheme, EasingCurve,
+    ElementEnterAnim, ElementEnterKind, ElementFocusAnim, ElementFocusKind, ElementIdleAnim,
+    ElementIdleKind, ElementKind, GradientDir, ImageFit, LaunchTransitionPref, LayoutElement,
+    LayoutRect, ListStyle, NineSliceSpec, OsdPosition, OsdTheme, OverlayTheme, PageTransitionKind,
+    SelectionStyle, TextAlign, ThemeBackground, ThemeFrames, ThemeLayout, ThemeMotion,
+    is_safe_theme_asset_rel,
 };
 pub use lua_sandbox::{
     ALL_HOOKS, ALL_PERMISSIONS, DEFAULT_LUA_TIMEOUT_MS, DiscoveredScriptMod, ManualActionDef,
@@ -988,6 +989,9 @@ pub struct ThemeScheme {
 
     // Phase 2 Full-Element Theme: global 9-slice frame overrides (`[frames]`)
     pub frames: ThemeFrames,
+
+    // Phase 3 Full-Element Theme: dynamic background shader or animated GIF/APNG (`[background]`)
+    pub background: ThemeBackground,
 }
 
 impl ThemeScheme {
@@ -1039,6 +1043,7 @@ impl ThemeScheme {
             osd: OsdTheme::default(),
             dialog: DialogTheme::default(),
             frames: ThemeFrames::default(),
+            background: ThemeBackground::default(),
         }
     }
 
@@ -1090,6 +1095,7 @@ impl ThemeScheme {
             osd: OsdTheme::default(),
             dialog: DialogTheme::default(),
             frames: ThemeFrames::default(),
+            background: ThemeBackground::default(),
         }
     }
 
@@ -1147,6 +1153,15 @@ impl ThemeScheme {
             .as_ref()
             .and_then(|l| l.motion)
             .unwrap_or(self.motion)
+    }
+
+    /// Return effective Phase 3 dynamic background configuration (`layout.background` overrides
+    /// `scheme.background` when present).
+    pub fn effective_background(&self) -> ThemeBackground {
+        self.layout
+            .as_ref()
+            .and_then(|l| l.background.clone())
+            .unwrap_or_else(|| self.background.clone())
     }
 
     pub fn clamped_font_scale(&self) -> f32 {
@@ -1258,6 +1273,38 @@ impl LoadedTheme {
     pub fn resolved_background_path(&self) -> Option<PathBuf> {
         let rel = self.scheme.background_image.as_deref()?;
         self.root_dir.as_ref().map(|d| d.join(rel))
+    }
+
+    /// Resolve an optional Phase 3 animated background image (`.gif` or multi-frame APNG `.png`).
+    /// Returns `(canonical_path, require_multi_frame)`: explicit `[background].animated_image`
+    /// sets `require_multi_frame = false`, whereas a `.png` in `scheme.background_image` sets
+    /// `require_multi_frame = true` so static PNG wallpapers stay on the static `bg_image` path.
+    pub fn resolve_animated_bg_path(&self) -> Option<(PathBuf, bool)> {
+        let bg = self.scheme.effective_background();
+        if let Some(rel) = bg
+            .animated_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self.resolve_asset_path(rel).map(|p| (p, false));
+        }
+        if let Some(rel) = self
+            .scheme
+            .background_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = rel.to_ascii_lowercase();
+            if lower.ends_with(".gif") {
+                return self.resolve_asset_path(rel).map(|p| (p, false));
+            }
+            if lower.ends_with(".png") {
+                return self.resolve_asset_path(rel).map(|p| (p, true));
+            }
+        }
+        None
     }
 }
 
