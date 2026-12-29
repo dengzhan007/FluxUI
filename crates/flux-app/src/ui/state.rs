@@ -841,6 +841,8 @@ pub struct AppState {
     pub carousel_offset: f32,
     pub cover_fade: f32,
     pub page_transition: Option<PageTransitionState>,
+    pub page_entered_at: Instant,
+    pub ui_started_at: Instant,
     pub marquee_start: Instant,
     pub marquee_active: bool,
     pub deferred_boot_init_done: bool,
@@ -1141,6 +1143,8 @@ impl AppState {
             carousel_offset: 0.0,
             cover_fade: 1.0,
             page_transition: None,
+            page_entered_at: Instant::now(),
+            ui_started_at: Instant::now(),
             marquee_start: Instant::now(),
             marquee_active: false,
             deferred_boot_init_done: false,
@@ -1349,6 +1353,8 @@ impl AppState {
             carousel_offset: 0.0,
             cover_fade: 1.0,
             page_transition: None,
+            page_entered_at: Instant::now(),
+            ui_started_at: Instant::now(),
             marquee_start: Instant::now(),
             marquee_active: false,
             deferred_boot_init_done: true,
@@ -1638,8 +1644,41 @@ impl AppState {
         axis: TransitionAxis,
         from_accent: u32,
     ) {
-        self.page_transition =
-            PageTransitionState::new_with_axis(dir, axis, from_accent, self.effective_anim_speed());
+        let now = Instant::now();
+        self.page_entered_at = now;
+        let motion = self.theme().effective_motion();
+        self.page_transition = PageTransitionState::new_at_with_motion(
+            dir,
+            axis,
+            from_accent,
+            self.effective_anim_speed(),
+            &motion,
+            now,
+        );
+    }
+
+    /// Returns `true` if the active declarative theme has any continuous idle animation
+    /// or an in-flight element entrance animation that requires continuous redraws.
+    pub fn has_active_theme_idle_or_enter_anim(&self, now: Instant) -> bool {
+        if self.effective_anim_speed() == AnimationSpeed::Off {
+            return false;
+        }
+        let Some(layout) = self.theme().layout.as_ref() else {
+            return false;
+        };
+        let elapsed_ms = now.saturating_duration_since(self.page_entered_at).as_millis();
+        layout.elements.iter().any(|el| {
+            if el.idle.kind != flux_mod::ElementIdleKind::None {
+                return true;
+            }
+            if el.enter.kind != flux_mod::ElementEnterKind::None {
+                let total_ms = (el.enter.delay_ms.saturating_add(el.enter.duration_ms)) as u128;
+                if elapsed_ms < total_ms {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     /// Advance page transition state; returns `true` while still animating, `false` once finished.
