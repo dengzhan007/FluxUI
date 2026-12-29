@@ -275,10 +275,11 @@ impl LedClient {
         }
     }
 
-    /// Show the dimmest white slow-breath indicator during USB soft sleep, bypassing
-    /// user `enabled` and Web UI preview locks so the device clearly signals sleep.
+    /// Show the max-brightness white slow-breath indicator (`bri 4`, native ~5.7s smooth
+    /// MCU cycle) during USB soft sleep, bypassing user `enabled` and Web UI preview locks
+    /// so the device clearly signals sleep.
     pub fn set_soft_sleep_indicator(&self) {
-        self.send_raw("bri 1");
+        self.send_raw("bri 4");
         self.send_raw("mode breath_w");
     }
 
@@ -658,7 +659,7 @@ mod tests {
 
         client.set_soft_sleep_indicator();
         let n1 = server.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n1], b"bri 1");
+        assert_eq!(&buf[..n1], b"bri 4");
         let n2 = server.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n2], b"mode breath_w");
 

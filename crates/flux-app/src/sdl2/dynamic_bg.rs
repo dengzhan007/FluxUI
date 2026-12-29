@@ -35,11 +35,15 @@ impl DynamicBgUniforms {
 }
 
 #[cfg(unix)]
-pub const DYNAMIC_BG_SHADER_CACHE_NAME: &str = "dynamic_bg_v1.bin";
+pub const DYNAMIC_BG_SHADER_CACHE_NAME: &str = "dynamic_bg_v2.bin";
 
 #[cfg(unix)]
 pub const DYNAMIC_BG_FRAGMENT_SHADER_SRC: &str = r#"
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 varying vec2 v_uv;
 uniform int u_preset;
 uniform float u_time;
