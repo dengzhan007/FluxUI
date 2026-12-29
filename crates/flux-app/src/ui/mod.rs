@@ -1413,6 +1413,7 @@ pub fn run_ui(
             && state.cloud_sync_overlay.is_none()
             && state.marquee_active
             && state.effective_anim_speed() != AnimationSpeed::Off
+            && state.marquee_start.elapsed() >= std::time::Duration::from_millis(1180)
         {
             animating = true;
         }
@@ -2896,6 +2897,11 @@ pub fn run_ui(
                                 SysMenuItem::AccentMode => {
                                     state.cycle_accent_mode(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
+                                SysMenuItem::DynamicBg => {
+                                    let lbl = state.cycle_dynamic_bg(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("动态壁纸: {lbl}"));
                                 }
                                 SysMenuItem::Wallpaper => {
                                     let lbl = state.cycle_wallpaper(dir);

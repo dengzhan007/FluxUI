@@ -2759,6 +2759,9 @@ pub struct UserPrefs {
     pub browse_mode: BrowseMode,
     #[serde(default)]
     pub display_color: DisplayColorPrefs,
+    /// Optional user override for the GPU dynamic background shader (`None` = auto/default Aurora).
+    #[serde(default)]
+    pub dynamic_bg_shader: Option<BgShaderPreset>,
     /// Automatically switch the RK3562 LCD refresh rate to match each game/platform's
     /// native FPS (50 / 59.727 / 60.098 Hz, etc.) via `/sys/kernel/baseos_panel/`.
     #[serde(default = "default_enabled")]
@@ -2859,6 +2862,7 @@ impl Default for UserPrefs {
             platform_aspect: BTreeMap::new(),
             browse_mode: BrowseMode::Flat,
             display_color: DisplayColorPrefs::default(),
+            dynamic_bg_shader: None,
             auto_refresh_rate: true,
             fan: FanPrefs::default(),
             fast_resume: true,
