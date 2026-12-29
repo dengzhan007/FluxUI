@@ -2,7 +2,7 @@
 //!
 //! Designed for low-RAM embedded handhelds (RK3562 / Pocket AIS):
 //! - Zero external crate additions (uses existing `png` crate for APNG + pure-Rust GIF LZW).
-//! - Hard memory caps: max 60 frames, max 512px longest edge, max 8 MiB source file.
+//! - Hard memory caps: max 60 frames, up to native 1024px longest edge with 64 MiB adaptive decoded budget, max 16 MiB source file.
 //! - Static PNGs with 1 frame return `None` when `require_multi_frame == true` so existing
 //!   static theme wallpapers keep using the fast static wallpaper path unchanged.
 
@@ -11,8 +11,9 @@ use std::io::Cursor;
 use std::path::Path;
 
 pub const MAX_ANIM_BG_FRAMES: usize = 60;
-pub const MAX_ANIM_BG_DIM: usize = 512;
-pub const MAX_ANIM_BG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_ANIM_BG_DIM: usize = 1024;
+pub const MAX_ANIM_BG_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ANIM_BG_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MIN_FRAME_DELAY_MS: u32 = 20;
 const DEFAULT_FRAME_DELAY_MS: u32 = 100;
 
@@ -137,6 +138,26 @@ impl AnimatedBg {
             return;
         }
 
+        let keep = ((1.0 - dim.clamp(0.0, 0.85)) * 256.0).round() as u32;
+
+        // Fast 1:1 native-resolution path (zero resampling blur for 1024x768 assets).
+        if sw == dst_w && sh == dst_h {
+            let n = dst_w * dst_h;
+            if keep >= 255 {
+                for (d, &px) in dst[..n].iter_mut().zip(frame.pixels[..n].iter()) {
+                    *d = 0xFF00_0000 | (px & 0x00FF_FFFF);
+                }
+            } else {
+                for (d, &px) in dst[..n].iter_mut().zip(frame.pixels[..n].iter()) {
+                    let r = (((px >> 16) & 0xFF) * keep) >> 8;
+                    let g = (((px >> 8) & 0xFF) * keep) >> 8;
+                    let b = ((px & 0xFF) * keep) >> 8;
+                    *d = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+            }
+            return;
+        }
+
         // Cover-crop source rect preserving aspect ratio.
         let src_ar = sw as f32 / sh as f32;
         let dst_ar = dst_w as f32 / dst_h as f32;
@@ -147,8 +168,6 @@ impl AnimatedBg {
             let ch = ((sw as f32 / dst_ar).round() as usize).clamp(1, sh);
             (0, (sh - ch) / 2, sw, ch)
         };
-
-        let keep = ((1.0 - dim.clamp(0.0, 0.85)) * 256.0).round() as u32;
         let x_map: Vec<usize> = (0..dst_w)
             .map(|x| (crop_x + (x * crop_w) / dst_w).min(sw - 1))
             .collect();
@@ -174,16 +193,47 @@ impl AnimatedBg {
     }
 }
 
-fn downscale_argb_capped(src: &[u32], sw: usize, sh: usize) -> (usize, usize, Vec<u32>) {
+/// Compute adaptive decoded frame dimensions for `(sw, sh)` across `frame_count` frames:
+/// - Preserves up to native `MAX_ANIM_BG_DIM` (1024px) for short loops (<= 21 frames at 1024x768).
+/// - Automatically scales down proportionally when `dw * dh * 4 * frames` would exceed
+///   `MAX_ANIM_BG_DECODED_BYTES` (64 MiB), preventing OOM on 1 GB handhelds.
+pub fn compute_target_dims(sw: usize, sh: usize, frame_count: usize) -> (usize, usize) {
     if sw == 0 || sh == 0 {
+        return (0, 0);
+    }
+    let frames = frame_count.clamp(1, MAX_ANIM_BG_FRAMES);
+    let mut dw = sw;
+    let mut dh = sh;
+    if dw > MAX_ANIM_BG_DIM || dh > MAX_ANIM_BG_DIM {
+        let scale = MAX_ANIM_BG_DIM as f64 / dw.max(dh) as f64;
+        dw = ((dw as f64 * scale).round() as usize).clamp(1, MAX_ANIM_BG_DIM);
+        dh = ((dh as f64 * scale).round() as usize).clamp(1, MAX_ANIM_BG_DIM);
+    }
+    let total_bytes = (dw as u64)
+        .saturating_mul(dh as u64)
+        .saturating_mul(4)
+        .saturating_mul(frames as u64);
+    if total_bytes > MAX_ANIM_BG_DECODED_BYTES as u64 {
+        let scale = (MAX_ANIM_BG_DECODED_BYTES as f64 / total_bytes as f64).sqrt();
+        dw = ((dw as f64 * scale).floor() as usize).clamp(1, MAX_ANIM_BG_DIM);
+        dh = ((dh as f64 * scale).floor() as usize).clamp(1, MAX_ANIM_BG_DIM);
+    }
+    (dw, dh)
+}
+
+fn downscale_argb_to(
+    src: &[u32],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> (usize, usize, Vec<u32>) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
         return (0, 0, Vec::new());
     }
-    if sw <= MAX_ANIM_BG_DIM && sh <= MAX_ANIM_BG_DIM {
+    if sw == dw && sh == dh {
         return (sw, sh, src.to_vec());
     }
-    let scale = (MAX_ANIM_BG_DIM as f32 / sw.max(sh) as f32).min(1.0);
-    let dw = ((sw as f32 * scale).round() as usize).clamp(1, MAX_ANIM_BG_DIM);
-    let dh = ((sh as f32 * scale).round() as usize).clamp(1, MAX_ANIM_BG_DIM);
     let mut out = vec![0xFF00_0000u32; dw * dh];
     for y in 0..dh {
         let sy = (y * sh / dh).min(sh - 1);
@@ -195,6 +245,45 @@ fn downscale_argb_capped(src: &[u32], sw: usize, sh: usize) -> (usize, usize, Ve
         }
     }
     (dw, dh, out)
+}
+
+/// Fast single-pass count of GIF image descriptors starting at `pos` (capped at `MAX_ANIM_BG_FRAMES`).
+fn count_gif_frames(bytes: &[u8], mut pos: usize) -> usize {
+    let mut count = 0usize;
+    while pos < bytes.len() && count < MAX_ANIM_BG_FRAMES {
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0x3B => break,
+            0x21 => {
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1; // extension label
+                pos = skip_gif_sub_blocks(bytes, pos);
+            }
+            0x2C => {
+                if pos + 9 > bytes.len() {
+                    break;
+                }
+                let img_packed = bytes[pos + 8];
+                pos += 9;
+                if (img_packed & 0x80) != 0 {
+                    let lct_len = 1usize << ((img_packed & 0x07) + 1);
+                    pos = pos.saturating_add(lct_len * 3);
+                }
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1; // min_code_size
+                pos = skip_gif_sub_blocks(bytes, pos);
+                count += 1;
+            }
+            0x00 => continue,
+            _ => break,
+        }
+    }
+    count.max(1)
 }
 
 #[inline]
@@ -246,6 +335,7 @@ fn decode_apng(bytes: &[u8], require_multi_frame: bool) -> Option<AnimatedBg> {
     }
 
     let max_frames = num_frames.clamp(1, MAX_ANIM_BG_FRAMES);
+    let (target_w, target_h) = compute_target_dims(canvas_w, canvas_h, max_frames);
     let mut canvas = vec![0xFF00_0000u32; canvas_w * canvas_h];
     let mut buf = vec![0u8; reader.output_buffer_size().max(canvas_w * canvas_h * 4)];
     let mut frames = Vec::with_capacity(max_frames);
@@ -343,7 +433,7 @@ fn decode_apng(bytes: &[u8], require_multi_frame: bool) -> Option<AnimatedBg> {
             }
         }
 
-        let (dw, dh, scaled) = downscale_argb_capped(&canvas, canvas_w, canvas_h);
+        let (dw, dh, scaled) = downscale_argb_to(&canvas, canvas_w, canvas_h, target_w, target_h);
         out_w = dw;
         out_h = dh;
         frames.push(AnimatedBgFrame {
@@ -571,6 +661,8 @@ fn decode_gif(bytes: &[u8]) -> Option<AnimatedBg> {
         })
         .unwrap_or(0xFF00_0000);
 
+    let est_frames = count_gif_frames(bytes, pos);
+    let (target_w, target_h) = compute_target_dims(canvas_w, canvas_h, est_frames);
     let mut canvas = vec![bg_color; canvas_w * canvas_h];
     let mut frames = Vec::new();
     let mut lzw_buf = Vec::new();
@@ -708,7 +800,7 @@ fn decode_gif(bytes: &[u8]) -> Option<AnimatedBg> {
                     }
                 }
 
-                let (dw, dh, scaled) = downscale_argb_capped(&canvas, canvas_w, canvas_h);
+                let (dw, dh, scaled) = downscale_argb_to(&canvas, canvas_w, canvas_h, target_w, target_h);
                 out_w = dw;
                 out_h = dh;
                 frames.push(AnimatedBgFrame {
@@ -864,5 +956,20 @@ mod tests {
         assert!(AnimatedBg::load_from_bytes(&png_bytes, true).is_none());
         let single = AnimatedBg::load_from_bytes(&png_bytes, false).expect("single-frame allowed");
         assert_eq!(single.frame_count(), 1);
+    }
+
+    #[test]
+    fn adaptive_budget_preserves_native_1024_for_short_loops_and_caps_long_loops() {
+        // Short 20-frame 1024x768 loop fits inside 64 MiB -> stays native 1024x768!
+        assert_eq!(compute_target_dims(1024, 768, 20), (1024, 768));
+
+        // 4K source caps longest edge to 1024 first, preserving 4:3 aspect.
+        assert_eq!(compute_target_dims(2048, 1536, 10), (1024, 768));
+
+        // 60-frame 1024x768 loop scales proportionally to stay within 64 MiB budget.
+        let (w60, h60) = compute_target_dims(1024, 768, 60);
+        assert!(w60 >= 580 && w60 < 1024, "w60={w60}");
+        assert!(h60 >= 430 && h60 < 768, "h60={h60}");
+        assert!(w60 * h60 * 4 * 60 <= MAX_ANIM_BG_DECODED_BYTES);
     }
 }
