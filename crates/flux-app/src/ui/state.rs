@@ -862,6 +862,8 @@ pub struct AppState {
     pub dynamic_bg_epoch: Instant,
     pub dynamic_bg_last_tick: Instant,
     pub bg_cache: Vec<BgCache>,
+    /// Cached main-UI framebuffer snapshot reused while a modal overlay is open (`(key, alpha_mode, pixels)`).
+    pub modal_backdrop: Option<(u64, bool, Vec<u32>)>,
     pub fonts_dir: PathBuf,
     pub fonts: Vec<PathBuf>,
     pub wallpapers_dir: PathBuf,
@@ -1170,6 +1172,7 @@ impl AppState {
             dynamic_bg_epoch: Instant::now(),
             dynamic_bg_last_tick: Instant::now(),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
+            modal_backdrop: None,
             fonts_dir,
             fonts,
             wallpapers_dir,
@@ -1386,6 +1389,7 @@ impl AppState {
             dynamic_bg_epoch: Instant::now(),
             dynamic_bg_last_tick: Instant::now(),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
+            modal_backdrop: None,
             fonts_dir: PathBuf::from("/mnt/sdcard/Fonts"),
             fonts: Vec::new(),
             wallpapers_dir: PathBuf::from("/mnt/sdcard/Wallpapers"),
@@ -2650,11 +2654,48 @@ impl AppState {
         self.dynamic_bg_last_tick = now;
     }
 
-    /// Returns `true` when the active theme requests a GPU dynamic background shader
+    /// Resolve the active GPU dynamic background shader preset:
+    /// 1. Explicit user choice in Settings (`user_prefs.dynamic_bg_shader`, including `None`).
+    /// 2. Active theme's `[background].shader` if set.
+    /// 3. `None` when a theme GIF/APNG, theme static `bg_image`, or user custom wallpaper is active.
+    /// 4. Built-in default: `BgShaderPreset::Aurora` (follows active platform accent color).
+    pub fn effective_dynamic_bg_shader(&self) -> flux_mod::BgShaderPreset {
+        if let Some(preset) = self.user_prefs.dynamic_bg_shader {
+            return preset;
+        }
+        let theme_shader = self.theme().effective_background().shader;
+        if theme_shader.is_active() {
+            return theme_shader;
+        }
+        if self.animated_bg.is_some()
+            || self.bg_image.is_some()
+            || self.active_wallpaper_key.is_some()
+        {
+            return flux_mod::BgShaderPreset::None;
+        }
+        flux_mod::BgShaderPreset::Aurora
+    }
+
+    pub fn cycle_dynamic_bg(&mut self, dir: i8) -> &'static str {
+        let next = self.effective_dynamic_bg_shader().cycle(dir as i32);
+        self.user_prefs.dynamic_bg_shader = Some(next);
+        let now = Instant::now();
+        self.dynamic_bg_epoch = now;
+        self.dynamic_bg_last_tick = now;
+        self.modal_backdrop = None;
+        self.save_user_prefs();
+        next.label()
+    }
+
+    pub fn dynamic_bg_label(&self) -> &'static str {
+        self.effective_dynamic_bg_shader().label()
+    }
+
+    /// Returns `true` when a GPU dynamic background shader is active
     /// and global animations are not disabled (`AnimationSpeed::Off`).
     pub fn has_active_dynamic_bg_shader(&self) -> bool {
         self.effective_anim_speed() != AnimationSpeed::Off
-            && self.theme().effective_background().shader.is_active()
+            && self.effective_dynamic_bg_shader().is_active()
     }
 
     /// Darkening veil opacity (`0.0..=0.9`) applied over animated backgrounds for UI contrast.
@@ -2665,10 +2706,11 @@ impl AppState {
     /// Build GLES2 uniform snapshot for the active dynamic background shader at `now`.
     /// Returns an inactive (`preset = 0`) struct when disabled or `AnimationSpeed::Off`.
     pub fn dynamic_bg_uniforms(&self, now: Instant) -> crate::sdl2::DynamicBgUniforms {
-        let bg = self.theme().effective_background();
-        if self.effective_anim_speed() == AnimationSpeed::Off || !bg.shader.is_active() {
+        let shader = self.effective_dynamic_bg_shader();
+        if self.effective_anim_speed() == AnimationSpeed::Off || !shader.is_active() {
             return crate::sdl2::DynamicBgUniforms::default();
         }
+        let bg = self.theme().effective_background();
         let to_rgb = |hex: &str, fallback: u32| -> [f32; 3] {
             let argb = parse_hex_color(hex, fallback);
             [
@@ -2691,7 +2733,12 @@ impl AppState {
                 (color_a[1] * 0.58).clamp(0.0, 1.0),
                 (color_a[2] * 0.68).clamp(0.0, 1.0),
             ]);
-        let accent = to_rgb(&self.resolved_accent_hex(), 0xFF38_BDF8);
+        let accent_argb = self.current_display_accent(now);
+        let accent = [
+            ((accent_argb >> 16) & 0xFF) as f32 / 255.0,
+            ((accent_argb >> 8) & 0xFF) as f32 / 255.0,
+            (accent_argb & 0xFF) as f32 / 255.0,
+        ];
         let speed_mul = match self.effective_anim_speed() {
             AnimationSpeed::Off => 0.0,
             AnimationSpeed::Fast => 1.35,
@@ -2703,7 +2750,7 @@ impl AppState {
             * bg.effective_speed()
             * speed_mul;
         crate::sdl2::DynamicBgUniforms {
-            preset: bg.shader.as_uniform_id(),
+            preset: shader.as_uniform_id(),
             time_secs: elapsed,
             intensity: bg.effective_intensity(),
             color_a,
@@ -2721,7 +2768,7 @@ impl AppState {
             return DynamicBgTick::None;
         }
         let bg = self.theme().effective_background();
-        if bg.shader.is_active() {
+        if self.effective_dynamic_bg_shader().is_active() {
             let fps = bg.effective_shader_fps() as u64;
             // Subtract 2ms slack so 30 FPS (31ms) aligns cleanly with 2x16.6ms VSync ticks
             // instead of slipping to 3x16ms (~20 FPS) under idle delay(16).
@@ -3280,6 +3327,10 @@ impl AppState {
                 .and_then(|n| n.to_str())
                 .map(|s| s.to_string())
         };
+        if next_idx != 0 {
+            self.user_prefs.dynamic_bg_shader = None;
+        }
+        self.modal_backdrop = None;
         self.save_user_prefs();
         self.refresh_wallpaper();
         self.wallpaper_label()
@@ -4686,18 +4737,28 @@ mod tests {
         state.dynamic_bg_epoch = t0;
         state.dynamic_bg_last_tick = t0;
 
-        // Default theme has no dynamic background: zero ticks, inactive uniforms.
+        // Built-in default activates platform-accent Aurora shader when no static wallpaper is set.
+        assert_eq!(
+            state.effective_dynamic_bg_shader(),
+            flux_mod::BgShaderPreset::Aurora
+        );
+        assert!(state.has_active_dynamic_bg_shader());
+        assert_eq!(state.dynamic_bg_uniforms(t0 + Duration::from_secs(1)).preset, 1);
+
+        // Explicitly disabling dynamic background via user_prefs yields zero ticks & inactive uniforms.
+        state.user_prefs.dynamic_bg_shader = Some(flux_mod::BgShaderPreset::None);
         assert!(!state.has_active_dynamic_bg_shader());
         assert!(!state.dynamic_bg_uniforms(t0 + Duration::from_secs(1)).is_active());
         assert!(!state.tick_dynamic_bg(t0 + Duration::from_secs(1)));
 
-        // Enable Aurora shader at 20 FPS -> ticks every 50ms.
-        state.themes[state.theme_idx].scheme.background.shader = flux_mod::BgShaderPreset::Aurora;
+        // Enable Waves shader at 20 FPS -> ticks every 50ms.
+        state.user_prefs.dynamic_bg_shader = None;
+        state.themes[state.theme_idx].scheme.background.shader = flux_mod::BgShaderPreset::Waves;
         state.themes[state.theme_idx].scheme.background.fps = Some(20);
         state.themes[state.theme_idx].scheme.anim_speed = AnimationSpeed::Full;
         assert!(state.has_active_dynamic_bg_shader());
         let u = state.dynamic_bg_uniforms(t0 + Duration::from_millis(500));
-        assert_eq!(u.preset, 1);
+        assert_eq!(u.preset, 4);
         assert!(u.is_active());
         assert!(u.time_secs > 0.4);
         assert!(!state.tick_dynamic_bg(t0 + Duration::from_millis(20)));
@@ -4709,7 +4770,7 @@ mod tests {
         assert!(!state.dynamic_bg_uniforms(t0 + Duration::from_secs(2)).is_active());
         assert!(!state.tick_dynamic_bg(t0 + Duration::from_secs(2)));
 
-        // Animated image advances frames when enabled and resets to frame 0 when Off.
+        // Animated image suppresses default Aurora and advances frames when enabled, resetting to 0 when Off.
         state.themes[state.theme_idx].scheme.background.shader = flux_mod::BgShaderPreset::None;
         state.user_prefs.animation_speed = Some(AnimationSpeed::Full);
         state.animated_bg = crate::anim_bg::AnimatedBg::from_frames(
