@@ -1,5 +1,6 @@
 //! Procedural UI sound effects with selectable presets and optional per-event custom WAV overrides.
 
+use crate::decoder::decode_audio_file;
 use crate::wav::decode_wav;
 use std::f32::consts::PI;
 use std::path::Path;
@@ -157,22 +158,38 @@ impl SfxBank {
         }
     }
 
-    /// Build a bank from `preset` and overlay any valid custom `<sounds_dir>/<kind>.wav` files.
+    /// Build a bank from `preset` and overlay any valid custom `<sounds_dir>/<kind>.(wav|ogg|mp3)` files.
     pub fn load(preset: SfxPreset, sounds_dir: Option<&Path>) -> Self {
+        Self::load_layered(preset, sounds_dir, None)
+    }
+
+    /// Build a bank from `preset`, overlay global `sounds_dir`, then overlay active theme `theme_sfx_dir`
+    /// (`<theme_root>/sfx/<kind>.(wav|ogg|mp3)`).
+    pub fn load_layered(
+        preset: SfxPreset,
+        sounds_dir: Option<&Path>,
+        theme_sfx_dir: Option<&Path>,
+    ) -> Self {
         let mut bank = Self::with_preset(preset);
-        let Some(dir) = sounds_dir else {
-            return bank;
-        };
-        if !dir.is_dir() {
-            return bank;
+        if let Some(dir) = sounds_dir {
+            bank.overlay_dir(dir);
         }
-        for kind in SfxKind::ALL {
-            let path = dir.join(format!("{}.wav", kind.key()));
-            if let Some(mono) = load_custom_wav_mono(&path) {
-                bank.set_samples(kind, mono);
-            }
+        if let Some(dir) = theme_sfx_dir {
+            bank.overlay_dir(dir);
         }
         bank
+    }
+
+    /// Overlay any valid `<dir>/<kind>.(wav|ogg|mp3)` files onto this bank.
+    pub fn overlay_dir(&mut self, dir: &Path) {
+        if !dir.is_dir() {
+            return;
+        }
+        for kind in SfxKind::ALL {
+            if let Some(mono) = load_custom_sfx_in_dir(dir, kind) {
+                self.set_samples(kind, mono);
+            }
+        }
     }
 
     fn set_samples(&mut self, kind: SfxKind, samples: Vec<f32>) {
@@ -209,6 +226,33 @@ impl Default for SfxBank {
     }
 }
 
+fn load_custom_sfx_in_dir(dir: &Path, kind: SfxKind) -> Option<Vec<f32>> {
+    let wav_path = dir.join(format!("{}.wav", kind.key()));
+    if let Some(mono) = load_custom_wav_mono(&wav_path) {
+        return Some(mono);
+    }
+    for ext in ["ogg", "mp3"] {
+        let path = dir.join(format!("{}.{ext}", kind.key()));
+        if let Some(mono) = load_custom_decoded_mono(&path) {
+            return Some(mono);
+        }
+    }
+    None
+}
+
+fn downmix_track_mono(frames: &[[f32; 2]]) -> Option<Vec<f32>> {
+    if frames.is_empty() {
+        return None;
+    }
+    let len = frames.len().min(MAX_CUSTOM_SFX_SAMPLES);
+    let mut out = Vec::with_capacity(len);
+    for frame in &frames[..len] {
+        let m = ((frame[0] + frame[1]) * 0.5).clamp(-1.0, 1.0);
+        out.push(if m.is_finite() { m } else { 0.0 });
+    }
+    Some(out)
+}
+
 fn load_custom_wav_mono(path: &Path) -> Option<Vec<f32>> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CUSTOM_SFX_FILE_BYTES {
@@ -216,16 +260,16 @@ fn load_custom_wav_mono(path: &Path) -> Option<Vec<f32>> {
     }
     let bytes = std::fs::read(path).ok()?;
     let track = decode_wav(&bytes).ok()?;
-    if track.frames.is_empty() {
+    downmix_track_mono(&track.frames)
+}
+
+fn load_custom_decoded_mono(path: &Path) -> Option<Vec<f32>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CUSTOM_SFX_FILE_BYTES {
         return None;
     }
-    let len = track.frames.len().min(MAX_CUSTOM_SFX_SAMPLES);
-    let mut out = Vec::with_capacity(len);
-    for frame in &track.frames[..len] {
-        let m = ((frame[0] + frame[1]) * 0.5).clamp(-1.0, 1.0);
-        out.push(if m.is_finite() { m } else { 0.0 });
-    }
-    Some(out)
+    let track = decode_audio_file(path).ok()?;
+    downmix_track_mono(&track.frames)
 }
 
 /// Encode mono `44.1 kHz` float samples in `[-1.0, 1.0]` as a standard 16-bit PCM RIFF/WAVE payload.
