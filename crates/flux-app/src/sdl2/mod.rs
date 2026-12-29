@@ -277,6 +277,8 @@ pub enum InputAction {
     Quit,           // System SDL_QUIT (SIGTERM / SIGINT / window close)
     VolumeUp,       // Volume + / =
     VolumeDown,     // Volume - / -
+    BrightnessUp,   // HOME + Volume +
+    BrightnessDown, // HOME + Volume -
     PowerButton,    // Short-press KEY_POWER (116, < 900ms)
     PowerLongPress, // Long-press KEY_POWER (116, >= 900ms)
 }
@@ -285,6 +287,42 @@ pub enum InputAction {
 pub struct SystemButtons {
     pub back: bool,
     pub home: bool,
+}
+
+/// Resolve cross-evdev `HOME + Vol+/Vol-` screen brightness shortcuts and emit
+/// `InputAction::Home` on release only when `HOME` was not consumed by a combo.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn resolve_home_volume_combo(
+    actions: &mut Vec<InputAction>,
+    home_held: bool,
+    prev_home_held: &mut bool,
+    home_combo_used: &mut bool,
+) {
+    if home_held && !*prev_home_held {
+        *home_combo_used = false;
+    }
+    if home_held {
+        for act in actions.iter_mut() {
+            match *act {
+                InputAction::VolumeUp => {
+                    *act = InputAction::BrightnessUp;
+                    *home_combo_used = true;
+                }
+                InputAction::VolumeDown => {
+                    *act = InputAction::BrightnessDown;
+                    *home_combo_used = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !home_held && *prev_home_held {
+        if !*home_combo_used {
+            actions.push(InputAction::Home);
+        }
+        *home_combo_used = false;
+    }
+    *prev_home_held = home_held;
 }
 
 #[cfg(unix)]
@@ -446,6 +484,8 @@ pub struct SdlVideo {
     sdl_delay: Option<unsafe extern "C" fn(u32)>,
     joysticks: Vec<*mut c_void>,
     evdevs: Vec<EvdevDevice>,
+    prev_home_held: bool,
+    home_combo_used: bool,
     open_timing: SdlOpenTiming,
 }
 
@@ -766,6 +806,8 @@ impl SdlVideo {
                 sdl_delay,
                 joysticks,
                 evdevs,
+                prev_home_held: false,
+                home_combo_used: false,
                 open_timing: SdlOpenTiming {
                     dlopen_ms,
                     sdl_init_ms,
@@ -1276,6 +1318,13 @@ impl SdlVideo {
         for dev in &mut self.evdevs {
             dev.poll(&mut actions);
         }
+        let home_held = self.evdevs.iter().any(EvdevDevice::home_held);
+        resolve_home_volume_combo(
+            &mut actions,
+            home_held,
+            &mut self.prev_home_held,
+            &mut self.home_combo_used,
+        );
 
         let mut ev = SdlEventRaw::zeroed();
         unsafe {
@@ -1947,5 +1996,37 @@ mod tests {
         assert!(should_skip_handoff_present(Some("1")));
         assert!(!should_skip_handoff_present(Some("0")));
         assert!(!should_skip_handoff_present(Some(" 0 ")));
+    }
+
+    #[test]
+    fn home_plus_volume_rewrites_to_brightness_and_suppresses_home_release() {
+        let mut prev_home = false;
+        let mut combo_used = false;
+
+        // 1. Plain HOME press + release emits InputAction::Home on release.
+        let mut a1 = Vec::new();
+        resolve_home_volume_combo(&mut a1, true, &mut prev_home, &mut combo_used);
+        assert!(a1.is_empty());
+        let mut a2 = Vec::new();
+        resolve_home_volume_combo(&mut a2, false, &mut prev_home, &mut combo_used);
+        assert_eq!(a2, vec![InputAction::Home]);
+
+        // 2. HOME held + Vol+/Vol- rewrites to BrightnessUp/BrightnessDown and suppresses Home on release.
+        let mut a3 = vec![InputAction::VolumeUp];
+        resolve_home_volume_combo(&mut a3, true, &mut prev_home, &mut combo_used);
+        assert_eq!(a3, vec![InputAction::BrightnessUp]);
+
+        let mut a4 = vec![InputAction::VolumeDown];
+        resolve_home_volume_combo(&mut a4, true, &mut prev_home, &mut combo_used);
+        assert_eq!(a4, vec![InputAction::BrightnessDown]);
+
+        let mut a5 = Vec::new();
+        resolve_home_volume_combo(&mut a5, false, &mut prev_home, &mut combo_used);
+        assert!(a5.is_empty());
+
+        // 3. Volume without HOME stays VolumeUp/VolumeDown.
+        let mut a6 = vec![InputAction::VolumeUp, InputAction::VolumeDown];
+        resolve_home_volume_combo(&mut a6, false, &mut prev_home, &mut combo_used);
+        assert_eq!(a6, vec![InputAction::VolumeUp, InputAction::VolumeDown]);
     }
 }
