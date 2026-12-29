@@ -348,6 +348,12 @@ impl Canvas {
         self.draw_alpha_mul = 255;
     }
 
+    /// Clear canvas to fully transparent (`0x0000_0000`) so a GPU dynamic background shader
+    /// can render underneath alpha-composited UI elements.
+    pub fn clear_transparent(&mut self) {
+        self.pixels.fill(0);
+    }
+
     #[inline]
     fn scale_color_alpha(&self, color: u32) -> u32 {
         if self.draw_alpha_mul == 255 {
