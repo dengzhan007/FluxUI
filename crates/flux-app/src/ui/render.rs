@@ -6865,6 +6865,7 @@ mod tests {
 
         // Also test a custom Grid cover-wall layout
         state.themes[2].scheme.layout = Some(ThemeLayout {
+            background: None,
             version: 1,
             base_width: 1024,
             base_height: 768,
