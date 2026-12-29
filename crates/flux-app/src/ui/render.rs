@@ -24,7 +24,7 @@ use flux_libretro::AspectMode;
 use flux_mod::{
     AnimationSpeed, BrowseMode, CategoryHighlightStyle, CoverMode, CoverPresentation,
     ElementFocusKind, ElementKind, GradientDir, ImageFit, LayoutElement, LedEffect, ListStyle,
-    OsdPosition, SelectionStyle, TextAlign, ThemeLayout, ThemeScheme, ThemeVariant,
+    NineSliceSpec, OsdPosition, SelectionStyle, TextAlign, ThemeLayout, ThemeScheme, ThemeVariant,
 };
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -61,6 +61,7 @@ fn render_frame_with_net_inner(
 ) {
     let t_total = timing.as_ref().map(|_| Instant::now());
     state.marquee_active = false;
+    state.ensure_theme_phase2_assets_loaded();
     let theme = state.effective_theme();
     if let Some(t) = timing.as_deref_mut() {
         t.theme_id = theme.id.clone();
@@ -378,20 +379,38 @@ fn render_frame_with_net_inner(
             if !browse_items.is_empty() {
                 let pill_y = list_y + (state.cursor_y_anim * row_h as f32).round() as i32;
                 let pill_h = row_h - 8;
-                draw_borderless_selection_row(
-                    canvas,
-                    left_x,
-                    pill_y,
-                    left_w,
-                    pill_h,
-                    accent,
-                    is_light,
-                    has_wallpaper,
-                    true,
-                    Some(left_x + 24),
-                    240,
-                    rapid_scrolling,
-                );
+                if let Some((spec, img)) = theme
+                    .frames
+                    .selection
+                    .as_ref()
+                    .and_then(|s| state.cached_theme_asset(&s.src).map(|i| (s, i)))
+                {
+                    canvas.draw_nine_slice(
+                        img,
+                        left_x,
+                        pill_y,
+                        left_w,
+                        pill_h,
+                        spec.slice,
+                        spec.alpha,
+                        spec.fill_center,
+                    );
+                } else {
+                    draw_borderless_selection_row(
+                        canvas,
+                        left_x,
+                        pill_y,
+                        left_w,
+                        pill_h,
+                        accent,
+                        is_light,
+                        has_wallpaper,
+                        true,
+                        Some(left_x + 24),
+                        240,
+                        rapid_scrolling,
+                    );
+                }
             }
 
             let unsel_sz = theme.scaled_font(27);
@@ -908,13 +927,13 @@ fn render_frame_with_net_inner(
             } else {
                 "返回"
             };
-            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "A", a_lbl, accent, is_light, badge_bg, hairline, txt_subtle);
-            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "B", b_lbl, badge_bg, is_light, badge_bg, hairline, txt_subtle);
-            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "搜索", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "SEL", "收藏", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "核心/云", badge_bg, is_light, badge_bg, hairline, txt_subtle);
-            let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "BACK", "菜单", badge_bg, is_light, badge_bg, hairline, txt_subtle);
+            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "A", a_lbl, accent, is_light, badge_bg, hairline, txt_subtle, state.cached_theme_key_icon("A"));
+            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "B", b_lbl, badge_bg, is_light, badge_bg, hairline, txt_subtle, state.cached_theme_key_icon("B"));
+            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "X", "搜索", badge_bg, is_light, badge_bg, hairline, txt_subtle, state.cached_theme_key_icon("X"));
+            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "Y", "平台", badge_bg, is_light, badge_bg, hairline, txt_subtle, state.cached_theme_key_icon("Y"));
+            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "SEL", "收藏", badge_bg, is_light, badge_bg, hairline, txt_subtle, state.cached_theme_key_icon("SEL"));
+            kx = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "ST", "核心/云", badge_bg, is_light, badge_bg, hairline, txt_subtle, state.cached_theme_key_icon("ST"));
+            let _ = draw_keycap_hint(canvas, kx, ky, key_sz, lbl_sz, "BACK", "菜单", badge_bg, is_light, badge_bg, hairline, txt_subtle, state.cached_theme_key_icon("BACK"));
         }
 
         // Bottom-right fixed-width suspended background game pill (right of keycap bar)
@@ -997,9 +1016,24 @@ fn render_frame_with_net_inner(
             divider,
             hairline,
         );
-        canvas.draw_drop_shadow(bx, by, box_w, 46, tr, theme.shadow_strength);
-        canvas.fill_round_rect(bx, by, box_w, 46, tr, t_bg);
-        canvas.stroke_round_rect(bx, by, box_w, 46, tr, t_border);
+        let toast_frame = theme
+            .overlay
+            .toast_frame
+            .as_ref()
+            .or(theme.frames.toast.as_ref());
+        draw_panel_surface(
+            canvas,
+            state,
+            toast_frame,
+            bx,
+            by,
+            box_w,
+            46,
+            tr,
+            t_bg,
+            t_border,
+            theme.shadow_strength,
+        );
         canvas.draw_text_centered(SCREEN_W as i32 / 2, by + 12, toast_sz, t_text, box_w - 24, msg);
     }
 
@@ -1375,9 +1409,15 @@ fn render_frame_with_net_inner(
     let osd_now = Instant::now();
     let osd_speed = state.effective_anim_speed();
     let mut osd_y_stack = 0i32;
+    let osd_frame = theme
+        .osd
+        .frame
+        .as_ref()
+        .or(theme.frames.osd.as_ref())
+        .and_then(|spec| state.cached_theme_asset(&spec.src).map(|img| (spec, img)));
     if let Some((alpha, dy, bar_val)) = state.volume_osd_anim.sample(osd_now, osd_speed) {
         canvas.set_draw_transform(dy + osd_y_stack, alpha);
-        render_osd_bar(
+        render_osd_bar_with_frame(
             canvas,
             &theme,
             "音量",
@@ -1388,25 +1428,29 @@ fn render_frame_with_net_inner(
             txt_main,
             txt_subtle,
             system_accent,
+            osd_frame,
         );
         canvas.reset_draw_transform();
         osd_y_stack += 54;
     } else if let Some((vol, _)) = state.volume_osd {
-        render_volume_osd(
+        render_osd_bar_with_frame(
             canvas,
             &theme,
+            "音量",
+            vol as f32,
             vol,
             card_bg,
             surface,
             txt_main,
             txt_subtle,
             system_accent,
+            osd_frame,
         );
         osd_y_stack += 54;
     }
     if let Some((alpha, dy, bar_val)) = state.brightness_osd_anim.sample(osd_now, osd_speed) {
         canvas.set_draw_transform(dy + osd_y_stack, alpha);
-        render_osd_bar(
+        render_osd_bar_with_frame(
             canvas,
             &theme,
             "亮度",
@@ -1417,6 +1461,7 @@ fn render_frame_with_net_inner(
             txt_main,
             txt_subtle,
             system_accent,
+            osd_frame,
         );
         canvas.reset_draw_transform();
     }
@@ -1888,7 +1933,7 @@ fn render_declarative_layout(
                 );
             }
             ElementKind::Rect => {
-                render_layout_rect(canvas, theme, el, pal, x, y, w, h);
+                render_layout_rect(canvas, state, theme, el, pal, &tpl_ctx, x, y, w, h);
             }
             ElementKind::Image => {
                 render_layout_image(canvas, state, theme, el, pal, &tpl_ctx, x, y, w, h);
@@ -1927,7 +1972,7 @@ fn render_declarative_layout(
                 }
             }
             ElementKind::StatusBar => {
-                render_layout_status_bar(canvas, theme, sys, el, pal, x, y, w, h);
+                render_layout_status_bar(canvas, state, theme, sys, el, pal, x, y, w, h);
             }
             ElementKind::PlatformIcon => {
                 render_layout_platform_icon(
@@ -2149,11 +2194,14 @@ fn render_layout_wallpaper(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn render_layout_rect(
     canvas: &mut Canvas,
+    state: &mut AppState,
     theme: &ThemeScheme,
     el: &LayoutElement,
     pal: &LayoutPalette,
+    ctx: &LayoutTemplateCtx,
     x: i32,
     y: i32,
     w: i32,
@@ -2161,6 +2209,22 @@ fn render_layout_rect(
 ) {
     if el.shadow {
         canvas.draw_drop_shadow(x, y, w, h, el.radius.max(0), theme.shadow_strength);
+    }
+    if let Some(ns) = el.nine_slice.as_ref() {
+        let rel = ns.src.replace("{platform}", &ctx.platform_id);
+        if let Some(img) = state.get_theme_asset(&rel).cloned() {
+            canvas.draw_nine_slice(
+                &img,
+                x,
+                y,
+                w,
+                h,
+                ns.slice,
+                ns.alpha * el.alpha,
+                ns.fill_center,
+            );
+            return;
+        }
     }
     if let Some(fill_spec) = el.fill.as_deref() {
         if let Some(from_col) = resolve_layout_color(fill_spec, pal) {
@@ -2409,8 +2473,10 @@ fn render_layout_category_bar(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn render_layout_status_bar(
     canvas: &mut Canvas,
+    state: &AppState,
     theme: &ThemeScheme,
     sys: &SystemStatus,
     el: &LayoutElement,
@@ -2451,25 +2517,23 @@ fn render_layout_status_bar(
         );
         rx -= 34;
 
-        let bx = rx;
-        let by = cy - 8;
-        canvas.stroke_round_rect(bx, by, 28, 17, 3, pal.txt_subtle);
-        canvas.fill_rect(bx + 28, by + 5, 2, 7, pal.txt_subtle);
-        let fill_w = ((pct as i32 * 22) / 100).clamp(2, 22);
-        let fill_col = if sys.charging {
-            0xFF22_C55E
-        } else if pct <= 15 {
-            0xFFEF_4444
-        } else {
-            pal.txt_main
-        };
-        canvas.fill_round_rect(bx + 3, by + 3, fill_w, 11, 2, fill_col);
+        draw_themed_battery_icon(
+            canvas,
+            state,
+            rx,
+            cy - 8,
+            pct,
+            sys.charging,
+            pal.txt_main,
+            pal.txt_subtle,
+        );
         rx -= 16;
     }
 
     if rx - 22 >= x {
-        draw_status_bar_wifi_icon(
+        draw_themed_wifi_icon(
             canvas,
+            state,
             rx - 11,
             cy + 8,
             pal.txt_main,
@@ -2581,6 +2645,7 @@ fn render_layout_key_hints(
             pal.badge_bg,
             pal.hairline,
             pal.txt_subtle,
+            state.cached_theme_key_icon(k),
         );
     }
 }
@@ -3534,9 +3599,20 @@ fn render_start_quick_modal(
     let mh = 80 + row_count * row_h + 72;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
-    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
+    let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
+    draw_panel_surface(
+        canvas,
+        state,
+        dlg_frame,
+        mx,
+        my,
+        mw,
+        mh,
+        dlg.radius,
+        dlg.bg,
+        dlg.border,
+        dlg.shadow,
+    );
 
     let title_sz = theme.scaled_font(26);
     let badge_sz = theme.scaled_font(18);
@@ -3776,9 +3852,20 @@ fn render_search_modal(
     let mh = 676;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
-    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
-    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
-    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
+    let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
+    draw_panel_surface(
+        canvas,
+        state,
+        dlg_frame,
+        mx,
+        my,
+        mw,
+        mh,
+        dlg.radius,
+        dlg.bg,
+        dlg.border,
+        dlg.shadow,
+    );
 
     let title_sz = theme.scaled_font(26);
     let hint_sz = theme.scaled_font(18);
@@ -3951,24 +4038,21 @@ fn render_status_cluster(
         canvas.draw_text(rx, 18, bat_sz, txt_subtle, pw + 6, &pct_s);
         rx -= 34;
 
-        let bx = rx;
-        let by = 19;
-        canvas.stroke_round_rect(bx, by, 28, 17, 3, txt_subtle);
-        canvas.fill_rect(bx + 28, by + 5, 2, 7, txt_subtle);
-        let fill_w = ((pct as i32 * 22) / 100).clamp(2, 22);
-        let fill_col = if sys.charging {
-            0xFF22_C55E
-        } else if pct <= 15 {
-            0xFFEF_4444
-        } else {
-            txt_main
-        };
-        canvas.fill_round_rect(bx + 3, by + 3, fill_w, 11, 2, fill_col);
+        draw_themed_battery_icon(
+            canvas,
+            state,
+            rx,
+            19,
+            pct,
+            sys.charging,
+            txt_main,
+            txt_subtle,
+        );
         rx -= 16;
     }
 
-    draw_status_bar_wifi_icon(canvas, rx - 11, 35, txt_main, txt_subtle, sys.wifi_status());
-    let _ = (state, badge_bg, accent);
+    draw_themed_wifi_icon(canvas, state, rx - 11, 35, txt_main, txt_subtle, sys.wifi_status());
+    let _ = (badge_bg, accent);
 }
 
 /// Crisp anti-aliased fan-shaped Wi-Fi icon (bottom dot + 3 concentric 90° upward arcs).
@@ -4076,7 +4160,129 @@ fn draw_padlock_icon(canvas: &mut Canvas, x: i32, y: i32, color: u32, bg_col: u3
 }
 
 /// Crisp vector icons for the 6 top-level settings categories.
-fn draw_category_icon(canvas: &mut Canvas, cat: SysCategory, x: i32, y: i32, size: i32, color: u32) {
+fn category_icon_key(cat: SysCategory) -> &'static str {
+    match cat {
+        SysCategory::Display => "cat_display",
+        SysCategory::MainUi => "cat_main_ui",
+        SysCategory::Game => "cat_game",
+        SysCategory::Controls => "cat_controls",
+        SysCategory::Network => "cat_network",
+        SysCategory::System => "cat_system",
+    }
+}
+
+fn draw_themed_battery_icon(
+    canvas: &mut Canvas,
+    state: &AppState,
+    bx: i32,
+    by: i32,
+    pct: u8,
+    charging: bool,
+    txt_main: u32,
+    txt_subtle: u32,
+) {
+    let icon = if charging {
+        state
+            .cached_theme_icon("battery_charging")
+            .or_else(|| state.cached_theme_icon("battery"))
+    } else if pct <= 15 {
+        state
+            .cached_theme_icon("battery_low")
+            .or_else(|| state.cached_theme_icon("battery"))
+    } else if pct >= 80 {
+        state
+            .cached_theme_icon("battery_full")
+            .or_else(|| state.cached_theme_icon("battery"))
+    } else if pct >= 35 {
+        state
+            .cached_theme_icon("battery_mid")
+            .or_else(|| state.cached_theme_icon("battery"))
+    } else {
+        state.cached_theme_icon("battery")
+    };
+    if let Some(img) = icon {
+        canvas.draw_image_fit(img, bx, by - 1, 30, 19);
+        return;
+    }
+    canvas.stroke_round_rect(bx, by, 28, 17, 3, txt_subtle);
+    canvas.fill_rect(bx + 28, by + 5, 2, 7, txt_subtle);
+    let fill_w = ((pct as i32 * 22) / 100).clamp(2, 22);
+    let fill_col = if charging {
+        0xFF22_C55E
+    } else if pct <= 15 {
+        0xFFEF_4444
+    } else {
+        txt_main
+    };
+    canvas.fill_round_rect(bx + 3, by + 3, fill_w, 11, 2, fill_col);
+}
+
+fn draw_themed_wifi_icon(
+    canvas: &mut Canvas,
+    state: &AppState,
+    cx: i32,
+    bottom_y: i32,
+    accent: u32,
+    txt_subtle: u32,
+    status: WifiStatus,
+) {
+    let custom = match status {
+        WifiStatus::Off => None,
+        WifiStatus::Connected => state
+            .cached_theme_icon("wifi_connected")
+            .or_else(|| state.cached_theme_icon("wifi")),
+        WifiStatus::Disconnected => state
+            .cached_theme_icon("wifi_disconnected")
+            .or_else(|| state.cached_theme_icon("wifi_off")),
+    };
+    if let Some(img) = custom {
+        canvas.draw_image_fit(img, cx - 12, bottom_y - 20, 24, 22);
+        return;
+    }
+    draw_status_bar_wifi_icon(canvas, cx, bottom_y, accent, txt_subtle, status);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_panel_surface(
+    canvas: &mut Canvas,
+    state: &AppState,
+    frame_spec: Option<&NineSliceSpec>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    bg: u32,
+    border: u32,
+    shadow: f32,
+) {
+    if let Some((spec, img)) =
+        frame_spec.and_then(|s| state.cached_theme_asset(&s.src).map(|i| (s, i)))
+    {
+        if shadow > 0.01 {
+            canvas.draw_drop_shadow(x, y, w, h, radius, shadow);
+        }
+        canvas.draw_nine_slice(img, x, y, w, h, spec.slice, spec.alpha, spec.fill_center);
+        return;
+    }
+    canvas.draw_drop_shadow(x, y, w, h, radius, shadow);
+    canvas.fill_round_rect(x, y, w, h, radius, bg);
+    canvas.stroke_round_rect(x, y, w, h, radius, border);
+}
+
+fn draw_category_icon(
+    canvas: &mut Canvas,
+    cat: SysCategory,
+    x: i32,
+    y: i32,
+    size: i32,
+    color: u32,
+    custom_icon: Option<&DecodedImage>,
+) {
+    if let Some(img) = custom_icon {
+        canvas.draw_image_fit(img, x, y, size, size);
+        return;
+    }
     canvas.fill_round_rect(x, y, size, size, 10, with_alpha(color, 30));
     canvas.stroke_round_rect(x, y, size, size, 10, with_alpha(color, 115));
     let cx = x + size / 2;
@@ -4257,24 +4463,37 @@ fn draw_keycap_hint(
     neutral_bg: u32,
     hairline: u32,
     txt_subtle: u32,
+    key_img: Option<&DecodedImage>,
 ) -> i32 {
-    let is_accent = cap_bg != neutral_bg;
-    let kw = if key.len() <= 1 {
-        28
-    } else {
-        (canvas.measure_text(key_sz, key) + 10).max(36)
-    };
     let kh = 32;
-    let cap_txt = if is_accent {
-        0xFF0A_0D12
-    } else if is_light {
-        0xFF1E_2430
+    let kw = if let Some(img) = key_img {
+        let aspect = if img.height > 0 {
+            img.width as f32 / img.height as f32
+        } else {
+            1.0
+        };
+        let w = ((kh as f32 * aspect).round() as i32).clamp(24, 56);
+        canvas.draw_image_fit(img, x, cy - kh / 2, w, kh);
+        w
     } else {
-        0xFFE6_ECF8
+        let is_accent = cap_bg != neutral_bg;
+        let kw = if key.len() <= 1 {
+            28
+        } else {
+            (canvas.measure_text(key_sz, key) + 10).max(36)
+        };
+        let cap_txt = if is_accent {
+            0xFF0A_0D12
+        } else if is_light {
+            0xFF1E_2430
+        } else {
+            0xFFE6_ECF8
+        };
+        canvas.fill_round_rect(x, cy - kh / 2, kw, kh, kh / 2, cap_bg);
+        canvas.stroke_round_rect(x, cy - kh / 2, kw, kh, kh / 2, hairline);
+        canvas.draw_text_centered(x + kw / 2, cy - key_sz as i32 / 2 - 1, key_sz, cap_txt, kw - 4, key);
+        kw
     };
-    canvas.fill_round_rect(x, cy - kh / 2, kw, kh, kh / 2, cap_bg);
-    canvas.stroke_round_rect(x, cy - kh / 2, kw, kh, kh / 2, hairline);
-    canvas.draw_text_centered(x + kw / 2, cy - key_sz as i32 / 2 - 1, key_sz, cap_txt, kw - 4, key);
 
     let lw = canvas.measure_text(lbl_sz, label);
     canvas.draw_text(x + kw + 5, cy - lbl_sz as i32 / 2 - 1, lbl_sz, txt_subtle, lw + 4, label);
@@ -4801,9 +5020,20 @@ fn render_system_menu(
     let my = 60;
     let mw = 952;
     let mh = 676;
-    canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
-    canvas.fill_round_rect(mx, my, mw, mh, theme.card_radius, with_alpha(card_bg, 238));
-    canvas.stroke_round_rect(mx, my, mw, mh, theme.card_radius, hairline);
+    let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
+    draw_panel_surface(
+        canvas,
+        state,
+        dlg_frame,
+        mx,
+        my,
+        mw,
+        mh,
+        theme.card_radius,
+        with_alpha(card_bg, 238),
+        hairline,
+        theme.shadow_strength,
+    );
 
     let hint_sz = theme.scaled_font(19);
     let bt_available = net.map(|n| n.bt_available).unwrap_or(true);
@@ -4934,7 +5164,15 @@ fn render_system_menu(
             }
             let lcol = if selected { txt_main } else { txt_subtle };
             let scol = if selected { accent } else { txt_subtle };
-            draw_category_icon(canvas, *cat, mx + 46, ry + (row_h - 10 - 38) / 2, 38, scol);
+            draw_category_icon(
+                canvas,
+                *cat,
+                mx + 46,
+                ry + (row_h - 10 - 38) / 2,
+                38,
+                scol,
+                state.cached_theme_icon(category_icon_key(*cat)),
+            );
             canvas.draw_text(mx + 98, ry + 14, cat_sz, lcol, 360, cat.title());
             canvas.draw_text_ellipsis(mx + 98, ry + 48, sub_sz, txt_subtle, mw - 230, cat.subtitle());
             let count = SysMenuItem::items_for_category(*cat, bt_available).len();
@@ -6001,6 +6239,35 @@ pub(crate) fn render_osd_bar(
     txt_subtle: u32,
     accent: u32,
 ) {
+    render_osd_bar_with_frame(
+        canvas,
+        theme,
+        label,
+        display_val,
+        target_val,
+        card_bg,
+        surface,
+        txt_main,
+        txt_subtle,
+        accent,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_osd_bar_with_frame(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    label: &str,
+    display_val: f32,
+    target_val: u8,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    frame: Option<(&NineSliceSpec, &DecodedImage)>,
+) {
     let osd = &theme.osd;
     let bw = osd.width.unwrap_or(340).clamp(220, 640);
     let bh = osd.height.unwrap_or(46).clamp(32, 72);
@@ -6061,9 +6328,14 @@ pub(crate) fn render_osd_bar(
         surface,
         with_alpha(accent, 190),
     );
-    canvas.draw_drop_shadow(bx, by, bw, bh, radius, theme.shadow_strength);
-    canvas.fill_round_rect(bx, by, bw, bh, radius, o_bg);
-    canvas.stroke_round_rect(bx, by, bw, bh, radius, o_border);
+    if let Some((spec, img)) = frame {
+        canvas.draw_drop_shadow(bx, by, bw, bh, radius, theme.shadow_strength);
+        canvas.draw_nine_slice(img, bx, by, bw, bh, spec.slice, spec.alpha, spec.fill_center);
+    } else {
+        canvas.draw_drop_shadow(bx, by, bw, bh, radius, theme.shadow_strength);
+        canvas.fill_round_rect(bx, by, bw, bh, radius, o_bg);
+        canvas.stroke_round_rect(bx, by, bw, bh, radius, o_border);
+    }
 
     let lbl_sz = theme.scaled_font(19);
     let ty = by + (bh - lbl_sz as i32) / 2;
