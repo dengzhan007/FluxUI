@@ -2404,10 +2404,22 @@ impl AppState {
         self.save_user_prefs();
     }
 
+    /// Continuous 5-step LED control: 0 (off) <-> 1 <-> 2 <-> 3 <-> 4.
+    /// Left from 1 turns LEDs off (preserving last non-zero brightness for A-toggle);
+    /// Right from off turns LEDs on at level 1.
     pub fn adjust_led_brightness(&mut self, dir: i8) {
-        let cur = self.user_prefs.effective_led_brightness() as i8;
-        let next = (cur + dir).clamp(1, 4) as u8;
-        self.user_prefs.led_brightness = next;
+        let cur = if self.user_prefs.led_enabled {
+            self.user_prefs.effective_led_brightness() as i8
+        } else {
+            0
+        };
+        let next = (cur + dir).clamp(0, 4);
+        if next == 0 {
+            self.user_prefs.led_enabled = false;
+        } else {
+            self.user_prefs.led_enabled = true;
+            self.user_prefs.led_brightness = next as u8;
+        }
         self.save_user_prefs();
     }
 
