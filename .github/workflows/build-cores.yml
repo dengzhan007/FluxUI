@@ -10,6 +10,16 @@ on:
         type: choice
         options:
           - all
+          - modern
+          - override
+          - arq_gba
+          - gpsp
+          - mgba
+          - snes9x
+          - genesis_plus_gx
+          - pcsx_rearmed
+          - gambatte
+          - mame2003_plus
           - fbneo
           - mupen64plus_next
           - mupen64plus_next_gles2
@@ -28,7 +38,7 @@ concurrency:
 jobs:
   build-fbneo-aarch64:
     name: Build fbneo_libretro.so (aarch64 glibc 2.39)
-    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'fbneo'
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'override' || inputs.core == 'fbneo'
     # Pinned to ubuntu-24.04 so linked libc/libmvec stay <= GLIBC_2.39 (matching Pocket AIS BaseOS).
     runs-on: ubuntu-24.04
     steps:
@@ -89,7 +99,7 @@ jobs:
 
   build-mupen64plus-next-aarch64:
     name: Build mupen64plus_next_libretro.so (aarch64 GLES3 glibc 2.39)
-    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'mupen64plus_next'
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'override' || inputs.core == 'mupen64plus_next'
     runs-on: ubuntu-24.04
     steps:
       - name: Enable arm64 multiarch & install aarch64 GLES3 cross toolchain
@@ -162,7 +172,7 @@ jobs:
 
   build-mupen64plus-next-gles2-aarch64:
     name: Build mupen64plus_next_libretro.so (aarch64 GLES2 glibc 2.39)
-    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'mupen64plus_next_gles2'
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'override' || inputs.core == 'mupen64plus_next_gles2'
     runs-on: ubuntu-24.04
     steps:
       - name: Enable arm64 multiarch & install aarch64 GLES2 cross toolchain
@@ -235,7 +245,7 @@ jobs:
 
   build-parallel-n64-aarch64:
     name: Build parallel_n64_libretro.so (aarch64 GLES2/3 glibc 2.39)
-    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'parallel_n64'
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'override' || inputs.core == 'parallel_n64'
     runs-on: ubuntu-24.04
     steps:
       - name: Enable arm64 multiarch & install aarch64 GLES cross toolchain
@@ -314,7 +324,7 @@ jobs:
 
   build-yabasanshiro-aarch64:
     name: Build yabasanshiro_libretro.so (aarch64 GLES3 glibc 2.39)
-    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'yabasanshiro'
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'override' || inputs.core == 'yabasanshiro'
     runs-on: ubuntu-24.04
     steps:
       - name: Enable arm64 multiarch & install aarch64 GLES3 cross toolchain
@@ -383,7 +393,7 @@ jobs:
 
   build-ppsspp-aarch64:
     name: Build ppsspp_libretro.so (aarch64 GLES2/3 glibc 2.39)
-    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'ppsspp'
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'override' || inputs.core == 'ppsspp'
     runs-on: ubuntu-24.04
     steps:
       - name: Enable arm64 multiarch & install aarch64 CMake/GLES cross toolchain
@@ -496,4 +506,634 @@ jobs:
         with:
           name: ppsspp-libretro-aarch64
           path: /tmp/cores-out/ppsspp-libretro-aarch64.zip
+          retention-days: 14
+
+  build-arq-gba-aarch64:
+    name: Build arq_gba_libretro.so (aarch64 A64 JIT glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'arq_gba'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 CMake/Ninja cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            cmake \
+            ninja-build \
+            git \
+            zip
+
+      - name: Clone upstream Arqulation/arqGBA (with arqulators submodule)
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Arqulation/arqGBA.git /tmp/arqGBA
+
+      - name: Cross-compile arq_gba_libretro.so for RK3562 Cortex-A53 (aarch64 JIT + NEON)
+        working-directory: /tmp/arqGBA
+        run: |
+          set -euo pipefail
+          cat << 'EOF' > /tmp/aarch64-toolchain.cmake
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR aarch64)
+          set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+          set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+          set(CMAKE_C_COMPILER_AR aarch64-linux-gnu-gcc-ar)
+          set(CMAKE_C_COMPILER_RANLIB aarch64-linux-gnu-gcc-ranlib)
+          set(CMAKE_AR aarch64-linux-gnu-ar)
+          set(CMAKE_RANLIB aarch64-linux-gnu-ranlib)
+          set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          EOF
+          cmake -G Ninja -B build \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/aarch64-toolchain.cmake \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-mcpu=cortex-a53" \
+            -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" \
+            -DARQ_GBA_JIT=ON \
+            -DARQ_GBA_SDL=OFF \
+            -DARQULATORS_STATIC_ZLIB=ON
+          cmake --build build --target arq_gba_libretro -j"$(nproc)"
+          SO_PATH="$(find build -name 'arq_gba_libretro.so' | head -n 1)"
+          test -n "$SO_PATH" && test -f "$SO_PATH"
+          aarch64-linux-gnu-strip --strip-unneeded "$SO_PATH"
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/arqGBA
+        run: |
+          set -euo pipefail
+          SO_PATH="$(find build -name 'arq_gba_libretro.so' | head -n 1)"
+          ls -lh "$SO_PATH"
+          file "$SO_PATH" | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d "$SO_PATH" | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: arq_gba_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp "$SO_PATH" /tmp/cores-out/arq_gba_libretro.so
+          (cd /tmp/cores-out && sha256sum arq_gba_libretro.so > arq_gba_libretro.so.sha256 && zip -9 arq-gba-libretro-aarch64.zip arq_gba_libretro.so arq_gba_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arq-gba-libretro-aarch64
+          path: /tmp/cores-out/arq-gba-libretro-aarch64.zip
+          retention-days: 14
+
+  build-gpsp-aarch64:
+    name: Build gpsp_libretro.so (aarch64 dynarec glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'gpsp'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 C cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/gpsp
+        run: |
+          git clone --depth 1 https://github.com/libretro/gpsp.git /tmp/gpsp
+
+      - name: Cross-compile gpsp_libretro.so for RK3562 Cortex-A53 (aarch64 dynarec)
+        working-directory: /tmp/gpsp
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=arm64 \
+            CC="aarch64-linux-gnu-gcc -mcpu=cortex-a53" \
+            CXX="aarch64-linux-gnu-g++ -mcpu=cortex-a53" \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded gpsp_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/gpsp
+        run: |
+          set -euo pipefail
+          ls -lh gpsp_libretro.so
+          file gpsp_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d gpsp_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V gpsp_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V gpsp_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: gpsp_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp gpsp_libretro.so /tmp/cores-out/gpsp_libretro.so
+          (cd /tmp/cores-out && sha256sum gpsp_libretro.so > gpsp_libretro.so.sha256 && zip -9 gpsp-libretro-aarch64.zip gpsp_libretro.so gpsp_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpsp-libretro-aarch64
+          path: /tmp/cores-out/gpsp-libretro-aarch64.zip
+          retention-days: 14
+
+  build-mgba-aarch64:
+    name: Build mgba_libretro.so (aarch64 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'mgba'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 CMake/Ninja cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            cmake \
+            ninja-build \
+            git \
+            zip
+
+      - name: Clone upstream libretro/mgba
+        run: |
+          git clone --depth 1 https://github.com/libretro/mgba.git /tmp/mgba
+
+      - name: Cross-compile mgba_libretro.so for RK3562 Cortex-A53 (aarch64)
+        working-directory: /tmp/mgba
+        run: |
+          set -euo pipefail
+          cat << 'EOF' > /tmp/aarch64-toolchain.cmake
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR aarch64)
+          set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+          set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+          set(CMAKE_AR aarch64-linux-gnu-ar)
+          set(CMAKE_RANLIB aarch64-linux-gnu-ranlib)
+          set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          EOF
+          cmake -G Ninja -B build \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/aarch64-toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-mcpu=cortex-a53" \
+            -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" \
+            -DBUILD_LIBRETRO=ON \
+            -DSKIP_LIBRARY=ON \
+            -DBUILD_QT=OFF \
+            -DBUILD_SDL=OFF \
+            -DUSE_FFMPEG=OFF \
+            -DUSE_EDITLINE=OFF \
+            -DUSE_SQLITE3=OFF \
+            -DUSE_LIBZIP=OFF \
+            -DUSE_PNG=OFF \
+            -DUSE_ZLIB=OFF
+          cmake --build build --target mgba_libretro -j"$(nproc)"
+          SO_PATH="$(find build -name 'mgba_libretro.so' | head -n 1)"
+          test -n "$SO_PATH" && test -f "$SO_PATH"
+          aarch64-linux-gnu-strip --strip-unneeded "$SO_PATH"
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/mgba
+        run: |
+          set -euo pipefail
+          SO_PATH="$(find build -name 'mgba_libretro.so' | head -n 1)"
+          ls -lh "$SO_PATH"
+          file "$SO_PATH" | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d "$SO_PATH" | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V "$SO_PATH" | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: mgba_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp "$SO_PATH" /tmp/cores-out/mgba_libretro.so
+          (cd /tmp/cores-out && sha256sum mgba_libretro.so > mgba_libretro.so.sha256 && zip -9 mgba-libretro-aarch64.zip mgba_libretro.so mgba_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mgba-libretro-aarch64
+          path: /tmp/cores-out/mgba-libretro-aarch64.zip
+          retention-days: 14
+
+  build-snes9x-aarch64:
+    name: Build snes9x_libretro.so (aarch64 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'snes9x'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 C/C++ cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/snes9x
+        run: |
+          git clone --depth 1 https://github.com/libretro/snes9x.git /tmp/snes9x
+
+      - name: Cross-compile snes9x_libretro.so for RK3562 Cortex-A53 (aarch64)
+        working-directory: /tmp/snes9x/libretro
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=unix \
+            CC="aarch64-linux-gnu-gcc -mcpu=cortex-a53" \
+            CXX="aarch64-linux-gnu-g++ -mcpu=cortex-a53" \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded snes9x_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/snes9x/libretro
+        run: |
+          set -euo pipefail
+          ls -lh snes9x_libretro.so
+          file snes9x_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d snes9x_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V snes9x_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V snes9x_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: snes9x_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp snes9x_libretro.so /tmp/cores-out/snes9x_libretro.so
+          (cd /tmp/cores-out && sha256sum snes9x_libretro.so > snes9x_libretro.so.sha256 && zip -9 snes9x-libretro-aarch64.zip snes9x_libretro.so snes9x_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snes9x-libretro-aarch64
+          path: /tmp/cores-out/snes9x-libretro-aarch64.zip
+          retention-days: 14
+
+  build-genesis-plus-gx-aarch64:
+    name: Build genesis_plus_gx_libretro.so (aarch64 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'genesis_plus_gx'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 C cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/Genesis-Plus-GX
+        run: |
+          git clone --depth 1 https://github.com/libretro/Genesis-Plus-GX.git /tmp/Genesis-Plus-GX
+
+      - name: Cross-compile genesis_plus_gx_libretro.so for RK3562 Cortex-A53 (aarch64)
+        working-directory: /tmp/Genesis-Plus-GX
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            -f Makefile.libretro \
+            platform=unix \
+            CC="aarch64-linux-gnu-gcc -mcpu=cortex-a53" \
+            CXX="aarch64-linux-gnu-g++ -mcpu=cortex-a53" \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded genesis_plus_gx_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/Genesis-Plus-GX
+        run: |
+          set -euo pipefail
+          ls -lh genesis_plus_gx_libretro.so
+          file genesis_plus_gx_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d genesis_plus_gx_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V genesis_plus_gx_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V genesis_plus_gx_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: genesis_plus_gx_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp genesis_plus_gx_libretro.so /tmp/cores-out/genesis_plus_gx_libretro.so
+          (cd /tmp/cores-out && sha256sum genesis_plus_gx_libretro.so > genesis_plus_gx_libretro.so.sha256 && zip -9 genesis-plus-gx-libretro-aarch64.zip genesis_plus_gx_libretro.so genesis_plus_gx_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genesis-plus-gx-libretro-aarch64
+          path: /tmp/cores-out/genesis-plus-gx-libretro-aarch64.zip
+          retention-days: 14
+
+  build-pcsx-rearmed-aarch64:
+    name: Build pcsx_rearmed_libretro.so (aarch64 ari64/NEON glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'pcsx_rearmed'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 C cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/pcsx_rearmed
+        run: |
+          git clone --depth 1 https://github.com/libretro/pcsx_rearmed.git /tmp/pcsx_rearmed
+
+      - name: Cross-compile pcsx_rearmed_libretro.so for RK3562 Cortex-A53 (aarch64 ari64/NEON)
+        working-directory: /tmp/pcsx_rearmed
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            -f Makefile.libretro \
+            platform=unix \
+            ARCH=arm64 \
+            BUILTIN_GPU=neon \
+            DYNAREC=ari64 \
+            CC="aarch64-linux-gnu-gcc -mcpu=cortex-a53" \
+            CXX="aarch64-linux-gnu-g++ -mcpu=cortex-a53" \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded pcsx_rearmed_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/pcsx_rearmed
+        run: |
+          set -euo pipefail
+          ls -lh pcsx_rearmed_libretro.so
+          file pcsx_rearmed_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d pcsx_rearmed_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V pcsx_rearmed_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V pcsx_rearmed_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: pcsx_rearmed_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp pcsx_rearmed_libretro.so /tmp/cores-out/pcsx_rearmed_libretro.so
+          (cd /tmp/cores-out && sha256sum pcsx_rearmed_libretro.so > pcsx_rearmed_libretro.so.sha256 && zip -9 pcsx-rearmed-libretro-aarch64.zip pcsx_rearmed_libretro.so pcsx_rearmed_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcsx-rearmed-libretro-aarch64
+          path: /tmp/cores-out/pcsx-rearmed-libretro-aarch64.zip
+          retention-days: 14
+
+  build-gambatte-aarch64:
+    name: Build gambatte_libretro.so (aarch64 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'gambatte'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 C/C++ cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/gambatte-libretro
+        run: |
+          git clone --depth 1 https://github.com/libretro/gambatte-libretro.git /tmp/gambatte-libretro
+
+      - name: Cross-compile gambatte_libretro.so for RK3562 Cortex-A53 (aarch64)
+        working-directory: /tmp/gambatte-libretro
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            -f Makefile.libretro \
+            platform=unix \
+            CC="aarch64-linux-gnu-gcc -mcpu=cortex-a53" \
+            CXX="aarch64-linux-gnu-g++ -mcpu=cortex-a53" \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded gambatte_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/gambatte-libretro
+        run: |
+          set -euo pipefail
+          ls -lh gambatte_libretro.so
+          file gambatte_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d gambatte_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V gambatte_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V gambatte_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: gambatte_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp gambatte_libretro.so /tmp/cores-out/gambatte_libretro.so
+          (cd /tmp/cores-out && sha256sum gambatte_libretro.so > gambatte_libretro.so.sha256 && zip -9 gambatte-libretro-aarch64.zip gambatte_libretro.so gambatte_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gambatte-libretro-aarch64
+          path: /tmp/cores-out/gambatte-libretro-aarch64.zip
+          retention-days: 14
+
+  build-mame2003-plus-aarch64:
+    name: Build mame2003_plus_libretro.so (aarch64 glibc 2.39)
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern' || inputs.core == 'mame2003_plus'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install aarch64 C/C++ cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            make \
+            git \
+            zip
+
+      - name: Clone upstream libretro/mame2003-plus-libretro
+        run: |
+          git clone --depth 1 https://github.com/libretro/mame2003-plus-libretro.git /tmp/mame2003-plus
+
+      - name: Cross-compile mame2003_plus_libretro.so for RK3562 Cortex-A53 (aarch64)
+        working-directory: /tmp/mame2003-plus
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" \
+            platform=unix \
+            ARM=1 \
+            CPU_ARCH=arm64 \
+            CC="aarch64-linux-gnu-gcc -mcpu=cortex-a53" \
+            CXX="aarch64-linux-gnu-g++ -mcpu=cortex-a53" \
+            LD="aarch64-linux-gnu-gcc -mcpu=cortex-a53" \
+            AR=aarch64-linux-gnu-ar
+          aarch64-linux-gnu-strip --strip-unneeded mame2003_plus_libretro.so
+
+      - name: Verify ELF architecture and GLIBC <= 2.39 compatibility
+        working-directory: /tmp/mame2003-plus
+        run: |
+          set -euo pipefail
+          ls -lh mame2003_plus_libretro.so
+          file mame2003_plus_libretro.so | grep -q "ARM aarch64"
+          echo "=== Needed shared libraries ==="
+          aarch64-linux-gnu-readelf -d mame2003_plus_libretro.so | grep NEEDED || true
+          echo "=== GLIBC symbol versions ==="
+          aarch64-linux-gnu-readelf -V mame2003_plus_libretro.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV
+          if aarch64-linux-gnu-readelf -V mame2003_plus_libretro.so | grep -qE 'GLIBC_2\.4[0-9]'; then
+            echo "ERROR: mame2003_plus_libretro.so requires GLIBC >= 2.40!" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/cores-out
+          cp mame2003_plus_libretro.so /tmp/cores-out/mame2003_plus_libretro.so
+          (cd /tmp/cores-out && sha256sum mame2003_plus_libretro.so > mame2003_plus_libretro.so.sha256 && zip -9 mame2003-plus-libretro-aarch64.zip mame2003_plus_libretro.so mame2003_plus_libretro.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mame2003-plus-libretro-aarch64
+          path: /tmp/cores-out/mame2003-plus-libretro-aarch64.zip
+          retention-days: 14
+
+  package-modern-cores-fxp:
+    name: Package & Verify fluxui-modern-cores.fxp
+    needs:
+      - build-arq-gba-aarch64
+      - build-gpsp-aarch64
+      - build-mgba-aarch64
+      - build-snes9x-aarch64
+      - build-genesis-plus-gx-aarch64
+      - build-pcsx-rearmed-aarch64
+      - build-gambatte-aarch64
+      - build-mame2003-plus-aarch64
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'modern'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install readelf and unzip for ELF + .fxp verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-aarch64-linux-gnu unzip
+
+      - name: Run packager unit tests
+        run: |
+          python3 -m unittest discover -s tools/build-cores -v
+
+      - name: Download modern core artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/downloaded-modern
+
+      - name: Stage modern .so binaries
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/staged-modern
+          for dir in /tmp/downloaded-modern/*; do
+            [ -d "$dir" ] || continue
+            zip_file="$(find "$dir" -maxdepth 1 -name '*.zip' | head -n 1)"
+            [ -n "$zip_file" ] || continue
+            extract_dir="/tmp/extract-$(basename "$dir")"
+            mkdir -p "$extract_dir"
+            unzip -q -o "$zip_file" -d "$extract_dir"
+            so_file="$(find "$extract_dir" -maxdepth 1 -name '*_libretro.so' | head -n 1)"
+            [ -n "$so_file" ] || continue
+            cp "$so_file" "/tmp/staged-modern/$(basename "$so_file")"
+          done
+          ls -lh /tmp/staged-modern
+
+      - name: Build & verify fluxui-modern-cores.fxp
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/fxp-modern
+          python3 tools/build-cores/package_fxp.py build \
+            --group modern \
+            --cores-dir /tmp/staged-modern \
+            --output /tmp/fxp-modern/fluxui-modern-cores-v1.0.0.fxp \
+            --check-elf
+          python3 tools/build-cores/package_fxp.py verify /tmp/fxp-modern/fluxui-modern-cores-v1.0.0.fxp
+          (cd /tmp/fxp-modern && sha256sum fluxui-modern-cores-v1.0.0.fxp > fluxui-modern-cores-v1.0.0.fxp.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fluxui-modern-cores-fxp
+          path: /tmp/fxp-modern/*
+          retention-days: 14
+
+  package-override-cores-fxp:
+    name: Package & Verify fluxui-override-cores.fxp
+    needs:
+      - build-fbneo-aarch64
+      - build-mupen64plus-next-aarch64
+      - build-mupen64plus-next-gles2-aarch64
+      - build-parallel-n64-aarch64
+      - build-yabasanshiro-aarch64
+      - build-ppsspp-aarch64
+    if: github.event_name != 'workflow_dispatch' || inputs.core == 'all' || inputs.core == 'override'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install readelf and unzip for ELF + .fxp verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-aarch64-linux-gnu unzip
+
+      - name: Download override core artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/downloaded-override
+
+      - name: Stage override .so binaries (rename GLES2 mupen64plus_next variant cleanly)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/staged-override
+          for dir in /tmp/downloaded-override/*; do
+            [ -d "$dir" ] || continue
+            art_name="$(basename "$dir")"
+            zip_file="$(find "$dir" -maxdepth 1 -name '*.zip' | head -n 1)"
+            [ -n "$zip_file" ] || continue
+            extract_dir="/tmp/extract-$art_name"
+            mkdir -p "$extract_dir"
+            unzip -q -o "$zip_file" -d "$extract_dir"
+            so_file="$(find "$extract_dir" -maxdepth 1 -name '*_libretro.so' | head -n 1)"
+            [ -n "$so_file" ] || continue
+            if [ "$art_name" = "mupen64plus-next-gles2-libretro-aarch64" ]; then
+              cp "$so_file" /tmp/staged-override/mupen64plus_next_gles2_libretro.so
+            else
+              cp "$so_file" "/tmp/staged-override/$(basename "$so_file")"
+            fi
+          done
+          ls -lh /tmp/staged-override
+
+      - name: Build & verify fluxui-override-cores.fxp
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/fxp-override
+          python3 tools/build-cores/package_fxp.py build \
+            --group override \
+            --cores-dir /tmp/staged-override \
+            --output /tmp/fxp-override/fluxui-override-cores-v1.0.0.fxp \
+            --check-elf
+          python3 tools/build-cores/package_fxp.py verify /tmp/fxp-override/fluxui-override-cores-v1.0.0.fxp
+          (cd /tmp/fxp-override && sha256sum fluxui-override-cores-v1.0.0.fxp > fluxui-override-cores-v1.0.0.fxp.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fluxui-override-cores-fxp
+          path: /tmp/fxp-override/*
           retention-days: 14
