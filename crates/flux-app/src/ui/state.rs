@@ -2248,8 +2248,9 @@ impl AppState {
         let Some(pid) = self.active_platform_id() else {
             return "自动".to_string();
         };
-        let aspect_mode =
-            flux_libretro::AspectMode::from_str_lossy(self.user_prefs.effective_platform_aspect(&pid));
+        let aspect_mode = flux_libretro::AspectMode::from_str_lossy(
+            self.user_prefs.effective_aspect_mode_str(&pid),
+        );
         let mut options: Vec<Option<String>> = vec![None, Some("off".to_string())];
         for fname in super::ingame::discover_platform_bezels_for_aspect(
             &super::ingame::default_bezels_dir(),
