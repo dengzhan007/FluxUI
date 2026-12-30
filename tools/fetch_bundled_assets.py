@@ -114,6 +114,19 @@ ROCKNIX_SCALED_BEZELS: list[tuple[str, str]] = [
     ("psp", "bezels_640x480/psp/default.png"),
 ]
 
+# AspectFit (full-screen aspect-preserved) target viewports on 1024x768 for non-4:3 handhelds.
+# 4:3 consoles (fc, sfc) intentionally omit fit/*.png so AspectFit renders uncropped full-screen.
+ASPECT_FIT_VIEWPORTS: dict[str, tuple[int, int]] = {
+    "gb": (853, 768),
+    "gbc": (853, 768),
+    "gba": (1024, 683),
+    "ngp": (808, 768),
+    "nds": (512, 768),
+    "wsc": (1024, 658),
+    "ws": (1024, 658),
+    "psp": (1024, 580),
+}
+
 SCREEN_W = 1024
 SCREEN_H = 768
 
@@ -270,8 +283,49 @@ def validate_fluxui_bezel_hole(im: Image.Image) -> tuple[int, int, int, int]:
     return min_x, min_y, bw, bh
 
 
+def build_aspect_fit_bezel(
+    src_im: Image.Image, src_hole: tuple[int, int, int, int], target_w: int, target_h: int
+) -> Image.Image:
+    """Adapt an integer-scale 1024x768 bezel into an AspectFit 1024x768 bezel
+    whose transparent viewport matches (target_w, target_h) centered on 1024x768
+    with 0px game occlusion, by rescaling the outer border strips."""
+    hx, hy, hw, hh = src_hole
+    tx = (SCREEN_W - target_w) // 2
+    ty = (SCREEN_H - target_h) // 2
+    out = Image.new("RGBA", (SCREEN_W, SCREEN_H), (0, 0, 0, 0))
+
+    if tx > 0 and hx > 0:
+        left_src = src_im.crop((0, 0, hx, SCREEN_H))
+        out.paste(left_src.resize((tx, SCREEN_H), Image.Resampling.LANCZOS), (0, 0))
+    right_dst_w = SCREEN_W - (tx + target_w)
+    right_src_x = hx + hw
+    if right_dst_w > 0 and right_src_x < SCREEN_W:
+        right_src = src_im.crop((right_src_x, 0, SCREEN_W, SCREEN_H))
+        out.paste(
+            right_src.resize((right_dst_w, SCREEN_H), Image.Resampling.LANCZOS),
+            (tx + target_w, 0),
+        )
+
+    if ty > 0 and hy > 0:
+        top_src = src_im.crop((0, 0, SCREEN_W, hy))
+        out.paste(top_src.resize((SCREEN_W, ty), Image.Resampling.LANCZOS), (0, 0))
+    bot_dst_h = SCREEN_H - (ty + target_h)
+    bot_src_y = hy + hh
+    if bot_dst_h > 0 and bot_src_y < SCREEN_H:
+        bot_src = src_im.crop((0, bot_src_y, SCREEN_W, SCREEN_H))
+        out.paste(
+            bot_src.resize((SCREEN_W, bot_dst_h), Image.Resampling.LANCZOS),
+            (0, ty + target_h),
+        )
+
+    out.paste(Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0)), (tx, ty))
+    return out
+
+
 def fetch_rocknix_bezels(out_dir: Path) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
+    fit_dir = out_dir / "fit"
+    fit_dir.mkdir(parents=True, exist_ok=True)
     ok = 0
 
     zf: zipfile.ZipFile | None = None
@@ -281,6 +335,21 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"[bezel] WARN zip download failed ({e}), falling back to raw files", file=sys.stderr)
 
+    def save_dual(plat_id: str, im: Image.Image, src_label: str) -> None:
+        nonlocal ok
+        if im.size != (SCREEN_W, SCREEN_H):
+            im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
+        hole = validate_fluxui_bezel_hole(im)
+        im.save(out_dir / f"{plat_id}.png", format="PNG", optimize=True)
+        ok += 1
+        print(f"[bezel] {plat_id:6s} <- {src_label} (int hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]})")
+        if plat_id in ASPECT_FIT_VIEWPORTS:
+            tw, th = ASPECT_FIT_VIEWPORTS[plat_id]
+            fit_im = build_aspect_fit_bezel(im, hole, tw, th)
+            fit_hole = validate_fluxui_bezel_hole(fit_im)
+            fit_im.save(fit_dir / f"{plat_id}.png", format="PNG", optimize=True)
+            print(f"[bezel] fit/{plat_id:6s} (fit hole={fit_hole[2]}x{fit_hole[3]}@{fit_hole[0]},{fit_hole[1]})")
+
     for plat_id, member in ROCKNIX_ZIP_BEZELS:
         try:
             if zf is not None:
@@ -288,13 +357,7 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
             else:
                 raw = download_bytes(ROCKNIX_BEZELS_RAW_BASE + "bezels_1024x768/" + member)
             im = Image.open(io.BytesIO(raw)).convert("RGBA")
-            if im.size != (SCREEN_W, SCREEN_H):
-                im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
-            hole = validate_fluxui_bezel_hole(im)
-            dest = out_dir / f"{plat_id}.png"
-            im.save(dest, format="PNG", optimize=True)
-            ok += 1
-            print(f"[bezel] {plat_id:6s} <- {member} (hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]})")
+            save_dual(plat_id, im, member)
         except Exception as e:  # noqa: BLE001
             print(f"[bezel] WARN {plat_id}: {e}", file=sys.stderr)
 
@@ -302,20 +365,14 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
         try:
             raw = download_bytes(ROCKNIX_BEZELS_RAW_BASE + rel_path)
             im = Image.open(io.BytesIO(raw)).convert("RGBA")
-            if im.size != (SCREEN_W, SCREEN_H):
-                im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
-            hole = validate_fluxui_bezel_hole(im)
-            dest = out_dir / f"{plat_id}.png"
-            im.save(dest, format="PNG", optimize=True)
-            ok += 1
-            print(f"[bezel] {plat_id:6s} <- {rel_path} (hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]})")
+            save_dual(plat_id, im, rel_path)
         except Exception as e:  # noqa: BLE001
             print(f"[bezel] WARN {plat_id}: {e}", file=sys.stderr)
 
     (out_dir / "ATTRIBUTION.txt").write_text(
         "Platform bezels sourced from AveyondFly/bezels (used by AveyondFly/distribution_rocknix\n"
         "retroarch-bezels package: https://github.com/AveyondFly/bezels),\n"
-        "packaged for Pocket AIS 1024x768 (4:3) with FluxUI transparent-hole alignment.\n",
+        "packaged for Pocket AIS 1024x768 (4:3) in dual sets: integer root (*.png) and AspectFit (fit/*.png).\n",
         encoding="utf-8",
     )
     return ok
