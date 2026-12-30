@@ -46,14 +46,39 @@ pub(crate) fn dynamic_bg_fbo_dimensions(preset: i32) -> (i32, i32) {
     }
 }
 
-/// Minimal passthrough blit shader for upscaling the downsampled dynamic-bg FBO
-/// (`GL_LINEAR`) without re-applying R/B swizzle or BCSH/tint.
-pub const DYNAMIC_BG_BLIT_FRAGMENT_SHADER_SRC: &str = "\
+/// Single-pass dynamic-bg FBO upscale + UI ARGB8888 alpha-composite shader.
+/// Replaces the 2-pass `blit_program` + `GL_BLEND overlay_program` sequence on FBO 0,
+/// halving Mali-G52 full-screen memory bandwidth and skipping BCSH math on transparent pixels.
+pub const DYNAMIC_BG_COMPOSITE_FRAGMENT_SHADER_SRC: &str = "\
 precision mediump float;\n\
-uniform sampler2D u_tex;\n\
+uniform sampler2D u_bg_tex;\n\
+uniform sampler2D u_ui_tex;\n\
+uniform vec4 u_bcsh;\n\
+uniform vec4 u_color_tint;\n\
 varying vec2 v_uv;\n\
+vec3 apply_bcsh_tint(vec3 col) {\n\
+  col = (col - 0.5) * u_bcsh.y + 0.5 + u_bcsh.x;\n\
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));\n\
+  col = mix(vec3(luma), col, u_bcsh.z);\n\
+  float angle = u_bcsh.w;\n\
+  if (abs(angle) > 0.001) {\n\
+    float ca = cos(angle);\n\
+    float sa = sin(angle);\n\
+    vec3 k = vec3(0.57735027);\n\
+    col = col * ca + cross(k, col) * sa + k * dot(k, col) * (1.0 - ca);\n\
+  }\n\
+  col *= u_color_tint.rgb;\n\
+  return clamp(col, 0.0, 1.0);\n\
+}\n\
 void main() {\n\
-  gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);\n\
+  vec3 bg = texture2D(u_bg_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb;\n\
+  vec4 c = texture2D(u_ui_tex, v_uv);\n\
+  if (c.a <= 0.002) {\n\
+    gl_FragColor = vec4(bg, 1.0);\n\
+    return;\n\
+  }\n\
+  vec3 rgb = apply_bcsh_tint(vec3(c.b, c.g, c.r));\n\
+  gl_FragColor = vec4(mix(bg, rgb, c.a), 1.0);\n\
 }\n";
 
 /// Split `outer \ inner` into up to 4 strictly non-overlapping pixel strips
@@ -2475,10 +2500,13 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         loc_accent: c_int,
         loc_bcsh: c_int,
         loc_tint: c_int,
-        blit_program: c_uint,
-        blit_loc_pos: c_int,
-        blit_loc_uv: c_int,
-        blit_loc_tex: c_int,
+        comp_program: c_uint,
+        comp_loc_pos: c_int,
+        comp_loc_uv: c_int,
+        comp_loc_bg_tex: c_int,
+        comp_loc_ui_tex: c_int,
+        comp_loc_bcsh: c_int,
+        comp_loc_tint: c_int,
         fbo: c_uint,
         fbo_tex: c_uint,
         fbo_w: i32,
@@ -2523,7 +2551,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let loc_bcsh = get_unif(program, b"u_bcsh\0".as_ptr() as *const c_char);
             let loc_tint = get_unif(program, b"u_color_tint\0".as_ptr() as *const c_char);
 
-            let (blit_program, blit_cached) = match load_or_compile_cached_program(
+            let (comp_program, comp_cached) = match load_or_compile_cached_program(
                 lib,
                 gl,
                 proc_addr,
@@ -2531,8 +2559,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 gpu_renderer,
                 gpu_version,
                 VERTEX_SHADER_SRC,
-                DYNAMIC_BG_BLIT_FRAGMENT_SHADER_SRC,
-                "dynamic_bg_blit_v1.bin",
+                DYNAMIC_BG_COMPOSITE_FRAGMENT_SHADER_SRC,
+                "dynamic_bg_composite_v1.bin",
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -2540,9 +2568,12 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     return Err(e);
                 }
             };
-            let blit_loc_pos = get_attrib(blit_program, b"a_pos\0".as_ptr() as *const c_char);
-            let blit_loc_uv = get_attrib(blit_program, b"a_uv\0".as_ptr() as *const c_char);
-            let blit_loc_tex = get_unif(blit_program, b"u_tex\0".as_ptr() as *const c_char);
+            let comp_loc_pos = get_attrib(comp_program, b"a_pos\0".as_ptr() as *const c_char);
+            let comp_loc_uv = get_attrib(comp_program, b"a_uv\0".as_ptr() as *const c_char);
+            let comp_loc_bg_tex = get_unif(comp_program, b"u_bg_tex\0".as_ptr() as *const c_char);
+            let comp_loc_ui_tex = get_unif(comp_program, b"u_ui_tex\0".as_ptr() as *const c_char);
+            let comp_loc_bcsh = get_unif(comp_program, b"u_bcsh\0".as_ptr() as *const c_char);
+            let comp_loc_tint = get_unif(comp_program, b"u_color_tint\0".as_ptr() as *const c_char);
 
             let mut fbo: c_uint = 0;
             let mut fbo_tex: c_uint = 0;
@@ -2567,16 +2598,19 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     loc_accent,
                     loc_bcsh,
                     loc_tint,
-                    blit_program,
-                    blit_loc_pos,
-                    blit_loc_uv,
-                    blit_loc_tex,
+                    comp_program,
+                    comp_loc_pos,
+                    comp_loc_uv,
+                    comp_loc_bg_tex,
+                    comp_loc_ui_tex,
+                    comp_loc_bcsh,
+                    comp_loc_tint,
                     fbo,
                     fbo_tex,
                     fbo_w: 0,
                     fbo_h: 0,
                 },
-                cached && blit_cached,
+                cached && comp_cached,
             ))
         }
 
@@ -2617,7 +2651,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
         unsafe fn destroy(&self, gl: &GlFns) {
             (gl.delete_program)(self.program);
-            (gl.delete_program)(self.blit_program);
+            (gl.delete_program)(self.comp_program);
             (gl.delete_textures)(1, &self.fbo_tex);
             (gl.delete_framebuffers)(1, &self.fbo);
         }
@@ -2631,9 +2665,10 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
         gpu_renderer: String,
         gpu_version: String,
         init_timing: GlesInitTiming,
-        // UI full-canvas pipeline (ping-pong textures avoid Mali-G52 upload stalls)
-        tex_ids: [c_uint; 2],
+        // UI full-canvas pipeline (3-slot texture ring matches triple-buffered KMSDRM/Mali-G52)
+        tex_ids: [c_uint; 3],
         tex_idx: Cell<usize>,
+        last_ui_idx: Cell<usize>,
         program: c_uint,
         loc_pos: c_int,
         loc_uv: c_int,
@@ -2758,19 +2793,20 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let ui_shader_ms = t_ui_shader.elapsed().as_millis() as u64;
 
             let t_ui_tex = std::time::Instant::now();
-            let mut tex_ids = [0 as c_uint; 6];
-            (gl.gen_textures)(6, tex_ids.as_mut_ptr());
+            let mut tex_ids = [0 as c_uint; 7];
+            (gl.gen_textures)(7, tex_ids.as_mut_ptr());
             let [
                 ui_tex_0,
                 ui_tex_1,
+                ui_tex_2,
                 game_tex_0,
                 game_tex_1,
                 bezel_tex_id,
                 overlay_tex_id,
             ] = tex_ids;
 
-            // Ping-pong UI textures
-            for &tid in &[ui_tex_0, ui_tex_1] {
+            // 3-slot UI texture ring (avoids Mali-G52 triple-buffer upload stalls)
+            for &tid in &[ui_tex_0, ui_tex_1, ui_tex_2] {
                 (gl.bind_texture)(GL_TEXTURE_2D, tid);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -2823,8 +2859,9 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     ui_tex_ms,
                     total_ms,
                 },
-                tex_ids: [ui_tex_0, ui_tex_1],
+                tex_ids: [ui_tex_0, ui_tex_1, ui_tex_2],
                 tex_idx: Cell::new(0),
+                last_ui_idx: Cell::new(0),
                 program,
                 loc_pos,
                 loc_uv,
@@ -3053,7 +3090,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
             (self.gl.active_texture)(GL_TEXTURE0);
             let idx = self.tex_idx.get();
-            self.tex_idx.set(idx ^ 1);
+            self.tex_idx.set((idx + 1) % 3);
+            self.last_ui_idx.set(idx);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
             let t_bind = std::time::Instant::now();
 
@@ -3104,7 +3142,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             (self.gl.use_program)(self.program);
             (self.gl.active_texture)(GL_TEXTURE0);
             let idx = self.tex_idx.get();
-            self.tex_idx.set(idx ^ 1);
+            self.tex_idx.set((idx + 1) % 3);
+            self.last_ui_idx.set(idx);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
             (self.gl.tex_sub_image_2d)(
                 GL_TEXTURE_2D,
@@ -3209,27 +3248,14 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             set_bcsh_tint_raw(&self.gl, dbg.loc_bcsh, dbg.loc_tint, color);
             draw_quad_raw(&self.gl, dbg.loc_pos, dbg.loc_uv, &FULLSCREEN_VERTS);
 
-            if use_fbo {
-                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                (self.gl.viewport)(0, 0, self.win_w, self.win_h);
-                (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
-                (self.gl.clear)(GL_COLOR_BUFFER_BIT);
-                (self.gl.use_program)(dbg.blit_program);
-                (self.gl.active_texture)(GL_TEXTURE0);
-                (self.gl.bind_texture)(GL_TEXTURE_2D, dbg.fbo_tex);
-                if dbg.blit_loc_tex >= 0 {
-                    (self.gl.uniform_1i)(dbg.blit_loc_tex, 0);
-                }
-                draw_quad_raw(&self.gl, dbg.blit_loc_pos, dbg.blit_loc_uv, &FBO_COPY_VERTS);
-            }
-
-            // Pass 2: Bind (and optionally upload) the UI canvas ARGB8888 texture, then
-            // alpha-blend it over the procedural background.
-            (self.gl.active_texture)(GL_TEXTURE0);
-            if need_upload {
+            // Upload (when dirty) into the next slot of the 3-texture UI ring.
+            let active_ui_tex = if need_upload {
                 let idx = self.tex_idx.get();
-                self.tex_idx.set(idx ^ 1);
-                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[idx]);
+                self.tex_idx.set((idx + 1) % 3);
+                self.last_ui_idx.set(idx);
+                let tid = self.tex_ids[idx];
+                (self.gl.active_texture)(GL_TEXTURE1);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, tid);
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
                     0,
@@ -3242,24 +3268,53 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     argb.as_ptr() as *const c_void,
                 );
                 self.ui_tex_valid.set(true);
+                tid
             } else {
-                let last_idx = self.tex_idx.get() ^ 1;
-                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[last_idx]);
-            }
+                let tid = self.tex_ids[self.last_ui_idx.get()];
+                (self.gl.active_texture)(GL_TEXTURE1);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, tid);
+                tid
+            };
 
-            let ov = self
-                .overlay_shader
-                .as_ref()
-                .expect("overlay shader initialized");
-            (self.gl.enable)(GL_BLEND);
-            (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            (self.gl.use_program)(ov.program);
-            if ov.loc_tex >= 0 {
-                (self.gl.uniform_1i)(ov.loc_tex, 0);
+            if use_fbo {
+                // Single opaque full-screen composite pass on FBO 0 (no GL_BLEND read-modify-write).
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+                (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+                (self.gl.disable)(GL_BLEND);
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, dbg.fbo_tex);
+                (self.gl.active_texture)(GL_TEXTURE1);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, active_ui_tex);
+                (self.gl.use_program)(dbg.comp_program);
+                if dbg.comp_loc_bg_tex >= 0 {
+                    (self.gl.uniform_1i)(dbg.comp_loc_bg_tex, 0);
+                }
+                if dbg.comp_loc_ui_tex >= 0 {
+                    (self.gl.uniform_1i)(dbg.comp_loc_ui_tex, 1);
+                }
+                set_bcsh_tint_raw(&self.gl, dbg.comp_loc_bcsh, dbg.comp_loc_tint, color);
+                draw_quad_raw(&self.gl, dbg.comp_loc_pos, dbg.comp_loc_uv, &FULLSCREEN_VERTS);
+                (self.gl.active_texture)(GL_TEXTURE0);
+            } else {
+                // Fallback when offscreen FBO is unavailable: blend UI overlay over FBO 0.
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, active_ui_tex);
+                let ov = self
+                    .overlay_shader
+                    .as_ref()
+                    .expect("overlay shader initialized");
+                (self.gl.enable)(GL_BLEND);
+                (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                (self.gl.use_program)(ov.program);
+                if ov.loc_tex >= 0 {
+                    (self.gl.uniform_1i)(ov.loc_tex, 0);
+                }
+                set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
+                draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
+                (self.gl.disable)(GL_BLEND);
             }
-            set_bcsh_tint_raw(&self.gl, ov.loc_bcsh, ov.loc_tint, color);
-            draw_quad_raw(&self.gl, ov.loc_pos, ov.loc_uv, &FULLSCREEN_VERTS);
-            (self.gl.disable)(GL_BLEND);
             Ok(())
         }
 
@@ -3343,7 +3398,8 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 to.as_ptr() as *const c_void,
             );
             let to_ms = t1.elapsed().as_millis() as u64;
-            self.tex_idx.set(0);
+            self.tex_idx.set(2);
+            self.last_ui_idx.set(1);
             Ok((from_ms, to_ms))
         }
 
@@ -3967,12 +4023,13 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 let texs = [
                     self.tex_ids[0],
                     self.tex_ids[1],
+                    self.tex_ids[2],
                     self.game_tex_ids[0],
                     self.game_tex_ids[1],
                     self.bezel_tex_id,
                     self.overlay_tex_id,
                 ];
-                (self.gl.delete_textures)(6, texs.as_ptr());
+                (self.gl.delete_textures)(7, texs.as_ptr());
             }
         }
     }
