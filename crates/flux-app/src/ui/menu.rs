@@ -1,19 +1,21 @@
-//! linkSlot-aligned UI Settings Menu (6 top-level categories) and Long-Press Power Menu (4 items).
+//! Handheld UI Settings Menu (6 top-level categories + Level-3 subpages) and Long-Press Power Menu.
 //!
 //! Design contract:
 //! - Main UI settings menu is summoned/closed by physical `BACK` (`InputAction::Menu`).
-//! - Inside the settings menu, `B` (`InputAction::Back`) navigates up one level (sub-items ->
-//!   top-level categories -> close), while `HOME` (`InputAction::Home`) exits all open menus
-//!   directly back to the pre-menu UI position.
+//! - Inside the settings menu, `B` (`InputAction::Back`) navigates up one level
+//!   (Level-3 subpage -> Level-2 category -> Level-1 category list -> close), while
+//!   `HOME` (`InputAction::Home`) exits all open menus directly back to the pre-menu UI.
+//! - Inside Level-2, `L1 / R1` (`InputAction::PrevCat` / `InputAction::NextCat`) switches
+//!   directly to the previous / next category.
 //! - Long-press Power (`>= 900ms`, `InputAction::PowerLongPress`) opens the 4-item Power Menu
 //!   with default selection on `关机` (index `1`).
 
-/// The 6 top-level categories of the main UI settings menu (linkSlot-aligned, 1 page, zero scroll).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The 6 top-level categories of the main UI settings menu (1 page, zero scroll on 1024×768).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SysCategory {
-    Display,
-    MainUi,
-    Game,
+    Appearance,
+    DisplayAudio,
+    GameVideo,
     Controls,
     Network,
     System,
@@ -21,9 +23,9 @@ pub enum SysCategory {
 
 impl SysCategory {
     pub const ALL: [SysCategory; 6] = [
-        SysCategory::Display,
-        SysCategory::MainUi,
-        SysCategory::Game,
+        SysCategory::Appearance,
+        SysCategory::DisplayAudio,
+        SysCategory::GameVideo,
         SysCategory::Controls,
         SysCategory::Network,
         SysCategory::System,
@@ -31,23 +33,23 @@ impl SysCategory {
 
     pub fn title(self) -> &'static str {
         match self {
-            SysCategory::Display => "画面",
-            SysCategory::MainUi => "主界面",
-            SysCategory::Game => "游戏",
-            SysCategory::Controls => "按键与快捷键",
-            SysCategory::Network => "网络",
-            SysCategory::System => "系统",
+            SysCategory::Appearance => "界面与外观",
+            SysCategory::DisplayAudio => "屏幕与声音",
+            SysCategory::GameVideo => "游戏与画面",
+            SysCategory::Controls => "按键与操控",
+            SysCategory::Network => "网络与共享",
+            SysCategory::System => "硬件与系统",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            SysCategory::Display => "亮度 · 滤镜 · 校色 · 边框 · 主题与动效",
-            SysCategory::MainUi => "字号 · 封面样式 · 列表模式 · 音量与音效",
-            SysCategory::Game => "快进倍率 · FPS · 自动存档 · BIOS 开机动画",
-            SysCategory::Controls => "快捷键一览 · 按键映射 · 十字键防抖",
-            SysCategory::Network => "Wi-Fi · 云存档方式 · Web/SMB/FTP/SSH · 蓝牙",
-            SysCategory::System => "性能 · 息屏 · 灯效 · Mod · 扫描 · 关于",
+            SysCategory::Appearance => "主题 · 强调色 · 壁纸 · 字号 · 封面 · 动效",
+            SysCategory::DisplayAudio => "亮度 · 蓝光 · 刷新率 · 音量 · 音效与背景音乐",
+            SysCategory::GameVideo => "快进 · FPS · 回溯 · 自动存档 · 着色器 · 遮罩",
+            SysCategory::Controls => "按键映射 · 按键与快捷键说明 · 防抖 · 霍尔扳机",
+            SysCategory::Network => "Wi-Fi · 蓝牙 · 网络服务 · 云存档",
+            SysCategory::System => "性能 · 风扇 · 息屏 · 摇杆灯效 · Mod · 扫描 · 关于",
         }
     }
 
@@ -56,227 +58,320 @@ impl SysCategory {
     }
 
     pub fn from_index(idx: usize) -> Self {
-        Self::ALL.get(idx).copied().unwrap_or(SysCategory::Display)
+        Self::ALL
+            .get(idx)
+            .copied()
+            .unwrap_or(SysCategory::Appearance)
+    }
+
+    pub fn step(self, dir: i8) -> Self {
+        let n = Self::ALL.len();
+        let idx = self.index();
+        let next = if dir < 0 {
+            if idx == 0 {
+                n - 1
+            } else {
+                idx - 1
+            }
+        } else {
+            (idx + 1) % n
+        };
+        Self::ALL[next]
     }
 }
 
-/// Concrete settings items inside each `SysCategory`.
+/// Level-3 subpages nested under a Level-2 `SysCategory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SysSubPage {
+    Led,
+}
+
+impl SysSubPage {
+    pub fn title(self) -> &'static str {
+        match self {
+            SysSubPage::Led => "摇杆灯效",
+        }
+    }
+
+    pub fn parent_category(self) -> SysCategory {
+        match self {
+            SysSubPage::Led => SysCategory::System,
+        }
+    }
+
+    pub fn items(self, vis: SysMenuVisibility) -> Vec<SysMenuItem> {
+        match self {
+            SysSubPage::Led => {
+                let mut v = vec![SysMenuItem::LedControl];
+                if vis.led_enabled {
+                    v.push(SysMenuItem::LedBgmMode);
+                    if !vis.led_effect_disabled {
+                        v.push(SysMenuItem::LedEffect);
+                    }
+                    if !vis.led_color_source_disabled {
+                        v.push(SysMenuItem::LedColorSource);
+                    }
+                    if !vis.led_custom_color_disabled {
+                        v.push(SysMenuItem::LedCustomColor);
+                    }
+                    v.push(SysMenuItem::LedOffInGame);
+                }
+                v
+            }
+        }
+    }
+}
+
+/// Dynamic visibility flags controlling true conditional hiding of dependent menu rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SysMenuVisibility {
+    pub bt_available: bool,
+    pub has_custom_wallpaper: bool,
+    pub bezel_enabled: bool,
+    pub cloud_enabled: bool,
+    pub led_enabled: bool,
+    pub led_effect_disabled: bool,
+    pub led_color_source_disabled: bool,
+    pub led_custom_color_disabled: bool,
+}
+
+impl Default for SysMenuVisibility {
+    fn default() -> Self {
+        Self {
+            bt_available: true,
+            has_custom_wallpaper: false,
+            bezel_enabled: true,
+            cloud_enabled: false,
+            led_enabled: true,
+            led_effect_disabled: false,
+            led_color_source_disabled: false,
+            led_custom_color_disabled: true,
+        }
+    }
+}
+
+/// Concrete settings items inside each `SysCategory` and `SysSubPage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysMenuItem {
-    // 1. 画面 (Display)
+    // 1. 界面与外观 (Appearance)
+    ThemeSelect,
+    AccentMode,
+    Wallpaper,
+    WallpaperDim,
+    FontScale,
+    CoverPresentation,
+    ListLayout,
+    ShowRecentTab,
+    AnimationSpeed,
+
+    // 2. 屏幕与声音 (DisplayAudio)
     Brightness,
     BlueLight,
     AutoRefreshRate,
+    SystemVolume,
+    UiSfx,
+    BgmToggle,
+
+    // 3. 游戏与画面 (GameVideo)
+    FastForwardRate,
+    ShowFps,
+    RewindMode,
+    AutoSaveLoad,
+    BiosBootAnim,
     AspectRatio,
     ShaderFilter,
     FrameBlend,
     HandheldColor,
     GbPalette,
     BezelOverlay,
-    PlatformBezel,
     DynamicBezel,
-    ThemeSelect,
-    AccentMode,
-    Wallpaper,
-    WallpaperDim,
-    AnimationSpeed,
 
-    // 2. 主界面 (MainUi)
-    FontScale,
-    CoverPresentation,
-    ListLayout,
-    ShowRecentTab,
-    SystemVolume,
-    UiSfx,
-    BgmToggle,
-    MainControlsHelp,
-
-    // 3. 游戏 (Game)
-    FastForwardRate,
-    ShowFps,
-    AutoSaveLoad,
-    BiosBootAnim,
-    BiosBootFile,
-
-    // 4. 按键与快捷键 (Controls)
-    HotkeyOverview,
+    // 4. 按键与操控 (Controls)
     HotkeyRemap,
+    ControlsGuide,
     DpadDebounce,
     TriggerMode,
     TriggerTest,
 
-    // 5. 网络 (Network)
+    // 5. 网络与共享 (Network)
     WifiManager,
+    BluetoothManager,
+    NetworkServices,
     CloudSyncProfile,
     CloudSyncContent,
-    NetworkServices,
-    BluetoothManager,
 
-    // 6. 系统 (System)
+    // 6. 硬件与系统 (System)
     PowerProfile,
+    FanMode,
     AutoSleep,
+    LedSubmenu,
+    ModsManager,
+    RescanLibrary,
+    EmmcRomsHook,
+    DateTime,
+    About,
+
+    // Level-3: 摇杆灯效 (SysSubPage::Led)
     LedControl,
     LedBgmMode,
     LedEffect,
     LedColorSource,
     LedCustomColor,
     LedOffInGame,
-    ModsManager,
-    RescanLibrary,
-    EmmcRomsHook,
-    DateTime,
-    About,
 }
 
 impl SysMenuItem {
     pub fn label(self) -> &'static str {
         match self {
+            Self::ThemeSelect => "切换主题",
+            Self::AccentMode => "强调色模式",
+            Self::Wallpaper => "背景壁纸",
+            Self::WallpaperDim => "背景暗化遮罩",
+            Self::FontScale => "界面字号",
+            Self::CoverPresentation => "封面展示样式",
+            Self::ListLayout => "列表浏览模式",
+            Self::ShowRecentTab => "显示最近游玩",
+            Self::AnimationSpeed => "动画速度",
+
             Self::Brightness => "屏幕亮度",
             Self::BlueLight => "护眼蓝光过滤",
             Self::AutoRefreshRate => "自动切换刷新率",
+            Self::SystemVolume => "系统音量",
+            Self::UiSfx => "界面音效",
+            Self::BgmToggle => "背景音乐",
+
+            Self::FastForwardRate => "快进倍率",
+            Self::ShowFps => "FPS 显示",
+            Self::RewindMode => "时光回溯",
+            Self::AutoSaveLoad => "自动读档 / 退出自动保存",
+            Self::BiosBootAnim => "BIOS 开机动画",
             Self::AspectRatio => "画面比例",
             Self::ShaderFilter => "画面着色器",
             Self::FrameBlend => "GPU 帧混合",
             Self::HandheldColor => "掌机校色",
             Self::GbPalette => "GB 调色板",
             Self::BezelOverlay => "遮罩总开关",
-            Self::PlatformBezel => "平台遮罩",
             Self::DynamicBezel => "动态反射遮罩",
-            Self::ThemeSelect => "切换主题",
-            Self::AccentMode => "强调色模式",
-            Self::Wallpaper => "背景壁纸",
-            Self::WallpaperDim => "背景暗化遮罩",
-            Self::AnimationSpeed => "动画速度",
 
-            Self::FontScale => "界面字号",
-            Self::CoverPresentation => "封面展示样式",
-            Self::ListLayout => "列表浏览模式",
-            Self::ShowRecentTab => "显示最近游玩",
-            Self::SystemVolume => "系统音量",
-            Self::UiSfx => "界面音效",
-            Self::BgmToggle => "背景音乐",
-            Self::MainControlsHelp => "主界面按键说明",
-
-            Self::FastForwardRate => "快进倍率",
-            Self::ShowFps => "FPS 显示",
-            Self::AutoSaveLoad => "自动读档 / 退出自动保存",
-            Self::BiosBootAnim => "BIOS 开机动画",
-            Self::BiosBootFile => "当前平台 BIOS 文件",
-
-            Self::HotkeyOverview => "快捷键一览",
             Self::HotkeyRemap => "按键与快捷键映射",
+            Self::ControlsGuide => "按键与快捷键说明",
             Self::DpadDebounce => "十字键防抖",
             Self::TriggerMode => "霍尔扳机模式",
             Self::TriggerTest => "霍尔扳机实时测试",
 
             Self::WifiManager => "Wi-Fi 网络",
+            Self::BluetoothManager => "蓝牙设备",
+            Self::NetworkServices => "网络服务 (Web/SMB/FTP/SSH)",
             Self::CloudSyncProfile => "云存档方式",
             Self::CloudSyncContent => "云同步内容",
-            Self::NetworkServices => "网络服务 (Web/SMB/FTP/SSH)",
-            Self::BluetoothManager => "蓝牙设备",
 
             Self::PowerProfile => "性能模式",
+            Self::FanMode => "风扇模式",
             Self::AutoSleep => "自动息屏",
+            Self::LedSubmenu => "摇杆灯效",
+            Self::ModsManager => "Mod 与扩展包",
+            Self::RescanLibrary => "重新扫描游戏库",
+            Self::EmmcRomsHook => "原厂 eMMC 游戏库兼容",
+            Self::DateTime => "日期与时间",
+            Self::About => "关于 FluxOS",
+
             Self::LedControl => "摇杆灯开关与亮度",
             Self::LedBgmMode => "BGM 节拍律动",
             Self::LedEffect => "灯效模式",
             Self::LedColorSource => "灯色来源",
             Self::LedCustomColor => "固定灯色",
             Self::LedOffInGame => "游戏内摇杆灯",
-            Self::ModsManager => "Mod 与扩展包",
-            Self::RescanLibrary => "重新扫描游戏库",
-            Self::EmmcRomsHook => "原厂 eMMC 游戏库兼容",
-            Self::DateTime => "日期与时间",
-            Self::About => "关于 FluxOS",
         }
     }
 
-    /// Optional section group label shown above the first item of each sub-group.
+    /// Optional section group label shown as a compact strip above the first item of each sub-group.
     pub fn group_header(self) -> Option<&'static str> {
         match self {
-            Self::Brightness => Some("屏幕与亮度"),
-            Self::AspectRatio => Some("画面效果"),
-            Self::BezelOverlay => Some("遮罩"),
-            Self::ThemeSelect => Some("主题与动效"),
-            Self::FontScale => Some("外观与显示"),
+            Self::ThemeSelect => Some("主题与壁纸"),
+            Self::FontScale => Some("布局与动效"),
+            Self::Brightness => Some("屏幕显示"),
             Self::SystemVolume => Some("声音与音效"),
-            Self::MainControlsHelp => Some("主界面按键"),
-            Self::WifiManager => Some("无线连接"),
+            Self::FastForwardRate => Some("游玩体验"),
+            Self::AspectRatio => Some("画面与滤镜"),
+            Self::BezelOverlay => Some("遮罩"),
+            Self::HotkeyRemap => Some("按键与帮助"),
+            Self::DpadDebounce => Some("硬件输入"),
+            Self::WifiManager => Some("无线与服务"),
             Self::CloudSyncProfile => Some("云存档 (手动同步)"),
-            Self::NetworkServices => Some("共享与外部设备"),
-            Self::PowerProfile => Some("性能与电源"),
-            Self::LedControl => Some("摇杆灯效"),
+            Self::PowerProfile => Some("性能与散热"),
             Self::ModsManager => Some("系统管理"),
             _ => None,
         }
     }
 
-    /// Return the visible items for a category. Bluetooth is hidden when `!bt_available`.
-    pub fn items_for_category(cat: SysCategory, bt_available: bool) -> Vec<SysMenuItem> {
+    /// Return the visible items for a category with true conditional hiding applied.
+    pub fn items_for_category(cat: SysCategory, vis: SysMenuVisibility) -> Vec<SysMenuItem> {
         match cat {
-            SysCategory::Display => vec![
+            SysCategory::Appearance => {
+                let mut v = vec![Self::ThemeSelect, Self::AccentMode, Self::Wallpaper];
+                if vis.has_custom_wallpaper {
+                    v.push(Self::WallpaperDim);
+                }
+                v.extend([
+                    Self::FontScale,
+                    Self::CoverPresentation,
+                    Self::ListLayout,
+                    Self::ShowRecentTab,
+                    Self::AnimationSpeed,
+                ]);
+                v
+            }
+            SysCategory::DisplayAudio => vec![
                 Self::Brightness,
                 Self::BlueLight,
                 Self::AutoRefreshRate,
-                Self::AspectRatio,
-                Self::ShaderFilter,
-                Self::FrameBlend,
-                Self::HandheldColor,
-                Self::GbPalette,
-                Self::BezelOverlay,
-                Self::PlatformBezel,
-                Self::DynamicBezel,
-                Self::ThemeSelect,
-                Self::AccentMode,
-                Self::Wallpaper,
-                Self::WallpaperDim,
-                Self::AnimationSpeed,
-            ],
-            SysCategory::MainUi => vec![
-                Self::FontScale,
-                Self::CoverPresentation,
-                Self::ListLayout,
-                Self::ShowRecentTab,
                 Self::SystemVolume,
                 Self::UiSfx,
                 Self::BgmToggle,
-                Self::MainControlsHelp,
             ],
-            SysCategory::Game => vec![
-                Self::FastForwardRate,
-                Self::ShowFps,
-                Self::AutoSaveLoad,
-                Self::BiosBootAnim,
-                Self::BiosBootFile,
-            ],
+            SysCategory::GameVideo => {
+                let mut v = vec![
+                    Self::FastForwardRate,
+                    Self::ShowFps,
+                    Self::RewindMode,
+                    Self::AutoSaveLoad,
+                    Self::BiosBootAnim,
+                    Self::AspectRatio,
+                    Self::ShaderFilter,
+                    Self::FrameBlend,
+                    Self::HandheldColor,
+                    Self::GbPalette,
+                    Self::BezelOverlay,
+                ];
+                if vis.bezel_enabled {
+                    v.push(Self::DynamicBezel);
+                }
+                v
+            }
             SysCategory::Controls => vec![
-                Self::HotkeyOverview,
                 Self::HotkeyRemap,
+                Self::ControlsGuide,
                 Self::DpadDebounce,
                 Self::TriggerMode,
                 Self::TriggerTest,
             ],
             SysCategory::Network => {
-                let mut v = vec![
-                    Self::WifiManager,
-                    Self::CloudSyncProfile,
-                    Self::CloudSyncContent,
-                    Self::NetworkServices,
-                ];
-                if bt_available {
+                let mut v = vec![Self::WifiManager];
+                if vis.bt_available {
                     v.push(Self::BluetoothManager);
+                }
+                v.push(Self::NetworkServices);
+                v.push(Self::CloudSyncProfile);
+                if vis.cloud_enabled {
+                    v.push(Self::CloudSyncContent);
                 }
                 v
             }
             SysCategory::System => vec![
                 Self::PowerProfile,
+                Self::FanMode,
                 Self::AutoSleep,
-                Self::LedControl,
-                Self::LedBgmMode,
-                Self::LedEffect,
-                Self::LedColorSource,
-                Self::LedCustomColor,
-                Self::LedOffInGame,
+                Self::LedSubmenu,
                 Self::ModsManager,
                 Self::RescanLibrary,
                 Self::EmmcRomsHook,
@@ -287,18 +382,23 @@ impl SysMenuItem {
     }
 }
 
-/// Two-level state for the main UI settings menu.
+/// Three-level state for the main UI settings menu.
 #[derive(Debug, Clone)]
 pub struct SysMenuState {
     pub open: bool,
     /// Selected top-level category index (`0..6`).
     pub category_idx: usize,
-    /// `None` = viewing the 6 top-level categories; `Some(cat)` = inside a category's item list.
+    /// `None` = Level-1 (6 top-level categories); `Some(cat)` = Level-2 category item list.
     pub active_category: Option<SysCategory>,
-    /// Selected item index inside `active_category`.
+    /// `Some(sub)` = Level-3 subpage nested under `active_category`.
+    pub sub_page: Option<SysSubPage>,
+    /// Selected item index inside the active Level-2 or Level-3 list.
     pub item_idx: usize,
-    /// Scroll offset inside `active_category` when items exceed visible rows.
+    /// Scroll offset inside the active Level-2 or Level-3 list.
     pub item_scroll: usize,
+    /// Saved Level-2 cursor position restored when exiting a Level-3 subpage.
+    pub saved_parent_item_idx: usize,
+    pub saved_parent_item_scroll: usize,
 }
 
 impl Default for SysMenuState {
@@ -307,8 +407,11 @@ impl Default for SysMenuState {
             open: false,
             category_idx: 0,
             active_category: None,
+            sub_page: None,
             item_idx: 0,
             item_scroll: 0,
+            saved_parent_item_idx: 0,
+            saved_parent_item_scroll: 0,
         }
     }
 }
@@ -317,21 +420,33 @@ impl SysMenuState {
     pub fn open_menu(&mut self) {
         self.open = true;
         self.active_category = None;
+        self.sub_page = None;
         self.item_idx = 0;
         self.item_scroll = 0;
+        self.saved_parent_item_idx = 0;
+        self.saved_parent_item_scroll = 0;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.active_category = None;
+        self.sub_page = None;
         self.item_idx = 0;
         self.item_scroll = 0;
+        self.saved_parent_item_idx = 0;
+        self.saved_parent_item_scroll = 0;
     }
 
-    /// `B` button behavior: go up one level (sub-items -> category list -> close).
+    /// `B` button behavior: pop one level (Level-3 -> Level-2 -> Level-1 -> close).
     /// Returns `true` if the menu is now closed.
     pub fn go_back(&mut self) -> bool {
-        if self.active_category.is_some() {
+        if let Some(sub) = self.sub_page.take() {
+            self.active_category = Some(sub.parent_category());
+            self.category_idx = sub.parent_category().index();
+            self.item_idx = self.saved_parent_item_idx;
+            self.item_scroll = self.saved_parent_item_scroll;
+            false
+        } else if self.active_category.is_some() {
             self.active_category = None;
             self.item_idx = 0;
             self.item_scroll = 0;
@@ -345,13 +460,70 @@ impl SysMenuState {
     pub fn enter_selected_category(&mut self) {
         let cat = SysCategory::from_index(self.category_idx);
         self.active_category = Some(cat);
+        self.sub_page = None;
         self.item_idx = 0;
         self.item_scroll = 0;
     }
 
-    pub fn move_up(&mut self, bt_available: bool, visible_rows: usize) {
-        if let Some(cat) = self.active_category {
-            let count = SysMenuItem::items_for_category(cat, bt_available).len();
+    pub fn enter_sub_page(&mut self, sub: SysSubPage) {
+        self.saved_parent_item_idx = self.item_idx;
+        self.saved_parent_item_scroll = self.item_scroll;
+        self.active_category = Some(sub.parent_category());
+        self.category_idx = sub.parent_category().index();
+        self.sub_page = Some(sub);
+        self.item_idx = 0;
+        self.item_scroll = 0;
+    }
+
+    /// Switch directly to previous/next category while in Level-2 (`L1 / R1`).
+    /// No-op in Level-1 or Level-3. Returns the new category if switched.
+    pub fn switch_category(&mut self, dir: i8) -> Option<SysCategory> {
+        if self.sub_page.is_some() {
+            return None;
+        }
+        let cat = self.active_category?;
+        let next = cat.step(dir);
+        self.active_category = Some(next);
+        self.category_idx = next.index();
+        self.item_idx = 0;
+        self.item_scroll = 0;
+        Some(next)
+    }
+
+    pub fn visible_items(&self, vis: SysMenuVisibility) -> Vec<SysMenuItem> {
+        if let Some(sub) = self.sub_page {
+            sub.items(vis)
+        } else if let Some(cat) = self.active_category {
+            SysMenuItem::items_for_category(cat, vis)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn clamp_selection(&mut self, vis: SysMenuVisibility, visible_rows: usize) {
+        if self.active_category.is_none() && self.sub_page.is_none() {
+            return;
+        }
+        let count = self.visible_items(vis).len();
+        if count == 0 {
+            self.item_idx = 0;
+            self.item_scroll = 0;
+            return;
+        }
+        if self.item_idx >= count {
+            self.item_idx = count - 1;
+        }
+        let rows = visible_rows.max(1);
+        let max_scroll = count.saturating_sub(rows);
+        if self.item_scroll > max_scroll {
+            self.item_scroll = max_scroll;
+        }
+        self.ensure_item_visible(rows);
+    }
+
+    pub fn move_up(&mut self, vis: SysMenuVisibility, visible_rows: usize) {
+        if self.active_category.is_some() || self.sub_page.is_some() {
+            let count = self.visible_items(vis).len();
             if count == 0 {
                 return;
             }
@@ -371,9 +543,9 @@ impl SysMenuState {
         }
     }
 
-    pub fn move_down(&mut self, bt_available: bool, visible_rows: usize) {
-        if let Some(cat) = self.active_category {
-            let count = SysMenuItem::items_for_category(cat, bt_available).len();
+    pub fn move_down(&mut self, vis: SysMenuVisibility, visible_rows: usize) {
+        if self.active_category.is_some() || self.sub_page.is_some() {
+            let count = self.visible_items(vis).len();
             if count == 0 {
                 return;
             }
@@ -385,9 +557,8 @@ impl SysMenuState {
         }
     }
 
-    pub fn current_item(&self, bt_available: bool) -> Option<SysMenuItem> {
-        let cat = self.active_category?;
-        let items = SysMenuItem::items_for_category(cat, bt_available);
+    pub fn current_item(&self, vis: SysMenuVisibility) -> Option<SysMenuItem> {
+        let items = self.visible_items(vis);
         items.get(self.item_idx).copied()
     }
 
@@ -498,53 +669,137 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sys_menu_has_six_linkslot_categories() {
+    fn sys_menu_has_six_redesigned_categories() {
         assert_eq!(SysCategory::ALL.len(), 6);
-        assert_eq!(SysCategory::Display.title(), "画面");
-        assert_eq!(SysCategory::MainUi.title(), "主界面");
-        assert_eq!(SysCategory::Game.title(), "游戏");
-        assert_eq!(SysCategory::Controls.title(), "按键与快捷键");
-        assert_eq!(SysCategory::Network.title(), "网络");
-        assert_eq!(SysCategory::System.title(), "系统");
+        assert_eq!(SysCategory::Appearance.title(), "界面与外观");
+        assert_eq!(SysCategory::DisplayAudio.title(), "屏幕与声音");
+        assert_eq!(SysCategory::GameVideo.title(), "游戏与画面");
+        assert_eq!(SysCategory::Controls.title(), "按键与操控");
+        assert_eq!(SysCategory::Network.title(), "网络与共享");
+        assert_eq!(SysCategory::System.title(), "硬件与系统");
     }
 
     #[test]
-    fn animation_speed_lives_in_display_and_bgm_volume_is_hidden() {
-        let display = SysMenuItem::items_for_category(SysCategory::Display, false);
-        let main_ui = SysMenuItem::items_for_category(SysCategory::MainUi, false);
-        assert!(display.contains(&SysMenuItem::AnimationSpeed));
-        assert!(!main_ui.contains(&SysMenuItem::AnimationSpeed));
-        assert!(main_ui.contains(&SysMenuItem::BgmToggle));
-        assert!(main_ui.iter().all(|item| item.label() != "BGM 音量"));
+    fn items_match_redesigned_ia_and_conditional_hiding() {
+        let vis_min = SysMenuVisibility {
+            bt_available: false,
+            has_custom_wallpaper: false,
+            bezel_enabled: false,
+            cloud_enabled: false,
+            led_enabled: false,
+            led_effect_disabled: true,
+            led_color_source_disabled: true,
+            led_custom_color_disabled: true,
+        };
+        let vis_max = SysMenuVisibility {
+            bt_available: true,
+            has_custom_wallpaper: true,
+            bezel_enabled: true,
+            cloud_enabled: true,
+            led_enabled: true,
+            led_effect_disabled: false,
+            led_color_source_disabled: false,
+            led_custom_color_disabled: false,
+        };
+
+        let app_min = SysMenuItem::items_for_category(SysCategory::Appearance, vis_min);
+        let app_max = SysMenuItem::items_for_category(SysCategory::Appearance, vis_max);
+        assert!(!app_min.contains(&SysMenuItem::WallpaperDim));
+        assert!(app_max.contains(&SysMenuItem::WallpaperDim));
+        assert!(app_max.contains(&SysMenuItem::AnimationSpeed));
+
+        let gv_min = SysMenuItem::items_for_category(SysCategory::GameVideo, vis_min);
+        let gv_max = SysMenuItem::items_for_category(SysCategory::GameVideo, vis_max);
+        assert!(gv_min.contains(&SysMenuItem::RewindMode));
+        assert!(!gv_min.contains(&SysMenuItem::DynamicBezel));
+        assert!(gv_max.contains(&SysMenuItem::DynamicBezel));
+
+        let ctrl = SysMenuItem::items_for_category(SysCategory::Controls, vis_max);
+        assert!(ctrl.contains(&SysMenuItem::ControlsGuide));
+        assert_eq!(ctrl.len(), 5);
+
+        let net_min = SysMenuItem::items_for_category(SysCategory::Network, vis_min);
+        let net_max = SysMenuItem::items_for_category(SysCategory::Network, vis_max);
+        assert!(!net_min.contains(&SysMenuItem::BluetoothManager));
+        assert!(!net_min.contains(&SysMenuItem::CloudSyncContent));
+        assert!(net_max.contains(&SysMenuItem::BluetoothManager));
+        assert!(net_max.contains(&SysMenuItem::CloudSyncContent));
+
+        let sys = SysMenuItem::items_for_category(SysCategory::System, vis_max);
+        assert!(sys.contains(&SysMenuItem::FanMode));
+        assert!(sys.contains(&SysMenuItem::LedSubmenu));
+        assert!(!sys.contains(&SysMenuItem::LedControl));
     }
 
     #[test]
-    fn bluetooth_item_hides_when_unavailable() {
-        let with_bt = SysMenuItem::items_for_category(SysCategory::Network, true);
-        let without_bt = SysMenuItem::items_for_category(SysCategory::Network, false);
-        assert!(with_bt.contains(&SysMenuItem::BluetoothManager));
-        assert!(!without_bt.contains(&SysMenuItem::BluetoothManager));
-        assert!(without_bt.contains(&SysMenuItem::CloudSyncProfile));
-        assert!(without_bt.contains(&SysMenuItem::CloudSyncContent));
-        assert_eq!(without_bt.len(), 4);
-    }
-
-    #[test]
-    fn sys_menu_back_navigates_two_levels() {
+    fn sys_menu_l1_r1_switches_categories_in_level2_only() {
         let mut m = SysMenuState::default();
         m.open_menu();
-        assert!(m.open);
-        assert!(m.active_category.is_none());
+        assert_eq!(m.switch_category(1), None);
 
         m.enter_selected_category();
-        assert_eq!(m.active_category, Some(SysCategory::Display));
+        assert_eq!(m.active_category, Some(SysCategory::Appearance));
+        m.item_idx = 3;
+        m.item_scroll = 1;
 
-        // First B returns to category list
+        assert_eq!(m.switch_category(1), Some(SysCategory::DisplayAudio));
+        assert_eq!(m.item_idx, 0);
+        assert_eq!(m.item_scroll, 0);
+
+        assert_eq!(m.switch_category(-1), Some(SysCategory::Appearance));
+        assert_eq!(m.switch_category(-1), Some(SysCategory::System));
+        assert_eq!(m.category_idx, 5);
+
+        // No-op inside Level-3 LED subpage
+        m.enter_sub_page(SysSubPage::Led);
+        assert_eq!(m.switch_category(1), None);
+        assert_eq!(m.sub_page, Some(SysSubPage::Led));
+    }
+
+    #[test]
+    fn sys_menu_three_level_led_subpage_and_clamping() {
+        let vis_on = SysMenuVisibility {
+            led_enabled: true,
+            led_effect_disabled: false,
+            led_color_source_disabled: false,
+            led_custom_color_disabled: false,
+            ..SysMenuVisibility::default()
+        };
+        let vis_off = SysMenuVisibility {
+            led_enabled: false,
+            ..vis_on
+        };
+
+        let mut m = SysMenuState::default();
+        m.open_menu();
+        m.category_idx = SysCategory::System.index();
+        m.enter_selected_category();
+        m.item_idx = 3; // LedSubmenu
+        m.item_scroll = 1;
+
+        m.enter_sub_page(SysSubPage::Led);
+        assert_eq!(m.sub_page, Some(SysSubPage::Led));
+        assert_eq!(m.visible_items(vis_on).len(), 6);
+        assert_eq!(m.visible_items(vis_off), vec![SysMenuItem::LedControl]);
+
+        m.item_idx = 5;
+        m.clamp_selection(vis_off, 7);
+        assert_eq!(m.item_idx, 0);
+        assert_eq!(m.item_scroll, 0);
+
+        // First B pops Level-3 -> Level-2 (restoring LedSubmenu position)
+        assert!(!m.go_back());
+        assert_eq!(m.sub_page, None);
+        assert_eq!(m.active_category, Some(SysCategory::System));
+        assert_eq!(m.item_idx, 3);
+        assert_eq!(m.item_scroll, 1);
+
+        // Second B pops Level-2 -> Level-1
         assert!(!m.go_back());
         assert!(m.open);
-        assert!(m.active_category.is_none());
+        assert_eq!(m.active_category, None);
 
-        // Second B closes menu
+        // Third B closes menu
         assert!(m.go_back());
         assert!(!m.open);
     }

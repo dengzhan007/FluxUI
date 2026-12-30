@@ -13,7 +13,7 @@ use super::silhouettes::{
 use super::state::{
     AppState, BiosAlertModalState, BrowseItem, CategoryTab, CloudSyncOverlayState,
     CloudSyncStage, DiscSelectState, EmmcHookModalState, EmmcHookStatus, NetworkPage,
-    SearchFocus, SearchModalState, StartQuickModalState, visible_window,
+    SearchFocus, SearchModalState, StartQuickItem, StartQuickModalState, visible_window,
 };
 use super::sysinfo::{SystemStatus, WifiStatus};
 use crate::canvas::{
@@ -1285,6 +1285,8 @@ fn render_frame_with_net_inner(
             std::hash::Hash::hash(&hairline, &mut hasher);
             std::hash::Hash::hash(&theme.card_radius, &mut hasher);
             std::hash::Hash::hash(&theme.shadow_strength.to_bits(), &mut hasher);
+            std::hash::Hash::hash(&state.sys_menu.active_category, &mut hasher);
+            std::hash::Hash::hash(&state.sys_menu.sub_page, &mut hasher);
             std::hash::Hash::hash(&canvas.alpha_mode, &mut hasher);
             let chrome_key = std::hash::Hasher::finish(&hasher);
             let hit = state
@@ -3787,11 +3789,15 @@ fn render_start_quick_modal(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
     let dlg = resolve_dialog_style(theme, with_alpha(card_bg, 248), _surface, txt_main, accent, divider, hairline, 18);
 
-    let has_scale = sm.has_render_scale();
+    let items = sm.items();
+    let total_count = items.len();
+    let vis_rows = StartQuickModalState::VISIBLE_ROWS.min(total_count);
+    let scroll = sm.scroll.min(total_count.saturating_sub(vis_rows));
+    let end = (scroll + vis_rows).min(total_count);
+
     let mw = 700;
-    let row_h = if has_scale { 58 } else { 66 };
-    let row_count = sm.item_count() as i32;
-    let mh = 80 + row_count * row_h + 72;
+    let row_h = if vis_rows >= 7 { 58 } else { 64 };
+    let mh = 80 + vis_rows as i32 * row_h + 72;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
@@ -3832,52 +3838,80 @@ fn render_start_quick_modal(
     canvas.draw_text_ellipsis(mx + 28, my + 22, title_sz, txt_main, mw - 72 - bw, header);
     canvas.fill_rect(mx + 26, my + 66, mw - 52, 1, with_alpha(divider, 160));
 
-    let core_val = if let Some(g) = sm.game.as_ref() {
-        format!("◀  {}  ▶", state.game_core_override_label(&sm.platform, &g.rom_path))
-    } else {
-        format!("◀  {}  ▶", state.active_core_label(&sm.platform))
+    let row_label_val = |kind: StartQuickItem| -> (&'static str, String) {
+        match kind {
+            StartQuickItem::Core => {
+                let v = if let Some(g) = sm.game.as_ref() {
+                    format!(
+                        "◀  {}  ▶",
+                        state.game_core_override_label(&sm.platform, &g.rom_path)
+                    )
+                } else {
+                    format!("◀  {}  ▶", state.active_core_label(&sm.platform))
+                };
+                ("当前核心", v)
+            }
+            StartQuickItem::PlatformPerf => (
+                "平台性能模式",
+                format!("◀  {}  ▶", state.platform_perf_override_label(&sm.platform)),
+            ),
+            StartQuickItem::GamePerf => {
+                let v = if let Some(g) = sm.game.as_ref() {
+                    format!(
+                        "◀  {}  ▶",
+                        state.game_perf_override_label(&sm.platform, &g.rom_path.to_string_lossy())
+                    )
+                } else {
+                    "未选中游戏".to_string()
+                };
+                ("当前游戏性能", v)
+            }
+            StartQuickItem::PlatformRenderScale => (
+                "平台渲染分辨率",
+                format!(
+                    "◀  {}  ▶",
+                    state.platform_render_scale_override_label(&sm.platform)
+                ),
+            ),
+            StartQuickItem::GameRenderScale => {
+                let v = if let Some(g) = sm.game.as_ref() {
+                    format!(
+                        "◀  {}  ▶",
+                        state.game_render_scale_override_label(
+                            &sm.platform,
+                            &g.rom_path.to_string_lossy()
+                        )
+                    )
+                } else {
+                    "未选中游戏".to_string()
+                };
+                ("游戏渲染分辨率", v)
+            }
+            StartQuickItem::PlatformFan => (
+                "平台风扇模式",
+                format!("◀  {}  ▶", state.platform_fan_mode_label(&sm.platform.id)),
+            ),
+            StartQuickItem::PlatformBezel => (
+                "平台遮罩",
+                format!("◀  {}  ▶", state.platform_bezel_label_for(&sm.platform.id)),
+            ),
+            StartQuickItem::PlatformBios => (
+                "平台 BIOS 文件",
+                format!(
+                    "◀  {}  ▶",
+                    state.platform_bios_file_label_for(&sm.platform.id)
+                ),
+            ),
+            StartQuickItem::ManualCloudSync => ("立即手动云同步", "A / Y 立即同步 ›".to_string()),
+        }
     };
-    let plat_perf_val = format!("◀  {}  ▶", state.platform_perf_override_label(&sm.platform));
-    let game_perf_val = if let Some(g) = sm.game.as_ref() {
-        format!(
-            "◀  {}  ▶",
-            state.game_perf_override_label(&sm.platform, &g.rom_path.to_string_lossy())
-        )
-    } else {
-        "未选中游戏".to_string()
-    };
-    let cloud_profile_val = format!("◀  {}  ▶", state.cloud_profile_label());
-    let cloud_content_val = format!("◀  {}  ▶", state.cloud_sync_content_label());
-    let mut rows: Vec<(&str, String)> = vec![
-        ("当前核心", core_val),
-        ("平台性能模式", plat_perf_val),
-        ("当前游戏性能", game_perf_val),
-    ];
-    if has_scale {
-        let plat_scale_val = format!(
-            "◀  {}  ▶",
-            state.platform_render_scale_override_label(&sm.platform)
-        );
-        let game_scale_val = if let Some(g) = sm.game.as_ref() {
-            format!(
-                "◀  {}  ▶",
-                state.game_render_scale_override_label(&sm.platform, &g.rom_path.to_string_lossy())
-            )
-        } else {
-            "未选中游戏".to_string()
-        };
-        rows.push(("平台渲染分辨率", plat_scale_val));
-        rows.push(("游戏渲染分辨率", game_scale_val));
-    }
-    rows.push(("云存档方式", cloud_profile_val));
-    rows.push(("云同步内容", cloud_content_val));
-    rows.push(("立即手动云同步", "A / Y 立即同步 ›".to_string()));
 
     let start_y = my + 80;
     let lbl_sz = theme.scaled_font(23);
     let val_sz = theme.scaled_font(20);
-    for (idx, (label, val)) in rows.iter().enumerate() {
-        let ry = start_y + idx as i32 * row_h;
+    for (slot, idx) in (scroll..end).enumerate() {
+        let (label, val) = row_label_val(items[idx]);
+        let ry = start_y + slot as i32 * row_h;
         let sel = idx == sm.selected_idx;
         if sel {
             draw_borderless_selection_row(
@@ -3899,9 +3933,20 @@ fn render_start_quick_modal(
         let vcol = if sel { accent } else { txt_subtle };
         let ly = ry + (row_h - 8 - lbl_sz as i32) / 2;
         let vy = ry + (row_h - 8 - val_sz as i32) / 2;
-        canvas.draw_text(mx + 44, ly, lbl_sz, lcol, 220, label);
-        let vw = canvas.measure_text(val_sz, val).min(360);
-        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 360, val);
+        canvas.draw_text(mx + 44, ly, lbl_sz, lcol, 240, label);
+        let vw = canvas.measure_text(val_sz, &val).min(360);
+        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 360, &val);
+    }
+
+    if total_count > vis_rows {
+        let track_x = mx + mw - 14;
+        let track_y = start_y + 4;
+        let track_h = vis_rows as i32 * row_h - 12;
+        canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 55));
+        let thumb_h = ((track_h * vis_rows as i32) / total_count as i32).max(40);
+        let max_scroll = total_count.saturating_sub(vis_rows).max(1);
+        let thumb_y = track_y + ((track_h - thumb_h) * scroll as i32) / max_scroll as i32;
+        canvas.fill_round_rect(track_x, thumb_y, 4, thumb_h, 2, with_alpha(accent, 210));
     }
 
     canvas.fill_rect(mx + 26, my + mh - 52, mw - 52, 1, with_alpha(divider, 150));
@@ -4357,9 +4402,9 @@ fn draw_padlock_icon(canvas: &mut Canvas, x: i32, y: i32, color: u32, bg_col: u3
 /// Crisp vector icons for the 6 top-level settings categories.
 fn category_icon_key(cat: SysCategory) -> &'static str {
     match cat {
-        SysCategory::Display => "cat_display",
-        SysCategory::MainUi => "cat_main_ui",
-        SysCategory::Game => "cat_game",
+        SysCategory::Appearance => "cat_main_ui",
+        SysCategory::DisplayAudio => "cat_display",
+        SysCategory::GameVideo => "cat_game",
         SysCategory::Controls => "cat_controls",
         SysCategory::Network => "cat_network",
         SysCategory::System => "cat_system",
@@ -4483,21 +4528,21 @@ fn draw_category_icon(
     let cx = x + size / 2;
     let cy = y + size / 2;
     match cat {
-        SysCategory::Display => {
-            // Monitor bezel + stand
-            canvas.stroke_round_rect(cx - 10, cy - 8, 20, 13, 3, color);
-            canvas.fill_rect(cx - 7, cy - 5, 14, 7, with_alpha(color, 75));
-            canvas.fill_rect(cx - 2, cy + 5, 4, 3, color);
-            canvas.fill_rect(cx - 6, cy + 8, 12, 2, color);
-        }
-        SysCategory::MainUi => {
+        SysCategory::Appearance => {
             // 2x2 editorial layout tiles
             canvas.fill_round_rect(cx - 9, cy - 9, 8, 8, 2, color);
             canvas.fill_round_rect(cx + 1, cy - 9, 8, 8, 2, with_alpha(color, 150));
             canvas.fill_round_rect(cx - 9, cy + 1, 8, 8, 2, with_alpha(color, 150));
             canvas.stroke_round_rect(cx + 1, cy + 1, 8, 8, 2, color);
         }
-        SysCategory::Game => {
+        SysCategory::DisplayAudio => {
+            // Monitor bezel + stand
+            canvas.stroke_round_rect(cx - 10, cy - 8, 20, 13, 3, color);
+            canvas.fill_rect(cx - 7, cy - 5, 14, 7, with_alpha(color, 75));
+            canvas.fill_rect(cx - 2, cy + 5, 4, 3, color);
+            canvas.fill_rect(cx - 6, cy + 8, 12, 2, color);
+        }
+        SysCategory::GameVideo => {
             // Cartridge silhouette with recessed label + notch
             canvas.stroke_round_rect(cx - 8, cy - 9, 16, 18, 3, color);
             canvas.fill_round_rect(cx - 5, cy - 6, 10, 8, 1, with_alpha(color, 120));
@@ -4541,10 +4586,7 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx - 8, cy - 1, 3, 2, color);
             canvas.fill_rect(cx + 5, cy - 1, 3, 2, color);
         }
-        SysMenuItem::AspectRatio
-        | SysMenuItem::BezelOverlay
-        | SysMenuItem::PlatformBezel
-        | SysMenuItem::DynamicBezel => {
+        SysMenuItem::AspectRatio | SysMenuItem::BezelOverlay | SysMenuItem::DynamicBezel => {
             canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
             canvas.fill_rect(cx - 5, cy - 3, 10, 6, with_alpha(color, 85));
         }
@@ -4583,13 +4625,12 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx + 2, cy - 3, 2, 6, color);
             canvas.fill_rect(cx + 5, cy - 5, 2, 10, with_alpha(color, 150));
         }
-        SysMenuItem::MainControlsHelp
-        | SysMenuItem::FastForwardRate
+        SysMenuItem::FastForwardRate
         | SysMenuItem::ShowFps
+        | SysMenuItem::RewindMode
         | SysMenuItem::AutoSaveLoad
         | SysMenuItem::BiosBootAnim
-        | SysMenuItem::BiosBootFile
-        | SysMenuItem::HotkeyOverview
+        | SysMenuItem::ControlsGuide
         | SysMenuItem::HotkeyRemap
         | SysMenuItem::DpadDebounce
         | SysMenuItem::TriggerMode
@@ -4614,11 +4655,12 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx + 1, cy + 3, 4, 2, color);
             canvas.fill_rect(cx + 3, cy - 3, 2, 6, with_alpha(color, 180));
         }
-        SysMenuItem::PowerProfile | SysMenuItem::AutoSleep => {
+        SysMenuItem::PowerProfile | SysMenuItem::FanMode | SysMenuItem::AutoSleep => {
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_rect(cx - 1, cy - 8, 2, 6, color);
         }
-        SysMenuItem::LedControl
+        SysMenuItem::LedSubmenu
+        | SysMenuItem::LedControl
         | SysMenuItem::LedBgmMode
         | SysMenuItem::LedEffect
         | SysMenuItem::LedColorSource
@@ -5011,9 +5053,6 @@ fn sys_item_value_label(
                 "◀  关闭  ▶".into()
             }
         }
-        SysMenuItem::PlatformBezel => {
-            format!("◀  {}  ▶", state.active_platform_bezel_label())
-        }
         SysMenuItem::DynamicBezel => {
             if state.user_prefs.reflective_bezel {
                 "◀  开启  ▶".into()
@@ -5061,7 +5100,6 @@ fn sys_item_value_label(
                 "◀  已关闭  ▶".into()
             }
         }
-        SysMenuItem::MainControlsHelp => "A 查看 ›".into(),
         SysMenuItem::FastForwardRate => {
             format!("◀  {}×  ▶", state.user_prefs.effective_fast_forward_speed())
         }
@@ -5072,6 +5110,7 @@ fn sys_item_value_label(
                 "◀  关闭  ▶".into()
             }
         }
+        SysMenuItem::RewindMode => format!("◀  {}  ▶", state.rewind_mode_label()),
         SysMenuItem::AutoSaveLoad => {
             let on = state.user_prefs.auto_save_state && state.user_prefs.auto_load_state;
             if on {
@@ -5087,8 +5126,7 @@ fn sys_item_value_label(
                 "◀  关闭  ▶".into()
             }
         }
-        SysMenuItem::BiosBootFile => format!("◀  {}  ▶", state.platform_bios_file_label()),
-        SysMenuItem::HotkeyOverview => "A 查看 ›".into(),
+        SysMenuItem::ControlsGuide => "A 查看 ›".into(),
         SysMenuItem::HotkeyRemap => "Web 端 / 游戏内设置 ›".into(),
         SysMenuItem::DpadDebounce => format!("◀  {}  ▶", state.user_prefs.dpad_debounce.label()),
         SysMenuItem::TriggerMode => {
@@ -5123,7 +5161,18 @@ fn sys_item_value_label(
             }
         }
         SysMenuItem::PowerProfile => format!("◀  {}  ▶", state.global_perf_display_label()),
+        SysMenuItem::FanMode => format!("◀  {}  ▶", state.global_fan_mode_label()),
         SysMenuItem::AutoSleep => format!("◀  {}  ▶", state.sleep_timeout_label()),
+        SysMenuItem::LedSubmenu => {
+            if state.user_prefs.led_enabled {
+                format!(
+                    "已开启 · 亮度 {}/4 ›",
+                    state.user_prefs.effective_led_brightness()
+                )
+            } else {
+                "已关闭 ›".into()
+            }
+        }
         SysMenuItem::LedControl => {
             if state.user_prefs.led_enabled {
                 let bri = state.user_prefs.effective_led_brightness();
@@ -5259,11 +5308,14 @@ fn render_system_menu(
 
     let hdr_sz = theme.scaled_font(26);
     canvas.fill_circle(34, 28, 6, accent);
-    let top_title = match state.sys_menu.active_category {
-        Some(cat) => format!("设置  ›  {}", cat.title()),
-        None => "系统设置".to_string(),
+    let top_title = if let Some(sp) = state.sys_menu.sub_page {
+        format!("设置  ›  {}  ›  {}", sp.parent_category().title(), sp.title())
+    } else if let Some(cat) = state.sys_menu.active_category {
+        format!("‹ {}/{}  {} ›", cat.index() + 1, SysCategory::ALL.len(), cat.title())
+    } else {
+        "系统设置".to_string()
     };
-    canvas.draw_text(50, 15, hdr_sz, txt_main, 460, &top_title);
+    canvas.draw_text(50, 15, hdr_sz, txt_main, 520, &top_title);
     render_status_cluster(canvas, theme, state, sys, badge_bg, txt_main, txt_subtle, accent);
 
     // Main settings panel: 952 x 676 at y = 60..736
@@ -5274,16 +5326,17 @@ fn render_system_menu(
 
     let hint_sz = theme.scaled_font(19);
     let bt_available = net.map(|n| n.bt_available).unwrap_or(true);
+    let vis = state.sys_menu_visibility(bt_available);
 
-    if let Some(cat) = state.sys_menu.active_category {
-        // Level 2: Category items with left-side vector icons
-        let items = SysMenuItem::items_for_category(cat, bt_available);
+    if state.sys_menu.active_category.is_some() || state.sys_menu.sub_page.is_some() {
+        // Level 2 / Level 3: Item list with uniform label baseline and compact section strips
+        let items = state.sys_menu.visible_items(vis);
         let vis_rows = 7usize;
-        let row_h = 78;
-        let start_y = my + 24;
+        let row_h = 76;
+        let start_y = my + 34;
         let lbl_sz = theme.scaled_font(25);
         let val_sz = theme.scaled_font(21);
-        let grp_sz = theme.scaled_font(18);
+        let grp_sz = theme.scaled_font(13);
         let scroll = state
             .sys_menu
             .item_scroll
@@ -5293,14 +5346,26 @@ fn render_system_menu(
         for (slot, idx) in (scroll..end).enumerate() {
             let item = items[idx];
             let ry = start_y + slot as i32 * row_h;
+            if state.sys_menu.sub_page.is_none() {
+                if let Some(grp) = item.group_header() {
+                    let sy = ry - 16;
+                    canvas.draw_text(mx + 44, sy, grp_sz, with_alpha(accent, 220), 220, grp);
+                    let gw = canvas.measure_text(grp_sz, grp);
+                    let line_x = mx + 52 + gw;
+                    let line_w = (mx + mw - 44 - line_x).max(0);
+                    if line_w > 12 {
+                        canvas.fill_rect(line_x, sy + 7, line_w, 1, with_alpha(divider, 110));
+                    }
+                }
+            }
             let selected = idx == state.sys_menu.item_idx;
             if selected {
                 draw_borderless_selection_row(
                     canvas,
                     mx + 24,
-                    ry,
+                    ry + 2,
                     mw - 48,
-                    row_h - 8,
+                    row_h - 18,
                     accent,
                     is_light,
                     false,
@@ -5310,52 +5375,24 @@ fn render_system_menu(
                     false,
                 );
             }
-            let disabled = match item {
-                SysMenuItem::LedEffect => state.is_led_effect_disabled(),
-                SysMenuItem::LedColorSource => state.is_led_color_source_disabled(),
-                SysMenuItem::LedCustomColor => state.is_led_custom_color_disabled(),
-                _ => false,
-            };
-            let lcol = if disabled {
-                with_alpha(txt_subtle, 125)
-            } else if selected {
-                txt_main
-            } else {
-                txt_subtle
-            };
-            let vcol = if disabled {
-                with_alpha(txt_subtle, 125)
-            } else if selected {
-                accent
-            } else {
-                txt_subtle
-            };
-            let icon_col = if disabled {
-                with_alpha(txt_subtle, 115)
-            } else if selected {
-                accent
-            } else {
-                txt_subtle
-            };
-            draw_item_icon(canvas, item, mx + 44, ry + (row_h - 8 - 28) / 2, 28, icon_col);
+            let lcol = if selected { txt_main } else { txt_subtle };
+            let vcol = if selected { accent } else { txt_subtle };
+            let icon_col = if selected { accent } else { txt_subtle };
+            let box_h = row_h - 18;
+            draw_item_icon(canvas, item, mx + 44, ry + 2 + (box_h - 28) / 2, 28, icon_col);
 
             let val = sys_item_value_label(state, theme, net, item);
-            if let Some(grp) = item.group_header() {
-                canvas.draw_text(mx + 84, ry + 8, grp_sz, accent, 260, grp);
-                canvas.draw_text_ellipsis(mx + 84, ry + 34, lbl_sz, lcol, 390, item.label());
-            } else {
-                let ty = ry + (row_h - 8 - lbl_sz as i32) / 2;
-                canvas.draw_text_ellipsis(mx + 84, ty, lbl_sz, lcol, 390, item.label());
-            }
+            let ty = ry + 2 + (box_h - lbl_sz as i32) / 2;
+            canvas.draw_text_ellipsis(mx + 84, ty, lbl_sz, lcol, 390, item.label());
             let vw = canvas.measure_text(val_sz, &val).min(380);
-            let vy = ry + (row_h - 8 - val_sz as i32) / 2;
+            let vy = ry + 2 + (box_h - val_sz as i32) / 2;
             canvas.draw_text_ellipsis(mx + mw - 44 - vw, vy, val_sz, vcol, 380, &val);
         }
 
         if items.len() > vis_rows {
             let track_x = mx + mw - 16;
             let track_y = start_y + 4;
-            let track_h = vis_rows as i32 * row_h - 12;
+            let track_h = vis_rows as i32 * row_h - 16;
             canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 55));
             let thumb_h = ((track_h * vis_rows as i32) / items.len() as i32).max(48);
             let max_scroll = items.len().saturating_sub(vis_rows).max(1);
@@ -5364,14 +5401,15 @@ fn render_system_menu(
         }
 
         canvas.fill_rect(mx + 24, my + mh - 60, mw - 48, 1, with_alpha(divider, 150));
-        canvas.draw_text(
-            mx + 28,
-            my + mh - 42,
-            hint_sz,
-            txt_subtle,
-            mw - 56,
-            "[◀▶ / A] 调整或确认   ·   [B] 返回分类   ·   [BACK] 关闭设置",
-        );
+        let hint = if let Some(sp) = state.sys_menu.sub_page {
+            format!(
+                "[◀▶ / A] 调整   ·   [B] 返回{}   ·   [BACK] 关闭",
+                sp.parent_category().title()
+            )
+        } else {
+            "[◀▶ / A] 调整  ·  [L1/R1] 切分类  ·  [B] 返回  ·  [BACK] 关闭".to_string()
+        };
+        canvas.draw_text(mx + 28, my + mh - 42, hint_sz, txt_subtle, mw - 56, &hint);
     } else {
         // Level 1: 6 top-level categories with left-side vector icons (1 page, zero scroll)
         let row_h = 92;
@@ -5412,7 +5450,7 @@ fn render_system_menu(
             );
             canvas.draw_text(mx + 98, ry + 14, cat_sz, lcol, 360, cat.title());
             canvas.draw_text_ellipsis(mx + 98, ry + 48, sub_sz, txt_subtle, mw - 230, cat.subtitle());
-            let count = SysMenuItem::items_for_category(*cat, bt_available).len();
+            let count = SysMenuItem::items_for_category(*cat, vis).len();
             let badge = format!("{count} 项  ›");
             let bw = canvas.measure_text(chev_sz, &badge);
             let by = ry + (row_h - 10 - chev_sz as i32) / 2;
