@@ -60,6 +60,13 @@ impl SysCategory {
             .unwrap_or(SysCategory::Appearance)
     }
 
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&c| c == self)
+            .unwrap_or(0)
+    }
+
     pub fn step(self, dir: i8) -> Self {
         let n = Self::ALL.len();
         let idx = self.index();
