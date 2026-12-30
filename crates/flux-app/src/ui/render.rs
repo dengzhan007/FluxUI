@@ -208,11 +208,10 @@ fn render_frame_with_net_inner(
         // Keyed on `target_accent` (not interpolated `display_accent`) so page-turn transitions
         // hit the memcpy fast path on every frame and hold a steady 60 FPS on RK3562.
         if state.has_active_dynamic_bg_shader() {
-            // Single memset replaces clear_transparent() + full-screen alpha-blended fill_rect,
-            // avoiding 786k per-pixel blends every frame during dynamic-bg animations.
-            let dim_alpha = (state.effective_dynamic_bg_dim() * 255.0).round() as u8;
-            canvas.alpha_mode = true;
-            canvas.pixels.fill((dim_alpha as u32) << 24);
+            // Dynamic-bg dimming is applied directly in the GPU fragment shader (`u_color_a.a`),
+            // keeping the CPU canvas at pure `0x0000_0000` (`da == 0`) so subsequent UI fills,
+            // shadows, and anti-aliased glyphs hit the zero-division fast path.
+            canvas.clear_transparent();
         } else if let Some(anim) = state.animated_bg.as_ref() {
             canvas.alpha_mode = false;
             let dim = state.effective_dynamic_bg_dim();
@@ -1968,17 +1967,8 @@ fn render_declarative_layout(
     // `target_accent`, avoiding per-frame 1024x768 radial glow recomputation during paging.
     if !has_wallpaper_el {
         if state.has_active_dynamic_bg_shader() {
+            // GPU dynamic-bg shader applies `wallpaper_dim` via `u_color_a.a`; keep CPU canvas `da == 0`.
             canvas.clear_transparent();
-            let dim_alpha = (state.effective_dynamic_bg_dim() * 255.0).round() as u8;
-            if dim_alpha > 0 {
-                canvas.fill_rect(
-                    0,
-                    0,
-                    SCREEN_W as i32,
-                    SCREEN_H as i32,
-                    with_alpha(0x0000_0000, dim_alpha),
-                );
-            }
         } else if let Some(anim) = state.animated_bg.as_ref() {
             canvas.alpha_mode = false;
             let dim = state.effective_dynamic_bg_dim();
@@ -2330,11 +2320,6 @@ fn render_layout_wallpaper(
 
     if is_fullscreen && state.has_active_dynamic_bg_shader() {
         canvas.clear_transparent();
-        let dyn_dim = el.dim.unwrap_or_else(|| state.effective_dynamic_bg_dim()).clamp(0.0, 0.95);
-        let dim_alpha = (dyn_dim * 255.0).round() as u8;
-        if dim_alpha > 0 {
-            canvas.fill_rect(0, 0, w, h, with_alpha(0x0000_0000, dim_alpha));
-        }
         return;
     }
     if is_fullscreen {

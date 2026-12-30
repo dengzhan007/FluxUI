@@ -2773,6 +2773,7 @@ impl AppState {
             color_a,
             color_b,
             accent,
+            dim: self.effective_dynamic_bg_dim(),
         }
     }
 

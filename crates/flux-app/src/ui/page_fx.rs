@@ -469,7 +469,8 @@ fn render_crt_transition_frame(
         let dst_h = (y1 - y0 + 1).max(1) as usize;
         let dst_w = (x1 - x0 + 1).max(1) as usize;
 
-        let boost = (t1 * t1 * 150.0).round() as u32;
+        let bt = ((t1 - 0.25) / 0.75).clamp(0.0, 1.0);
+        let boost = (bt * bt * 85.0).round() as u32;
 
         for dy in 0..dst_h {
             let py = (y0 as usize) + dy;

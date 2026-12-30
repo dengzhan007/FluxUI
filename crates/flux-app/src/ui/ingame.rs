@@ -1383,49 +1383,57 @@ pub fn run_ingame_loop_with_prewarm(
         let (src_w, src_h) = core.frame_size();
         if src_w > 0 && src_h > 0 {
             let enter_filter = state.user_prefs.effective_video_filter(&platform.id);
-            let enter_handheld = state
-                .user_prefs
-                .display_color
-                .effective_handheld_mode(&platform.id);
-            let enter_gb_pal = state
-                .user_prefs
-                .display_color
-                .effective_gb_palette(&platform.id);
-            blit_styled_game_frame_to_canvas(
-                canvas,
-                core.frame_pixels(),
-                src_w,
-                src_h,
-                core.aspect_ratio(),
-                session.aspect_mode,
-                enter_filter,
-                enter_handheld,
-                enter_gb_pal,
-            );
-            if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
-                if let Some(bez) = &bezel_pixels {
-                    blend_bezel_overlay(&mut canvas.pixels, bez);
+            if fx_style == super::page_fx::LaunchTransitionStyle::HandheldLcd {
+                play_gpu_handheld_lcd_transition(
+                    sdl,
+                    core.frame_pixels(),
+                    src_w,
+                    src_h,
+                    core.aspect_ratio(),
+                    session.aspect_mode,
+                    enter_filter,
+                    state.user_prefs.bezel_enabled,
+                    state.user_prefs.reflective_bezel,
+                    state.display_color_uniforms(Some(&platform.id)),
+                    super::page_fx::launch_transition_duration_ms(anim_speed),
+                    true,
+                );
+            } else {
+                let enter_handheld = state
+                    .user_prefs
+                    .display_color
+                    .effective_handheld_mode(&platform.id);
+                let enter_gb_pal = state
+                    .user_prefs
+                    .display_color
+                    .effective_gb_palette(&platform.id);
+                blit_styled_game_frame_to_canvas(
+                    canvas,
+                    core.frame_pixels(),
+                    src_w,
+                    src_h,
+                    core.aspect_ratio(),
+                    session.aspect_mode,
+                    enter_filter,
+                    enter_handheld,
+                    enter_gb_pal,
+                );
+                if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
+                    if let Some(bez) = &bezel_pixels {
+                        blend_bezel_overlay(&mut canvas.pixels, bez);
+                    }
                 }
+                super::play_launch_transition_with_style_rotated(
+                    sdl,
+                    canvas,
+                    fx_style,
+                    anim_speed,
+                    super::page_fx::LaunchTransitionDir::EnterGame,
+                    accent,
+                    true,
+                    tate_mode,
+                );
             }
-            // CRT: 开屏展开 (EnterGame). HandheldLcd: 渐亮 (ExitGame = 1 -> 0).
-            let enter_dir = match fx_style {
-                super::page_fx::LaunchTransitionStyle::Crt => {
-                    super::page_fx::LaunchTransitionDir::EnterGame
-                }
-                super::page_fx::LaunchTransitionStyle::HandheldLcd => {
-                    super::page_fx::LaunchTransitionDir::ExitGame
-                }
-            };
-            super::play_launch_transition_with_style_rotated(
-                sdl,
-                canvas,
-                fx_style,
-                anim_speed,
-                enter_dir,
-                accent,
-                true,
-                tate_mode,
-            );
         }
     }
 
@@ -3371,6 +3379,7 @@ pub fn run_ingame_loop_with_prewarm(
                                         }
                                         DisplayPanelItem::BlueLight => {
                                             state.cycle_blue_light(dir);
+                                            sdl.set_display_color(state.display_color_uniforms(None));
                                         }
                                     }
                                     overlay_dirty = true;
@@ -3801,42 +3810,61 @@ pub fn run_ingame_loop_with_prewarm(
         if !is_hw_render {
             let exit_speed = state.effective_anim_speed();
             if super::page_fx::launch_transition_duration_ms(exit_speed) > 0 {
+                let mut used_gpu_exit = false;
                 let mut ready = paused;
                 if !paused {
                     let (src_w, src_h) = core.frame_size();
                     if src_w > 0 && src_h > 0 {
                         let exit_filter = state.user_prefs.effective_video_filter(&platform.id);
-                        let exit_handheld = state
-                            .user_prefs
-                            .display_color
-                            .effective_handheld_mode(&platform.id);
-                        let exit_gb_pal = state
-                            .user_prefs
-                            .display_color
-                            .effective_gb_palette(&platform.id);
-                        blit_styled_game_frame_to_canvas(
-                            canvas,
-                            core.frame_pixels(),
-                            src_w,
-                            src_h,
-                            core.aspect_ratio(),
-                            session.aspect_mode,
-                            exit_filter,
-                            exit_handheld,
-                            exit_gb_pal,
-                        );
-                        if state.user_prefs.bezel_enabled
-                            && session.aspect_mode != AspectMode::Full
-                        {
-                            if let Some(bez) = &bezel_pixels {
-                                blend_bezel_overlay(&mut canvas.pixels, bez);
+                        if fx_style == super::page_fx::LaunchTransitionStyle::HandheldLcd {
+                            play_gpu_handheld_lcd_transition(
+                                sdl,
+                                core.frame_pixels(),
+                                src_w,
+                                src_h,
+                                core.aspect_ratio(),
+                                session.aspect_mode,
+                                exit_filter,
+                                state.user_prefs.bezel_enabled,
+                                state.user_prefs.reflective_bezel,
+                                state.display_color_uniforms(Some(&platform.id)),
+                                super::page_fx::launch_transition_duration_ms(exit_speed),
+                                false,
+                            );
+                            used_gpu_exit = true;
+                        } else {
+                            let exit_handheld = state
+                                .user_prefs
+                                .display_color
+                                .effective_handheld_mode(&platform.id);
+                            let exit_gb_pal = state
+                                .user_prefs
+                                .display_color
+                                .effective_gb_palette(&platform.id);
+                            blit_styled_game_frame_to_canvas(
+                                canvas,
+                                core.frame_pixels(),
+                                src_w,
+                                src_h,
+                                core.aspect_ratio(),
+                                session.aspect_mode,
+                                exit_filter,
+                                exit_handheld,
+                                exit_gb_pal,
+                            );
+                            if state.user_prefs.bezel_enabled
+                                && session.aspect_mode != AspectMode::Full
+                            {
+                                if let Some(bez) = &bezel_pixels {
+                                    blend_bezel_overlay(&mut canvas.pixels, bez);
+                                }
                             }
+                            ready = true;
                         }
-                        ready = true;
                     }
                 }
-                if ready {
-                    // CRT: 息屏收束 (ExitGame). HandheldLcd: 渐暗 (EnterGame = 0 -> 1).
+                if !used_gpu_exit && ready {
+                    // CRT: 息屏收束 (ExitGame). HandheldLcd (paused menu): 渐暗 (EnterGame = 0 -> 1).
                     let exit_dir = match fx_style {
                         super::page_fx::LaunchTransitionStyle::Crt => {
                             super::page_fx::LaunchTransitionDir::ExitGame
@@ -3867,6 +3895,75 @@ pub fn run_ingame_loop_with_prewarm(
     }
     super::hwctrl::reset_panel_refresh();
     res
+}
+
+/// Render a HandheldLcd enter (fade-in from black) or exit (fade-out to black) transition
+/// directly through the live GLES2 game pipeline (`present_game_frame_with_bg`), scaling
+/// `color.tint` smoothly by `keep` (`0.0..=1.0`). Because `u_color_tint` is applied at the
+/// final stage of `GAME_FRAGMENT_SHADER_SRC`, `FourPass` (`lcd1x`), bezel overlay, and glow,
+/// every transition frame is 100% pixel-identical to live gameplay with zero brightness or
+/// warm-tint jump.
+#[allow(clippy::too_many_arguments)]
+fn play_gpu_handheld_lcd_transition(
+    sdl: &mut SdlVideo,
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    aspect_ratio: f32,
+    aspect_mode: AspectMode,
+    filter: flux_libretro::VideoFilter,
+    draw_bezel: bool,
+    reflective_bezel: bool,
+    base_color: crate::sdl2::DisplayColorUniforms,
+    duration_ms: u32,
+    fade_in: bool,
+) {
+    if duration_ms == 0 || src_w == 0 || src_h == 0 || src.len() < src_w * src_h {
+        return;
+    }
+    let mut elapsed_ms = 0.0f32;
+    let mut last_frame = Instant::now();
+    loop {
+        let frame_t0 = Instant::now();
+        let dt_ms = frame_t0
+            .duration_since(last_frame)
+            .as_secs_f32()
+            .mul_add(1000.0, 0.0)
+            .max(0.0);
+        last_frame = frame_t0;
+        elapsed_ms += dt_ms;
+        let p = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
+        let collapse = if fade_in { 1.0 - p } else { p };
+        let smooth = collapse * collapse * (3.0 - 2.0 * collapse);
+        let keep = (1.0 - smooth).clamp(0.0, 1.0);
+        let mut color = base_color;
+        color.tint[0] *= keep;
+        color.tint[1] *= keep;
+        color.tint[2] *= keep;
+        let _ = sdl.present_game_frame_with_bg(
+            src,
+            src_w,
+            src_h,
+            aspect_ratio,
+            aspect_mode,
+            filter,
+            flux_libretro::FrameBlend::Off,
+            flux_libretro::LcdResponse::default(),
+            true,
+            draw_bezel,
+            reflective_bezel,
+            false,
+            color,
+            0xFF00_0000,
+        );
+        if p >= 1.0 {
+            break;
+        }
+        let elapsed_us = frame_t0.elapsed().as_micros() as u64;
+        if elapsed_us < 16_600 {
+            std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
+        }
+    }
 }
 
 /// Blit a live libretro ARGB8888 frame into `canvas.pixels` with the active software/LCD
