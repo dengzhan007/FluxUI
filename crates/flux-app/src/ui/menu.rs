@@ -51,10 +51,6 @@ impl SysCategory {
         }
     }
 
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|&c| c == self).unwrap_or(0)
-    }
-
     pub fn from_index(idx: usize) -> Self {
         Self::ALL.get(idx).copied().unwrap_or(SysCategory::Display)
     }

@@ -91,6 +91,7 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    #[cfg(test)]
     pub fn from_pixels(width: usize, height: usize, pixels: Vec<u32>) -> Self {
         let is_opaque = pixels.iter().all(|&p| (p >> 24) == 255);
         Self {
@@ -394,24 +395,6 @@ impl Canvas {
         (a << 24) | (color & 0x00FF_FFFF)
     }
 
-    #[inline]
-    fn blend_src_with_alpha(&self, dst: u32, src: u32) -> u32 {
-        if self.draw_alpha_mul == 255 {
-            if (src >> 24) == 255 {
-                src
-            } else {
-                blend_pixel(dst, src)
-            }
-        } else {
-            let scaled = self.scale_color_alpha(src);
-            if (scaled >> 24) == 0 {
-                dst
-            } else {
-                blend_pixel(dst, scaled)
-            }
-        }
-    }
-
     pub fn new() -> Self {
         Self::new_with_boot_text("")
     }
@@ -596,16 +579,6 @@ impl Canvas {
                 self.fallback_fonts.len()
             );
         }
-    }
-
-    pub fn has_glyph(&self, ch: char) -> bool {
-        self.font
-            .as_ref()
-            .is_some_and(|f| f.glyph_id(ch) != GlyphId(0))
-            || self
-                .fallback_fonts
-                .iter()
-                .any(|f| f.glyph_id(ch) != GlyphId(0))
     }
 
     fn ensure_glyph(&mut self, ch: char, size: u16) -> bool {
@@ -2366,6 +2339,7 @@ pub fn resolve_font_candidates_with_pkg(
     out
 }
 
+#[cfg(test)]
 pub fn resolve_font_candidates(custom: Option<&Path>, env_path: Option<&Path>) -> Vec<PathBuf> {
     resolve_font_candidates_with_pkg(custom, env_path, None)
 }

@@ -643,14 +643,6 @@ mod linux_impl {
             self.held.a
         }
 
-        pub fn home_held(&self) -> bool {
-            self.held.home
-        }
-
-        pub fn select_held(&self) -> bool {
-            self.held.select
-        }
-
         pub fn hotkey_button_held(&self, btn: super::HotkeyButton) -> bool {
             match btn {
                 super::HotkeyButton::Home => self.held.home,

@@ -267,12 +267,16 @@ pub fn install_fxp_package(
         .get(FXP_MANIFEST_NAME)
         .ok_or("missing pack.json at root of .fxp")?;
     let manifest: FxpManifest = {
-        let mut mf = archive
+        let mf = archive
             .by_index(manifest_idx)
             .map_err(|e| format!("read pack.json failed: {e}"))?;
         let mut raw = Vec::new();
-        mf.read_to_end(&mut raw)
+        mf.take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut raw)
             .map_err(|e| format!("read pack.json bytes failed: {e}"))?;
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err("pack.json exceeds 2 MiB limit".into());
+        }
         serde_json::from_slice(&raw).map_err(|e| format!("invalid pack.json: {e}"))?
     };
 

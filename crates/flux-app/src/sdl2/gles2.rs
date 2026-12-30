@@ -24,7 +24,6 @@ pub struct GlesInitTiming {
     pub ui_shader_ms: u64,
     pub ui_shader_cached: bool,
     pub ui_tex_ms: u64,
-    pub total_ms: u64,
 }
 
 /// Downsampled blur FBO dimensions for `GlowPass`: half source resolution clamped to
@@ -289,6 +288,7 @@ pub(crate) fn shader_cache_named_file_path_from(
     Some(dir.join(filename))
 }
 
+#[cfg(test)]
 pub(crate) fn shader_cache_file_path_from(
     env_override: Option<&str>,
     sdcard_exists: bool,
@@ -767,6 +767,7 @@ void main() {\n\
 }\n";
 
 /// Kept for shader compatibility checks alongside the upgraded 2-pass `GlowPass`.
+#[cfg(test)]
 pub const BEZEL_REFLECT_FRAGMENT_SHADER_SRC: &str = "\
 #ifdef GL_FRAGMENT_PRECISION_HIGH\n\
 precision highp float;\n\
@@ -968,7 +969,6 @@ mod unix_gles2 {
     const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
     const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8CD5;
     const GL_FRAMEBUFFER_BINDING: c_uint = 0x8CA6;
-    const GL_VIEWPORT: c_uint = 0x0BA2;
     const GL_PROGRAM_BINARY_LENGTH: c_uint = 0x8741;
     const GL_NUM_PROGRAM_BINARY_FORMATS: c_uint = 0x87FE;
     const GL_PROGRAM_BINARY_RETRIEVABLE_HINT: c_uint = 0x8257;
@@ -2843,7 +2843,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             }
             let ui_tex_ms = t_ui_tex.elapsed().as_millis() as u64;
-            let total_ms = t_total.elapsed().as_millis() as u64;
+            let _ = t_total;
 
             Ok(Self {
                 lib,
@@ -2857,7 +2857,6 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     ui_shader_ms,
                     ui_shader_cached,
                     ui_tex_ms,
-                    total_ms,
                 },
                 tex_ids: [ui_tex_0, ui_tex_1, ui_tex_2],
                 tex_idx: Cell::new(0),
@@ -3401,19 +3400,6 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             self.tex_idx.set(2);
             self.last_ui_idx.set(1);
             Ok((from_ms, to_ms))
-        }
-
-        /// Upload the static `from` (boot splash) and `to` (first FluxUI frame) ARGB8888
-        /// textures once into the existing ping-pong UI textures (`tex_ids[0]` and `tex_ids[1]`).
-        /// Uses `glTexImage2D` (not `glTexSubImage2D`) to bypass Mali-G52's first-upload stall
-        /// on `NULL`-allocated textures (~130-145ms x 2).
-        pub unsafe fn upload_crossfade_textures(
-            &self,
-            from: &[u32],
-            to: &[u32],
-        ) -> Result<(), String> {
-            self.upload_crossfade_textures_timed(from, to, false)
-                .map(|_| ())
         }
 
         /// Render one GPU crossfade step between `tex_ids[0]` (`from`) and `tex_ids[1]` (`to`)

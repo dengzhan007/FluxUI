@@ -1182,6 +1182,9 @@ pub fn import_boot_anim_zip_in(
             .take(16 * 1024 * 1024 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| format!("解压帧 {entry_name} 失败: {e}"))?;
+        if raw.len() > 16 * 1024 * 1024 {
+            return Err(format!("单帧 {entry_name} 解压后超过 16 MiB 限制"));
+        }
         let (sw, sh, argb) = decode_any_image_argb(&raw)
             .ok_or_else(|| format!("无法解码帧图片: {entry_name}"))?;
         let (dw, dh) = *target_dims.get_or_insert_with(|| compute_normalized_dims(sw, sh));

@@ -148,6 +148,7 @@ pub fn discover_platform_bezels_for_aspect(
 
 /// List all `.png` bezel filenames inside `<bezels_dir>/integer/<platform_id>/`
 /// (and legacy `<bezels_dir>/<platform_id>/`), sorted alphabetically.
+#[cfg(test)]
 pub fn discover_platform_bezels(bezels_dir: &Path, platform_id: &str) -> Vec<String> {
     discover_platform_bezels_for_aspect(bezels_dir, platform_id, AspectMode::Integer)
 }
@@ -160,6 +161,7 @@ pub fn discover_platform_bezels(bezels_dir: &Path, platform_id: &str) -> Vec<Str
 /// 4. `<bezels_dir>/<platform_id>.png`
 /// 5. Active theme `<mod_root>/bezels/<platform_id>.png`
 /// 6. `<bezels_dir>/default.png`
+#[cfg(test)]
 pub fn find_bezel_path(
     bezels_dir: &Path,
     mod_root: Option<&Path>,

@@ -18,9 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+#[allow(dead_code)]
 const PREVIEW_W: usize = 384;
+#[allow(dead_code)]
 const PREVIEW_H: usize = 288;
 
+#[allow(dead_code)]
 pub fn default_videos_dir() -> PathBuf {
     std::env::var_os("FLUXUI_VIDEOS_DIR")
         .filter(|v| !v.is_empty())
@@ -28,6 +31,7 @@ pub fn default_videos_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Videos"))
 }
 
+#[allow(dead_code)]
 pub fn default_docs_dir() -> PathBuf {
     std::env::var_os("FLUXUI_DOCS_DIR")
         .filter(|v| !v.is_empty())
@@ -36,6 +40,7 @@ pub fn default_docs_dir() -> PathBuf {
 }
 
 /// Auto-discover a game's TXT description/synopsis file.
+#[allow(dead_code)]
 pub fn find_game_description_txt(platform_id: &str, rom_path: &Path) -> Option<PathBuf> {
     let stem = rom_path
         .file_stem()
@@ -72,6 +77,7 @@ pub fn find_game_description_txt(platform_id: &str, rom_path: &Path) -> Option<P
 }
 
 /// Auto-discover a game's looping MP4 preview video.
+#[allow(dead_code)]
 pub fn find_game_preview_mp4(platform_id: &str, rom_path: &Path) -> Option<PathBuf> {
     let stem = rom_path
         .file_stem()
@@ -107,6 +113,7 @@ pub struct Mp4PreviewPlayer {
 }
 
 impl Mp4PreviewPlayer {
+    #[allow(dead_code)]
     pub fn start(mp4_path: &Path) -> Option<Self> {
         if !mp4_path.is_file() {
             return None;
@@ -209,6 +216,7 @@ impl Drop for Mp4PreviewPlayer {
     }
 }
 
+#[allow(dead_code)]
 fn format_rom_size(path: &Path) -> String {
     let Ok(meta) = fs::metadata(path) else {
         return "--".to_string();
@@ -233,6 +241,7 @@ pub struct GameDetailState {
     pub scroll_line: usize,
     pub guide_files: Vec<PathBuf>,
     pub file_size_label: String,
+    #[allow(dead_code)]
     pub mp4_path: Option<PathBuf>,
     pub video_player: Option<Mp4PreviewPlayer>,
     pub last_video_seq: u64,
@@ -241,6 +250,7 @@ pub struct GameDetailState {
 }
 
 impl GameDetailState {
+    #[allow(dead_code)]
     pub fn open(platform: PlatformDef, game: GameEntry) -> Self {
         let desc_path = find_game_description_txt(&platform.id, &game.rom_path);
         let (description, has_custom_description) = if let Some(dp) = desc_path {
@@ -330,6 +340,7 @@ impl GameDetailState {
     }
 }
 
+#[allow(dead_code)]
 fn default_missing_desc_hint(platform_id: &str, rom_path: &Path) -> String {
     let stem = rom_path
         .file_stem()

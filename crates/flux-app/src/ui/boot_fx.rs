@@ -858,6 +858,7 @@ pub(crate) fn summarize_argb_frame(pixels: &[u32], w: usize, h: usize) -> String
 /// Fast stride-sampled summary of a bottom-up `GL_RGBA` (`[R, G, B, A]`) backbuffer readback
 /// (e.g. from `glReadPixels`), reporting non-black coverage, average luma, center pixel,
 /// top-left pixel, and bottom-left pixel so orientation/Y-flip bugs are immediately visible.
+#[cfg(test)]
 pub(crate) fn summarize_rgba_bottom_up_frame(bytes: &[u8], w: usize, h: usize) -> String {
     let valid = w
         .checked_mul(h)

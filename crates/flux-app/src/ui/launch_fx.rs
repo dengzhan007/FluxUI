@@ -8,7 +8,7 @@
 //!   zoom cleanly in-place from `GALLERY_CENTER_RECT` without jarring horizontal flight.
 //! - Cartridge insertion adopts `linkslot`'s two-stage tactile catch curve (initial slide,
 //!   slight pin-catch creep, decisive snap home).
-//! - Optical disc exposes `render_disc_spin_frame` / `render_disc_spin_frame_from_rect` for
+//! - Optical disc exposes `render_disc_spin_frame_from_rect` for
 //!   continuous spinning until background core loading completes (no artificial fixed duration).
 
 use super::silhouettes::{is_modern_port_platform, render_framed_cover};
@@ -615,31 +615,6 @@ pub fn render_load_keepalive_frame_from_rect(
         }
         MediaType::Disc => unreachable!(),
     }
-}
-
-/// Continuous 60fps optical disc spin renderer with NO fixed duration (default `RIGHT_STAGE_RECT`).
-#[allow(clippy::too_many_arguments)]
-pub fn render_disc_spin_frame(
-    canvas: &mut Canvas,
-    base_pixels: &[u32],
-    theme: &ThemeScheme,
-    platform: &PlatformDef,
-    game_title: &str,
-    cover: Option<&DecodedImage>,
-    intro_p: f32,
-    angle_rad: f32,
-) {
-    render_disc_spin_frame_from_rect(
-        canvas,
-        base_pixels,
-        theme,
-        platform,
-        game_title,
-        cover,
-        RIGHT_STAGE_RECT,
-        intro_p,
-        angle_rad,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]

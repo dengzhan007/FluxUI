@@ -12,9 +12,9 @@
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W, blend_pixel};
 use flux_core::PlatformCategory;
-use flux_mod::{
-    AnimationSpeed, EasingCurve, LaunchTransitionPref, PageTransitionKind, ThemeMotion,
-};
+#[cfg(test)]
+use flux_mod::LaunchTransitionPref;
+use flux_mod::{AnimationSpeed, EasingCurve, PageTransitionKind, ThemeMotion};
 use std::time::Instant;
 
 /// Axis along which a page-turn transition slides.
@@ -110,23 +110,12 @@ impl PageTransitionState {
         }
     }
 
-    pub fn new(dir: i8, from_accent: u32, speed: AnimationSpeed) -> Option<Self> {
-        Self::new_with_axis(dir, TransitionAxis::Horizontal, from_accent, speed)
-    }
-
-    pub fn new_with_axis(
-        dir: i8,
-        axis: TransitionAxis,
-        from_accent: u32,
-        speed: AnimationSpeed,
-    ) -> Option<Self> {
-        Self::new_at_with_axis(dir, axis, from_accent, speed, Instant::now())
-    }
-
+    #[cfg(test)]
     pub fn new_at(dir: i8, from_accent: u32, speed: AnimationSpeed, now: Instant) -> Option<Self> {
         Self::new_at_with_axis(dir, TransitionAxis::Horizontal, from_accent, speed, now)
     }
 
+    #[cfg(test)]
     pub fn new_at_with_axis(
         dir: i8,
         axis: TransitionAxis,
@@ -135,16 +124,6 @@ impl PageTransitionState {
         now: Instant,
     ) -> Option<Self> {
         Self::new_at_with_motion(dir, axis, from_accent, speed, &ThemeMotion::default(), now)
-    }
-
-    pub fn new_with_motion(
-        dir: i8,
-        axis: TransitionAxis,
-        from_accent: u32,
-        speed: AnimationSpeed,
-        motion: &ThemeMotion,
-    ) -> Option<Self> {
-        Self::new_at_with_motion(dir, axis, from_accent, speed, motion, Instant::now())
     }
 
     pub fn new_at_with_motion(
@@ -333,6 +312,7 @@ impl LaunchTransitionStyle {
         }
     }
 
+    #[cfg(test)]
     pub fn resolve_with_pref(
         category: PlatformCategory,
         pref: LaunchTransitionPref,
@@ -383,6 +363,7 @@ pub fn launch_dim_out_duration_ms(speed: AnimationSpeed) -> u32 {
 /// `snapshot` must contain the full `SCREEN_W * SCREEN_H` ARGB8888 UI frame captured before
 /// launching (for `EnterGame`) or freshly rendered upon returning (for `ExitGame`).
 /// Zero heap allocations per frame; designed to stay well under 2 ms/frame on RK3562.
+#[cfg(test)]
 pub fn render_launch_transition_frame(
     canvas: &mut Canvas,
     snapshot: &[u32],
