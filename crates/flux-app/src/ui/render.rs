@@ -714,6 +714,12 @@ fn render_frame_with_net_inner(
                             }
                             img
                         });
+                        let cover_pending = cover_ptr.is_none()
+                            && game
+                                .cover_path
+                                .as_deref()
+                                .is_some_and(|p| state.is_cover_pending(p));
+                        state.prefetch_adjacent_covers();
 
                         if let Some(ptr) = cover_ptr {
                             let img = unsafe { &*ptr };
@@ -756,7 +762,7 @@ fn render_frame_with_net_inner(
                                 );
                                 canvas.stroke_round_rect(rx, ry, rw, rh, 2, hairline);
                             }
-                        } else {
+                        } else if !cover_pending {
                             render_tactile_media(
                                 canvas,
                                 &theme,
@@ -3044,6 +3050,12 @@ fn render_layout_media_stage(
                 }
                 img
             });
+            let cover_pending = cover_ptr.is_none()
+                && game
+                    .cover_path
+                    .as_deref()
+                    .is_some_and(|p| state.is_cover_pending(p));
+            state.prefetch_adjacent_covers();
 
             if let Some(ptr) = cover_ptr {
                 let img = unsafe { &*ptr };
@@ -3080,7 +3092,7 @@ fn render_layout_media_stage(
                     let (rx, ry, rw, rh) = canvas.draw_image_fit(img, x + 8, sy + 8, w - 16, h - 16);
                     canvas.stroke_round_rect(rx, ry, rw, rh, 2, pal.hairline);
                 }
-            } else {
+            } else if !cover_pending {
                 render_tactile_media(
                     canvas,
                     theme,
@@ -3380,6 +3392,14 @@ fn draw_cover_card_content(
                 }
                 img
             });
+            let cover_pending = cover_ptr.is_none()
+                && game
+                    .cover_path
+                    .as_deref()
+                    .is_some_and(|p| state.is_cover_pending(p));
+            if selected {
+                state.prefetch_adjacent_covers();
+            }
 
             // 决策 1：仅当 Raw 模式且有封面图时保留平铺圆角原图；
             // 其余情况（Framed 有封面、或任意模式下无封面）统一接入 `render_framed_cover()`（悬浮无外框）。
@@ -3442,26 +3462,28 @@ fn draw_cover_card_content(
                     },
                 );
                 let img_opt = cover_ptr.map(|ptr| unsafe { &*ptr });
-                render_framed_cover(
-                    canvas,
-                    theme,
-                    plat,
-                    &game.title,
-                    img_opt,
-                    0.0,
-                    eff_accent,
-                    eff_card_bg,
-                    eff_surface,
-                    eff_txt_main,
-                    eff_txt_subtle,
-                    eff_hairline,
-                    shadow,
-                    is_light,
-                    cx,
-                    cy,
-                    cw,
-                    art_h,
-                );
+                if !cover_pending {
+                    render_framed_cover(
+                        canvas,
+                        theme,
+                        plat,
+                        &game.title,
+                        img_opt,
+                        0.0,
+                        eff_accent,
+                        eff_card_bg,
+                        eff_surface,
+                        eff_txt_main,
+                        eff_txt_subtle,
+                        eff_hairline,
+                        shadow,
+                        is_light,
+                        cx,
+                        cy,
+                        cw,
+                        art_h,
+                    );
+                }
             }
 
             if show_stars && state.play_stats.is_favorite(&game.rom_path.to_string_lossy()) {

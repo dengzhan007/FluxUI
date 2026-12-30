@@ -25,10 +25,137 @@ use flux_mod::{
     BUILTIN_ALT_CORE_MOD_ID,
     discover_wallpapers,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+const COVER_QUEUE_HIGH_CAP: usize = 8;
+const COVER_QUEUE_LOW_CAP: usize = 6;
+
+#[derive(Default)]
+struct CoverDecodeQueue {
+    high: VecDeque<PathBuf>,
+    low: VecDeque<PathBuf>,
+    closed: bool,
+}
+
+impl CoverDecodeQueue {
+    fn clear(&mut self) {
+        self.high.clear();
+        self.low.clear();
+    }
+
+    fn push(&mut self, path: PathBuf, high_priority: bool) -> Option<PathBuf> {
+        if high_priority {
+            if let Some(pos) = self.high.iter().position(|p| p == &path) {
+                self.high.remove(pos);
+            }
+            if let Some(pos) = self.low.iter().position(|p| p == &path) {
+                self.low.remove(pos);
+            }
+            let evicted = if self.high.len() >= COVER_QUEUE_HIGH_CAP {
+                self.high.pop_front()
+            } else {
+                None
+            };
+            self.high.push_back(path);
+            evicted
+        } else {
+            if self.high.iter().any(|p| p == &path) || self.low.iter().any(|p| p == &path) {
+                return None;
+            }
+            let evicted = if self.low.len() >= COVER_QUEUE_LOW_CAP {
+                self.low.pop_front()
+            } else {
+                None
+            };
+            self.low.push_back(path);
+            evicted
+        }
+    }
+
+    fn promote_to_high(&mut self, path: &Path) -> (bool, Option<PathBuf>) {
+        if let Some(pos) = self.low.iter().position(|p| p == path) {
+            if let Some(item) = self.low.remove(pos) {
+                let evicted = if self.high.len() >= COVER_QUEUE_HIGH_CAP {
+                    self.high.pop_front()
+                } else {
+                    None
+                };
+                self.high.push_back(item);
+                return (true, evicted);
+            }
+        } else if let Some(pos) = self.high.iter().position(|p| p == path) {
+            if let Some(item) = self.high.remove(pos) {
+                self.high.push_back(item);
+                return (true, None);
+            }
+        }
+        (false, None)
+    }
+
+    fn pop_next(&mut self) -> Option<PathBuf> {
+        self.high.pop_back().or_else(|| self.low.pop_front())
+    }
+}
+
+struct CoverWorkerHandle {
+    shared: Arc<(Mutex<CoverDecodeQueue>, Condvar)>,
+}
+
+impl CoverWorkerHandle {
+    fn new(shared: Arc<(Mutex<CoverDecodeQueue>, Condvar)>) -> Self {
+        Self { shared }
+    }
+
+    fn clear_pending(&self) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.clear();
+        }
+    }
+
+    fn enqueue(&self, path: PathBuf, high_priority: bool) -> (bool, Option<PathBuf>) {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut q) = lock.lock() else {
+            return (false, None);
+        };
+        if q.closed {
+            return (false, None);
+        }
+        let evicted = q.push(path, high_priority);
+        cv.notify_one();
+        (true, evicted)
+    }
+
+    fn promote_to_high(&self, path: &Path) -> (bool, Option<PathBuf>) {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut q) = lock.lock() else {
+            return (false, None);
+        };
+        if q.closed {
+            return (false, None);
+        }
+        let (promoted, evicted) = q.promote_to_high(path);
+        if promoted {
+            cv.notify_one();
+        }
+        (promoted, evicted)
+    }
+}
+
+impl Drop for CoverWorkerHandle {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            q.clear();
+            cv.notify_all();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CategoryTab {
@@ -855,7 +982,7 @@ pub struct AppState {
     pub disc_select: Option<DiscSelectState>,
     pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
-    cover_tx: Option<Sender<PathBuf>>,
+    cover_worker: Option<CoverWorkerHandle>,
     cover_rx: Option<Receiver<(PathBuf, Option<DecodedImage>)>>,
     cover_pending: HashSet<PathBuf>,
     pub sync_cover_decode: bool,
@@ -1172,7 +1299,7 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
-            cover_tx: None,
+            cover_worker: None,
             cover_rx: None,
             cover_pending: HashSet::new(),
             sync_cover_decode: false,
@@ -1395,7 +1522,7 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
-            cover_tx: None,
+            cover_worker: None,
             cover_rx: None,
             cover_pending: HashSet::new(),
             sync_cover_decode: true,
@@ -3526,6 +3653,9 @@ impl AppState {
         }
         self.cover_cache.clear();
         self.cover_pending.clear();
+        if let Some(worker) = self.cover_worker.as_ref() {
+            worker.clear_pending();
+        }
         self.platform_icon_cache.clear();
         self.theme_asset_cache.clear();
         self.theme_phase2_warmed = false;
@@ -3653,53 +3783,156 @@ impl AppState {
     }
 
     fn ensure_cover_worker(&mut self) {
-        if self.cover_tx.is_some() {
+        if self.cover_worker.is_some() {
             return;
         }
-        let (req_tx, req_rx) = std::sync::mpsc::channel::<PathBuf>();
+        let shared = Arc::new((Mutex::new(CoverDecodeQueue::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
         let (res_tx, res_rx) = std::sync::mpsc::channel::<(PathBuf, Option<DecodedImage>)>();
         if std::thread::Builder::new()
             .name("fluxui-cover".into())
             .spawn(move || {
-                while let Ok(path) = req_rx.recv() {
-                    let decoded = load_image(&path).map(|img| img.downscale_max_dim(400));
-                    if res_tx.send((path, decoded)).is_err() {
+                loop {
+                    let next_path = {
+                        let (lock, cv) = &*worker_shared;
+                        let mut q = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        loop {
+                            if q.closed {
+                                return;
+                            }
+                            if let Some(p) = q.pop_next() {
+                                break p;
+                            }
+                            q = match cv.wait(q) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+                    let decoded = load_image(&next_path).map(|img| img.downscale_max_dim(400));
+                    if res_tx.send((next_path, decoded)).is_err() {
                         break;
                     }
                 }
             })
             .is_ok()
         {
-            self.cover_tx = Some(req_tx);
+            self.cover_worker = Some(CoverWorkerHandle::new(shared));
             self.cover_rx = Some(res_rx);
         }
     }
 
+    /// Returns `true` when `path` is currently queued or decoding on the background cover worker.
+    pub fn is_cover_pending(&self, path: &Path) -> bool {
+        self.cover_pending.contains(path)
+    }
+
+    fn enqueue_cover(&mut self, path: &Path, high_priority: bool) -> bool {
+        if self.cover_cache.contains_key(path) {
+            return true;
+        }
+        if self.cover_pending.contains(path) {
+            if high_priority {
+                if let Some(worker) = self.cover_worker.as_ref() {
+                    let (_, evicted) = worker.promote_to_high(path);
+                    if let Some(old) = evicted {
+                        self.cover_pending.remove(&old);
+                    }
+                }
+            }
+            return true;
+        }
+        self.ensure_cover_worker();
+        if let Some(worker) = self.cover_worker.as_ref() {
+            let owned = path.to_path_buf();
+            let (ok, evicted) = worker.enqueue(owned.clone(), high_priority);
+            if ok {
+                if let Some(old) = evicted {
+                    self.cover_pending.remove(&old);
+                }
+                self.cover_pending.insert(owned);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enqueue a low-priority background decode for an adjacent cover without blocking the UI.
+    pub fn prefetch_cover(&mut self, path: &Path) {
+        let force_sync = self.sync_cover_decode
+            || std::env::var_os("FLUXUI_SYNC_COVERS").is_some_and(|v| v == "1");
+        if force_sync || self.cover_cache.contains_key(path) || self.cover_pending.contains(path) {
+            return;
+        }
+        let _ = self.enqueue_cover(path, false);
+    }
+
+    /// Prefetch up to 4 neighboring game covers (`±1`, `±2`) around the active selection.
+    pub fn prefetch_adjacent_covers(&mut self) {
+        let total = self.active_browse_len();
+        if total <= 1 {
+            return;
+        }
+        let cur = self.game_idx.min(total - 1);
+        let lo = cur.saturating_sub(2);
+        let hi = (cur + 3).min(total);
+        let items = self.active_browse_window(lo, hi);
+        let mut candidates = Vec::with_capacity(4);
+        for offset in [1isize, -1, 2, -2] {
+            let idx = cur as isize + offset;
+            if idx < lo as isize || idx >= hi as isize {
+                continue;
+            }
+            let rel = (idx - lo as isize) as usize;
+            if let Some(BrowseItem::Game(row)) = items.get(rel) {
+                if let Some(ref p) = row.game.cover_path {
+                    candidates.push(p.clone());
+                }
+            }
+        }
+        for path in candidates {
+            self.prefetch_cover(&path);
+        }
+    }
+
     /// Drain background-decoded cover images into `cover_cache` without blocking the UI thread.
-    /// Returns `true` when at least one new cover image arrived and the UI should redraw.
+    /// Returns `true` when at least one pending cover finished decoding (success or error) and
+    /// the UI should redraw. Only resets `cover_fade` when the currently selected cover arrives.
     pub fn poll_async_covers(&mut self) -> bool {
-        let mut any_loaded = false;
+        let mut any_finished = false;
+        let mut selected_loaded = false;
         let mut finished = Vec::new();
         if let Some(rx) = self.cover_rx.as_ref() {
             while let Ok(item) = rx.try_recv() {
                 finished.push(item);
             }
         }
+        if finished.is_empty() {
+            return false;
+        }
+        let selected_cover = match self.active_selected_browse_item() {
+            Some(BrowseItem::Game(row)) => row.game.cover_path,
+            _ => None,
+        };
         for (path, decoded) in finished {
             self.cover_pending.remove(&path);
-            if decoded.is_some() {
-                any_loaded = true;
+            any_finished = true;
+            if decoded.is_some() && selected_cover.as_deref() == Some(path.as_path()) {
+                selected_loaded = true;
             }
             self.cover_cache.insert(path, decoded);
         }
-        if any_loaded {
+        if selected_loaded {
             self.cover_fade = if self.effective_anim_speed() == AnimationSpeed::Off {
                 1.0
             } else {
                 0.0
             };
         }
-        any_loaded
+        any_finished
     }
 
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {
@@ -3715,23 +3948,15 @@ impl AppState {
             );
             return self.cover_cache.get(path).and_then(|o| o.as_ref());
         }
-        if !self.cover_pending.contains(path) {
-            self.ensure_cover_worker();
-            if let Some(tx) = self.cover_tx.as_ref() {
-                let owned = path.to_path_buf();
-                if tx.send(owned.clone()).is_ok() {
-                    self.cover_pending.insert(owned);
-                    return None;
-                }
-            }
-            // Fallback to sync only if spawning the worker thread failed.
-            self.cover_cache.insert(
-                path.to_path_buf(),
-                load_image(path).map(|img| img.downscale_max_dim(400)),
-            );
-            return self.cover_cache.get(path).and_then(|o| o.as_ref());
+        if self.enqueue_cover(path, true) {
+            return None;
         }
-        None
+        // Fallback to sync only if spawning the worker thread failed.
+        self.cover_cache.insert(
+            path.to_path_buf(),
+            load_image(path).map(|img| img.downscale_max_dim(400)),
+        );
+        self.cover_cache.get(path).and_then(|o| o.as_ref())
     }
 
     /// Load and cache an arbitrary PNG/JPG asset relative to the active theme directory.
@@ -5021,5 +5246,116 @@ mod tests {
         state.user_prefs.animation_speed = Some(AnimationSpeed::Off);
         assert!(!state.tick_dynamic_bg(t0 + Duration::from_millis(240)));
         assert_eq!(state.animated_bg_frame, 0);
+    }
+
+    #[test]
+    fn async_cover_high_priority_promotes_and_caps_queue() {
+        let mut q = CoverDecodeQueue::default();
+        for i in 0..COVER_QUEUE_LOW_CAP {
+            assert!(q.push(PathBuf::from(format!("low_{i}.png")), false).is_none());
+        }
+        let evicted = q.push(PathBuf::from("low_overflow.png"), false);
+        assert_eq!(evicted, Some(PathBuf::from("low_0.png")));
+
+        // Promoting an item from low queue moves it to the back of high queue (next popped).
+        assert_eq!(q.promote_to_high(Path::new("low_3.png")), (true, None));
+        assert_eq!(q.pop_next(), Some(PathBuf::from("low_3.png")));
+        assert_eq!(q.pop_next(), Some(PathBuf::from("low_1.png")));
+
+        // High-priority queue evicts oldest when exceeding cap.
+        for i in 0..COVER_QUEUE_HIGH_CAP {
+            assert!(q.push(PathBuf::from(format!("high_{i}.png")), true).is_none());
+        }
+        let high_evicted = q.push(PathBuf::from("high_overflow.png"), true);
+        assert_eq!(high_evicted, Some(PathBuf::from("high_0.png")));
+        assert_eq!(q.pop_next(), Some(PathBuf::from("high_overflow.png")));
+    }
+
+    #[test]
+    fn async_cover_pending_suppresses_fallback_and_only_fades_selected() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.sync_cover_decode = false;
+        state.user_prefs.animation_speed = Some(AnimationSpeed::Full);
+        state.cover_fade = 1.0;
+
+        let dir = std::env::temp_dir().join(format!("flux_cov_pending_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let selected_path = dir.join("selected.png");
+        let neighbor_path = dir.join("neighbor.png");
+        let broken_path = dir.join("broken.png");
+        let mut canvas = Canvas::new();
+        canvas.pixels.fill(0xFF11_2233);
+        let png = canvas.encode_png().unwrap();
+        std::fs::write(&selected_path, &png).unwrap();
+        std::fs::write(&neighbor_path, &png).unwrap();
+        std::fs::write(&broken_path, b"not-a-png").unwrap();
+
+        let plat = test_catalog().platforms[0].clone();
+        state.libraries = vec![PlatformLibrary {
+            platform: plat,
+            games: vec![
+                GameEntry {
+                    id: "sel".into(),
+                    title: "Sel".into(),
+                    rom_path: dir.join("sel.gba"),
+                    cover_path: Some(selected_path.clone()),
+                    disc_paths: vec![],
+                },
+                GameEntry {
+                    id: "nbr".into(),
+                    title: "Nbr".into(),
+                    rom_path: dir.join("nbr.gba"),
+                    cover_path: Some(neighbor_path.clone()),
+                    disc_paths: vec![],
+                },
+            ],
+        }];
+        state.cat_idx = 0;
+        state.platform_idx = 0;
+        state.game_idx = 0;
+
+        // 1) Enqueue broken file first directly via worker channel: poll returns true when failed
+        //    so render falls back to tactile media instead of staying blank forever.
+        assert!(state.get_cover(&broken_path).is_none());
+        assert!(state.is_cover_pending(&broken_path));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.is_cover_pending(&broken_path) && Instant::now() < deadline {
+            state.poll_async_covers();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.is_cover_pending(&broken_path));
+        assert!(state.cover_cache.contains_key(&broken_path));
+        assert_eq!(state.cover_fade, 1.0);
+
+        // 2) Prefetching a neighbor cover must NOT reset cover_fade when it finishes.
+        state.prefetch_cover(&neighbor_path);
+        assert!(state.is_cover_pending(&neighbor_path));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.is_cover_pending(&neighbor_path) && Instant::now() < deadline {
+            state.poll_async_covers();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.is_cover_pending(&neighbor_path));
+        assert!(state.cover_cache.get(&neighbor_path).and_then(|o| o.as_ref()).is_some());
+        assert_eq!(state.cover_fade, 1.0);
+
+        // 3) Loading the selected cover resets cover_fade to 0.0 once decoded.
+        assert!(state.get_cover(&selected_path).is_none());
+        assert!(state.is_cover_pending(&selected_path));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_finished = false;
+        while state.is_cover_pending(&selected_path) && Instant::now() < deadline {
+            if state.poll_async_covers() {
+                saw_finished = true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_finished);
+        assert!(!state.is_cover_pending(&selected_path));
+        assert!(state.cover_cache.get(&selected_path).and_then(|o| o.as_ref()).is_some());
+        assert_eq!(state.cover_fade, 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
