@@ -324,7 +324,9 @@ def build_aspect_fit_bezel(
 
 def fetch_rocknix_bezels(out_dir: Path) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
+    int_dir = out_dir / "integer"
     fit_dir = out_dir / "fit"
+    int_dir.mkdir(parents=True, exist_ok=True)
     fit_dir.mkdir(parents=True, exist_ok=True)
     ok = 0
 
@@ -340,7 +342,7 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
         if im.size != (SCREEN_W, SCREEN_H):
             im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
         hole = validate_fluxui_bezel_hole(im)
-        im.save(out_dir / f"{plat_id}.png", format="PNG", optimize=True)
+        im.save(int_dir / f"{plat_id}.png", format="PNG", optimize=True)
         ok += 1
         print(f"[bezel] {plat_id:6s} <- {src_label} (int hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]})")
         if plat_id in ASPECT_FIT_VIEWPORTS:
