@@ -395,6 +395,10 @@ pub enum PerfContext {
     /// render) until the first frame / boot crossfade completes, then drops to `Menu` (`PowerSave`).
     Boot,
     Menu,
+    /// Dynamic background shader / ambient animation in the main menu: runs at `Balanced`
+    /// (`CPU 600–1416 MHz`, `GPU 300–600 MHz`, `DMC 324–798 MHz`) so 60 Hz waves/particles
+    /// never starve at `PowerSave` caps while staying cool.
+    MenuDynamic,
     MenuAnim,
     /// Temporary full-speed boost during core/ROM load (`try_load_direct_core`) to accelerate
     /// large archive decompression and decryption before restoring the platform's `InGame` profile.
@@ -443,6 +447,11 @@ pub fn resolve_effective_perf_profile_for_game(
 ) -> PerfProfile {
     match context {
         PerfContext::Sleep | PerfContext::Menu | PerfContext::Paused => PerfProfile::PowerSave,
+        PerfContext::MenuDynamic => match global {
+            PerfProfile::Max => PerfProfile::Max,
+            PerfProfile::Performance => PerfProfile::Performance,
+            _ => PerfProfile::Balanced,
+        },
         PerfContext::MenuAnim => {
             if global == PerfProfile::Max {
                 PerfProfile::Max
