@@ -849,6 +849,9 @@ pub struct AppState {
     pub suspended_game: Option<SuspendedGameBadge>,
     /// Single-entry cache for the highlighted game's `.resume.state` existence check (zero disk scan).
     pub selected_resume_cache: Option<(PathBuf, bool)>,
+    /// Debounced timestamp for flushing `last_category`/`last_platform_id` to `user.toml`
+    /// without stalling rapid platform switching with synchronous TF-card writes.
+    pub nav_prefs_dirty_at: Option<Instant>,
     pub disc_select: Option<DiscSelectState>,
     pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
@@ -1161,6 +1164,7 @@ impl AppState {
             core_mods: Vec::new(),
             suspended_game: None,
             selected_resume_cache: None,
+            nav_prefs_dirty_at: None,
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
@@ -1379,6 +1383,7 @@ impl AppState {
             core_mods: Vec::new(),
             suspended_game: None,
             selected_resume_cache: None,
+            nav_prefs_dirty_at: None,
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
@@ -1440,6 +1445,22 @@ impl AppState {
         if self.user_prefs.last_category != cat_key || self.user_prefs.last_platform_id != plat_id {
             self.user_prefs.last_category = cat_key;
             self.user_prefs.last_platform_id = plat_id;
+            self.nav_prefs_dirty_at = Some(Instant::now());
+        }
+    }
+
+    /// Flush deferred `remember_nav_state` updates to `user.toml` once the user has paused
+    /// browsing (`>= 1500ms`), or immediately when `force` is `true` (game launch / sleep / exit).
+    pub fn flush_nav_prefs_if_due(&mut self, now: Instant, force: bool) {
+        const NAV_PREFS_DEBOUNCE_MS: u64 = 1500;
+        let Some(dirty_at) = self.nav_prefs_dirty_at else {
+            return;
+        };
+        if force
+            || now.saturating_duration_since(dirty_at)
+                >= std::time::Duration::from_millis(NAV_PREFS_DEBOUNCE_MS)
+        {
+            self.nav_prefs_dirty_at = None;
             self.save_user_prefs();
         }
     }
@@ -3003,8 +3024,57 @@ impl AppState {
         out
     }
 
+    /// Fast count of visible browse items without cloning every `GameEntry` in `BrowseMode::Flat`.
+    pub fn active_browse_len(&self) -> usize {
+        if !self.is_virtual_tab() && self.user_prefs.browse_mode == BrowseMode::Flat {
+            return self.active_library().map(|lib| lib.games.len()).unwrap_or(0);
+        }
+        self.active_browse_items().len()
+    }
+
+    /// Clone only the visible `[start..end)` slice of browse items in `BrowseMode::Flat`
+    /// (5–6 rows instead of hundreds/thousands per frame at 60 FPS).
+    pub fn active_browse_window(&self, start: usize, end: usize) -> Vec<BrowseItem> {
+        if !self.is_virtual_tab() && self.user_prefs.browse_mode == BrowseMode::Flat {
+            let Some(lib) = self.active_library() else {
+                return Vec::new();
+            };
+            let lo = start.min(lib.games.len());
+            let hi = end.min(lib.games.len());
+            if lo >= hi {
+                return Vec::new();
+            }
+            return lib.games[lo..hi]
+                .iter()
+                .map(|g| {
+                    BrowseItem::Game(ActiveGameRow {
+                        platform: lib.platform.clone(),
+                        game: g.clone(),
+                    })
+                })
+                .collect();
+        }
+        let all = self.active_browse_items();
+        let lo = start.min(all.len());
+        let hi = end.min(all.len());
+        all.into_iter().skip(lo).take(hi.saturating_sub(lo)).collect()
+    }
+
+    /// Fetch a single browse item at `idx` without cloning the entire platform library.
+    pub fn active_browse_item_at(&self, idx: usize) -> Option<BrowseItem> {
+        if !self.is_virtual_tab() && self.user_prefs.browse_mode == BrowseMode::Flat {
+            let lib = self.active_library()?;
+            let g = lib.games.get(idx)?;
+            return Some(BrowseItem::Game(ActiveGameRow {
+                platform: lib.platform.clone(),
+                game: g.clone(),
+            }));
+        }
+        self.active_browse_items().into_iter().nth(idx)
+    }
+
     pub fn active_selected_browse_item(&self) -> Option<BrowseItem> {
-        self.active_browse_items().get(self.game_idx).cloned()
+        self.active_browse_item_at(self.game_idx)
     }
 
     pub fn enter_folder(&mut self, rel_path: String) {
