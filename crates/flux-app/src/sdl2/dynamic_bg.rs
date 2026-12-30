@@ -13,6 +13,9 @@ pub struct DynamicBgUniforms {
     pub color_a: [f32; 3],
     pub color_b: [f32; 3],
     pub accent: [f32; 3],
+    /// Background dim factor in `0.0..=0.95` applied directly on the GPU (`rgb *= 1.0 - dim`)
+    /// so the CPU UI canvas stays pure transparent (`da == 0`) instead of `dim_alpha << 24`.
+    pub dim: f32,
 }
 
 impl Default for DynamicBgUniforms {
@@ -24,6 +27,7 @@ impl Default for DynamicBgUniforms {
             color_a: [0.05, 0.06, 0.09],
             color_b: [0.03, 0.04, 0.06],
             accent: [0.22, 0.74, 0.97],
+            dim: 0.0,
         }
     }
 }
@@ -35,7 +39,7 @@ impl DynamicBgUniforms {
 }
 
 #[cfg(unix)]
-pub const DYNAMIC_BG_SHADER_CACHE_NAME: &str = "dynamic_bg_v2.bin";
+pub const DYNAMIC_BG_SHADER_CACHE_NAME: &str = "dynamic_bg_v3.bin";
 
 #[cfg(unix)]
 pub const DYNAMIC_BG_FRAGMENT_SHADER_SRC: &str = r#"
@@ -155,7 +159,7 @@ void main() {
         rgb += acc * (beam * 0.22 + 0.06 * scan) * inten;
     }
 
-    rgb = apply_bcsh_tint(clamp(rgb, 0.0, 1.0));
+    rgb = apply_bcsh_tint(clamp(rgb, 0.0, 1.0)) * u_color_a.a;
     gl_FragColor = vec4(rgb, 1.0);
 }
 "#;
