@@ -881,7 +881,7 @@ impl Canvas {
     }
 
     /// Layered soft drop shadow for floating cards and covers.
-    /// Skips the opaque interior cutout `[x+r..x+w-r, y+r..y+h-r]` that the foreground card overwrites.
+    /// Skips the opaque rounded/circular foreground interior that the card or disc overwrites.
     pub fn draw_drop_shadow(
         &mut self,
         x: i32,
@@ -901,11 +901,7 @@ impl Canvas {
         }
         let y = y + self.draw_y_offset;
         let cut_r = radius.min(w / 2).min(h / 2).max(0);
-        let cut_x0 = (x + cut_r).max(0) as usize;
-        let cut_x1 = (x + w - cut_r).min(SCREEN_W as i32).max(0) as usize;
-        let cut_y0 = y + cut_r;
-        let cut_y1 = y + h - cut_r;
-        let has_cut = cut_x1 > cut_x0 && cut_y1 > cut_y0;
+        let cut_r2 = (cut_r * cut_r) as f32;
         let alpha_mode = self.alpha_mode;
 
         let rings = [(12, 14, 0.24), (5, 7, 0.44)];
@@ -954,26 +950,41 @@ impl Canvas {
                             continue;
                         }
                         let row = (py_u - sy0) * SCREEN_W;
-                        if has_cut && py >= cut_y0 && py < cut_y1 {
-                            if sx0 < cut_x0 {
-                                let end = sx1.min(cut_x0);
-                                Self::darken_span(
-                                    &mut band[row + sx0..row + end],
-                                    inv,
-                                    alpha_mode,
-                                );
+                        if py > y && py < y + h - 1 {
+                            let fg_inset = if cut_r > 0 && py < y + cut_r {
+                                let dy = ((y + cut_r) - py) as f32;
+                                let span = (cut_r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                                (cut_r - span).max(0) + 1
+                            } else if cut_r > 0 && py >= y + h - cut_r {
+                                let dy = (py - (y + h - cut_r - 1)) as f32;
+                                let span = (cut_r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                                (cut_r - span).max(0) + 1
+                            } else {
+                                1
+                            };
+                            let fg_x0 = (x + fg_inset).max(0) as usize;
+                            let fg_x1 = (x + w - fg_inset).min(SCREEN_W as i32).max(0) as usize;
+                            if fg_x1 > fg_x0 {
+                                if sx0 < fg_x0 {
+                                    let end = sx1.min(fg_x0);
+                                    Self::darken_span(
+                                        &mut band[row + sx0..row + end],
+                                        inv,
+                                        alpha_mode,
+                                    );
+                                }
+                                if sx1 > fg_x1 {
+                                    let start = sx0.max(fg_x1);
+                                    Self::darken_span(
+                                        &mut band[row + start..row + sx1],
+                                        inv,
+                                        alpha_mode,
+                                    );
+                                }
+                                continue;
                             }
-                            if sx1 > cut_x1 {
-                                let start = sx0.max(cut_x1);
-                                Self::darken_span(
-                                    &mut band[row + start..row + sx1],
-                                    inv,
-                                    alpha_mode,
-                                );
-                            }
-                        } else {
-                            Self::darken_span(&mut band[row + sx0..row + sx1], inv, alpha_mode);
                         }
+                        Self::darken_span(&mut band[row + sx0..row + sx1], inv, alpha_mode);
                     }
                 },
             );
@@ -1160,7 +1171,33 @@ impl Canvas {
         );
     }
 
+    #[inline(always)]
+    fn isqrt_floor(n: i32) -> i32 {
+        if n <= 0 {
+            return 0;
+        }
+        let mut s = (n as f64).sqrt() as i32;
+        while (s + 1) * (s + 1) <= n {
+            s += 1;
+        }
+        while s * s > n {
+            s -= 1;
+        }
+        s
+    }
+
+    #[inline(always)]
+    fn isqrt_ceil(n: i32) -> i32 {
+        if n <= 0 {
+            return 0;
+        }
+        let s = Self::isqrt_floor(n);
+        if s * s < n { s + 1 } else { s }
+    }
+
     /// Crisp 1px rounded outline stroke for subtle glass/paper edges.
+    /// Uses O(h + w) per-row perimeter span calculation instead of scanning the full bounding box,
+    /// eliminating the O(r^2) bottleneck on large circular disc rings (`stroke_circle`).
     pub fn stroke_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
         let y = y + self.draw_y_offset;
         let color = self.scale_color_alpha(color);
@@ -1175,6 +1212,9 @@ impl Canvas {
         let y0 = y.max(0);
         let x1 = (x + w).min(SCREEN_W as i32);
         let y1 = (y + h).min(SCREEN_H as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
 
         for py in y0..y1 {
             let on_tb = py == y || py == y + h - 1;
@@ -1186,41 +1226,57 @@ impl Canvas {
                 0
             };
             let row = py as usize * SCREEN_W;
-            if dy == 0 && !on_tb {
-                if x >= 0 && x < SCREEN_W as i32 {
-                    let idx = row + x as usize;
-                    self.pixels[idx] = blend_pixel(self.pixels[idx], color);
-                }
-                let rx = x + w - 1;
-                if rx >= 0 && rx < SCREEN_W as i32 {
-                    let idx = row + rx as usize;
-                    self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+            if dy == 0 {
+                if on_tb {
+                    for px in x0..x1 {
+                        let idx = row + px as usize;
+                        self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+                    }
+                } else {
+                    if x >= 0 && x < SCREEN_W as i32 {
+                        let idx = row + x as usize;
+                        self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+                    }
+                    let rx = x + w - 1;
+                    if rx >= 0 && rx < SCREEN_W as i32 {
+                        let idx = row + rx as usize;
+                        self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+                    }
                 }
                 continue;
             }
-            for px in x0..x1 {
-                let on_lr = px == x || px == x + w - 1;
-                let dx = if px < x + r {
-                    (x + r) - px
-                } else if px >= x + w - r {
-                    px - (x + w - r - 1)
-                } else {
-                    0
-                };
-                let draw_px = if dx == 0 && dy == 0 {
-                    on_tb || on_lr
-                } else if dx == 0 {
-                    on_tb
-                } else if dy == 0 {
-                    on_lr
-                } else {
-                    let d2 = dx * dx + dy * dy;
-                    d2 <= r_out2 && d2 >= r_in2
-                };
-                if draw_px {
-                    self.pixels[row + px as usize] =
-                        blend_pixel(self.pixels[row + px as usize], color);
+
+            if on_tb {
+                let mx0 = (x + r).max(x0);
+                let mx1 = (x + w - r).min(x1);
+                for px in mx0..mx1 {
+                    let idx = row + px as usize;
+                    self.pixels[idx] = blend_pixel(self.pixels[idx], color);
                 }
+            }
+
+            let dy2 = dy * dy;
+            if dy2 > r_out2 {
+                continue;
+            }
+            let dx_max = Self::isqrt_floor(r_out2 - dy2).min(r);
+            let dx_min = Self::isqrt_ceil(r_in2 - dy2).max(1);
+            if dx_min > dx_max {
+                continue;
+            }
+
+            let lx0 = (x + r - dx_max).max(x0);
+            let lx1 = (x + r - dx_min + 1).min(x1);
+            for px in lx0..lx1 {
+                let idx = row + px as usize;
+                self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+            }
+
+            let rx0 = (x + w - r - 1 + dx_min).max(x0);
+            let rx1 = (x + w - r - 1 + dx_max + 1).min(x1);
+            for px in rx0..rx1 {
+                let idx = row + px as usize;
+                self.pixels[idx] = blend_pixel(self.pixels[idx], color);
             }
         }
     }
@@ -2752,5 +2808,115 @@ mod tests {
 
         // Tiny target smaller than corner sum should clamp cleanly without panicking
         canvas.draw_nine_slice(&img, 200, 20, 3, 3, [2, 2, 2, 2], 0.5, true);
+    }
+
+    #[test]
+    fn stroke_round_rect_and_circle_match_brute_force_reference() {
+        let reference = |x: i32, y: i32, w: i32, h: i32, r: i32, color: u32| -> Vec<u32> {
+            let mut pixels = vec![0xFF10_2030; SCREEN_W * SCREEN_H];
+            if w <= 2 || h <= 2 || (color >> 24) == 0 {
+                return pixels;
+            }
+            let r = r.min(w / 2).min(h / 2).max(0);
+            let r_out2 = r * r;
+            let r_in = (r - 1).max(0);
+            let r_in2 = r_in * r_in;
+            let x0 = x.max(0);
+            let y0 = y.max(0);
+            let x1 = (x + w).min(SCREEN_W as i32);
+            let y1 = (y + h).min(SCREEN_H as i32);
+            for py in y0..y1 {
+                let on_tb = py == y || py == y + h - 1;
+                let dy = if py < y + r {
+                    (y + r) - py
+                } else if py >= y + h - r {
+                    py - (y + h - r - 1)
+                } else {
+                    0
+                };
+                let row = py as usize * SCREEN_W;
+                for px in x0..x1 {
+                    let on_lr = px == x || px == x + w - 1;
+                    let dx = if px < x + r {
+                        (x + r) - px
+                    } else if px >= x + w - r {
+                        px - (x + w - r - 1)
+                    } else {
+                        0
+                    };
+                    let draw_px = if dx == 0 && dy == 0 {
+                        on_tb || on_lr
+                    } else if dx == 0 {
+                        on_tb
+                    } else if dy == 0 {
+                        on_lr
+                    } else {
+                        let d2 = dx * dx + dy * dy;
+                        d2 <= r_out2 && d2 >= r_in2
+                    };
+                    if draw_px {
+                        pixels[row + px as usize] = blend_pixel(pixels[row + px as usize], color);
+                    }
+                }
+            }
+            pixels
+        };
+
+        let cases = [
+            (100, 100, 200, 120, 0, 0x80FF_FFFF),
+            (100, 100, 200, 120, 1, 0xC038_BDF8),
+            (100, 100, 201, 121, 16, 0xA022_C55E),
+            (500 - 190, 380 - 190, 380, 380, 190, 0x88FF_FFFF),
+            (-30, -20, 120, 120, 60, 0xFFFF_0088),
+            (SCREEN_W as i32 - 50, SCREEN_H as i32 - 50, 140, 140, 70, 0x90FF_AA00),
+        ];
+
+        let mut canvas = Canvas::new();
+        for (x, y, w, h, r, color) in cases {
+            canvas.pixels.fill(0xFF10_2030);
+            canvas.stroke_round_rect(x, y, w, h, r, color);
+            let expected = reference(x, y, w, h, r, color);
+            assert_eq!(
+                canvas.pixels, expected,
+                "mismatch for rect ({x}, {y}, {w}, {h}, r={r})"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_drop_shadow_cuts_out_circular_disc_interior_and_preserves_outer_halo() {
+        let mut canvas = Canvas::new();
+        let cx = 500;
+        let cy = 360;
+        let r = 180;
+
+        // Opaque mode
+        canvas.alpha_mode = false;
+        canvas.pixels.fill(0xFF80_8080);
+        canvas.draw_drop_shadow(cx - r, cy - r, r * 2, r * 2, r, 0.7);
+        assert_eq!(
+            canvas.pixels[cy as usize * SCREEN_W + cx as usize],
+            0xFF80_8080,
+            "disc center must be skipped by circular shadow cutout"
+        );
+        assert_ne!(
+            canvas.pixels[(cy + r + 8) as usize * SCREEN_W + cx as usize],
+            0xFF80_8080,
+            "outer drop shadow below disc must still be darkened"
+        );
+
+        // Transparent dynamic-background alpha_mode
+        canvas.clear_transparent();
+        canvas.draw_drop_shadow(cx - r, cy - r, r * 2, r * 2, r, 0.7);
+        assert_eq!(
+            canvas.pixels[cy as usize * SCREEN_W + cx as usize],
+            0,
+            "disc center must stay transparent in alpha_mode"
+        );
+        assert_ne!(
+            canvas.pixels[(cy + r + 8) as usize * SCREEN_W + cx as usize],
+            0,
+            "outer drop shadow below disc must produce non-zero shadow alpha in alpha_mode"
+        );
     }
 }
