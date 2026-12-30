@@ -3948,7 +3948,7 @@ fn play_gpu_handheld_lcd_transition(
             aspect_mode,
             filter,
             flux_libretro::FrameBlend::Off,
-            flux_libretro::LcdResponse::Standard,
+            flux_libretro::LcdResponse::default(),
             true,
             draw_bezel,
             reflective_bezel,
