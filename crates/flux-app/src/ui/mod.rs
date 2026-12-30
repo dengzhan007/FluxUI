@@ -1424,6 +1424,7 @@ pub fn run_ui(
         }
 
         let boost_now = Instant::now();
+        state.flush_nav_prefs_if_due(boost_now, false);
         let boost_t0 = if bench_fps && menu_open_latency_t0.is_some() {
             Some(boost_now)
         } else {
@@ -1587,6 +1588,7 @@ pub fn run_ui(
             && state.last_activity.elapsed()
                 >= std::time::Duration::from_secs(state.user_prefs.sleep_timeout_secs as u64)
         {
+            state.flush_nav_prefs_if_due(Instant::now(), true);
             let allow_deep_sleep = !hwctrl::is_external_power_or_charging();
             enter_menu_sleep(
                 &mut state,
@@ -3620,7 +3622,7 @@ pub fn run_ui(
                             sync_theme_bgm(&state, &mut audio);
                         }
                     } else {
-                        let count = state.active_browse_items().len();
+                        let count = state.active_browse_len();
                         if count > 0 {
                             trigger_sfx(&state, &mut audio, SfxKind::Tick);
                             state.game_idx = if dir < 0 {

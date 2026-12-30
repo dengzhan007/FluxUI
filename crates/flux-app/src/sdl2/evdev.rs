@@ -138,6 +138,108 @@ pub enum DpadDir {
     Right = 3,
 }
 
+impl DpadDir {
+    pub fn to_action(self) -> InputAction {
+        match self {
+            DpadDir::Up => InputAction::Up,
+            DpadDir::Down => InputAction::Down,
+            DpadDir::Left => InputAction::Left,
+            DpadDir::Right => InputAction::Right,
+        }
+    }
+}
+
+/// Software hold-to-repeat state machine for gamepad D-pad and analog sticks.
+/// Linux gamepad drivers (`BTN_DPAD_*`, `ABS_HAT0*`, `ABS_X/Y`) do not emit
+/// kernel `EV_KEY value == 2` auto-repeat events, so this tracker synthesizes
+/// crisp directional repeat after an initial delay while suppressing repeat
+/// whenever any modifier/hotkey button is held.
+#[derive(Debug, Clone)]
+pub struct NavRepeatTracker {
+    active: Option<DpadDir>,
+    pressed_at: Instant,
+    last_fired_at: Instant,
+    repeated: bool,
+}
+
+impl Default for NavRepeatTracker {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            active: None,
+            pressed_at: now,
+            last_fired_at: now,
+            repeated: false,
+        }
+    }
+}
+
+impl NavRepeatTracker {
+    pub const INITIAL_DELAY_MS: u64 = 320;
+    pub const INTERVAL_VERTICAL_MS: u64 = 75;
+    pub const INTERVAL_HORIZONTAL_MS: u64 = 140;
+
+    pub fn active_dir(&self) -> Option<DpadDir> {
+        self.active
+    }
+
+    pub fn reset(&mut self) {
+        self.active = None;
+        self.repeated = false;
+    }
+
+    pub fn note_press(&mut self, dir: DpadDir, now: Instant) {
+        self.active = Some(dir);
+        self.pressed_at = now;
+        self.last_fired_at = now;
+        self.repeated = false;
+    }
+
+    pub fn note_external_repeat(&mut self, dir: DpadDir, now: Instant) {
+        if self.active == Some(dir) {
+            self.last_fired_at = now;
+            self.repeated = true;
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        held_dir: Option<DpadDir>,
+        suppressed: bool,
+        now: Instant,
+    ) -> Option<InputAction> {
+        if suppressed {
+            self.reset();
+            return None;
+        }
+        let Some(dir) = held_dir else {
+            self.reset();
+            return None;
+        };
+        if self.active != Some(dir) {
+            self.note_press(dir, now);
+            return None;
+        }
+        let interval_ms = match dir {
+            DpadDir::Up | DpadDir::Down => Self::INTERVAL_VERTICAL_MS,
+            DpadDir::Left | DpadDir::Right => Self::INTERVAL_HORIZONTAL_MS,
+        };
+        if !self.repeated {
+            if now.duration_since(self.pressed_at)
+                >= Duration::from_millis(Self::INITIAL_DELAY_MS)
+            {
+                self.repeated = true;
+                self.last_fired_at = now;
+                return Some(dir.to_action());
+            }
+        } else if now.duration_since(self.last_fired_at) >= Duration::from_millis(interval_ms) {
+            self.last_fired_at = now;
+            return Some(dir.to_action());
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DirDebounceState {
     stable: bool,
@@ -352,6 +454,7 @@ mod linux_impl {
         hat_y: i8,
         held: HeldButtons,
         dpad_filter: super::DpadDebounceFilter,
+        nav_repeat: super::NavRepeatTracker,
         power_tracker: super::PowerButtonTracker,
         y_tracker: super::YButtonTracker,
     }
@@ -475,6 +578,7 @@ mod linux_impl {
                     hat_y: 0,
                     held: HeldButtons::default(),
                     dpad_filter: super::DpadDebounceFilter::default(),
+                    nav_repeat: super::NavRepeatTracker::default(),
                     power_tracker: super::PowerButtonTracker::default(),
                     y_tracker: super::YButtonTracker::default(),
                 });
@@ -571,36 +675,47 @@ mod linux_impl {
                             KEY_UP | BTN_DPAD_UP => {
                                 self.held.dpad_up = down;
                                 let raw = self.held.dpad_up || self.hat_y < 0;
-                                if self.dpad_filter.set_raw(super::DpadDir::Up, raw, now)
-                                    || ev.value == 2
-                                {
+                                if self.dpad_filter.set_raw(super::DpadDir::Up, raw, now) {
+                                    self.nav_repeat.note_press(super::DpadDir::Up, now);
+                                    out.push(InputAction::Up);
+                                } else if ev.value == 2 {
+                                    self.nav_repeat.note_external_repeat(super::DpadDir::Up, now);
                                     out.push(InputAction::Up);
                                 }
                             }
                             KEY_DOWN | BTN_DPAD_DOWN => {
                                 self.held.dpad_down = down;
                                 let raw = self.held.dpad_down || self.hat_y > 0;
-                                if self.dpad_filter.set_raw(super::DpadDir::Down, raw, now)
-                                    || ev.value == 2
-                                {
+                                if self.dpad_filter.set_raw(super::DpadDir::Down, raw, now) {
+                                    self.nav_repeat.note_press(super::DpadDir::Down, now);
+                                    out.push(InputAction::Down);
+                                } else if ev.value == 2 {
+                                    self.nav_repeat
+                                        .note_external_repeat(super::DpadDir::Down, now);
                                     out.push(InputAction::Down);
                                 }
                             }
                             KEY_LEFT | BTN_DPAD_LEFT => {
                                 self.held.dpad_left = down;
                                 let raw = self.held.dpad_left || self.hat_x < 0;
-                                if self.dpad_filter.set_raw(super::DpadDir::Left, raw, now)
-                                    || ev.value == 2
-                                {
+                                if self.dpad_filter.set_raw(super::DpadDir::Left, raw, now) {
+                                    self.nav_repeat.note_press(super::DpadDir::Left, now);
+                                    out.push(InputAction::Left);
+                                } else if ev.value == 2 {
+                                    self.nav_repeat
+                                        .note_external_repeat(super::DpadDir::Left, now);
                                     out.push(InputAction::Left);
                                 }
                             }
                             KEY_RIGHT | BTN_DPAD_RIGHT => {
                                 self.held.dpad_right = down;
                                 let raw = self.held.dpad_right || self.hat_x > 0;
-                                if self.dpad_filter.set_raw(super::DpadDir::Right, raw, now)
-                                    || ev.value == 2
-                                {
+                                if self.dpad_filter.set_raw(super::DpadDir::Right, raw, now) {
+                                    self.nav_repeat.note_press(super::DpadDir::Right, now);
+                                    out.push(InputAction::Right);
+                                } else if ev.value == 2 {
+                                    self.nav_repeat
+                                        .note_external_repeat(super::DpadDir::Right, now);
                                     out.push(InputAction::Right);
                                 }
                             }
@@ -670,6 +785,7 @@ mod linux_impl {
                                 self.held.dpad_left || dir < 0,
                                 now,
                             ) {
+                                self.nav_repeat.note_press(super::DpadDir::Left, now);
                                 out.push(InputAction::Left);
                             }
                             if self.dpad_filter.set_raw(
@@ -677,6 +793,7 @@ mod linux_impl {
                                 self.held.dpad_right || dir > 0,
                                 now,
                             ) {
+                                self.nav_repeat.note_press(super::DpadDir::Right, now);
                                 out.push(InputAction::Right);
                             }
                         }
@@ -688,6 +805,7 @@ mod linux_impl {
                                 self.held.dpad_up || dir < 0,
                                 now,
                             ) {
+                                self.nav_repeat.note_press(super::DpadDir::Up, now);
                                 out.push(InputAction::Up);
                             }
                             if self.dpad_filter.set_raw(
@@ -695,6 +813,7 @@ mod linux_impl {
                                 self.held.dpad_down || dir > 0,
                                 now,
                             ) {
+                                self.nav_repeat.note_press(super::DpadDir::Down, now);
                                 out.push(InputAction::Down);
                             }
                         }
@@ -703,11 +822,13 @@ mod linux_impl {
                                 self.held.lx = axis_norm(ev.value, info);
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.lx_dir {
-                                    out.push(if dir < 0 {
-                                        InputAction::Left
+                                    let d = if dir < 0 {
+                                        super::DpadDir::Left
                                     } else {
-                                        InputAction::Right
-                                    });
+                                        super::DpadDir::Right
+                                    };
+                                    self.nav_repeat.note_press(d, now);
+                                    out.push(d.to_action());
                                 }
                                 self.lx_dir = dir;
                             }
@@ -717,11 +838,13 @@ mod linux_impl {
                                 self.held.ly = axis_norm(ev.value, info);
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.ly_dir {
-                                    out.push(if dir < 0 {
-                                        InputAction::Up
+                                    let d = if dir < 0 {
+                                        super::DpadDir::Up
                                     } else {
-                                        InputAction::Down
-                                    });
+                                        super::DpadDir::Down
+                                    };
+                                    self.nav_repeat.note_press(d, now);
+                                    out.push(d.to_action());
                                 }
                                 self.ly_dir = dir;
                             }
@@ -800,6 +923,48 @@ mod linux_impl {
                     },
                     _ => {}
                 }
+            }
+            let up_held =
+                self.dpad_filter.is_pressed(super::DpadDir::Up) || self.ly_dir < 0;
+            let down_held =
+                self.dpad_filter.is_pressed(super::DpadDir::Down) || self.ly_dir > 0;
+            let left_held =
+                self.dpad_filter.is_pressed(super::DpadDir::Left) || self.lx_dir < 0;
+            let right_held =
+                self.dpad_filter.is_pressed(super::DpadDir::Right) || self.lx_dir > 0;
+            let is_dir_held = |d: super::DpadDir| match d {
+                super::DpadDir::Up => up_held,
+                super::DpadDir::Down => down_held,
+                super::DpadDir::Left => left_held,
+                super::DpadDir::Right => right_held,
+            };
+            let held_nav_dir = self
+                .nav_repeat
+                .active_dir()
+                .filter(|&d| is_dir_held(d))
+                .or_else(|| {
+                    if up_held {
+                        Some(super::DpadDir::Up)
+                    } else if down_held {
+                        Some(super::DpadDir::Down)
+                    } else if left_held {
+                        Some(super::DpadDir::Left)
+                    } else if right_held {
+                        Some(super::DpadDir::Right)
+                    } else {
+                        None
+                    }
+                });
+            let repeat_suppressed = self.held.home
+                || self.held.back
+                || self.held.start
+                || self.held.select
+                || self.held.l
+                || self.held.r
+                || self.held.l2
+                || self.held.r2;
+            if let Some(act) = self.nav_repeat.poll(held_nav_dir, repeat_suppressed, now) {
+                out.push(act);
             }
             if let Some(act) = self.power_tracker.poll(now) {
                 out.push(act);
@@ -1363,5 +1528,64 @@ mod tests {
         assert!(!tr.update(false, true, true, t2));
         assert!(!tr.update(false, true, true, t2 + Duration::from_millis(1400)));
         assert!(tr.update(false, true, true, t2 + Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn nav_repeat_tracker_emits_after_delay_respects_axis_cadence_and_suppresses_on_modifier() {
+        let mut tr = NavRepeatTracker::default();
+        let t0 = Instant::now();
+
+        // Initial press at t0 does not fire immediately or before INITIAL_DELAY_MS
+        tr.note_press(DpadDir::Down, t0);
+        assert_eq!(tr.poll(Some(DpadDir::Down), false, t0), None);
+        assert_eq!(
+            tr.poll(Some(DpadDir::Down), false, t0 + Duration::from_millis(319)),
+            None
+        );
+
+        // First repeat fires at 320ms
+        assert_eq!(
+            tr.poll(Some(DpadDir::Down), false, t0 + Duration::from_millis(320)),
+            Some(InputAction::Down)
+        );
+        // Next vertical repeat fires after 75ms (at 395ms), not before
+        assert_eq!(
+            tr.poll(Some(DpadDir::Down), false, t0 + Duration::from_millis(394)),
+            None
+        );
+        assert_eq!(
+            tr.poll(Some(DpadDir::Down), false, t0 + Duration::from_millis(395)),
+            Some(InputAction::Down)
+        );
+
+        // Modifier held suppresses and resets repeat
+        assert_eq!(
+            tr.poll(Some(DpadDir::Down), true, t0 + Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(tr.active_dir(), None);
+
+        // Horizontal repeat uses slower 140ms cadence
+        let t1 = t0 + Duration::from_millis(600);
+        tr.note_press(DpadDir::Right, t1);
+        assert_eq!(
+            tr.poll(Some(DpadDir::Right), false, t1 + Duration::from_millis(320)),
+            Some(InputAction::Right)
+        );
+        assert_eq!(
+            tr.poll(Some(DpadDir::Right), false, t1 + Duration::from_millis(459)),
+            None
+        );
+        assert_eq!(
+            tr.poll(Some(DpadDir::Right), false, t1 + Duration::from_millis(460)),
+            Some(InputAction::Right)
+        );
+
+        // Release resets cleanly
+        assert_eq!(
+            tr.poll(None, false, t1 + Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(tr.active_dir(), None);
     }
 }
