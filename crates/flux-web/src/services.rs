@@ -345,9 +345,11 @@ fn stop_smb(st: &mut InnerState) {
     let pid_file = Path::new(HOST_SMB_RUN_DIR).join("smbd.pid");
     if let Ok(raw) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = raw.trim().parse::<i32>() {
-            #[cfg(unix)]
-            unsafe {
-                let _ = libc::kill(pid, libc::SIGTERM);
+            if pid > 0 {
+                #[cfg(unix)]
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGTERM);
+                }
             }
             let _ = pid;
         }

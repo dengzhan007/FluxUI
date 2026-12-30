@@ -1037,12 +1037,6 @@ pub fn ensure_platform_media_dirs(
 }
 
 impl AppState {
-    pub fn new(catalog: PlatformCatalog, games_dir: PathBuf) -> Self {
-        let (mut s, _) = Self::new_for_boot(catalog, games_dir);
-        s.finish_deferred_boot_init();
-        s
-    }
-
     /// Cold-boot constructor that loads only what the first rendered UI frame needs
     /// and defers non-first-frame TF-card / OS scans (`ensure_platform_media_dirs`,
     /// `discover_all_core_mods`, `CloudSyncConfig::load`, `read_rk817_volume`,
@@ -2857,6 +2851,7 @@ impl AppState {
     /// Advance dynamic background timing (GLES2 shader cadence or GIF/APNG frame index).
     /// Returns `true` when a new frame should be presented. Guaranteed `false` (0% idle CPU)
     /// when disabled or when `AnimationSpeed::Off`.
+    #[cfg(test)]
     pub fn tick_dynamic_bg(&mut self, now: Instant) -> bool {
         self.tick_dynamic_bg_kind(now) != DynamicBgTick::None
     }
@@ -3499,14 +3494,6 @@ impl AppState {
             return format!("图片 · {name}");
         }
         "静态 · 内置深空光带".to_string()
-    }
-
-    pub fn toggle_led_color_source(&mut self) -> LedColorSource {
-        self.cycle_led_color_source(1)
-    }
-
-    pub fn led_source_label(&self) -> &'static str {
-        self.user_prefs.led_color_source.label()
     }
 
     pub fn apply_hot_reload(&mut self, base_platforms_path: &Path, canvas: &mut Canvas) {

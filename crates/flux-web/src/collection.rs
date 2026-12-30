@@ -491,6 +491,7 @@ fn copy_zip_entry_if_missing(
     archive: &mut ZipArchive<File>,
     idx: usize,
     dst: &Path,
+    total_written: &mut u64,
 ) -> Result<bool, String> {
     if dst.exists() {
         return Ok(false);
@@ -499,13 +500,23 @@ fn copy_zip_entry_if_missing(
         fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
     let tmp = dst.with_extension("fluxtmp");
-    let mut entry = archive
+    let entry = archive
         .by_index(idx)
         .map_err(|e| format!("open zip entry failed: {e}"))?;
+    let remaining = MAX_COLLECTION_UNCOMPRESSED_BYTES.saturating_sub(*total_written);
+    let mut limited = entry.take(remaining.saturating_add(1));
     let mut out = File::create(&tmp).map_err(|e| format!("create tmp failed: {e}"))?;
-    if let Err(e) = io::copy(&mut entry, &mut out) {
+    let copied = match io::copy(&mut limited, &mut out) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("extract failed: {e}"));
+        }
+    };
+    *total_written = total_written.saturating_add(copied);
+    if *total_written > MAX_COLLECTION_UNCOMPRESSED_BYTES {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("extract failed: {e}"));
+        return Err("Zip Bomb blocked: decompressed bytes exceed limit".into());
     }
     drop(out);
     if let Err(e) = fs::rename(&tmp, dst) {
@@ -582,12 +593,16 @@ pub fn import_collection_zip(
         .get(COLLECTION_MANIFEST_NAME)
         .ok_or("missing fluxui-collection.json in archive")?;
     let manifest: CollectionManifest = {
-        let mut mf = archive
+        let mf = archive
             .by_index(manifest_idx)
             .map_err(|e| format!("read manifest failed: {e}"))?;
         let mut raw = Vec::new();
-        mf.read_to_end(&mut raw)
+        mf.take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut raw)
             .map_err(|e| format!("read manifest bytes failed: {e}"))?;
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err("fluxui-collection.json exceeds 2 MiB limit".into());
+        }
         serde_json::from_slice(&raw).map_err(|e| format!("invalid manifest json: {e}"))?
     };
 
@@ -607,6 +622,7 @@ pub fn import_collection_zip(
     let mut imported = 0usize;
     let mut skipped_duplicates = 0usize;
     let mut assets_added = 0usize;
+    let mut total_written = 0u64;
     let mut errors = Vec::new();
 
     for item in &manifest.items {
@@ -652,7 +668,7 @@ pub fn import_collection_zip(
                 };
                 target_rom = plat_dir.join(renamed);
             }
-            match copy_zip_entry_if_missing(&mut archive, rom_idx, &target_rom) {
+            match copy_zip_entry_if_missing(&mut archive, rom_idx, &target_rom, &mut total_written) {
                 Ok(true) => {
                     imported += 1;
                     existing_hashes.insert(actual_sha.clone(), target_rom);
@@ -678,7 +694,7 @@ pub fn import_collection_zip(
             if let Some(rel) = rel_opt {
                 if let Some(&idx) = entry_map.get(rel) {
                     if let Some(fname) = Path::new(rel).file_name() {
-                        match copy_zip_entry_if_missing(&mut archive, idx, &dst_dir.join(fname)) {
+                        match copy_zip_entry_if_missing(&mut archive, idx, &dst_dir.join(fname), &mut total_written) {
                             Ok(true) => assets_added += 1,
                             Ok(false) => {}
                             Err(e) => errors.push(e),
@@ -694,6 +710,7 @@ pub fn import_collection_zip(
                         &mut archive,
                         idx,
                         &plat_dir.join("Guides").join(fname),
+                        &mut total_written,
                     ) {
                         Ok(true) => assets_added += 1,
                         Ok(false) => {}
@@ -710,6 +727,7 @@ pub fn import_collection_zip(
                             &mut archive,
                             idx,
                             &saves_dir.join(&plat.rom_dir).join(fname),
+                            &mut total_written,
                         ) {
                             Ok(true) => assets_added += 1,
                             Ok(false) => {}

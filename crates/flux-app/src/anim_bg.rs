@@ -30,7 +30,6 @@ pub struct AnimatedBg {
     pub width: usize,
     pub height: usize,
     pub frames: Vec<AnimatedBgFrame>,
-    pub total_duration_ms: u64,
 }
 
 impl AnimatedBg {
@@ -71,16 +70,10 @@ impl AnimatedBg {
         if width == 0 || height == 0 || frames.is_empty() {
             return None;
         }
-        let total_duration_ms: u64 = frames
-            .iter()
-            .map(|f| f.delay_ms.max(MIN_FRAME_DELAY_MS) as u64)
-            .sum::<u64>()
-            .max(MIN_FRAME_DELAY_MS as u64);
         Some(Self {
             width,
             height,
             frames,
-            total_duration_ms,
         })
     }
 

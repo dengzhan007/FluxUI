@@ -167,13 +167,22 @@ pub fn validate_elf_header(bytes: &[u8]) -> Result<&'static str, String> {
     Ok(arch)
 }
 
+fn is_zip_symlink(entry: &zip::read::ZipFile<'_, File>) -> bool {
+    entry.is_symlink()
+        || entry
+            .unix_mode()
+            .is_some_and(|m| (m & 0o17_0000) == 0o12_0000)
+}
+
 fn sanitize_zip_rel_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
     if trimmed.is_empty()
         || trimmed.starts_with('/')
         || trimmed.starts_with('\\')
         || trimmed.contains('\\')
         || trimmed.contains('\0')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
     {
         return Err(format!("unsafe zip entry path: {raw}"));
     }
@@ -246,6 +255,9 @@ pub fn extract_portmaster_zip(
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("zip entry error: {e}"))?;
+        if is_zip_symlink(&entry) {
+            return Err(format!("symlink in PortMaster zip blocked: {}", entry.name()));
+        }
         if entry.is_dir() {
             continue;
         }
@@ -267,10 +279,14 @@ pub fn extract_portmaster_zip(
     fs::create_dir_all(&pm_dir).map_err(|e| format!("create PortMaster dir failed: {e}"))?;
 
     let mut extracted = 0usize;
+    let mut actual_uncompressed: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("zip entry error: {e}"))?;
+        if is_zip_symlink(&entry) {
+            return Err(format!("symlink in PortMaster zip blocked: {}", entry.name()));
+        }
         if entry.is_dir() {
             continue;
         }
@@ -295,8 +311,20 @@ pub fn extract_portmaster_zip(
         }
         let mut out_file =
             File::create(&dst).map_err(|e| format!("write {} failed: {e}", rel.display()))?;
-        std::io::copy(&mut entry, &mut out_file)
-            .map_err(|e| format!("extract {} failed: {e}", rel.display()))?;
+        let remaining = MAX_PORTMASTER_UNCOMPRESSED_BYTES.saturating_sub(actual_uncompressed);
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let copied = match std::io::copy(&mut limited, &mut out_file) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&dst);
+                return Err(format!("extract {} failed: {e}", rel.display()));
+            }
+        };
+        actual_uncompressed = actual_uncompressed.saturating_add(copied);
+        if actual_uncompressed > MAX_PORTMASTER_UNCOMPRESSED_BYTES {
+            let _ = fs::remove_file(&dst);
+            return Err("PortMaster zip uncompressed size exceeds 256 MiB limit".to_string());
+        }
         if should_be_portmaster_executable(&rel) {
             set_executable(&dst);
         }
@@ -358,6 +386,9 @@ fn install_portmaster_from_zip(
 }
 
 fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("仅支持 http:// 或 https:// 下载地址".to_string());
+    }
     let dest_str = dest.to_string_lossy().into_owned();
     let curl_res = Command::new("curl")
         .args([
@@ -374,6 +405,7 @@ fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
             "User-Agent: FluxUI-PortMaster-Installer",
             "-o",
             &dest_str,
+            "--",
             url,
         ])
         .output();
@@ -391,7 +423,7 @@ fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
         }
         Err(curl_err) => {
             let wget_res = Command::new("wget")
-                .args(["-q", "-T", "20", "--tries=2", "-O", &dest_str, url])
+                .args(["-q", "-T", "20", "--tries=2", "-O", &dest_str, "--", url])
                 .output();
             match wget_res {
                 Ok(wout) if wout.status.success() && dest.is_file() => Ok(()),
@@ -517,6 +549,9 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("zip entry error: {e}"))?;
+        if is_zip_symlink(&entry) {
+            return Err(format!("symlink in ota zip blocked: {}", entry.name()));
+        }
         if entry.is_dir() {
             continue;
         }
@@ -541,10 +576,14 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
     let mut binary_arch: Option<&'static str> = None;
 
     let extract_res: Result<(), String> = (|| {
+        let mut actual_uncompressed: u64 = 0;
         for i in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(i)
                 .map_err(|e| format!("zip entry error: {e}"))?;
+            if is_zip_symlink(&entry) {
+                return Err(format!("symlink in ota zip blocked: {}", entry.name()));
+            }
             if entry.is_dir() {
                 continue;
             }
@@ -558,10 +597,16 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
             if !is_allowed_ota_rel_path(&rel) {
                 continue;
             }
+            let remaining = MAX_OTA_UNCOMPRESSED_BYTES.saturating_sub(actual_uncompressed);
             let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
             entry
+                .take(remaining.saturating_add(1))
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("read zip entry failed: {e}"))?;
+            actual_uncompressed = actual_uncompressed.saturating_add(buf.len() as u64);
+            if actual_uncompressed > MAX_OTA_UNCOMPRESSED_BYTES {
+                return Err("ota zip uncompressed size exceeds 256 MiB limit".to_string());
+            }
 
             if rel == Path::new("bin/fluxui") {
                 binary_arch = Some(validate_elf_header(&buf)?);
@@ -818,7 +863,8 @@ pub fn read_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Result<
         let _ = f.seek(SeekFrom::Start(len - read_len));
     }
     let mut buf = Vec::with_capacity(read_len as usize);
-    f.read_to_end(&mut buf)
+    f.take(max_bytes as u64)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("read log failed: {e}"))?;
     let text = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = text.lines().collect();
@@ -870,7 +916,7 @@ pub fn build_logs_zip(
                 let _ = f.seek(SeekFrom::Start(len - MAX_LOG_FILE_ZIP_BYTES));
             }
             let mut data = Vec::with_capacity(len.min(MAX_LOG_FILE_ZIP_BYTES) as usize);
-            if f.read_to_end(&mut data).is_err() {
+            if f.take(MAX_LOG_FILE_ZIP_BYTES).read_to_end(&mut data).is_err() {
                 continue;
             }
             let arc_name = format!("logs/{}", entry.id.replace(':', "_"));

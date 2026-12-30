@@ -286,10 +286,10 @@ media_type = "arcade"
 theme_color = "#FF40B9"
 led_color = "magenta"
 rom_dir = "flash"
-extensions = ["swf"]
+extensions = ["swf", "zip"]
 runner = "direct"
-# Note: ruffle-leafos is not installed on current Pocket AIS BaseOS / eMMC SYSTEM firmware
-core = "ruffle-leafos"
+# Native KMSDRM ruffle-pocketais-0.8.6 runs directly via baseos-launch-flash (no bridge required)
+core = "/usr/sbin/baseos-launch-flash"
 
 # --- M13: Extended classic platforms (verified against eMMC /usr/lib/libretro/*.so) ---
 

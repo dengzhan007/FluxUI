@@ -1249,16 +1249,6 @@ impl SdlVideo {
         Ok(t0.elapsed().as_millis() as u64)
     }
 
-    pub fn present_boot_crossfade(
-        &self,
-        from: &[u32],
-        to: &[u32],
-        duration_ms: u32,
-        smoothstep: bool,
-    ) -> Result<bool, String> {
-        self.present_boot_crossfade_opts(from, to, duration_ms, smoothstep, false)
-    }
-
     pub fn present_boot_crossfade_opts(
         &self,
         from: &[u32],
@@ -1994,16 +1984,6 @@ impl SdlVideo {
 
     pub fn preupload_boot_handoff(&self, _from: &[u32]) -> Result<u64, String> {
         Ok(0)
-    }
-
-    pub fn present_boot_crossfade(
-        &self,
-        _from: &[u32],
-        _to: &[u32],
-        _duration_ms: u32,
-        _smoothstep: bool,
-    ) -> Result<bool, String> {
-        Ok(false)
     }
 
     pub fn present_boot_crossfade_opts(
