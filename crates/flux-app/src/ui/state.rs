@@ -615,6 +615,7 @@ pub struct StartQuickModalState {
 impl StartQuickModalState {
     pub const VISIBLE_ROWS: usize = 7;
 
+    #[allow(dead_code)]
     pub fn new(platform: PlatformDef, game: Option<GameEntry>) -> Self {
         Self::new_with_bios(platform, game, false)
     }
