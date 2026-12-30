@@ -438,12 +438,13 @@ impl Canvas {
         canvas.rebuild_fallback_fonts();
         canvas.prewarm_boot_glyphs(extra_boot_text);
         eprintln!(
-            "FluxUI fonts: primary={} fallbacks={}",
+            "FluxUI fonts: primary={} fallbacks={} raster_threads={}",
             primary_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".to_string()),
-            canvas.fallback_fonts.len()
+            canvas.fallback_fonts.len(),
+            crate::canvas_mt::raster_thread_count()
         );
         canvas
     }
