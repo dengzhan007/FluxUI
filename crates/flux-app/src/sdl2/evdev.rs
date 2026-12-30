@@ -971,7 +971,10 @@ mod linux_impl {
                                     self.l2_active,
                                     self.trigger_digital,
                                 );
-                                if pressed && !self.l2_active {
+                                if pressed
+                                    && !self.l2_active
+                                    && !self.deferred_modifiers.contains(&super::HotkeyButton::L2)
+                                {
                                     out.push(InputAction::JumpPrev);
                                 }
                                 self.l2_active = pressed;
@@ -992,7 +995,10 @@ mod linux_impl {
                                     self.r2_active,
                                     self.trigger_digital,
                                 );
-                                if pressed && !self.r2_active {
+                                if pressed
+                                    && !self.r2_active
+                                    && !self.deferred_modifiers.contains(&super::HotkeyButton::R2)
+                                {
                                     out.push(InputAction::JumpNext);
                                 }
                                 self.r2_active = pressed;
@@ -1672,5 +1678,27 @@ mod tests {
             None
         );
         assert_eq!(tr.active_dir(), None);
+    }
+
+    #[test]
+    fn power_and_y_trackers_cancel_cleanly_on_combo() {
+        let t0 = Instant::now();
+        let mut p = PowerButtonTracker::default();
+        p.on_press(t0);
+        assert!(p.is_active());
+        p.cancel();
+        assert!(!p.is_active());
+        assert_eq!(p.poll(t0 + Duration::from_millis(1000)), None);
+        assert_eq!(p.on_release(t0 + Duration::from_millis(100)), None);
+
+        let mut y = YButtonTracker::default();
+        y.on_press(t0);
+        assert!(y.is_active());
+        assert!(y.hold_progress(t0 + Duration::from_millis(900)) > 0.4);
+        y.cancel();
+        assert!(!y.is_active());
+        assert_eq!(y.hold_progress(t0 + Duration::from_millis(900)), 0.0);
+        assert_eq!(y.poll(t0 + Duration::from_millis(1600)), None);
+        assert_eq!(y.on_release(t0 + Duration::from_millis(100)), None);
     }
 }
