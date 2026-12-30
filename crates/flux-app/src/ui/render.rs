@@ -208,17 +208,11 @@ fn render_frame_with_net_inner(
         // Keyed on `target_accent` (not interpolated `display_accent`) so page-turn transitions
         // hit the memcpy fast path on every frame and hold a steady 60 FPS on RK3562.
         if state.has_active_dynamic_bg_shader() {
-            canvas.clear_transparent();
+            // Single memset replaces clear_transparent() + full-screen alpha-blended fill_rect,
+            // avoiding 786k per-pixel blends every frame during dynamic-bg animations.
             let dim_alpha = (state.effective_dynamic_bg_dim() * 255.0).round() as u8;
-            if dim_alpha > 0 {
-                canvas.fill_rect(
-                    0,
-                    0,
-                    SCREEN_W as i32,
-                    SCREEN_H as i32,
-                    with_alpha(0x0000_0000, dim_alpha),
-                );
-            }
+            canvas.alpha_mode = true;
+            canvas.pixels.fill((dim_alpha as u32) << 24);
         } else if let Some(anim) = state.animated_bg.as_ref() {
             canvas.alpha_mode = false;
             let dim = state.effective_dynamic_bg_dim();
@@ -4568,11 +4562,6 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.stroke_round_rect(cx - 7, cy - 7, 14, 14, 7, color);
             canvas.fill_circle(cx, cy, 3, color);
         }
-        SysMenuItem::DynamicBg => {
-            canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 3, color);
-            canvas.fill_round_rect(cx - 5, cy - 3, 10, 2, 1, with_alpha(color, 190));
-            canvas.fill_round_rect(cx - 4, cy + 1, 8, 2, 1, color);
-        }
         SysMenuItem::Wallpaper | SysMenuItem::WallpaperDim => {
             canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
             canvas.fill_circle(cx - 3, cy - 2, 2, color);
@@ -5038,10 +5027,14 @@ fn sys_item_value_label(
         }
         SysMenuItem::ThemeSelect => format!("◀  {}  ▶", theme.name),
         SysMenuItem::AccentMode => format!("◀  {}  ▶", state.accent_mode_label()),
-        SysMenuItem::DynamicBg => format!("◀  {}  ▶", state.dynamic_bg_label()),
         SysMenuItem::Wallpaper => format!("◀  {}  ▶", state.wallpaper_label()),
         SysMenuItem::WallpaperDim => {
-            let pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
+            let dim = if state.has_active_dynamic_bg_shader() {
+                state.effective_dynamic_bg_dim()
+            } else {
+                state.user_prefs.effective_wallpaper_dim()
+            };
+            let pct = (dim * 100.0).round() as u8;
             format!("◀  {}%  ▶", pct)
         }
         SysMenuItem::CoverPresentation => {

@@ -452,13 +452,10 @@ pub fn resolve_effective_perf_profile_for_game(
             PerfProfile::Performance => PerfProfile::Performance,
             _ => PerfProfile::Balanced,
         },
-        PerfContext::MenuAnim => {
-            if global == PerfProfile::Max {
-                PerfProfile::Max
-            } else {
-                PerfProfile::Performance
-            }
-        }
+        // Short-lived menu interaction/page-switch burst (~1000ms): pin CPU/GPU/DMC to Max
+        // immediately so GPU dynamic backgrounds (e.g. `waves`) + page-turn animations never
+        // stall waiting for `schedutil` / `simple_ondemand` frequency ramp-up.
+        PerfContext::MenuAnim => PerfProfile::Max,
         PerfContext::InGame => {
             if let Some(gov) = game_override.filter(|&p| p != PerfProfile::Auto) {
                 gov
@@ -1373,22 +1370,19 @@ mod tests {
             PerfProfile::Performance
         );
 
-        // Short-lived menu animation boost: lifts Auto/PowerSave/Balanced/Performance to Performance; keeps Max
+        // Short-lived menu animation boost: pins CPU/GPU/DMC to Max for zero ramp-lag under dynamic backgrounds
         for global in [
             PerfProfile::Auto,
             PerfProfile::PowerSave,
             PerfProfile::Balanced,
             PerfProfile::Performance,
+            PerfProfile::Max,
         ] {
             assert_eq!(
                 resolve_effective_perf_profile(global, None, PerfContext::MenuAnim),
-                PerfProfile::Performance
+                PerfProfile::Max
             );
         }
-        assert_eq!(
-            resolve_effective_perf_profile(PerfProfile::Max, None, PerfContext::MenuAnim),
-            PerfProfile::Max
-        );
     }
 
     #[test]

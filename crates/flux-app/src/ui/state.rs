@@ -1977,10 +1977,15 @@ impl AppState {
     }
 
     pub fn adjust_wallpaper_dim(&mut self, delta: f32) {
-        let cur = self.user_prefs.effective_wallpaper_dim();
+        let cur = if self.has_active_dynamic_bg_shader() {
+            self.effective_dynamic_bg_dim()
+        } else {
+            self.user_prefs.effective_wallpaper_dim()
+        };
         let next = ((cur + delta) * 100.0).round() / 100.0;
         self.user_prefs.wallpaper_dim = Some(next.clamp(0.0, 0.85));
         self.bg_cache.clear();
+        self.modal_backdrop = None;
         self.save_user_prefs();
     }
 
@@ -2242,15 +2247,20 @@ impl AppState {
         }
     }
 
-    /// Cycle bezel selection for the active platform: 自动 -> 关闭 -> each `.png` in `Bezels/<platform_id>/`.
+    /// Cycle bezel selection for the active platform under its current AspectMode:
+    /// 自动 -> 关闭 -> each `.png` in `Bezels/{integer,fit}/<platform_id>/`.
     pub fn cycle_platform_bezel(&mut self, dir: i8) -> String {
         let Some(pid) = self.active_platform_id() else {
             return "自动".to_string();
         };
+        let aspect_mode = flux_libretro::AspectMode::from_str_lossy(
+            self.user_prefs.effective_aspect_mode_str(&pid),
+        );
         let mut options: Vec<Option<String>> = vec![None, Some("off".to_string())];
-        for fname in super::ingame::discover_platform_bezels(
+        for fname in super::ingame::discover_platform_bezels_for_aspect(
             &super::ingame::default_bezels_dir(),
             &pid,
+            aspect_mode,
         ) {
             options.push(Some(fname));
         }
@@ -2692,21 +2702,6 @@ impl AppState {
         flux_mod::BgShaderPreset::Aurora
     }
 
-    pub fn cycle_dynamic_bg(&mut self, dir: i8) -> &'static str {
-        let next = self.effective_dynamic_bg_shader().cycle(dir as i32);
-        self.user_prefs.dynamic_bg_shader = Some(next);
-        let now = Instant::now();
-        self.dynamic_bg_epoch = now;
-        self.dynamic_bg_last_tick = now;
-        self.modal_backdrop = None;
-        self.save_user_prefs();
-        next.label()
-    }
-
-    pub fn dynamic_bg_label(&self) -> &'static str {
-        self.effective_dynamic_bg_shader().label()
-    }
-
     /// Returns `true` when a GPU dynamic background shader is active
     /// and global animations are not disabled (`AnimationSpeed::Off`).
     pub fn has_active_dynamic_bg_shader(&self) -> bool {
@@ -2714,9 +2709,13 @@ impl AppState {
             && self.effective_dynamic_bg_shader().is_active()
     }
 
-    /// Darkening veil opacity (`0.0..=0.9`) applied over animated backgrounds for UI contrast.
+    /// Darkening veil opacity (`0.0..=0.85`) applied over animated backgrounds for UI contrast.
+    /// Honors explicit user `wallpaper_dim` when configured, falling back to theme default dim.
     pub fn effective_dynamic_bg_dim(&self) -> f32 {
-        self.theme().effective_background().effective_dim()
+        self.user_prefs
+            .wallpaper_dim
+            .unwrap_or_else(|| self.theme().effective_background().effective_dim())
+            .clamp(0.0, 0.85)
     }
 
     /// Build GLES2 uniform snapshot for the active dynamic background shader at `now`.
@@ -3320,20 +3319,41 @@ impl AppState {
         }
     }
 
+    /// Unified background selector cycling seamlessly across:
+    /// `[Dynamic shaders (5 presets), Static built-in obsidian ribbon, Custom wallpapers...]`.
+    /// Eliminates hidden mutual exclusion between dynamic shader and static wallpaper settings.
     pub fn cycle_wallpaper(&mut self, dir: i8) -> String {
+        const DYNAMIC_PRESETS: [flux_mod::BgShaderPreset; 5] = [
+            flux_mod::BgShaderPreset::Aurora,
+            flux_mod::BgShaderPreset::Grid,
+            flux_mod::BgShaderPreset::Starfield,
+            flux_mod::BgShaderPreset::Waves,
+            flux_mod::BgShaderPreset::Crt,
+        ];
         self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
-        let total = self.wallpapers.len() + 1;
-        let cur_idx = self
-            .user_prefs
-            .wallpaper
-            .as_deref()
-            .and_then(|cur| {
-                self.wallpapers.iter().position(|p| {
-                    p.file_name().and_then(|n| n.to_str()) == Some(cur) || p.to_string_lossy() == cur
+        let dyn_count = DYNAMIC_PRESETS.len();
+        let static_builtin_idx = dyn_count;
+        let total = dyn_count + 1 + self.wallpapers.len();
+
+        let cur_idx = if self.has_active_dynamic_bg_shader() {
+            let active = self.effective_dynamic_bg_shader();
+            DYNAMIC_PRESETS
+                .iter()
+                .position(|&p| p == active)
+                .unwrap_or(0)
+        } else if let Some(cur) = self.user_prefs.wallpaper.as_deref() {
+            self.wallpapers
+                .iter()
+                .position(|p| {
+                    p.file_name().and_then(|n| n.to_str()) == Some(cur)
+                        || p.to_string_lossy() == cur
                 })
-            })
-            .map(|i| i + 1)
-            .unwrap_or(0);
+                .map(|i| static_builtin_idx + 1 + i)
+                .unwrap_or(static_builtin_idx)
+        } else {
+            static_builtin_idx
+        };
+
         let next_idx = if dir < 0 {
             if cur_idx == 0 {
                 total - 1
@@ -3343,17 +3363,25 @@ impl AppState {
         } else {
             (cur_idx + 1) % total
         };
-        self.user_prefs.wallpaper = if next_idx == 0 {
-            None
+
+        if next_idx < dyn_count {
+            self.user_prefs.dynamic_bg_shader = Some(DYNAMIC_PRESETS[next_idx]);
+            self.user_prefs.wallpaper = None;
+            let now = Instant::now();
+            self.dynamic_bg_epoch = now;
+            self.dynamic_bg_last_tick = now;
+        } else if next_idx == static_builtin_idx {
+            self.user_prefs.dynamic_bg_shader = Some(flux_mod::BgShaderPreset::None);
+            self.user_prefs.wallpaper = None;
         } else {
-            self.wallpapers[next_idx - 1]
+            self.user_prefs.dynamic_bg_shader = Some(flux_mod::BgShaderPreset::None);
+            self.user_prefs.wallpaper = self.wallpapers[next_idx - static_builtin_idx - 1]
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|s| s.to_string())
-        };
-        if next_idx != 0 {
-            self.user_prefs.dynamic_bg_shader = None;
+                .map(|s| s.to_string());
         }
+
+        self.bg_cache.clear();
         self.modal_backdrop = None;
         self.save_user_prefs();
         self.refresh_wallpaper();
@@ -3361,6 +3389,12 @@ impl AppState {
     }
 
     pub fn wallpaper_label(&self) -> String {
+        if self.has_active_dynamic_bg_shader() {
+            return format!("动态 · {}", self.effective_dynamic_bg_shader().label());
+        }
+        if self.animated_bg.is_some() {
+            return "动态 · 主题动图".to_string();
+        }
         let plat_id = self.active_library().map(|l| l.platform.id.as_str());
         if let Some(pid) = plat_id {
             if let Some(wp) = self.user_prefs.platform_wallpapers.get(pid) {
@@ -3369,16 +3403,19 @@ impl AppState {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or(wp);
-                    return format!("{name} (平台专属)");
+                    return format!("图片 · {name} (平台专属)");
                 }
             }
         }
-        self.user_prefs
+        if let Some(name) = self
+            .user_prefs
             .wallpaper
             .as_deref()
             .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
-            .unwrap_or("内置深空光带")
-            .to_string()
+        {
+            return format!("图片 · {name}");
+        }
+        "静态 · 内置深空光带".to_string()
     }
 
     pub fn toggle_led_color_source(&mut self) -> LedColorSource {
@@ -4424,9 +4461,19 @@ mod tests {
 
     #[test]
     fn default_wallpaper_loads_automatically_when_no_custom_set() {
-        let state = AppState::new_for_snapshot(test_catalog());
+        let mut state = AppState::new_for_snapshot(test_catalog());
         assert!(state.wallpaper_image.is_some());
-        assert_eq!(state.wallpaper_label(), "内置深空光带");
+        // Default background is Aurora dynamic shader (WYSIWYG label)
+        let aurora_lbl = format!("动态 · {}", flux_mod::BgShaderPreset::Aurora.label());
+        assert_eq!(state.wallpaper_label(), aurora_lbl);
+        // Cycling backwards once wraps cleanly to static built-in wallpaper without Aurora re-activating
+        let lbl = state.cycle_wallpaper(-1);
+        assert_eq!(lbl, "静态 · 内置深空光带");
+        assert_eq!(state.effective_dynamic_bg_shader(), flux_mod::BgShaderPreset::None);
+        assert!(!state.has_active_dynamic_bg_shader());
+        // Cycling forwards returns to Aurora
+        assert_eq!(state.cycle_wallpaper(1), aurora_lbl);
+        assert!(state.has_active_dynamic_bg_shader());
     }
 
     #[test]
