@@ -25,9 +25,9 @@ use flux_mod::{
     BUILTIN_ALT_CORE_MOD_ID,
     discover_wallpapers,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,6 +855,10 @@ pub struct AppState {
     pub disc_select: Option<DiscSelectState>,
     pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
+    cover_tx: Option<Sender<PathBuf>>,
+    cover_rx: Option<Receiver<(PathBuf, Option<DecodedImage>)>>,
+    cover_pending: HashSet<PathBuf>,
+    pub sync_cover_decode: bool,
     pub platform_icons_dir: PathBuf,
     pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
     pub theme_asset_cache: HashMap<String, Option<DecodedImage>>,
@@ -1168,6 +1172,10 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            cover_tx: None,
+            cover_rx: None,
+            cover_pending: HashSet::new(),
+            sync_cover_decode: false,
             platform_icons_dir,
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
@@ -1387,6 +1395,10 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            cover_tx: None,
+            cover_rx: None,
+            cover_pending: HashSet::new(),
+            sync_cover_decode: true,
             platform_icons_dir: PathBuf::from("/mnt/sdcard/PlatformIcons"),
             platform_icon_cache: HashMap::new(),
             theme_asset_cache: HashMap::new(),
@@ -3513,6 +3525,7 @@ impl AppState {
             self.virtual_platform_filter = None;
         }
         self.cover_cache.clear();
+        self.cover_pending.clear();
         self.platform_icon_cache.clear();
         self.theme_asset_cache.clear();
         self.theme_phase2_warmed = false;
@@ -3639,14 +3652,86 @@ impl AppState {
         }
     }
 
+    fn ensure_cover_worker(&mut self) {
+        if self.cover_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<PathBuf>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<(PathBuf, Option<DecodedImage>)>();
+        if std::thread::Builder::new()
+            .name("fluxui-cover".into())
+            .spawn(move || {
+                while let Ok(path) = req_rx.recv() {
+                    let decoded = load_image(&path).map(|img| img.downscale_max_dim(400));
+                    if res_tx.send((path, decoded)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .is_ok()
+        {
+            self.cover_tx = Some(req_tx);
+            self.cover_rx = Some(res_rx);
+        }
+    }
+
+    /// Drain background-decoded cover images into `cover_cache` without blocking the UI thread.
+    /// Returns `true` when at least one new cover image arrived and the UI should redraw.
+    pub fn poll_async_covers(&mut self) -> bool {
+        let mut any_loaded = false;
+        let mut finished = Vec::new();
+        if let Some(rx) = self.cover_rx.as_ref() {
+            while let Ok(item) = rx.try_recv() {
+                finished.push(item);
+            }
+        }
+        for (path, decoded) in finished {
+            self.cover_pending.remove(&path);
+            if decoded.is_some() {
+                any_loaded = true;
+            }
+            self.cover_cache.insert(path, decoded);
+        }
+        if any_loaded {
+            self.cover_fade = if self.effective_anim_speed() == AnimationSpeed::Off {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        any_loaded
+    }
+
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {
-        if !self.cover_cache.contains_key(path) {
+        if self.cover_cache.contains_key(path) {
+            return self.cover_cache.get(path).and_then(|o| o.as_ref());
+        }
+        let force_sync = self.sync_cover_decode
+            || std::env::var_os("FLUXUI_SYNC_COVERS").is_some_and(|v| v == "1");
+        if force_sync {
             self.cover_cache.insert(
                 path.to_path_buf(),
                 load_image(path).map(|img| img.downscale_max_dim(400)),
             );
+            return self.cover_cache.get(path).and_then(|o| o.as_ref());
         }
-        self.cover_cache.get(path).and_then(|o| o.as_ref())
+        if !self.cover_pending.contains(path) {
+            self.ensure_cover_worker();
+            if let Some(tx) = self.cover_tx.as_ref() {
+                let owned = path.to_path_buf();
+                if tx.send(owned.clone()).is_ok() {
+                    self.cover_pending.insert(owned);
+                    return None;
+                }
+            }
+            // Fallback to sync only if spawning the worker thread failed.
+            self.cover_cache.insert(
+                path.to_path_buf(),
+                load_image(path).map(|img| img.downscale_max_dim(400)),
+            );
+            return self.cover_cache.get(path).and_then(|o| o.as_ref());
+        }
+        None
     }
 
     /// Load and cache an arbitrary PNG/JPG asset relative to the active theme directory.
@@ -3953,7 +4038,7 @@ pub fn visible_selected_row(state: &AppState) -> usize {
         .as_ref()
         .and_then(|l| l.primary_list_window_size())
         .unwrap_or_else(|| state.theme().visible_rows.clamp(4, 6));
-    let total = state.active_browse_items().len();
+    let total = state.active_browse_len();
     if total > 0 {
         let (start, _) = visible_window(total, state.game_idx, visible);
         state.game_idx.saturating_sub(start)
