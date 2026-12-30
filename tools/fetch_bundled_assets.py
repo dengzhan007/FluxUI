@@ -103,9 +103,7 @@ ROCKNIX_BEZELS_RAW_BASE = "https://raw.githubusercontent.com/AveyondFly/bezels/m
 
 # Native 1024x768 bezels inside bezels_1024x768.zip: (fluxui_platform_id, zip_member)
 ROCKNIX_ZIP_BEZELS: list[tuple[str, str]] = [
-    ("gb", "gb/default.png"),
     ("gbc", "gbc/default.png"),
-    ("gba", "gba/default.png"),
     ("ngp", "ngp/default.png"),
     ("nds", "nds/bg_vertical.png"),
     ("fc", "nes/default.png"),
@@ -115,9 +113,8 @@ ROCKNIX_ZIP_BEZELS: list[tuple[str, str]] = [
 ]
 
 # 4:3 bezels from other folders in AveyondFly/bezels scaled cleanly to 1024x768
-ROCKNIX_SCALED_BEZELS: list[tuple[str, str]] = [
-    ("psp", "bezels_640x480/psp/default.png"),
-]
+# (gb/gba/psp ROCKNIX bezels pruned in v5; covered by curated community sets below)
+ROCKNIX_SCALED_BEZELS: list[tuple[str, str]] = []
 
 # AspectFit (full-screen aspect-preserved) target viewports on 1024x768 for non-4:3 handhelds.
 # 4:3 consoles (fc, sfc) intentionally omit fit/*.png so AspectFit renders uncropped full-screen.
@@ -210,8 +207,8 @@ COMMUNITY_BEZELS: list[tuple[str, str, str, str, str, tuple[int, int] | None, bo
     ("fit", "gba", "krutz_vanilla", NEXTUI_BASE, "GBA/768p/KrutzOtrem/aspect/Aspect - Vanilla - Blank.png", None, False),
     ("fit", "gba", "krutz_deep_space", NEXTUI_BASE, "GBA/768p/KrutzOtrem/aspect/Aspect - Deep Space - Blank.png", None, False),
     ("fit", "gba", "krutz_pearly_gate", NEXTUI_BASE, "GBA/768p/KrutzOtrem/aspect/Aspect - Pearly Gate - Blank.png", None, False),
-    ("fit", "gba", "mugwomp_gba", MUGWOMP_BASE, "GBA/GBA_logo_centered_1024x768.png", (1024, 683), False),
-    ("fit", "gba", "mugwomp_gba_sp", MUGWOMP_BASE, "GBA/GBA_SP_1024x768.png", (1024, 683), False),
+    ("fit", "gba", "mugwomp_gba", MUGWOMP_BASE, "GBA/GBA_logo_centered_1024x768.png", None, False),
+    ("fit", "gba", "mugwomp_gba_sp", MUGWOMP_BASE, "GBA/GBA_SP_1024x768.png", None, False),
 
     # --- GG (integer: 5x 800x720, fit: 853x768) ---
     ("integer", "gg", "krutz_deep_space", NEXTUI_BASE, "GG/768p/KrutzOtrem/native/Native - Deep Space - Blank.png", None, True),
@@ -619,7 +616,7 @@ def main() -> int:
     if not args.skip_icons and icon_ok < 38:
         print(f"ERROR: too few platform icons fetched ({icon_ok})", file=sys.stderr)
         return 1
-    if rocknix_ok < 8:
+    if rocknix_ok < 6:
         print(f"ERROR: too few ROCKNIX bezels fetched ({rocknix_ok})", file=sys.stderr)
         return 1
     if community_ok < 105:
