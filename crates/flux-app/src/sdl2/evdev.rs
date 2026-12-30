@@ -481,6 +481,7 @@ mod linux_impl {
         nav_repeat: super::NavRepeatTracker,
         power_tracker: super::PowerButtonTracker,
         y_tracker: super::YButtonTracker,
+        deferred_modifiers: Vec<super::HotkeyButton>,
     }
 
     impl EvdevDevice {
@@ -605,6 +606,7 @@ mod linux_impl {
                     nav_repeat: super::NavRepeatTracker::default(),
                     power_tracker: super::PowerButtonTracker::default(),
                     y_tracker: super::YButtonTracker::default(),
+                    deferred_modifiers: flux_mod::HotkeyConfig::default().modifiers,
                 });
             }
             devs
@@ -670,6 +672,41 @@ mod linux_impl {
                 super::HotkeyButton::Left => self.held.dpad_left,
                 super::HotkeyButton::Right => self.held.dpad_right,
             }
+        }
+
+        pub fn set_deferred_modifiers(&mut self, modifiers: &[super::HotkeyButton]) {
+            self.deferred_modifiers = modifiers.to_vec();
+        }
+
+        pub fn power_held(&self) -> bool {
+            self.power_tracker.is_active()
+        }
+
+        pub fn cancel_power_tracker(&mut self) {
+            self.power_tracker.cancel();
+        }
+
+        pub fn cancel_y_tracker(&mut self) {
+            self.y_tracker.cancel();
+        }
+
+        fn is_deferred_code(&self, code: u16) -> bool {
+            let btn = match code {
+                BTN_MODE => super::HotkeyButton::Home,
+                BTN_SELECT => super::HotkeyButton::Select,
+                BTN_TRIGGER_HAPPY1 | KEY_BACK => super::HotkeyButton::Back,
+                BTN_START => super::HotkeyButton::Start,
+                BTN_EAST => super::HotkeyButton::A,
+                BTN_SOUTH => super::HotkeyButton::B,
+                BTN_NORTH => super::HotkeyButton::X,
+                BTN_WEST => super::HotkeyButton::Y,
+                BTN_TL => super::HotkeyButton::L1,
+                BTN_TR => super::HotkeyButton::R1,
+                BTN_TL2 => super::HotkeyButton::L2,
+                BTN_TR2 => super::HotkeyButton::R2,
+                _ => return false,
+            };
+            btn == super::HotkeyButton::Home || self.deferred_modifiers.contains(&btn)
         }
 
         pub fn y_hold_progress(&self) -> f32 {
@@ -777,23 +814,47 @@ mod linux_impl {
                             }
                             _ => {}
                         }
+                        if ev.value == 1 {
+                            if ev.code != KEY_POWER && self.power_tracker.is_active() {
+                                self.power_tracker.cancel();
+                            }
+                            if ev.code != BTN_WEST && self.y_tracker.is_active() {
+                                self.y_tracker.cancel();
+                            }
+                        }
                         if ev.value == 1 || ev.value == 2 {
+                            let deferred = self.is_deferred_code(ev.code);
                             match ev.code {
-                                BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
-                                BTN_SOUTH if ev.value == 1 => out.push(InputAction::Back),
-                                BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
+                                BTN_EAST if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::Confirm)
+                                }
+                                BTN_SOUTH if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::Back)
+                                }
+                                BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 && !deferred => {
                                     out.push(InputAction::Menu)
                                 }
-                                // BTN_MODE (HOME) short-press is emitted on release in SdlVideo::poll_actions
-                                // when not consumed by a HOME + Vol+/Vol- brightness combo.
-                                BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
-                                // BTN_SELECT (ToggleFavorite) is emitted in SdlVideo::poll_actions
-                                // so SELECT + Vol+/Vol- can adjust brightness without toggling favorite.
-                                BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
-                                BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
-                                BTN_TL2 if ev.value == 1 => out.push(InputAction::JumpPrev),
-                                BTN_TR2 if ev.value == 1 => out.push(InputAction::JumpNext),
-                                BTN_START if ev.value == 1 => out.push(InputAction::Exit),
+                                // BTN_MODE (HOME) and any configured hotkey modifier emit their
+                                // tap action on release in SdlVideo::poll_actions unless consumed
+                                // by a combo.
+                                BTN_NORTH if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::ToggleTheme)
+                                }
+                                BTN_TL if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::PrevCat)
+                                }
+                                BTN_TR if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::NextCat)
+                                }
+                                BTN_TL2 if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::JumpPrev)
+                                }
+                                BTN_TR2 if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::JumpNext)
+                                }
+                                BTN_START if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::Exit)
+                                }
                                 KEY_VOLUMEDOWN => out.push(InputAction::VolumeDown),
                                 KEY_VOLUMEUP => out.push(InputAction::VolumeUp),
                                 _ => {}
