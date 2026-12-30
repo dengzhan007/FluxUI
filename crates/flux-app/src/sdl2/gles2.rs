@@ -3179,12 +3179,13 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                 (self.gl.uniform_1f)(dbg.loc_intensity, bg.intensity);
             }
             if dbg.loc_color_a >= 0 {
+                let dim_keep = (1.0 - bg.dim).clamp(0.05, 1.0);
                 (self.gl.uniform_4f)(
                     dbg.loc_color_a,
                     bg.color_a[0],
                     bg.color_a[1],
                     bg.color_a[2],
-                    1.0,
+                    dim_keep,
                 );
             }
             if dbg.loc_color_b >= 0 {
