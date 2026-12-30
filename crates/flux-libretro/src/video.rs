@@ -594,14 +594,32 @@ pub fn compute_dest_rect_with_align(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return (0, 0, 0, 0);
     }
+    let auto_hole = match (align, bezel_hole) {
+        (ViewportAlign::Auto, Some(hole)) if hole.canvas_w == dst_w && hole.canvas_h == dst_h => {
+            Some(hole)
+        }
+        _ => None,
+    };
+
     let (mut x, mut y, w, h) = match mode {
         AspectMode::Full => return (0, 0, dst_w, dst_h),
         AspectMode::Integer => compute_integer_rect(src_w, src_h, dst_w, dst_h),
-        AspectMode::AspectFit => compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h),
+        AspectMode::AspectFit => {
+            if let Some(hole) = auto_hole {
+                let (hx, hy, hw, hh) =
+                    compute_aspect_fit_rect(src_w, src_h, aspect_ratio, hole.w, hole.h);
+                return (hole.x + hx, hole.y + hy, hw, hh);
+            }
+            compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h)
+        }
         AspectMode::SmartInteger => {
             let scale = (dst_w / src_w).min(dst_h / src_h);
             if scale >= 2 && (src_w * scale * 4 >= dst_w * 3 || src_h * scale * 4 >= dst_h * 3) {
                 compute_integer_rect(src_w, src_h, dst_w, dst_h)
+            } else if let Some(hole) = auto_hole {
+                let (hx, hy, hw, hh) =
+                    compute_aspect_fit_rect(src_w, src_h, aspect_ratio, hole.w, hole.h);
+                return (hole.x + hx, hole.y + hy, hw, hh);
             } else {
                 compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h)
             }
@@ -955,6 +973,12 @@ mod tests {
             240, 160, 1.5, 1024, 768, AspectMode::Integer, ViewportAlign::Auto, Some(hole),
         );
         assert_eq!(snapped, (32, 20, 960, 640));
+
+        // AspectFit + Auto fits inside the bezel hole without overflowing/clipping
+        let fit_in_hole = compute_dest_rect_with_align(
+            240, 160, 1.5, 1024, 768, AspectMode::AspectFit, ViewportAlign::Auto, Some(hole),
+        );
+        assert_eq!(fit_in_hole, (32, 20, 960, 640));
 
         // Top(16) mode shifts GBA AspectFit to y=16 (leaving 69px chin at bottom)
         let top_fit = compute_dest_rect_with_align(
