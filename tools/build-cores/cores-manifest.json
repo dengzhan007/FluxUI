@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "packs": {
+    "modern": {
+      "id": "fluxui-modern-cores",
+      "name": "FluxUI Modern Cores Pack (aarch64)",
+      "version": "1.0.0",
+      "description": "Modern high-efficiency libretro cores (aarch64 / Cortex-A53 / GLIBC <= 2.39) installed as a safe opt-in Core Mod (priority = 0) so existing eMMC defaults stay untouched until selected."
+    },
+    "override": {
+      "id": "fluxui-override-cores",
+      "name": "FluxUI GLIBC 2.39 Override Cores (aarch64)",
+      "version": "1.0.0",
+      "description": "Pocket AIS GLIBC <= 2.39 TF-card override cores for /mnt/sdcard/Cores/ (FBNeo, Mupen64Plus-Next GLES3/GLES2, ParaLLEl N64, YabaSanshiro, PPSSPP). Note: PPSSPP system assets stay in ppsspp-libretro-aarch64.zip."
+    }
+  },
+  "cores": [
+    {
+      "id": "modern-arq-gba",
+      "name": "arqGBA · AArch64 重编译高速",
+      "so_file": "arq_gba_libretro.so",
+      "artifact": "arq-gba-libretro-aarch64",
+      "platforms": ["gba", "gb", "gbc"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/Arqulation/arqGBA",
+      "notes": "Full AArch64 recompiler + NEON renderer + built-in open-source BIOS (GPL-2.0-or-later)."
+    },
+    {
+      "id": "modern-gpsp",
+      "name": "gpSP · 极速动态重编译",
+      "so_file": "gpsp_libretro.so",
+      "artifact": "gpsp-libretro-aarch64",
+      "platforms": ["gba"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/libretro/gpsp",
+      "notes": "AArch64 dynarec core replacing stock 32-bit ELFCLASS32 eMMC gpsp_libretro.so."
+    },
+    {
+      "id": "modern-mgba",
+      "name": "mGBA · 现代精准兼容",
+      "so_file": "mgba_libretro.so",
+      "artifact": "mgba-libretro-aarch64",
+      "platforms": ["gba", "gb", "gbc"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/libretro/mgba",
+      "notes": "Modern upstream mGBA built for RK3562 Cortex-A53."
+    },
+    {
+      "id": "modern-snes9x",
+      "name": "Snes9x · 现代主流",
+      "so_file": "snes9x_libretro.so",
+      "artifact": "snes9x-libretro-aarch64",
+      "platforms": ["sfc"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/libretro/snes9x",
+      "notes": "Current upstream Snes9x core (opt-in; preserves snes9x2010 default until verified on-device)."
+    },
+    {
+      "id": "modern-genesis-plus-gx",
+      "name": "Genesis Plus GX · 现代精准",
+      "so_file": "genesis_plus_gx_libretro.so",
+      "artifact": "genesis-plus-gx-libretro-aarch64",
+      "platforms": ["md", "segacd", "gg", "sms", "sg1000"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/libretro/Genesis-Plus-GX",
+      "notes": "Covers Mega Drive, Sega CD, Game Gear, Master System, and SG-1000."
+    },
+    {
+      "id": "modern-pcsx-rearmed",
+      "name": "PCSX ReARMed · ari64/NEON",
+      "so_file": "pcsx_rearmed_libretro.so",
+      "artifact": "pcsx-rearmed-libretro-aarch64",
+      "platforms": ["ps1"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/libretro/pcsx_rearmed",
+      "notes": "Built with DYNAREC=ari64 and BUILTIN_GPU=neon for RK3562 Cortex-A53."
+    },
+    {
+      "id": "modern-gambatte",
+      "name": "Gambatte · 现代 GB/GBC",
+      "so_file": "gambatte_libretro.so",
+      "artifact": "gambatte-libretro-aarch64",
+      "platforms": ["gb", "gbc"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/libretro/gambatte-libretro",
+      "notes": "Accurate RGB565 GB/GBC core."
+    },
+    {
+      "id": "modern-mame2003-plus",
+      "name": "MAME 2003-Plus · 街机扩充",
+      "so_file": "mame2003_plus_libretro.so",
+      "artifact": "mame2003-plus-libretro-aarch64",
+      "platforms": ["mame"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "modern",
+      "dest_mode": "mod",
+      "upstream": "https://github.com/libretro/mame2003-plus-libretro",
+      "notes": "Opt-in MAME 2003-Plus (keeps fbalpha2012 default for Cave/ddonpach compatibility)."
+    },
+    {
+      "id": "override-fbneo",
+      "name": "FinalBurn Neo (GLIBC 2.39)",
+      "so_file": "fbneo_libretro.so",
+      "artifact": "fbneo-libretro-aarch64",
+      "platforms": ["fbneo", "neogeo", "cps1", "cps2", "cps3"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "override",
+      "dest_mode": "cores",
+      "upstream": "https://github.com/libretro/FBNeo",
+      "notes": "TF-card GLIBC 2.39 override for /mnt/sdcard/Cores/fbneo_libretro.so."
+    },
+    {
+      "id": "override-mupen64plus-next",
+      "name": "Mupen64Plus-Next GLES3 (GLIBC 2.39)",
+      "so_file": "mupen64plus_next_libretro.so",
+      "artifact": "mupen64plus-next-libretro-aarch64",
+      "platforms": ["n64"],
+      "runner": "retroarch",
+      "priority": 0,
+      "pack_group": "override",
+      "dest_mode": "cores",
+      "upstream": "https://github.com/libretro/mupen64plus-libretro-nx",
+      "notes": "TF-card GLIBC 2.39 override for /mnt/sdcard/Cores/mupen64plus_next_libretro.so."
+    },
+    {
+      "id": "override-mupen64plus-next-gles2",
+      "name": "Mupen64Plus-Next GLES2 (GLIBC 2.39)",
+      "so_file": "mupen64plus_next_gles2_libretro.so",
+      "artifact": "mupen64plus-next-gles2-libretro-aarch64",
+      "platforms": ["n64"],
+      "runner": "retroarch",
+      "priority": 0,
+      "pack_group": "override",
+      "dest_mode": "cores",
+      "upstream": "https://github.com/libretro/mupen64plus-libretro-nx",
+      "notes": "GLES2 variant renamed from mupen64plus_next_libretro.so to avoid clobbering GLES3."
+    },
+    {
+      "id": "override-parallel-n64",
+      "name": "ParaLLEl N64 GLES2 (GLIBC 2.39)",
+      "so_file": "parallel_n64_libretro.so",
+      "artifact": "parallel-n64-libretro-aarch64",
+      "platforms": ["n64"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "override",
+      "dest_mode": "cores",
+      "upstream": "https://github.com/libretro/parallel-n64",
+      "notes": "TF-card GLIBC 2.39 override for /mnt/sdcard/Cores/parallel_n64_libretro.so."
+    },
+    {
+      "id": "override-yabasanshiro",
+      "name": "YabaSanshiro GLES3 (GLIBC 2.39)",
+      "so_file": "yabasanshiro_libretro.so",
+      "artifact": "yabasanshiro-libretro-aarch64",
+      "platforms": ["ss"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "override",
+      "dest_mode": "cores",
+      "upstream": "https://github.com/libretro/yabause",
+      "notes": "TF-card GLIBC 2.39 override for /mnt/sdcard/Cores/yabasanshiro_libretro.so."
+    },
+    {
+      "id": "override-ppsspp",
+      "name": "PPSSPP GLES2/3 (GLIBC 2.39)",
+      "so_file": "ppsspp_libretro.so",
+      "artifact": "ppsspp-libretro-aarch64",
+      "platforms": ["psp"],
+      "runner": "direct",
+      "priority": 0,
+      "pack_group": "override",
+      "dest_mode": "cores",
+      "upstream": "https://github.com/hrydgard/ppsspp",
+      "notes": "TF-card GLIBC 2.39 override for /mnt/sdcard/Cores/ppsspp_libretro.so (copy system/PPSSPP/ separately)."
+    }
+  ]
+}
