@@ -714,25 +714,46 @@ impl OsdAnim {
     }
 }
 
-/// linkSlot-aligned `START` quick modal on the main screen:
-/// switches core, platform/game perf mode, (for 3D platforms) platform/game render scale,
-/// cloud sync profile/method, sync scope, or triggers manual sync (`A` / `Y`).
+/// Dynamic row kind inside the `START` quick modal (current platform / current game overrides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartQuickItem {
+    Core,
+    PlatformPerf,
+    GamePerf,
+    PlatformRenderScale,
+    GameRenderScale,
+    PlatformFan,
+    PlatformBezel,
+    PlatformBios,
+    ManualCloudSync,
+}
+
+/// Handheld `START` quick modal on the main screen:
+/// pure "current platform / current game" override hub plus direct manual cloud sync trigger.
 #[derive(Debug, Clone)]
 pub struct StartQuickModalState {
     pub platform: PlatformDef,
     pub game: Option<GameEntry>,
-    /// Row index within the dynamic list (6 items on 2D platforms, 8 items on 3D scalable platforms).
+    pub show_bios: bool,
     pub selected_idx: usize,
+    pub scroll: usize,
 }
 
 impl StartQuickModalState {
-    pub const BASE_ITEM_COUNT: usize = 6;
+    pub const VISIBLE_ROWS: usize = 7;
 
+    #[allow(dead_code)]
     pub fn new(platform: PlatformDef, game: Option<GameEntry>) -> Self {
+        Self::new_with_bios(platform, game, false)
+    }
+
+    pub fn new_with_bios(platform: PlatformDef, game: Option<GameEntry>, show_bios: bool) -> Self {
         Self {
             platform,
             game,
+            show_bios,
             selected_idx: 0,
+            scroll: 0,
         }
     }
 
@@ -740,11 +761,47 @@ impl StartQuickModalState {
         flux_mod::platform_supports_render_scale(&self.platform.id)
     }
 
-    pub fn item_count(&self) -> usize {
+    pub fn items(&self) -> Vec<StartQuickItem> {
+        let mut items = vec![
+            StartQuickItem::Core,
+            StartQuickItem::PlatformPerf,
+            StartQuickItem::GamePerf,
+        ];
         if self.has_render_scale() {
-            Self::BASE_ITEM_COUNT + 2
-        } else {
-            Self::BASE_ITEM_COUNT
+            items.push(StartQuickItem::PlatformRenderScale);
+            items.push(StartQuickItem::GameRenderScale);
+        }
+        items.push(StartQuickItem::PlatformFan);
+        items.push(StartQuickItem::PlatformBezel);
+        if self.show_bios {
+            items.push(StartQuickItem::PlatformBios);
+        }
+        items.push(StartQuickItem::ManualCloudSync);
+        items
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.items().len()
+    }
+
+    pub fn selected_item(&self) -> StartQuickItem {
+        let items = self.items();
+        items
+            .get(self.selected_idx)
+            .copied()
+            .unwrap_or(StartQuickItem::Core)
+    }
+
+    pub fn ensure_visible(&mut self, visible_rows: usize) {
+        let rows = visible_rows.max(1);
+        if self.selected_idx < self.scroll {
+            self.scroll = self.selected_idx;
+        } else if self.selected_idx >= self.scroll + rows {
+            self.scroll = self.selected_idx + 1 - rows;
+        }
+        let max_scroll = self.item_count().saturating_sub(rows);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
         }
     }
 
@@ -755,10 +812,12 @@ impl StartQuickModalState {
         } else {
             self.selected_idx - 1
         };
+        self.ensure_visible(Self::VISIBLE_ROWS);
     }
 
     pub fn move_down(&mut self) {
         self.selected_idx = (self.selected_idx + 1) % self.item_count();
+        self.ensure_visible(Self::VISIBLE_ROWS);
     }
 }
 
@@ -2387,10 +2446,16 @@ impl AppState {
     }
 
     /// Display label for the currently selected platform's bezel preference.
+    #[allow(dead_code)]
     pub fn active_platform_bezel_label(&self) -> String {
         let Some(pid) = self.active_platform_id() else {
             return "自动".to_string();
         };
+        self.platform_bezel_label_for(&pid)
+    }
+
+    pub fn platform_bezel_label_for(&self, platform_id: &str) -> String {
+        let pid = platform_id.trim().to_ascii_lowercase();
         match self.user_prefs.effective_platform_bezel(&pid) {
             None => "自动".to_string(),
             Some("off") => "关闭".to_string(),
@@ -2404,10 +2469,16 @@ impl AppState {
 
     /// Cycle bezel selection for the active platform under its current AspectMode:
     /// 自动 -> 关闭 -> each `.png` in `Bezels/{integer,fit}/<platform_id>/`.
+    #[allow(dead_code)]
     pub fn cycle_platform_bezel(&mut self, dir: i8) -> String {
         let Some(pid) = self.active_platform_id() else {
             return "自动".to_string();
         };
+        self.cycle_platform_bezel_for(&pid, dir)
+    }
+
+    pub fn cycle_platform_bezel_for(&mut self, platform_id: &str, dir: i8) -> String {
+        let pid = platform_id.trim().to_ascii_lowercase();
         let aspect_mode = flux_libretro::AspectMode::from_str_lossy(
             self.user_prefs.effective_aspect_mode_str(&pid),
         );
@@ -2444,7 +2515,7 @@ impl AppState {
             }
         }
         self.save_user_prefs();
-        self.active_platform_bezel_label()
+        self.platform_bezel_label_for(&pid)
     }
 
     pub fn toggle_bios_boot_anim(&mut self) -> bool {
@@ -2453,10 +2524,24 @@ impl AppState {
         self.user_prefs.bios_boot_anim
     }
 
+    pub fn platform_supports_bios_option(&self, platform_id: &str) -> bool {
+        let pid = platform_id.trim().to_ascii_lowercase();
+        let bios_dir = flux_core::resolve_bios_dir_from_games(&self.games_dir);
+        let report = flux_core::inspect_platform_bios(&bios_dir, &pid);
+        report.supports_boot_anim
+            || !flux_core::discover_boot_anim_bios_files(&bios_dir, &pid).is_empty()
+    }
+
+    #[allow(dead_code)]
     pub fn platform_bios_file_label(&self) -> String {
         let Some(pid) = self.active_platform_id() else {
             return "默认 / 自动".to_string();
         };
+        self.platform_bios_file_label_for(&pid)
+    }
+
+    pub fn platform_bios_file_label_for(&self, platform_id: &str) -> String {
+        let pid = platform_id.trim().to_ascii_lowercase();
         match self.user_prefs.effective_platform_bios_file(&pid) {
             Some(rel) => rel.to_string(),
             None => "默认 / 自动".to_string(),
@@ -2464,10 +2549,16 @@ impl AppState {
     }
 
     /// Cycle preferred BIOS file for the active platform: 默认 / 自动 -> installed candidate BIOS files.
+    #[allow(dead_code)]
     pub fn cycle_platform_bios_file(&mut self, dir: i8) -> String {
         let Some(pid) = self.active_platform_id() else {
             return "默认 / 自动".to_string();
         };
+        self.cycle_platform_bios_file_for(&pid, dir)
+    }
+
+    pub fn cycle_platform_bios_file_for(&mut self, platform_id: &str, dir: i8) -> String {
+        let pid = platform_id.trim().to_ascii_lowercase();
         let bios_dir = flux_core::resolve_bios_dir_from_games(&self.games_dir);
         let mut options: Vec<Option<String>> = vec![None];
         for rel in flux_core::discover_boot_anim_bios_files(&bios_dir, &pid) {
@@ -2498,7 +2589,166 @@ impl AppState {
             }
         }
         self.save_user_prefs();
-        self.platform_bios_file_label()
+        self.platform_bios_file_label_for(&pid)
+    }
+
+    pub fn sys_menu_visibility(&self, bt_available: bool) -> super::menu::SysMenuVisibility {
+        let has_custom_wallpaper = self.has_active_dynamic_bg_shader()
+            || self.animated_bg.is_some()
+            || self
+                .user_prefs
+                .wallpaper
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .active_library()
+                .and_then(|l| self.user_prefs.platform_wallpapers.get(&l.platform.id))
+                .is_some_and(|s| !s.trim().is_empty());
+        super::menu::SysMenuVisibility {
+            bt_available,
+            has_custom_wallpaper,
+            bezel_enabled: self.user_prefs.bezel_enabled,
+            cloud_enabled: self.cloud_config.enabled,
+            led_enabled: self.user_prefs.led_enabled,
+            led_effect_disabled: self.is_led_effect_disabled(),
+            led_color_source_disabled: self.is_led_color_source_disabled(),
+            led_custom_color_disabled: self.is_led_custom_color_disabled(),
+        }
+    }
+
+    pub fn rewind_mode_label(&self) -> &'static str {
+        match self.user_prefs.rewind_mode {
+            flux_mod::RewindMode::Auto => "自动 (2D 开 / 3D 关)",
+            flux_mod::RewindMode::On => "始终开启",
+            flux_mod::RewindMode::Off => "关闭",
+        }
+    }
+
+    pub fn cycle_rewind_mode(&mut self, dir: i8) -> flux_mod::RewindMode {
+        const ORDER: [flux_mod::RewindMode; 3] = [
+            flux_mod::RewindMode::Auto,
+            flux_mod::RewindMode::On,
+            flux_mod::RewindMode::Off,
+        ];
+        let cur = ORDER
+            .iter()
+            .position(|&m| m == self.user_prefs.rewind_mode)
+            .unwrap_or(0);
+        let next = if dir < 0 {
+            if cur == 0 {
+                ORDER.len() - 1
+            } else {
+                cur - 1
+            }
+        } else {
+            (cur + 1) % ORDER.len()
+        };
+        self.user_prefs.rewind_mode = ORDER[next];
+        self.save_user_prefs();
+        self.user_prefs.rewind_mode
+    }
+
+    fn fan_mode_cycle_order() -> [flux_mod::fan::FanMode; 7] {
+        [
+            flux_mod::fan::FanMode::Auto,
+            flux_mod::fan::FanMode::FollowPerf,
+            flux_mod::fan::FanMode::Quiet,
+            flux_mod::fan::FanMode::Balanced,
+            flux_mod::fan::FanMode::Performance,
+            flux_mod::fan::FanMode::Turbo,
+            flux_mod::fan::FanMode::Off,
+        ]
+    }
+
+    pub fn global_fan_mode_label(&self) -> String {
+        if let Some(ref pid) = self.user_prefs.fan.active_preset_id {
+            if let Some(p) = self.user_prefs.fan.custom_presets.iter().find(|p| p.id == *pid) {
+                return format!("预设: {}", p.name);
+            }
+        }
+        self.user_prefs.fan.mode.label().to_string()
+    }
+
+    pub fn cycle_global_fan_mode(&mut self, dir: i8) -> flux_mod::fan::FanMode {
+        let order = Self::fan_mode_cycle_order();
+        let cur = order
+            .iter()
+            .position(|&m| m == self.user_prefs.fan.mode)
+            .unwrap_or(0);
+        let next = if dir < 0 {
+            if cur == 0 {
+                order.len() - 1
+            } else {
+                cur - 1
+            }
+        } else {
+            (cur + 1) % order.len()
+        };
+        self.user_prefs.fan.active_preset_id = None;
+        self.user_prefs.fan.mode = order[next];
+        self.save_user_prefs();
+        order[next]
+    }
+
+    pub fn platform_fan_mode_label(&self, platform_id: &str) -> String {
+        let pid = platform_id.trim().to_ascii_lowercase();
+        let Some(raw) = self.user_prefs.fan.platform_modes.get(&pid) else {
+            return "跟随全局".to_string();
+        };
+        if let Some(preset_id) = raw.strip_prefix("preset:") {
+            if let Some(p) = self
+                .user_prefs
+                .fan
+                .custom_presets
+                .iter()
+                .find(|p| p.id == preset_id)
+            {
+                return format!("预设: {}", p.name);
+            }
+        }
+        flux_mod::fan::FanMode::from_str_id(raw)
+            .map(|m| m.label().to_string())
+            .unwrap_or_else(|| raw.clone())
+    }
+
+    pub fn cycle_platform_fan_mode(&mut self, platform_id: &str, dir: i8) -> String {
+        let pid = platform_id.trim().to_ascii_lowercase();
+        let mut options: Vec<Option<&'static str>> = vec![None];
+        for m in Self::fan_mode_cycle_order() {
+            options.push(Some(m.as_str()));
+        }
+        let cur = self
+            .user_prefs
+            .fan
+            .platform_modes
+            .get(&pid)
+            .map(|s| s.as_str());
+        let cur_idx = options
+            .iter()
+            .position(|o| *o == cur)
+            .unwrap_or(0);
+        let next_idx = if dir < 0 {
+            if cur_idx == 0 {
+                options.len() - 1
+            } else {
+                cur_idx - 1
+            }
+        } else {
+            (cur_idx + 1) % options.len()
+        };
+        match options[next_idx] {
+            None => {
+                self.user_prefs.fan.platform_modes.remove(&pid);
+            }
+            Some(sel) => {
+                self.user_prefs
+                    .fan
+                    .platform_modes
+                    .insert(pid.clone(), sel.to_string());
+            }
+        }
+        self.save_user_prefs();
+        self.platform_fan_mode_label(&pid)
     }
 
     pub fn adjust_brightness(&mut self, delta: i8) {
@@ -4661,18 +4911,27 @@ mod tests {
         let gba = state.catalog.platforms[0].clone();
         let mut m = StartQuickModalState::new(gba, None);
         assert_eq!(m.selected_idx, 0);
+        assert_eq!(m.item_count(), 6);
+        assert_eq!(m.selected_item(), StartQuickItem::Core);
         m.move_up();
-        assert_eq!(m.selected_idx, StartQuickModalState::BASE_ITEM_COUNT - 1);
+        assert_eq!(m.selected_idx, 5);
+        assert_eq!(m.selected_item(), StartQuickItem::ManualCloudSync);
         m.move_down();
         assert_eq!(m.selected_idx, 0);
 
         let mut dc = state.catalog.platforms[0].clone();
         dc.id = "dc".to_string();
-        let mut mdc = StartQuickModalState::new(dc, None);
+        let mut mdc = StartQuickModalState::new_with_bios(dc, None, true);
         assert!(mdc.has_render_scale());
-        assert_eq!(mdc.item_count(), StartQuickModalState::BASE_ITEM_COUNT + 2);
+        assert_eq!(mdc.item_count(), 9);
+        assert_eq!(mdc.scroll, 0);
         mdc.move_up();
-        assert_eq!(mdc.selected_idx, StartQuickModalState::BASE_ITEM_COUNT + 1);
+        assert_eq!(mdc.selected_idx, 8);
+        assert_eq!(mdc.selected_item(), StartQuickItem::ManualCloudSync);
+        assert_eq!(mdc.scroll, 2);
+        mdc.move_down();
+        assert_eq!(mdc.selected_idx, 0);
+        assert_eq!(mdc.scroll, 0);
     }
 
     #[test]
