@@ -4562,11 +4562,6 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.stroke_round_rect(cx - 7, cy - 7, 14, 14, 7, color);
             canvas.fill_circle(cx, cy, 3, color);
         }
-        SysMenuItem::DynamicBg => {
-            canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 3, color);
-            canvas.fill_round_rect(cx - 5, cy - 3, 10, 2, 1, with_alpha(color, 190));
-            canvas.fill_round_rect(cx - 4, cy + 1, 8, 2, 1, color);
-        }
         SysMenuItem::Wallpaper | SysMenuItem::WallpaperDim => {
             canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 2, color);
             canvas.fill_circle(cx - 3, cy - 2, 2, color);
@@ -5032,10 +5027,14 @@ fn sys_item_value_label(
         }
         SysMenuItem::ThemeSelect => format!("◀  {}  ▶", theme.name),
         SysMenuItem::AccentMode => format!("◀  {}  ▶", state.accent_mode_label()),
-        SysMenuItem::DynamicBg => format!("◀  {}  ▶", state.dynamic_bg_label()),
         SysMenuItem::Wallpaper => format!("◀  {}  ▶", state.wallpaper_label()),
         SysMenuItem::WallpaperDim => {
-            let pct = (state.user_prefs.effective_wallpaper_dim() * 100.0).round() as u8;
+            let dim = if state.has_active_dynamic_bg_shader() {
+                state.effective_dynamic_bg_dim()
+            } else {
+                state.user_prefs.effective_wallpaper_dim()
+            };
+            let pct = (dim * 100.0).round() as u8;
             format!("◀  {}%  ▶", pct)
         }
         SysMenuItem::CoverPresentation => {
