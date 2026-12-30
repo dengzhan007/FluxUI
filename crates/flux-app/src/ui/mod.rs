@@ -3153,9 +3153,25 @@ pub fn run_ui(
                                         }
                                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                     } else {
+                                        let was_enabled = state.user_prefs.led_enabled;
                                         state.adjust_led_brightness(dir);
-                                        led.set_user_brightness(state.user_prefs.effective_led_brightness());
-                                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                        let now_enabled = state.user_prefs.led_enabled;
+                                        if now_enabled != was_enabled {
+                                            led.set_enabled(now_enabled);
+                                            if now_enabled {
+                                                led.set_user_brightness(
+                                                    state.user_prefs.effective_led_brightness(),
+                                                );
+                                                let lcol = state.active_led_color().to_string();
+                                                led_state.sync_now(&led, &lcol);
+                                            }
+                                            trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                        } else if now_enabled {
+                                            led.set_user_brightness(
+                                                state.user_prefs.effective_led_brightness(),
+                                            );
+                                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                                        }
                                     }
                                 }
                                 SysMenuItem::LedBgmMode => {
@@ -4692,12 +4708,16 @@ fn launch_game_now_opts(
     let play_start = Instant::now();
     let bezel_png = if state.user_prefs.bezel_enabled {
         let mod_root = state.themes[state.theme_idx].root_dir.as_deref();
-        ingame::find_bezel_path(
+        let aspect_mode = AspectMode::from_str_lossy(
+            state.user_prefs.effective_aspect_mode_str(&platform.id),
+        );
+        ingame::find_bezel_path_for_aspect(
             &ingame::default_bezels_dir(),
             mod_root,
             &platform.id,
             &game.rom_path,
             state.user_prefs.effective_platform_bezel(&platform.id),
+            aspect_mode,
         )
     } else {
         None
