@@ -372,12 +372,18 @@ fn render_frame_with_net_inner(
         let content_h = 632;
 
         let is_virtual = state.is_virtual_tab();
-        let browse_items = state.active_browse_items();
-        let active_lib = state.active_library().cloned();
+        let browse_len = state.active_browse_len();
+        let active_lib_meta = state.active_library().map(|lib| {
+            (
+                lib.platform.name.clone(),
+                lib.platform.rom_dir.clone(),
+                lib.games.len(),
+            )
+        });
         let filtered_count = state.filtered_libraries().len();
         let green_live = 0xFF22_C55E;
 
-        if is_virtual || active_lib.is_some() {
+        if is_virtual || active_lib_meta.is_some() {
             let title_sz = theme.scaled_font(38);
             let idx_sz = theme.scaled_font(22);
             let sub_sz = theme.scaled_font(21);
@@ -390,29 +396,28 @@ fn render_frame_with_net_inner(
                 if let Some(fp) = state.virtual_filter_platform() {
                     let short = grid_short_name(&fp.name);
                     let title = format!("{base_title} · {short}");
-                    let sub = format!("{} 款游戏 · 按 B 显示全部", browse_items.len());
-                    (title, format!("{:02} 款", browse_items.len()), sub)
+                    let sub = format!("{browse_len} 款游戏 · 按 B 显示全部");
+                    (title, format!("{browse_len:02} 款"), sub)
                 } else {
-                    let sub = format!("{} 款游戏 · 跨平台视图 · Y 筛选平台", browse_items.len());
-                    (base_title.to_string(), format!("{:02} 款", browse_items.len()), sub)
+                    let sub = format!("{browse_len} 款游戏 · 跨平台视图 · Y 筛选平台");
+                    (base_title.to_string(), format!("{browse_len:02} 款"), sub)
                 }
             } else {
-                let lib = active_lib.as_ref().unwrap();
+                let (plat_name, _, lib_games_len) = active_lib_meta.as_ref().unwrap();
                 let title = if let Some(folder) = state.current_folder.as_deref() {
-                    format!("{} / {}", lib.platform.name, folder)
+                    format!("{plat_name} / {folder}")
                 } else {
-                    lib.platform.name.clone()
+                    plat_name.clone()
                 };
                 let sub = if state.current_folder.is_some() {
                     format!(
-                        "{} 项 · B 返回上级 · {}",
-                        browse_items.len(),
+                        "{browse_len} 项 · B 返回上级 · {}",
                         state.user_prefs.browse_mode.label()
                     )
                 } else if state.user_prefs.browse_mode == BrowseMode::Folder {
-                    format!("{} 项 ({} 款)", browse_items.len(), lib.games.len())
+                    format!("{browse_len} 项 ({lib_games_len} 款)")
                 } else {
-                    format!("{} 款游戏", lib.games.len())
+                    format!("{lib_games_len} 款游戏")
                 };
                 (
                     title,
@@ -446,9 +451,10 @@ fn render_frame_with_net_inner(
             let visible = theme.visible_rows.clamp(4, 6);
             let list_y = content_y + 92;
             let row_h = ((content_h - 94) / visible as i32).clamp(74, 86);
-            let (start, end) = visible_window(browse_items.len(), state.game_idx, visible);
+            let (start, end) = visible_window(browse_len, state.game_idx, visible);
+            let browse_window = state.active_browse_window(start, end);
 
-            if browse_items.is_empty() && is_virtual {
+            if browse_len == 0 && is_virtual {
                 let empty_msg = match state.current_category() {
                     CategoryTab::Recent => "暂无游玩记录，启动任意游戏后自动记录",
                     CategoryTab::Favorite => "暂无收藏游戏，在列表按 SELECT 一键收藏",
@@ -465,7 +471,7 @@ fn render_frame_with_net_inner(
             }
 
             let has_wallpaper = state.wallpaper_image.is_some();
-            if !browse_items.is_empty() {
+            if browse_len > 0 {
                 let pill_y = list_y + (state.cursor_y_anim * row_h as f32).round() as i32;
                 let pill_h = row_h - 8;
                 if let Some((spec, img)) = theme
@@ -523,7 +529,7 @@ fn render_frame_with_net_inner(
                 };
                 let ty = ry + (row_h - 8 - font_sz as i32) / 2;
 
-                match &browse_items[idx] {
+                match &browse_window[slot] {
                     BrowseItem::Folder {
                         name, game_count, ..
                     } => {
@@ -616,7 +622,12 @@ fn render_frame_with_net_inner(
 
             if theme.show_media_stage {
                 let t_stage = timing.as_ref().map(|_| Instant::now());
-                match browse_items.get(state.game_idx).cloned() {
+                let selected_item = if state.game_idx >= start && state.game_idx < end {
+                    browse_window.get(state.game_idx - start).cloned()
+                } else {
+                    state.active_browse_item_at(state.game_idx)
+                };
+                match selected_item {
                     Some(BrowseItem::Folder {
                         name,
                         rel_path,
@@ -649,9 +660,9 @@ fn render_frame_with_net_inner(
                             cw - 56,
                             &name,
                         );
-                        let rom_dir_prefix = active_lib
+                        let rom_dir_prefix = active_lib_meta
                             .as_ref()
-                            .map(|l| l.platform.rom_dir.as_str())
+                            .map(|(_, rom_dir, _)| rom_dir.as_str())
                             .unwrap_or("");
                         let full_rel = if rom_dir_prefix.is_empty() {
                             rel_path
