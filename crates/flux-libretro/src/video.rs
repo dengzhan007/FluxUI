@@ -184,30 +184,28 @@ impl AspectMode {
 
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "integer" => Self::Integer,
+            "integer" | "smart_integer" => Self::Integer,
             "aspect_fit" | "fit" => Self::AspectFit,
             "full" => Self::Full,
-            _ => Self::SmartInteger,
+            _ => Self::Integer,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SmartInteger => "智能点对点",
-            Self::Integer => "整数缩放",
+            Self::SmartInteger | Self::Integer => "整数缩放",
             Self::AspectFit => "保持比例",
             Self::Full => "满屏",
         }
     }
 
     pub fn cycle(self, dir: i8) -> Self {
-        let all = [
-            Self::SmartInteger,
-            Self::Integer,
-            Self::AspectFit,
-            Self::Full,
-        ];
-        let idx = all.iter().position(|&m| m == self).unwrap_or(0);
+        let all = [Self::AspectFit, Self::Integer, Self::Full];
+        let canonical = match self {
+            Self::SmartInteger => Self::Integer,
+            other => other,
+        };
+        let idx = all.iter().position(|&m| m == canonical).unwrap_or(0);
         let next = if dir < 0 {
             if idx == 0 { all.len() - 1 } else { idx - 1 }
         } else {
@@ -594,32 +592,13 @@ pub fn compute_dest_rect_with_align(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return (0, 0, 0, 0);
     }
-    let auto_hole = match (align, bezel_hole) {
-        (ViewportAlign::Auto, Some(hole)) if hole.canvas_w == dst_w && hole.canvas_h == dst_h => {
-            Some(hole)
-        }
-        _ => None,
-    };
-
     let (mut x, mut y, w, h) = match mode {
         AspectMode::Full => return (0, 0, dst_w, dst_h),
-        AspectMode::Integer => compute_integer_rect(src_w, src_h, dst_w, dst_h),
-        AspectMode::AspectFit => {
-            if let Some(hole) = auto_hole {
-                let (hx, hy, hw, hh) =
-                    compute_aspect_fit_rect(src_w, src_h, aspect_ratio, hole.w, hole.h);
-                return (hole.x + hx, hole.y + hy, hw, hh);
-            }
-            compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h)
-        }
-        AspectMode::SmartInteger => {
+        AspectMode::AspectFit => compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h),
+        AspectMode::Integer | AspectMode::SmartInteger => {
             let scale = (dst_w / src_w).min(dst_h / src_h);
             if scale >= 2 && (src_w * scale * 4 >= dst_w * 3 || src_h * scale * 4 >= dst_h * 3) {
                 compute_integer_rect(src_w, src_h, dst_w, dst_h)
-            } else if let Some(hole) = auto_hole {
-                let (hx, hy, hw, hh) =
-                    compute_aspect_fit_rect(src_w, src_h, aspect_ratio, hole.w, hole.h);
-                return (hole.x + hx, hole.y + hy, hw, hh);
             } else {
                 compute_aspect_fit_rect(src_w, src_h, aspect_ratio, dst_w, dst_h)
             }
@@ -974,11 +953,23 @@ mod tests {
         );
         assert_eq!(snapped, (32, 20, 960, 640));
 
-        // AspectFit + Auto fits inside the bezel hole without overflowing/clipping
-        let fit_in_hole = compute_dest_rect_with_align(
-            240, 160, 1.5, 1024, 768, AspectMode::AspectFit, ViewportAlign::Auto, Some(hole),
+        // AspectFit always preserves full-screen aspect ratio (never shrunk into integer hole)
+        let fit_full_aspect = compute_dest_rect_with_align(
+            240, 160, 1.5, 1024, 768, AspectMode::AspectFit, ViewportAlign::Auto, None,
         );
-        assert_eq!(fit_in_hole, (32, 20, 960, 640));
+        assert_eq!(fit_full_aspect, (0, 42, 1024, 683));
+
+        // 4:3 console (FC/SFC) in AspectFit fills full 1024x768 screen
+        let fc_fit = compute_dest_rect_with_align(
+            256, 224, 4.0 / 3.0, 1024, 768, AspectMode::AspectFit, ViewportAlign::Auto, None,
+        );
+        assert_eq!(fc_fit, (0, 0, 1024, 768));
+
+        // AspectMode cycles cleanly across 3 modes: AspectFit -> Integer -> Full -> AspectFit
+        assert_eq!(AspectMode::AspectFit.cycle(1), AspectMode::Integer);
+        assert_eq!(AspectMode::Integer.cycle(1), AspectMode::Full);
+        assert_eq!(AspectMode::Full.cycle(1), AspectMode::AspectFit);
+        assert_eq!(AspectMode::SmartInteger.cycle(1), AspectMode::Full);
 
         // Top(16) mode shifts GBA AspectFit to y=16 (leaving 69px chin at bottom)
         let top_fit = compute_dest_rect_with_align(
