@@ -467,9 +467,10 @@ impl ThemeLayout {
         }
     }
 
-    /// Built-in architectural monograph theme (`unslop`):
-    /// calm 50/50 folio split on a strict 32px grid, zero ambient radial glow,
-    /// crisp 1px hairlines, left-bar index selection, and recessed museum artwork mat.
+    /// Built-in anti-slop architectural folio theme (`unslop`), informed by
+    /// Damir Sokolovsky's `heydamir/unslop` (CC BY 4.0, https://github.com/heydamir/unslop):
+    /// single warm neutral ramp, strict 4px grid, nested radii (`16 = 4 + 12`),
+    /// zero ambient glow/shader noise, CJK-friendly line heights, and single ease-out curve.
     pub fn unslop_preset() -> Self {
         Self {
             version: 1,
@@ -488,29 +489,29 @@ impl ThemeLayout {
                 ..ThemeBackground::default()
             }),
             elements: vec![
-                // 1. Top navigation plate + hairline + vermilion registration mark
+                // 1. Top navigation plate + hairline + accent registration mark
                 LayoutElement {
                     id: Some("top-plate".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(0, 0, 1024, 58),
+                    rect: LayoutRect::new(0, 0, 1024, 60),
                     z_index: 5,
                     fill: Some("#12110F".into()),
-                    alpha: 0.92,
+                    alpha: 0.96,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("top-rule".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(32, 58, 960, 1),
+                    rect: LayoutRect::new(32, 60, 960, 1),
                     z_index: 6,
                     fill: Some("divider".into()),
-                    alpha: 0.95,
+                    alpha: 1.0,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("top-mark".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(32, 57, 36, 3),
+                    rect: LayoutRect::new(32, 60, 32, 2),
                     z_index: 7,
                     fill: Some("accent".into()),
                     ..LayoutElement::default()
@@ -518,9 +519,9 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("cat-bar".into()),
                     kind: ElementKind::CategoryBar,
-                    rect: LayoutRect::new(32, 6, 680, 46),
+                    rect: LayoutRect::new(32, 8, 680, 44),
                     z_index: 15,
-                    font_size: Some(21),
+                    font_size: Some(20),
                     show_brand: true,
                     category_highlight: CategoryHighlightStyle::Underline,
                     ..LayoutElement::default()
@@ -528,66 +529,66 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("status-bar".into()),
                     kind: ElementKind::StatusBar,
-                    rect: LayoutRect::new(712, 6, 280, 46),
+                    rect: LayoutRect::new(712, 8, 280, 44),
                     z_index: 15,
-                    font_size: Some(19),
+                    font_size: Some(18),
                     ..LayoutElement::default()
                 },
-                // 2. Central architectural spine dividing index and exhibition stage
+                // 2. Central architectural spine dividing index and artwork stage
                 LayoutElement {
                     id: Some("center-spine".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(512, 78, 1, 610),
+                    rect: LayoutRect::new(512, 80, 1, 608),
                     z_index: 10,
                     fill: Some("divider".into()),
-                    alpha: 0.78,
+                    alpha: 0.92,
                     ..LayoutElement::default()
                 },
-                // 3. Left folio column: platform index header + divider + calm vertical list + colophon
+                // 3. Left folio column: meta index + CJK title + divider + 7-row vertical list + colophon
                 LayoutElement {
                     id: Some("folio-index".into()),
                     kind: ElementKind::Text,
-                    rect: LayoutRect::new(32, 76, 380, 20),
+                    rect: LayoutRect::new(32, 80, 380, 20),
                     z_index: 20,
-                    text: Some("NO. {platform_index} / {platform_count}  ·  {platform_upper}".into()),
-                    font_size: Some(13),
+                    text: Some("{platform_index} / {platform_count}  ·  {category}".into()),
+                    font_size: Some(15),
                     color: Some("muted".into()),
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("plat-title".into()),
                     kind: ElementKind::Text,
-                    rect: LayoutRect::new(32, 98, 412, 42),
+                    rect: LayoutRect::new(32, 100, 412, 44),
                     z_index: 20,
                     text: Some("{platform_name}".into()),
-                    font_size: Some(34),
+                    font_size: Some(32),
                     color: Some("text".into()),
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("plat-icon".into()),
                     kind: ElementKind::PlatformIcon,
-                    rect: LayoutRect::new(456, 86, 44, 44),
+                    rect: LayoutRect::new(456, 92, 44, 44),
                     z_index: 20,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("header-rule".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(32, 152, 468, 1),
+                    rect: LayoutRect::new(32, 156, 468, 1),
                     z_index: 12,
                     fill: Some("divider".into()),
-                    alpha: 0.85,
+                    alpha: 0.92,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("index-list".into()),
                     kind: ElementKind::GameList,
-                    rect: LayoutRect::new(32, 166, 468, 452),
+                    rect: LayoutRect::new(32, 168, 468, 448),
                     z_index: 25,
                     list_style: ListStyle::Vertical,
                     visible_rows: 7,
-                    radius: 2,
+                    radius: 8,
                     font_size: Some(21),
                     selected_font_size: Some(24),
                     selection_style: SelectionStyle::Bar,
@@ -605,18 +606,18 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("index-footer-rule".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(32, 628, 468, 1),
+                    rect: LayoutRect::new(32, 632, 468, 1),
                     z_index: 12,
                     fill: Some("divider".into()),
-                    alpha: 0.72,
+                    alpha: 0.84,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("index-counter".into()),
                     kind: ElementKind::Text,
-                    rect: LayoutRect::new(32, 642, 260, 26),
+                    rect: LayoutRect::new(32, 648, 260, 24),
                     z_index: 20,
-                    text: Some("{game_index} / {game_count}  ·  {category}".into()),
+                    text: Some("{game_index} / {game_count}".into()),
                     font_size: Some(15),
                     color: Some("muted".into()),
                     ..LayoutElement::default()
@@ -624,7 +625,7 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("theme-stamp".into()),
                     kind: ElementKind::Text,
-                    rect: LayoutRect::new(300, 642, 200, 26),
+                    rect: LayoutRect::new(300, 648, 200, 24),
                     z_index: 20,
                     text: Some("{theme_name}".into()),
                     font_size: Some(14),
@@ -632,30 +633,30 @@ impl ThemeLayout {
                     align: TextAlign::Right,
                     ..LayoutElement::default()
                 },
-                // 4. Right monograph column: recessed gallery mat + cover + colophon + metrics
+                // 4. Right artwork column: nested-radius mat (outer 16 = inner 4 + padding 12) + cover + caption + metrics
                 LayoutElement {
                     id: Some("exhibit-mat".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(524, 78, 468, 412),
+                    rect: LayoutRect::new(524, 80, 468, 408),
                     z_index: 12,
                     fill: Some("card".into()),
-                    stroke: Some("divider".into()),
-                    radius: 4,
-                    alpha: 0.88,
+                    stroke: Some("hairline".into()),
+                    radius: 16,
+                    alpha: 1.0,
                     shadow: false,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("media-stage".into()),
                     kind: ElementKind::MediaStage,
-                    rect: LayoutRect::new(544, 98, 428, 372),
+                    rect: LayoutRect::new(536, 92, 444, 384),
                     z_index: 25,
-                    radius: 2,
+                    radius: 4,
                     cover_mode: CoverMode::Auto,
                     show_suspended_badge: true,
                     enter: Some(ElementEnterAnim {
                         kind: ElementEnterKind::Fade,
-                        delay_ms: 20,
+                        delay_ms: 40,
                         duration_ms: 180,
                         distance_px: 0,
                     }),
@@ -664,7 +665,7 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("caption-mark".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(524, 512, 28, 3),
+                    rect: LayoutRect::new(524, 508, 28, 2),
                     z_index: 20,
                     fill: Some("accent".into()),
                     ..LayoutElement::default()
@@ -672,7 +673,7 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("game-title".into()),
                     kind: ElementKind::Text,
-                    rect: LayoutRect::new(524, 524, 468, 36),
+                    rect: LayoutRect::new(524, 520, 468, 36),
                     z_index: 25,
                     text: Some("{game_title}".into()),
                     font_size: Some(24),
@@ -683,26 +684,26 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("game-hw-spec".into()),
                     kind: ElementKind::Text,
-                    rect: LayoutRect::new(524, 562, 468, 24),
+                    rect: LayoutRect::new(524, 560, 468, 24),
                     z_index: 25,
                     text: Some("{platform_spec}".into()),
-                    font_size: Some(15),
+                    font_size: Some(16),
                     color: Some("muted".into()),
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("spec-rule".into()),
                     kind: ElementKind::Rect,
-                    rect: LayoutRect::new(524, 598, 468, 1),
+                    rect: LayoutRect::new(524, 600, 468, 1),
                     z_index: 12,
                     fill: Some("divider".into()),
-                    alpha: 0.72,
+                    alpha: 0.84,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
                     id: Some("spec-plate".into()),
                     kind: ElementKind::SpecPlate,
-                    rect: LayoutRect::new(524, 608, 468, 76),
+                    rect: LayoutRect::new(524, 612, 468, 76),
                     z_index: 25,
                     show_hardware_spec: false,
                     show_backdrop: false,
@@ -715,7 +716,7 @@ impl ThemeLayout {
                     rect: LayoutRect::new(0, 708, 1024, 60),
                     z_index: 30,
                     fill: Some("#12110F".into()),
-                    alpha: 0.92,
+                    alpha: 0.96,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
@@ -724,7 +725,7 @@ impl ThemeLayout {
                     rect: LayoutRect::new(32, 708, 960, 1),
                     z_index: 31,
                     fill: Some("divider".into()),
-                    alpha: 0.92,
+                    alpha: 1.0,
                     ..LayoutElement::default()
                 },
                 LayoutElement {
@@ -737,7 +738,7 @@ impl ThemeLayout {
                 LayoutElement {
                     id: Some("suspended-pill".into()),
                     kind: ElementKind::SuspendedPill,
-                    rect: LayoutRect::new(720, 718, 272, 40),
+                    rect: LayoutRect::new(720, 716, 272, 44),
                     z_index: 35,
                     ..LayoutElement::default()
                 },
@@ -1630,6 +1631,10 @@ align = "center"
         assert_eq!(preset.base_width, 1024);
         assert_eq!(preset.base_height, 768);
         assert!(!preset.ambient_glow);
+        assert_eq!(
+            preset.background.as_ref().map(|b| b.shader),
+            Some(BgShaderPreset::None)
+        );
         assert_eq!(preset.primary_list_style(), Some(ListStyle::Vertical));
         assert_eq!(preset.primary_list_window_size(), Some(7));
         let motion = preset.motion.expect("unslop defines motion");
@@ -1647,7 +1652,38 @@ align = "center"
                 el.id,
                 el.rect
             );
+            assert!(
+                el.idle.is_none() && el.focus.is_none(),
+                "element {:?} must not carry looping idle/focus motion",
+                el.id
+            );
+            assert!(
+                el.radius == 0 || el.radius >= 4,
+                "element {:?} radius {} violates nested-radius minimum (>= 4)",
+                el.id,
+                el.radius
+            );
+            let is_hairline_or_mark = el.rect.w <= 2 || el.rect.h <= 2;
+            assert!(el.rect.x % 4 == 0 && el.rect.y % 4 == 0, "element {:?} origin not on 4px grid: {:?}", el.id, el.rect);
+            if !is_hairline_or_mark {
+                assert!(
+                    el.rect.w % 4 == 0 && el.rect.h % 4 == 0,
+                    "element {:?} size not on 4px grid: {:?}",
+                    el.id,
+                    el.rect
+                );
+            }
         }
+        // Verify nested radius math: outer exhibit-mat (16) = inner media-stage (4) + padding (12)
+        let mat = preset.elements.iter().find(|e| e.id.as_deref() == Some("exhibit-mat")).unwrap();
+        let stage = preset.elements.iter().find(|e| e.id.as_deref() == Some("media-stage")).unwrap();
+        let pad_x = stage.rect.x - mat.rect.x;
+        let pad_y = stage.rect.y - mat.rect.y;
+        assert_eq!(pad_x, 12);
+        assert_eq!(pad_y, 12);
+        assert_eq!((mat.rect.x + mat.rect.w) - (stage.rect.x + stage.rect.w), 12);
+        assert_eq!((mat.rect.y + mat.rect.h) - (stage.rect.y + stage.rect.h), 12);
+        assert_eq!(mat.radius, stage.radius + pad_x);
     }
 
     #[test]

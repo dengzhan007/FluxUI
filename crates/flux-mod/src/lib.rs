@@ -1112,10 +1112,11 @@ impl ThemeScheme {
         }
     }
 
-    /// Built-in craft-driven architectural monograph theme (`unslop`):
-    /// warm mineral charcoal & bone-paper ink palette, terracotta hairline accent,
-    /// strict 50/50 folio composition, zero radial glow, restrained fade motion,
-    /// and cohesive overlay/OSD/dialog styling.
+    /// Built-in anti-slop theme (`unslop`), informed by Damir Sokolovsky's
+    /// `heydamir/unslop` (CC BY 4.0, https://github.com/heydamir/unslop):
+    /// single warm neutral ramp (`#12110F`..`#EFE9DE`), 3 text roles, 1 accent (`#D46A43`),
+    /// strict 4px grid, nested radii (`16 = 4 + 12`), zero radial glow or shader noise,
+    /// restrained fade motion, and cohesive overlay/OSD/dialog chrome.
     pub fn unslop() -> Self {
         let motion = ThemeMotion {
             page_transition: PageTransitionKind::Fade,
@@ -1127,24 +1128,24 @@ impl ThemeScheme {
         Self {
             id: "unslop".into(),
             name: "Atelier Unslop".into(),
-            author: "FluxUI".into(),
+            author: "FluxUI (after heydamir/unslop, CC BY 4.0)".into(),
             variant: ThemeVariant::Dark,
             bg_color: "#161513".into(),
-            bg_bottom: "#11100E".into(),
-            panel_color: "#1D1B18".into(),
-            surface_color: "#24211D".into(),
-            card_color: "#1A1815".into(),
-            text_primary: "#F1ECE3".into(),
-            text_muted: "#9A9285".into(),
+            bg_bottom: "#161513".into(),
+            panel_color: "#1C1A18".into(),
+            surface_color: "#262421".into(),
+            card_color: "#1C1A18".into(),
+            text_primary: "#EFE9DE".into(),
+            text_muted: "#8A847A".into(),
             accent_color: "#D46A43".into(),
-            badge_bg: "#2A2621".into(),
-            badge_text: "#E3DCD0".into(),
-            divider_color: "#2F2B25".into(),
+            badge_bg: "#262421".into(),
+            badge_text: "#AAA398".into(),
+            divider_color: "#2D2A26".into(),
             ambient_glow: 0.0,
-            shadow_strength: 0.22,
-            hairline_alpha: 0.10,
-            card_radius: 6,
-            item_radius: 4,
+            shadow_strength: 0.12,
+            hairline_alpha: 0.08,
+            card_radius: 16,
+            item_radius: 8,
             silhouette_style: SilhouetteStyle::Minimal,
             silhouette_shell_color: None,
             silhouette_label_color: None,
@@ -1167,36 +1168,36 @@ impl ThemeScheme {
             layout: Some(ThemeLayout::unslop_preset()),
             motion,
             overlay: OverlayTheme {
-                scrim_color: Some("#0C0B0A".into()),
+                scrim_color: Some("#12110F".into()),
                 scrim_alpha: Some(0.72),
-                toast_bg: Some("#1F1D19".into()),
-                toast_border: Some("#4A433A".into()),
-                toast_text: Some("#F1ECE3".into()),
-                toast_radius: Some(6),
+                toast_bg: Some("#1C1A18".into()),
+                toast_border: Some("#38342E".into()),
+                toast_text: Some("#EFE9DE".into()),
+                toast_radius: Some(8),
                 toast_y: Some(648),
                 toast_frame: None,
             },
             osd: OsdTheme {
                 position: OsdPosition::Top,
-                bg: Some("#1F1D19".into()),
-                track: Some("#2F2B25".into()),
+                bg: Some("#1C1A18".into()),
+                track: Some("#2D2A26".into()),
                 fill: Some("#D46A43".into()),
-                border: Some("#4A433A".into()),
-                text: Some("#F1ECE3".into()),
-                radius: Some(6),
+                border: Some("#38342E".into()),
+                text: Some("#EFE9DE".into()),
+                radius: Some(8),
                 width: Some(340),
                 height: Some(44),
                 frame: None,
             },
             dialog: DialogTheme {
-                bg: Some("#1B1916".into()),
-                surface: Some("#24211D".into()),
-                border: Some("#3E3830".into()),
-                divider: Some("#2F2B25".into()),
-                title_color: Some("#F1ECE3".into()),
-                text_color: Some("#DCD5C9".into()),
-                radius: Some(8),
-                shadow: Some(0.28),
+                bg: Some("#1C1A18".into()),
+                surface: Some("#262421".into()),
+                border: Some("#38342E".into()),
+                divider: Some("#2D2A26".into()),
+                title_color: Some("#EFE9DE".into()),
+                text_color: Some("#AAA398".into()),
+                radius: Some(16),
+                shadow: Some(0.18),
                 frame: None,
             },
             frames: ThemeFrames::default(),
@@ -3546,16 +3547,29 @@ rows = 2
 
         assert_eq!(parsed_scheme.id, builtin.id);
         assert_eq!(parsed_scheme.name, builtin.name);
+        assert_eq!(parsed_scheme.author, builtin.author);
         assert_eq!(parsed_scheme.bg_color, builtin.bg_color);
+        assert_eq!(parsed_scheme.bg_bottom, builtin.bg_bottom);
+        assert_eq!(parsed_scheme.panel_color, builtin.panel_color);
+        assert_eq!(parsed_scheme.surface_color, builtin.surface_color);
+        assert_eq!(parsed_scheme.card_color, builtin.card_color);
         assert_eq!(parsed_scheme.accent_color, builtin.accent_color);
         assert_eq!(parsed_scheme.text_primary, builtin.text_primary);
         assert_eq!(parsed_scheme.text_muted, builtin.text_muted);
+        assert_eq!(parsed_scheme.badge_bg, builtin.badge_bg);
+        assert_eq!(parsed_scheme.badge_text, builtin.badge_text);
+        assert_eq!(parsed_scheme.divider_color, builtin.divider_color);
         assert_eq!(parsed_scheme.ambient_glow, builtin.ambient_glow);
+        assert_eq!(parsed_scheme.shadow_strength, builtin.shadow_strength);
+        assert_eq!(parsed_scheme.hairline_alpha, builtin.hairline_alpha);
+        assert_eq!(parsed_scheme.card_radius, builtin.card_radius);
+        assert_eq!(parsed_scheme.item_radius, builtin.item_radius);
         assert_eq!(parsed_scheme.silhouette_style, builtin.silhouette_style);
         assert_eq!(parsed_scheme.motion, builtin.motion);
         assert_eq!(parsed_scheme.overlay, builtin.overlay);
         assert_eq!(parsed_scheme.osd, builtin.osd);
         assert_eq!(parsed_scheme.dialog, builtin.dialog);
+        assert_eq!(parsed_scheme.background, builtin.background);
         assert_eq!(Some(parsed_layout), builtin.layout);
     }
 

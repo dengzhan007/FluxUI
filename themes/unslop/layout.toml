@@ -1,5 +1,6 @@
 # FluxUI Declarative Layout — Atelier Unslop (1024×768 4:3 Pocket AIS)
-# Strict 32px outer margins, 24px central gutter, 50/50 architectural folio split.
+# Informed by `unslop` by Damir Sokolovsky (@heydamir, https://github.com/heydamir/unslop), CC BY 4.0.
+# Strict 4px grid, 32px outer margins, 24px central gutter, nested radii (outer 16 = inner 4 + pad 12).
 
 version = 1
 base_width = 1024
@@ -16,96 +17,96 @@ launch_transition = "auto"
 [background]
 shader = "none"
 
-# 1. Top navigation plate + hairline + vermilion registration mark
+# 1. Top navigation plate + hairline + accent registration mark
 [[elements]]
 id = "top-plate"
 type = "rect"
-rect = [0, 0, 1024, 58]
+rect = [0, 0, 1024, 60]
 z_index = 5
 fill = "#12110F"
-alpha = 0.92
+alpha = 0.96
 
 [[elements]]
 id = "top-rule"
 type = "rect"
-rect = [32, 58, 960, 1]
+rect = [32, 60, 960, 1]
 z_index = 6
 fill = "divider"
-alpha = 0.95
+alpha = 1.0
 
 [[elements]]
 id = "top-mark"
 type = "rect"
-rect = [32, 57, 36, 3]
+rect = [32, 60, 32, 2]
 z_index = 7
 fill = "accent"
 
 [[elements]]
 id = "cat-bar"
 type = "category_bar"
-rect = [32, 6, 680, 46]
+rect = [32, 8, 680, 44]
 z_index = 15
-font_size = 21
+font_size = 20
 show_brand = true
 category_highlight = "underline"
 
 [[elements]]
 id = "status-bar"
 type = "status_bar"
-rect = [712, 6, 280, 46]
+rect = [712, 8, 280, 44]
 z_index = 15
-font_size = 19
+font_size = 18
 
-# 2. Central architectural spine dividing index and exhibition stage
+# 2. Central architectural spine dividing index and artwork stage
 [[elements]]
 id = "center-spine"
 type = "rect"
-rect = [512, 78, 1, 610]
+rect = [512, 80, 1, 608]
 z_index = 10
 fill = "divider"
-alpha = 0.78
+alpha = 0.92
 
-# 3. Left folio column: platform index header + divider + calm vertical list + colophon
+# 3. Left folio column: meta index + CJK title + divider + 7-row vertical list + colophon
 [[elements]]
 id = "folio-index"
 type = "text"
-rect = [32, 76, 380, 20]
+rect = [32, 80, 380, 20]
 z_index = 20
-text = "NO. {platform_index} / {platform_count}  ·  {platform_upper}"
-font_size = 13
+text = "{platform_index} / {platform_count}  ·  {category}"
+font_size = 15
 color = "muted"
 
 [[elements]]
 id = "plat-title"
 type = "text"
-rect = [32, 98, 412, 42]
+rect = [32, 100, 412, 44]
 z_index = 20
 text = "{platform_name}"
-font_size = 34
+font_size = 32
 color = "text"
 
 [[elements]]
 id = "plat-icon"
 type = "platform_icon"
-rect = [456, 86, 44, 44]
+rect = [456, 92, 44, 44]
 z_index = 20
 
 [[elements]]
 id = "header-rule"
 type = "rect"
-rect = [32, 152, 468, 1]
+rect = [32, 156, 468, 1]
 z_index = 12
 fill = "divider"
-alpha = 0.85
+alpha = 0.92
 
 [[elements]]
 id = "index-list"
 type = "game_list"
-rect = [32, 166, 468, 452]
+rect = [32, 168, 468, 448]
 z_index = 25
 list_style = "vertical"
 visible_rows = 7
-radius = 2
+radius = 8
 font_size = 21
 selected_font_size = 24
 selection_style = "bar"
@@ -117,63 +118,63 @@ enter = { kind = "fade", delay_ms = 0, duration_ms = 160, distance_px = 0 }
 [[elements]]
 id = "index-footer-rule"
 type = "rect"
-rect = [32, 628, 468, 1]
+rect = [32, 632, 468, 1]
 z_index = 12
 fill = "divider"
-alpha = 0.72
+alpha = 0.84
 
 [[elements]]
 id = "index-counter"
 type = "text"
-rect = [32, 642, 260, 26]
+rect = [32, 648, 260, 24]
 z_index = 20
-text = "{game_index} / {game_count}  ·  {category}"
+text = "{game_index} / {game_count}"
 font_size = 15
 color = "muted"
 
 [[elements]]
 id = "theme-stamp"
 type = "text"
-rect = [300, 642, 200, 26]
+rect = [300, 648, 200, 24]
 z_index = 20
 text = "{theme_name}"
 font_size = 14
 color = "muted"
 align = "right"
 
-# 4. Right monograph column: recessed gallery mat + cover + colophon + metrics
+# 4. Right artwork column: nested-radius mat (outer 16 = inner 4 + padding 12) + cover + caption + metrics
 [[elements]]
 id = "exhibit-mat"
 type = "rect"
-rect = [524, 78, 468, 412]
+rect = [524, 80, 468, 408]
 z_index = 12
 fill = "card"
-stroke = "divider"
-radius = 4
-alpha = 0.88
+stroke = "hairline"
+radius = 16
+alpha = 1.0
 shadow = false
 
 [[elements]]
 id = "media-stage"
 type = "media_stage"
-rect = [544, 98, 428, 372]
+rect = [536, 92, 444, 384]
 z_index = 25
-radius = 2
+radius = 4
 cover_mode = "auto"
 show_suspended_badge = true
-enter = { kind = "fade", delay_ms = 20, duration_ms = 180, distance_px = 0 }
+enter = { kind = "fade", delay_ms = 40, duration_ms = 180, distance_px = 0 }
 
 [[elements]]
 id = "caption-mark"
 type = "rect"
-rect = [524, 512, 28, 3]
+rect = [524, 508, 28, 2]
 z_index = 20
 fill = "accent"
 
 [[elements]]
 id = "game-title"
 type = "text"
-rect = [524, 524, 468, 36]
+rect = [524, 520, 468, 36]
 z_index = 25
 text = "{game_title}"
 font_size = 24
@@ -183,24 +184,24 @@ marquee = true
 [[elements]]
 id = "game-hw-spec"
 type = "text"
-rect = [524, 562, 468, 24]
+rect = [524, 560, 468, 24]
 z_index = 25
 text = "{platform_spec}"
-font_size = 15
+font_size = 16
 color = "muted"
 
 [[elements]]
 id = "spec-rule"
 type = "rect"
-rect = [524, 598, 468, 1]
+rect = [524, 600, 468, 1]
 z_index = 12
 fill = "divider"
-alpha = 0.72
+alpha = 0.84
 
 [[elements]]
 id = "spec-plate"
 type = "spec_plate"
-rect = [524, 608, 468, 76]
+rect = [524, 612, 468, 76]
 z_index = 25
 show_hardware_spec = false
 show_backdrop = false
@@ -212,7 +213,7 @@ type = "rect"
 rect = [0, 708, 1024, 60]
 z_index = 30
 fill = "#12110F"
-alpha = 0.92
+alpha = 0.96
 
 [[elements]]
 id = "bottom-rule"
@@ -220,7 +221,7 @@ type = "rect"
 rect = [32, 708, 960, 1]
 z_index = 31
 fill = "divider"
-alpha = 0.92
+alpha = 1.0
 
 [[elements]]
 id = "key-hints"
@@ -231,5 +232,5 @@ z_index = 35
 [[elements]]
 id = "suspended-pill"
 type = "suspended_pill"
-rect = [720, 718, 272, 40]
+rect = [720, 716, 272, 44]
 z_index = 35

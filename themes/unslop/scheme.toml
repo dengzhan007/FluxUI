@@ -1,29 +1,33 @@
 # FluxUI Theme Pack — Atelier Unslop
-# Warm architectural charcoal & unbleached bone-paper ink palette, terracotta hairline accent,
-# calm 50/50 folio composition, restrained fade motion, and cohesive overlay/OSD/dialog styling.
+# Informed by `unslop` by Damir Sokolovsky (@heydamir, https://github.com/heydamir/unslop),
+# licensed under CC BY 4.0. Credit retained per CC BY 4.0 attribution terms.
+#
+# Single warm neutral ramp (#12110F..#EFE9DE), 3 text roles (#EFE9DE / #AAA398 / #8A847A),
+# 1 accent (#D46A43), hairline at 8%, strict 4px grid, nested radii (16 = 4 + 12),
+# zero ambient glow or shader noise so the game artwork is the single bright focal element.
 
 id = "unslop"
 name = "Atelier Unslop"
-author = "FluxUI"
+author = "FluxUI (after heydamir/unslop, CC BY 4.0)"
 variant = "dark"
 
 bg_color = "#161513"
-bg_bottom = "#11100E"
-panel_color = "#1D1B18"
-surface_color = "#24211D"
-card_color = "#1A1815"
-text_primary = "#F1ECE3"
-text_muted = "#9A9285"
+bg_bottom = "#161513"
+panel_color = "#1C1A18"
+surface_color = "#262421"
+card_color = "#1C1A18"
+text_primary = "#EFE9DE"
+text_muted = "#8A847A"
 accent_color = "#D46A43"
-badge_bg = "#2A2621"
-badge_text = "#E3DCD0"
-divider_color = "#2F2B25"
+badge_bg = "#262421"
+badge_text = "#AAA398"
+divider_color = "#2D2A26"
 
 ambient_glow = 0.0
-shadow_strength = 0.22
-hairline_alpha = 0.10
-card_radius = 6
-item_radius = 4
+shadow_strength = 0.12
+hairline_alpha = 0.08
+card_radius = 16
+item_radius = 8
 silhouette_style = "minimal"
 
 list_ratio = 0.50
@@ -45,31 +49,31 @@ cursor_glide = "smooth"
 launch_transition = "auto"
 
 [overlay]
-scrim_color = "#0C0B0A"
+scrim_color = "#12110F"
 scrim_alpha = 0.72
-toast_bg = "#1F1D19"
-toast_border = "#4A433A"
-toast_text = "#F1ECE3"
-toast_radius = 6
+toast_bg = "#1C1A18"
+toast_border = "#38342E"
+toast_text = "#EFE9DE"
+toast_radius = 8
 toast_y = 648
 
 [osd]
 position = "top"
-bg = "#1F1D19"
-track = "#2F2B25"
+bg = "#1C1A18"
+track = "#2D2A26"
 fill = "#D46A43"
-border = "#4A433A"
-text = "#F1ECE3"
-radius = 6
+border = "#38342E"
+text = "#EFE9DE"
+radius = 8
 width = 340
 height = 44
 
 [dialog]
-bg = "#1B1916"
-surface = "#24211D"
-border = "#3E3830"
-divider = "#2F2B25"
-title_color = "#F1ECE3"
-text_color = "#DCD5C9"
-radius = 8
-shadow = 0.28
+bg = "#1C1A18"
+surface = "#262421"
+border = "#38342E"
+divider = "#2D2A26"
+title_color = "#EFE9DE"
+text_color = "#AAA398"
+radius = 16
+shadow = 0.18
