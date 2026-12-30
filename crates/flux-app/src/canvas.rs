@@ -372,7 +372,16 @@ impl Canvas {
     /// Clear canvas to fully transparent (`0x0000_0000`) so a GPU dynamic background shader
     /// can render underneath alpha-composited UI elements.
     pub fn clear_transparent(&mut self) {
-        self.pixels.fill(0);
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            0,
+            SCREEN_H,
+            SCREEN_W * SCREEN_H,
+            |_sy0, _sy1, band| {
+                band.fill(0);
+            },
+        );
         self.alpha_mode = true;
     }
 
@@ -429,12 +438,13 @@ impl Canvas {
         canvas.rebuild_fallback_fonts();
         canvas.prewarm_boot_glyphs(extra_boot_text);
         eprintln!(
-            "FluxUI fonts: primary={} fallbacks={}",
+            "FluxUI fonts: primary={} fallbacks={} raster_threads={}",
             primary_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".to_string()),
-            canvas.fallback_fonts.len()
+            canvas.fallback_fonts.len(),
+            crate::canvas_mt::raster_thread_count()
         );
         canvas
     }
@@ -685,17 +695,26 @@ impl Canvas {
         let br = ((bottom >> 16) & 0xFF) as i32;
         let bg = ((bottom >> 8) & 0xFF) as i32;
         let bb = (bottom & 0xFF) as i32;
+        let h = SCREEN_H as i32;
 
-        for y in 0..SCREEN_H {
-            let t = y as i32;
-            let h = SCREEN_H as i32;
-            let r = (tr + (br - tr) * t / h) as u32;
-            let g = (tg + (bg - tg) * t / h) as u32;
-            let b = (tb + (bb - tb) * t / h) as u32;
-            let row_color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-            let start = y * SCREEN_W;
-            self.pixels[start..start + SCREEN_W].fill(row_color);
-        }
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            0,
+            SCREEN_H,
+            SCREEN_W * SCREEN_H,
+            |sy0, sy1, band| {
+                for y in sy0..sy1 {
+                    let t = y as i32;
+                    let r = (tr + (br - tr) * t / h) as u32;
+                    let g = (tg + (bg - tg) * t / h) as u32;
+                    let b = (tb + (bb - tb) * t / h) as u32;
+                    let row_color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    let start = (y - sy0) * SCREEN_W;
+                    band[start..start + SCREEN_W].fill(row_color);
+                }
+            },
+        );
     }
 
     /// Fast single-pass dimmed copy of a pre-captured `base` frame into `self.pixels`.
@@ -707,11 +726,29 @@ impl Canvas {
             return;
         }
         if dim_alpha == 0 {
-            self.pixels.copy_from_slice(base);
+            crate::canvas_mt::parallel_rows_mut(
+                &mut self.pixels,
+                SCREEN_W,
+                0,
+                SCREEN_H,
+                SCREEN_W * SCREEN_H,
+                |sy0, sy1, band| {
+                    band.copy_from_slice(&base[sy0 * SCREEN_W..sy1 * SCREEN_W]);
+                },
+            );
             return;
         }
         if dim_alpha == 255 {
-            self.pixels.fill(0xFF06_080D);
+            crate::canvas_mt::parallel_rows_mut(
+                &mut self.pixels,
+                SCREEN_W,
+                0,
+                SCREEN_H,
+                SCREEN_W * SCREEN_H,
+                |_sy0, _sy1, band| {
+                    band.fill(0xFF06_080D);
+                },
+            );
             return;
         }
         let a = dim_alpha as u32;
@@ -719,12 +756,22 @@ impl Canvas {
         let base_r = 6 * a;
         let base_g = 8 * a;
         let base_b = 13 * a;
-        for (dst, &src) in self.pixels.iter_mut().zip(base.iter()) {
-            let r = div255(((src >> 16) & 0xFF) * inv + base_r);
-            let g = div255(((src >> 8) & 0xFF) * inv + base_g);
-            let b = div255((src & 0xFF) * inv + base_b);
-            *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-        }
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            0,
+            SCREEN_H,
+            SCREEN_W * SCREEN_H,
+            |sy0, sy1, band| {
+                let src_band = &base[sy0 * SCREEN_W..sy1 * SCREEN_W];
+                for (dst, &src) in band.iter_mut().zip(src_band.iter()) {
+                    let r = div255(((src >> 16) & 0xFF) * inv + base_r);
+                    let g = div255(((src >> 8) & 0xFF) * inv + base_g);
+                    let b = div255((src & 0xFF) * inv + base_b);
+                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+            },
+        );
     }
 
     /// Subtle quadratic falloff radial ambient glow for magazine depth.
@@ -739,43 +786,57 @@ impl Canvas {
         let inv_r2 = 1.0 / r2_f;
         let y0 = (cy - radius).max(0);
         let y1 = (cy + radius).min(SCREEN_H as i32);
+        if y0 >= y1 {
+            return;
+        }
         let sr = (rgb >> 16) & 0xFF;
         let sg = (rgb >> 8) & 0xFF;
         let sb = rgb & 0xFF;
+        let est_px = ((y1 - y0) as usize).saturating_mul((radius as usize * 2).min(SCREEN_W));
 
-        for py in y0..y1 {
-            let dy = (py - cy) as i64;
-            let dy2 = dy * dy;
-            if dy2 >= r2 {
-                continue;
-            }
-            let max_dx = ((r2 - dy2) as f32).sqrt().floor() as i32;
-            let x0 = (cx - max_dx).max(0);
-            let x1 = (cx + max_dx + 1).min(SCREEN_W as i32);
-            if x0 >= x1 {
-                continue;
-            }
-            let row = py as usize * SCREEN_W;
-            let rem_y = (r2 - dy2) as f32;
-            for px in x0..x1 {
-                let dx = (px - cx) as f32;
-                let rem = rem_y - dx * dx;
-                if rem <= 0.0 {
-                    continue;
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            y0 as usize,
+            y1 as usize,
+            est_px,
+            |sy0, sy1, band| {
+                for py_u in sy0..sy1 {
+                    let py = py_u as i32;
+                    let dy = (py - cy) as i64;
+                    let dy2 = dy * dy;
+                    if dy2 >= r2 {
+                        continue;
+                    }
+                    let max_dx = ((r2 - dy2) as f32).sqrt().floor() as i32;
+                    let x0 = (cx - max_dx).max(0);
+                    let x1 = (cx + max_dx + 1).min(SCREEN_W as i32);
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    let row = (py_u - sy0) * SCREEN_W;
+                    let rem_y = (r2 - dy2) as f32;
+                    for px in x0..x1 {
+                        let dx = (px - cx) as f32;
+                        let rem = rem_y - dx * dx;
+                        if rem <= 0.0 {
+                            continue;
+                        }
+                        let t = rem * inv_r2;
+                        let a = (max_a_f * t * t) as u32;
+                        if a > 0 {
+                            let dst = &mut band[row + px as usize];
+                            let d = *dst;
+                            let inv = 255 - a;
+                            let r = div255(sr * a + ((d >> 16) & 0xFF) * inv);
+                            let g = div255(sg * a + ((d >> 8) & 0xFF) * inv);
+                            let b = div255(sb * a + (d & 0xFF) * inv);
+                            *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                        }
+                    }
                 }
-                let t = rem * inv_r2;
-                let a = (max_a_f * t * t) as u32;
-                if a > 0 {
-                    let dst = &mut self.pixels[row + px as usize];
-                    let d = *dst;
-                    let inv = 255 - a;
-                    let r = div255(sr * a + ((d >> 16) & 0xFF) * inv);
-                    let g = div255(sg * a + ((d >> 8) & 0xFF) * inv);
-                    let b = div255(sb * a + (d & 0xFF) * inv);
-                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                }
-            }
-        }
+            },
+        );
     }
 
     /// Fast black-shadow darken blend (src RGB = 0, so only dst * inv_a).
@@ -845,6 +906,7 @@ impl Canvas {
         let cut_y0 = y + cut_r;
         let cut_y1 = y + h - cut_r;
         let has_cut = cut_x1 > cut_x0 && cut_y1 > cut_y0;
+        let alpha_mode = self.alpha_mode;
 
         let rings = [(12, 14, 0.24), (5, 7, 0.44)];
         for (spread, y_off, weight) in rings {
@@ -861,40 +923,60 @@ impl Canvas {
             let r2 = (rr * rr) as f32;
             let y0 = ry.max(0);
             let y1 = (ry + rh).min(SCREEN_H as i32);
-
-            for py in y0..y1 {
-                let inset = if rr > 0 && py < ry + rr {
-                    let dy = ((ry + rr) - py) as f32;
-                    let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
-                    (rr - span).max(0)
-                } else if rr > 0 && py >= ry + rh - rr {
-                    let dy = (py - (ry + rh - rr - 1)) as f32;
-                    let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
-                    (rr - span).max(0)
-                } else {
-                    0
-                };
-                let sx0 = (rx + inset).max(0) as usize;
-                let sx1 = (rx + rw - inset).min(SCREEN_W as i32).max(0) as usize;
-                if sx0 >= sx1 {
-                    continue;
-                }
-                let row = py as usize * SCREEN_W;
-                if has_cut && py >= cut_y0 && py < cut_y1 {
-                    let alpha_mode = self.alpha_mode;
-                    if sx0 < cut_x0 {
-                        let end = sx1.min(cut_x0);
-                        Self::darken_span(&mut self.pixels[row + sx0..row + end], inv, alpha_mode);
-                    }
-                    if sx1 > cut_x1 {
-                        let start = sx0.max(cut_x1);
-                        Self::darken_span(&mut self.pixels[row + start..row + sx1], inv, alpha_mode);
-                    }
-                } else {
-                    let alpha_mode = self.alpha_mode;
-                    Self::darken_span(&mut self.pixels[row + sx0..row + sx1], inv, alpha_mode);
-                }
+            if y0 >= y1 {
+                continue;
             }
+            let est_px = ((y1 - y0) as usize).saturating_mul((rw.max(0) as usize).min(SCREEN_W));
+
+            crate::canvas_mt::parallel_rows_mut(
+                &mut self.pixels,
+                SCREEN_W,
+                y0 as usize,
+                y1 as usize,
+                est_px,
+                |sy0, sy1, band| {
+                    for py_u in sy0..sy1 {
+                        let py = py_u as i32;
+                        let inset = if rr > 0 && py < ry + rr {
+                            let dy = ((ry + rr) - py) as f32;
+                            let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                            (rr - span).max(0)
+                        } else if rr > 0 && py >= ry + rh - rr {
+                            let dy = (py - (ry + rh - rr - 1)) as f32;
+                            let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                            (rr - span).max(0)
+                        } else {
+                            0
+                        };
+                        let sx0 = (rx + inset).max(0) as usize;
+                        let sx1 = (rx + rw - inset).min(SCREEN_W as i32).max(0) as usize;
+                        if sx0 >= sx1 {
+                            continue;
+                        }
+                        let row = (py_u - sy0) * SCREEN_W;
+                        if has_cut && py >= cut_y0 && py < cut_y1 {
+                            if sx0 < cut_x0 {
+                                let end = sx1.min(cut_x0);
+                                Self::darken_span(
+                                    &mut band[row + sx0..row + end],
+                                    inv,
+                                    alpha_mode,
+                                );
+                            }
+                            if sx1 > cut_x1 {
+                                let start = sx0.max(cut_x1);
+                                Self::darken_span(
+                                    &mut band[row + start..row + sx1],
+                                    inv,
+                                    alpha_mode,
+                                );
+                            }
+                        } else {
+                            Self::darken_span(&mut band[row + sx0..row + sx1], inv, alpha_mode);
+                        }
+                    }
+                },
+            );
         }
     }
 
@@ -918,51 +1000,71 @@ impl Canvas {
         if a == 0 || x0 >= x1 || y0 >= y1 {
             return;
         }
+        let est_px = (x1 - x0) * (y1 - y0);
+        let alpha_mode = self.alpha_mode;
         if a == 255 {
-            for py in y0..y1 {
-                let row = py * SCREEN_W;
-                self.pixels[row + x0..row + x1].fill(color);
-            }
+            crate::canvas_mt::parallel_rows_mut(
+                &mut self.pixels,
+                SCREEN_W,
+                y0,
+                y1,
+                est_px,
+                |sy0, sy1, band| {
+                    for py in sy0..sy1 {
+                        let row = (py - sy0) * SCREEN_W;
+                        band[row + x0..row + x1].fill(color);
+                    }
+                },
+            );
         } else {
             let inv = 255 - a;
             let sr_a = ((color >> 16) & 0xFF) * a;
             let sg_a = ((color >> 8) & 0xFF) * a;
             let sb_a = (color & 0xFF) * a;
-            if !self.alpha_mode {
-                for py in y0..y1 {
-                    let row = py * SCREEN_W;
-                    for dst in &mut self.pixels[row + x0..row + x1] {
-                        let d = *dst;
-                        let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
-                        let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
-                        let b = div255(sb_a + (d & 0xFF) * inv);
-                        *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                    }
-                }
-            } else {
-                for py in y0..y1 {
-                    let row = py * SCREEN_W;
-                    for dst in &mut self.pixels[row + x0..row + x1] {
-                        let d = *dst;
-                        let da = d >> 24;
-                        if da == 255 {
-                            let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
-                            let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
-                            let b = div255(sb_a + (d & 0xFF) * inv);
-                            *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                        } else if da == 0 {
-                            *dst = color;
-                        } else {
-                            let da_inv = div255(da * inv);
-                            let out_a = (a + da_inv).min(255);
-                            let r = div_by_u8(sr_a + ((d >> 16) & 0xFF) * da_inv, out_a);
-                            let g = div_by_u8(sg_a + ((d >> 8) & 0xFF) * da_inv, out_a);
-                            let b = div_by_u8(sb_a + (d & 0xFF) * da_inv, out_a);
-                            *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
+            crate::canvas_mt::parallel_rows_mut(
+                &mut self.pixels,
+                SCREEN_W,
+                y0,
+                y1,
+                est_px,
+                |sy0, sy1, band| {
+                    if !alpha_mode {
+                        for py in sy0..sy1 {
+                            let row = (py - sy0) * SCREEN_W;
+                            for dst in &mut band[row + x0..row + x1] {
+                                let d = *dst;
+                                let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                                let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                                let b = div255(sb_a + (d & 0xFF) * inv);
+                                *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                            }
+                        }
+                    } else {
+                        for py in sy0..sy1 {
+                            let row = (py - sy0) * SCREEN_W;
+                            for dst in &mut band[row + x0..row + x1] {
+                                let d = *dst;
+                                let da = d >> 24;
+                                if da == 255 {
+                                    let r = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                                    let g = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                                    let b = div255(sb_a + (d & 0xFF) * inv);
+                                    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                                } else if da == 0 {
+                                    *dst = color;
+                                } else {
+                                    let da_inv = div255(da * inv);
+                                    let out_a = (a + da_inv).min(255);
+                                    let r = div_by_u8(sr_a + ((d >> 16) & 0xFF) * da_inv, out_a);
+                                    let g = div_by_u8(sg_a + ((d >> 8) & 0xFF) * da_inv, out_a);
+                                    let b = div_by_u8(sb_a + (d & 0xFF) * da_inv, out_a);
+                                    *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
+                                }
+                            }
                         }
                     }
-                }
-            }
+                },
+            );
         }
     }
 
@@ -984,62 +1086,78 @@ impl Canvas {
         let r2 = (r * r) as f32;
         let y0 = y.max(0);
         let y1 = (y + h).min(SCREEN_H as i32);
+        if y0 >= y1 {
+            return;
+        }
         let opaque = a == 255;
         let inv = 255 - a;
         let sr_a = ((color >> 16) & 0xFF) * a;
         let sg_a = ((color >> 8) & 0xFF) * a;
         let sb_a = (color & 0xFF) * a;
-        for py in y0..y1 {
-            let inset = if py < y + r {
-                let dy = ((y + r) - py) as f32;
-                let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
-                (r - span).max(0)
-            } else if py >= y + h - r {
-                let dy = (py - (y + h - r - 1)) as f32;
-                let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
-                (r - span).max(0)
-            } else {
-                0
-            };
-            let sx0 = (x + inset).max(0) as usize;
-            let sx1 = (x + w - inset).min(SCREEN_W as i32).max(0) as usize;
-            if sx0 >= sx1 {
-                continue;
-            }
-            let row = py as usize * SCREEN_W;
-            let slice = &mut self.pixels[row + sx0..row + sx1];
-            if opaque {
-                slice.fill(color);
-            } else if !self.alpha_mode {
-                for dst in slice.iter_mut() {
-                    let d = *dst;
-                    let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
-                    let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
-                    let cb = div255(sb_a + (d & 0xFF) * inv);
-                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
-                }
-            } else {
-                for dst in slice.iter_mut() {
-                    let d = *dst;
-                    let da = d >> 24;
-                    if da == 255 {
-                        let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
-                        let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
-                        let cb = div255(sb_a + (d & 0xFF) * inv);
-                        *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
-                    } else if da == 0 {
-                        *dst = color;
+        let alpha_mode = self.alpha_mode;
+        let est_px = ((y1 - y0) as usize).saturating_mul((w as usize).min(SCREEN_W));
+
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            y0 as usize,
+            y1 as usize,
+            est_px,
+            |sy0, sy1, band| {
+                for py_u in sy0..sy1 {
+                    let py = py_u as i32;
+                    let inset = if py < y + r {
+                        let dy = ((y + r) - py) as f32;
+                        let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                        (r - span).max(0)
+                    } else if py >= y + h - r {
+                        let dy = (py - (y + h - r - 1)) as f32;
+                        let span = (r2 - dy * dy).max(0.0).sqrt().floor() as i32;
+                        (r - span).max(0)
                     } else {
-                        let da_inv = div255(da * inv);
-                        let out_a = (a + da_inv).min(255);
-                        let cr = div_by_u8(sr_a + ((d >> 16) & 0xFF) * da_inv, out_a);
-                        let cg = div_by_u8(sg_a + ((d >> 8) & 0xFF) * da_inv, out_a);
-                        let cb = div_by_u8(sb_a + (d & 0xFF) * da_inv, out_a);
-                        *dst = (out_a << 24) | (cr << 16) | (cg << 8) | cb;
+                        0
+                    };
+                    let sx0 = (x + inset).max(0) as usize;
+                    let sx1 = (x + w - inset).min(SCREEN_W as i32).max(0) as usize;
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let row = (py_u - sy0) * SCREEN_W;
+                    let slice = &mut band[row + sx0..row + sx1];
+                    if opaque {
+                        slice.fill(color);
+                    } else if !alpha_mode {
+                        for dst in slice.iter_mut() {
+                            let d = *dst;
+                            let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                            let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                            let cb = div255(sb_a + (d & 0xFF) * inv);
+                            *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                        }
+                    } else {
+                        for dst in slice.iter_mut() {
+                            let d = *dst;
+                            let da = d >> 24;
+                            if da == 255 {
+                                let cr = div255(sr_a + ((d >> 16) & 0xFF) * inv);
+                                let cg = div255(sg_a + ((d >> 8) & 0xFF) * inv);
+                                let cb = div255(sb_a + (d & 0xFF) * inv);
+                                *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                            } else if da == 0 {
+                                *dst = color;
+                            } else {
+                                let da_inv = div255(da * inv);
+                                let out_a = (a + da_inv).min(255);
+                                let cr = div_by_u8(sr_a + ((d >> 16) & 0xFF) * da_inv, out_a);
+                                let cg = div_by_u8(sg_a + ((d >> 8) & 0xFF) * da_inv, out_a);
+                                let cb = div_by_u8(sb_a + (d & 0xFF) * da_inv, out_a);
+                                *dst = (out_a << 24) | (cr << 16) | (cg << 8) | cb;
+                            }
+                        }
                     }
                 }
-            }
-        }
+            },
+        );
     }
 
     /// Crisp 1px rounded outline stroke for subtle glass/paper edges.
@@ -1149,37 +1267,57 @@ impl Canvas {
         let start_dx = (px0 - ox) as u64;
         let init_sx = start_dx * step_x;
         let alpha_mul = self.draw_alpha_mul;
-
-        for py in py0..py1 {
-            let dy = (py - oy) as usize;
-            let sy = ((dy * img.height) / dh as usize).min(img.height - 1);
-            let row = py as usize * SCREEN_W;
-            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
-            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
-            let mut sx_acc = init_sx;
-            if alpha_mul == 255 {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    let src = src_row[sx];
-                    if (src >> 24) == 255 {
-                        *dst = src;
-                    } else {
-                        *dst = blend_pixel(*dst, src);
-                    }
-                }
-            } else if alpha_mul > 0 {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    let src = src_row[sx];
-                    let sa = div255(((src >> 24) & 0xFF) * alpha_mul as u32);
-                    if sa > 0 {
-                        *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
-                    }
-                }
-            }
+        if alpha_mul == 0 {
+            return (ox, oy, dw, dh);
         }
+        let est_px = ((px1 - px0) as usize) * ((py1 - py0) as usize);
+
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            py0 as usize,
+            py1 as usize,
+            est_px,
+            |sy0, sy1, band| {
+                for py_u in sy0..sy1 {
+                    let py = py_u as i32;
+                    let dy = (py - oy) as usize;
+                    let sy = ((dy * img.height) / dh as usize).min(img.height - 1);
+                    let row = (py_u - sy0) * SCREEN_W;
+                    let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+                    let dst_slice = &mut band[row + px0 as usize..row + px1 as usize];
+                    let mut sx_acc = init_sx;
+                    if alpha_mul == 255 && img.is_opaque {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            *dst = src_row[sx];
+                        }
+                    } else if alpha_mul == 255 {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            if (src >> 24) == 255 {
+                                *dst = src;
+                            } else {
+                                *dst = blend_pixel(*dst, src);
+                            }
+                        }
+                    } else {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            let sa = div255(((src >> 24) & 0xFF) * alpha_mul as u32);
+                            if sa > 0 {
+                                *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
+                            }
+                        }
+                    }
+                }
+            },
+        );
         (ox, oy, dw, dh)
     }
 
@@ -1384,37 +1522,57 @@ impl Canvas {
         let init_sx = (((px0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
         let max_sx = img.width - 1;
         let alpha_mul = self.draw_alpha_mul;
-
-        for py in py0..py1 {
-            let dy = py - y;
-            let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
-            let row = py as usize * SCREEN_W;
-            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
-            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
-            let mut sx_acc = init_sx;
-            if alpha_mul == 255 {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    let src = src_row[sx];
-                    if (src >> 24) == 255 {
-                        *dst = src;
-                    } else {
-                        *dst = blend_pixel(*dst, src);
-                    }
-                }
-            } else if alpha_mul > 0 {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    let src = src_row[sx];
-                    let sa = div255(((src >> 24) & 0xFF) * alpha_mul as u32);
-                    if sa > 0 {
-                        *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
-                    }
-                }
-            }
+        if alpha_mul == 0 {
+            return;
         }
+        let est_px = ((px1 - px0) as usize) * ((py1 - py0) as usize);
+
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            py0 as usize,
+            py1 as usize,
+            est_px,
+            |sy0, sy1, band| {
+                for py_u in sy0..sy1 {
+                    let py = py_u as i32;
+                    let dy = py - y;
+                    let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
+                    let row = (py_u - sy0) * SCREEN_W;
+                    let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+                    let dst_slice = &mut band[row + px0 as usize..row + px1 as usize];
+                    let mut sx_acc = init_sx;
+                    if alpha_mul == 255 && img.is_opaque {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            *dst = src_row[sx];
+                        }
+                    } else if alpha_mul == 255 {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            if (src >> 24) == 255 {
+                                *dst = src;
+                            } else {
+                                *dst = blend_pixel(*dst, src);
+                            }
+                        }
+                    } else {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            let sa = div255(((src >> 24) & 0xFF) * alpha_mul as u32);
+                            if sa > 0 {
+                                *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
+                            }
+                        }
+                    }
+                }
+            },
+        );
     }
 
     /// Draw image scaled to cover `[x, x + w) x [y, y + h)` clipped cleanly to a rounded rect.
@@ -1467,104 +1625,123 @@ impl Canvas {
         let mid_px0 = x.max(0);
         let mid_px1 = (x + w).min(SCREEN_W as i32);
         let mid_init_sx = (((mid_px0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+        let alpha_mul = self.draw_alpha_mul;
+        if alpha_mul == 0 {
+            return;
+        }
 
         let y0 = y.max(0);
         let y1 = (y + h).min(SCREEN_H as i32);
-        for py in y0..y1 {
-            let dy = py - y;
-            let (px0, px1, init_sx) = if r > 0 && py < y + r {
-                let d = ((y + r) - py) as f32;
-                let span = (r2 - d * d).max(0.0).sqrt().floor() as i32;
-                let inset = (r - span).max(0);
-                let lx0 = (x + inset).max(0);
-                let lx1 = (x + w - inset).min(SCREEN_W as i32);
-                let lsx = (((lx0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
-                (lx0, lx1, lsx)
-            } else if r > 0 && py >= y + h - r {
-                let d = (py - (y + h - r - 1)) as f32;
-                let span = (r2 - d * d).max(0.0).sqrt().floor() as i32;
-                let inset = (r - span).max(0);
-                let lx0 = (x + inset).max(0);
-                let lx1 = (x + w - inset).min(SCREEN_W as i32);
-                let lsx = (((lx0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
-                (lx0, lx1, lsx)
-            } else {
-                (mid_px0, mid_px1, mid_init_sx)
-            };
-            if px0 >= px1 {
-                continue;
-            }
-            let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
-            let row = py as usize * SCREEN_W;
-            let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
-            let dst_slice = &mut self.pixels[row + px0 as usize..row + px1 as usize];
-            let mut sx_acc = init_sx;
-            if self.draw_alpha_mul < 255 {
-                let am = self.draw_alpha_mul as u32;
-                if am > 0 {
-                    for dst in dst_slice.iter_mut() {
-                        let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                        sx_acc += step_x;
-                        let src = src_row[sx];
-                        let sa = div255(((src >> 24) & 0xFF) * am);
-                        if sa > 0 {
-                            let (sr, sg, sb) = if darken_alpha == 0 {
-                                ((src >> 16) & 0xFF, (src >> 8) & 0xFF, src & 0xFF)
+        if y0 >= y1 {
+            return;
+        }
+        let est_px = ((y1 - y0) as usize).saturating_mul((w as usize).min(SCREEN_W));
+
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            y0 as usize,
+            y1 as usize,
+            est_px,
+            |sy0, sy1, band| {
+                for py_u in sy0..sy1 {
+                    let py = py_u as i32;
+                    let dy = py - y;
+                    let (px0, px1, init_sx) = if r > 0 && py < y + r {
+                        let d = ((y + r) - py) as f32;
+                        let span = (r2 - d * d).max(0.0).sqrt().floor() as i32;
+                        let inset = (r - span).max(0);
+                        let lx0 = (x + inset).max(0);
+                        let lx1 = (x + w - inset).min(SCREEN_W as i32);
+                        let lsx =
+                            (((lx0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+                        (lx0, lx1, lsx)
+                    } else if r > 0 && py >= y + h - r {
+                        let d = (py - (y + h - r - 1)) as f32;
+                        let span = (r2 - d * d).max(0.0).sqrt().floor() as i32;
+                        let inset = (r - span).max(0);
+                        let lx0 = (x + inset).max(0);
+                        let lx1 = (x + w - inset).min(SCREEN_W as i32);
+                        let lsx =
+                            (((lx0 - x) as f32 + crop_ox) * inv_scale * 65536.0).max(0.0) as u64;
+                        (lx0, lx1, lsx)
+                    } else {
+                        (mid_px0, mid_px1, mid_init_sx)
+                    };
+                    if px0 >= px1 {
+                        continue;
+                    }
+                    let sy = (((dy as f32 + crop_oy) * inv_scale) as usize).min(img.height - 1);
+                    let row = (py_u - sy0) * SCREEN_W;
+                    let src_row = &img.pixels[sy * img.width..(sy + 1) * img.width];
+                    let dst_slice = &mut band[row + px0 as usize..row + px1 as usize];
+                    let mut sx_acc = init_sx;
+                    if alpha_mul < 255 {
+                        let am = alpha_mul as u32;
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            let sa = div255(((src >> 24) & 0xFF) * am);
+                            if sa > 0 {
+                                let (sr, sg, sb) = if darken_alpha == 0 {
+                                    ((src >> 16) & 0xFF, (src >> 8) & 0xFF, src & 0xFF)
+                                } else {
+                                    (
+                                        div255(((src >> 16) & 0xFF) * inv_dim),
+                                        div255(((src >> 8) & 0xFF) * inv_dim),
+                                        div255((src & 0xFF) * inv_dim),
+                                    )
+                                };
+                                *dst = blend_pixel(*dst, (sa << 24) | (sr << 16) | (sg << 8) | sb);
+                            }
+                        }
+                    } else if img.is_opaque && darken_alpha == 0 {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            *dst = src_row[sx];
+                        }
+                    } else if img.is_opaque {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            let cr = div255(((src >> 16) & 0xFF) * inv_dim);
+                            let cg = div255(((src >> 8) & 0xFF) * inv_dim);
+                            let cb = div255((src & 0xFF) * inv_dim);
+                            *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                        }
+                    } else if darken_alpha == 0 {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            if (src >> 24) == 255 {
+                                *dst = src;
                             } else {
-                                (
-                                    div255(((src >> 16) & 0xFF) * inv_dim),
-                                    div255(((src >> 8) & 0xFF) * inv_dim),
-                                    div255((src & 0xFF) * inv_dim),
-                                )
+                                *dst = blend_pixel(*dst, src);
+                            }
+                        }
+                    } else {
+                        for dst in dst_slice.iter_mut() {
+                            let sx = ((sx_acc >> 16) as usize).min(max_sx);
+                            sx_acc += step_x;
+                            let src = src_row[sx];
+                            let mixed = if (src >> 24) == 255 {
+                                src
+                            } else {
+                                blend_pixel(*dst, src)
                             };
-                            *dst = blend_pixel(*dst, (sa << 24) | (sr << 16) | (sg << 8) | sb);
+                            let cr = div255(((mixed >> 16) & 0xFF) * inv_dim);
+                            let cg = div255(((mixed >> 8) & 0xFF) * inv_dim);
+                            let cb = div255((mixed & 0xFF) * inv_dim);
+                            *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
                         }
                     }
                 }
-            } else if img.is_opaque && darken_alpha == 0 {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    *dst = src_row[sx];
-                }
-            } else if img.is_opaque {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    let src = src_row[sx];
-                    let cr = div255(((src >> 16) & 0xFF) * inv_dim);
-                    let cg = div255(((src >> 8) & 0xFF) * inv_dim);
-                    let cb = div255((src & 0xFF) * inv_dim);
-                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
-                }
-            } else if darken_alpha == 0 {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    let src = src_row[sx];
-                    if (src >> 24) == 255 {
-                        *dst = src;
-                    } else {
-                        *dst = blend_pixel(*dst, src);
-                    }
-                }
-            } else {
-                for dst in dst_slice.iter_mut() {
-                    let sx = ((sx_acc >> 16) as usize).min(max_sx);
-                    sx_acc += step_x;
-                    let src = src_row[sx];
-                    let mixed = if (src >> 24) == 255 {
-                        src
-                    } else {
-                        blend_pixel(*dst, src)
-                    };
-                    let cr = div255(((mixed >> 16) & 0xFF) * inv_dim);
-                    let cg = div255(((mixed >> 8) & 0xFF) * inv_dim);
-                    let cb = div255((mixed & 0xFF) * inv_dim);
-                    *dst = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
-                }
-            }
-        }
+            },
+        );
     }
 
     /// Draw image mapped onto a circular optical disc label centered at `(cx, cy)` with

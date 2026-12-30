@@ -1,5 +1,6 @@
 mod anim_bg;
 mod canvas;
+mod canvas_mt;
 mod sdl2;
 mod ui;
 
