@@ -2917,17 +2917,12 @@ pub fn run_ui(
                                     state.cycle_accent_mode(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
-                                SysMenuItem::DynamicBg => {
-                                    let lbl = state.cycle_dynamic_bg(dir);
-                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                    state.set_toast(format!("动态壁纸: {lbl}"));
-                                }
                                 SysMenuItem::Wallpaper => {
                                     let lbl = state.cycle_wallpaper(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                     let lcol = state.active_led_color().to_string();
                                     led_state.set_color(&led, &lcol);
-                                    state.set_toast(format!("壁纸: {lbl}"));
+                                    state.set_toast(format!("背景壁纸: {lbl}"));
                                 }
                                 SysMenuItem::WallpaperDim => {
                                     state.adjust_wallpaper_dim(dir as f32 * 0.05);
