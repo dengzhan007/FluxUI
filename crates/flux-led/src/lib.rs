@@ -279,8 +279,10 @@ impl LedClient {
     /// MCU cycle) during USB soft sleep, bypassing user `enabled` and Web UI preview locks
     /// so the device clearly signals sleep.
     pub fn set_soft_sleep_indicator(&self) {
-        self.send_raw("bri 4");
+        // Send mode before bri so entering soft sleep from `bri 0` (`led_enabled = false`)
+        // activates white breathing directly without briefly flashing the previous platform color.
         self.send_raw("mode breath_w");
+        self.send_raw("bri 4");
     }
 
     pub fn beat(&self, level_1_to_4: u8, color: &str) {
@@ -659,9 +661,9 @@ mod tests {
 
         client.set_soft_sleep_indicator();
         let n1 = server.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n1], b"bri 4");
+        assert_eq!(&buf[..n1], b"mode breath_w");
         let n2 = server.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n2], b"mode breath_w");
+        assert_eq!(&buf[..n2], b"bri 4");
 
         release_preview_lock();
         let _ = fs::remove_dir_all(&dir);
