@@ -3779,42 +3779,63 @@ pub fn run_ingame_loop_with_prewarm(
     } else {
         sdl.reset_gl_state();
     }
-    super::hwctrl::reset_panel_refresh();
-    if matches!(res, Ok(InGameExit::Exited | InGameExit::Suspended)) && !is_hw_render {
-        let exit_speed = state.effective_anim_speed();
-        if super::page_fx::launch_transition_duration_ms(exit_speed) > 0 {
-            let (src_w, src_h) = core.frame_size();
-            if src_w > 0 && src_h > 0 {
-                blit_game_frame_to_canvas(
-                    canvas,
-                    core.frame_pixels(),
-                    src_w,
-                    src_h,
-                    core.aspect_ratio(),
-                    session.aspect_mode,
-                );
-                // CRT: 息屏收束 (ExitGame). HandheldLcd: 渐暗 (EnterGame = 0 -> 1).
-                let exit_dir = match fx_style {
-                    super::page_fx::LaunchTransitionStyle::Crt => {
-                        super::page_fx::LaunchTransitionDir::ExitGame
+    if matches!(res, Ok(InGameExit::Exited | InGameExit::Suspended)) {
+        if !is_hw_render {
+            let exit_speed = state.effective_anim_speed();
+            if super::page_fx::launch_transition_duration_ms(exit_speed) > 0 {
+                let mut ready = paused;
+                if !paused {
+                    let (src_w, src_h) = core.frame_size();
+                    if src_w > 0 && src_h > 0 {
+                        blit_game_frame_to_canvas(
+                            canvas,
+                            core.frame_pixels(),
+                            src_w,
+                            src_h,
+                            core.aspect_ratio(),
+                            session.aspect_mode,
+                        );
+                        if state.user_prefs.bezel_enabled
+                            && session.aspect_mode != AspectMode::Full
+                        {
+                            if let Some(bez) = &bezel_pixels {
+                                blend_bezel_overlay(&mut canvas.pixels, bez);
+                            }
+                        }
+                        ready = true;
                     }
-                    super::page_fx::LaunchTransitionStyle::HandheldLcd => {
-                        super::page_fx::LaunchTransitionDir::EnterGame
-                    }
-                };
-                super::play_launch_transition_with_style_rotated(
-                    sdl,
-                    canvas,
-                    fx_style,
-                    exit_speed,
-                    exit_dir,
-                    accent,
-                    false,
-                    tate_mode,
-                );
+                }
+                if ready {
+                    // CRT: 息屏收束 (ExitGame). HandheldLcd: 渐暗 (EnterGame = 0 -> 1).
+                    let exit_dir = match fx_style {
+                        super::page_fx::LaunchTransitionStyle::Crt => {
+                            super::page_fx::LaunchTransitionDir::ExitGame
+                        }
+                        super::page_fx::LaunchTransitionStyle::HandheldLcd => {
+                            super::page_fx::LaunchTransitionDir::EnterGame
+                        }
+                    };
+                    super::play_launch_transition_with_style_rotated(
+                        sdl,
+                        canvas,
+                        fx_style,
+                        exit_speed,
+                        exit_dir,
+                        accent,
+                        false,
+                        tate_mode,
+                    );
+                }
             }
         }
+        // Flush both KMSDRM double-buffers to pure black BEFORE resetting panel VPLL
+        // refresh rate so the panel mode-reset blanking happens invisibly on black and
+        // no stale game frame can ever flash back before the main menu fades in.
+        canvas.pixels.fill(0xFF00_0000);
+        let _ = sdl.present(&canvas.pixels);
+        let _ = sdl.present(&canvas.pixels);
     }
+    super::hwctrl::reset_panel_refresh();
     res
 }
 

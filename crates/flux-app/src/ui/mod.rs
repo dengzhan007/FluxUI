@@ -960,7 +960,7 @@ pub fn run_ui(
     confirm_guard.arm(Instant::now(), 500);
 
     let mut last_tick = Instant::now();
-    let mut menu_anim_boosted = false;
+    let mut menu_perf_ctx: Option<hwctrl::PerfContext> = None;
     let mut menu_anim_hold_until: Option<Instant> = None;
     let mut was_led_preview_locked = false;
     let mut post_exit_diag: Option<(Instant, bool)> = None;
@@ -1019,7 +1019,7 @@ pub fn run_ui(
                 }
                 audio.resume();
                 sync_theme_bgm(&state, &mut audio);
-                menu_anim_boosted = false;
+                menu_perf_ctx = None;
                 menu_anim_hold_until = None;
                 dirty_frames = 2;
             } else {
@@ -1047,12 +1047,7 @@ pub fn run_ui(
             last_reload_seq = cur_seq;
             state.apply_hot_reload(&base_platforms_path, &mut canvas);
             hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
-            hwctrl::apply_perf_profile_for_context(
-                state.user_prefs.perf_profile,
-                None,
-                hwctrl::PerfContext::Menu,
-            );
-            menu_anim_boosted = false;
+            menu_perf_ctx = None;
             menu_anim_hold_until = None;
             sync_theme_bgm(&state, &mut audio);
             led.set_effect_code(state.user_prefs.led_effect.as_u8());
@@ -1435,25 +1430,24 @@ pub fn run_ui(
             None
         };
         if interactive_animating {
-            if !menu_anim_boosted {
-                hwctrl::apply_perf_profile_for_context(
-                    state.user_prefs.perf_profile,
-                    None,
-                    hwctrl::PerfContext::MenuAnim,
-                );
-                menu_anim_boosted = true;
-            }
-            menu_anim_hold_until = Some(boost_now + std::time::Duration::from_millis(350));
-        } else if menu_anim_boosted
-            && menu_anim_hold_until.is_none_or(|until| boost_now >= until)
-        {
+            menu_anim_hold_until =
+                Some(boost_now + std::time::Duration::from_millis(MENU_ANIM_BOOST_HOLD_MS));
+        }
+        let hold_active = menu_anim_hold_until.is_some_and(|until| boost_now < until);
+        if !hold_active {
+            menu_anim_hold_until = None;
+        }
+        let ambient_or_dynamic =
+            shader_only_tick || animating || dyn_bg_tick != state::DynamicBgTick::None;
+        let target_perf_ctx =
+            select_menu_perf_context(interactive_animating, hold_active, ambient_or_dynamic);
+        if menu_perf_ctx != Some(target_perf_ctx) {
             hwctrl::apply_perf_profile_for_context(
                 state.user_prefs.perf_profile,
                 None,
-                hwctrl::PerfContext::Menu,
+                target_perf_ctx,
             );
-            menu_anim_boosted = false;
-            menu_anim_hold_until = None;
+            menu_perf_ctx = Some(target_perf_ctx);
         }
         if let Some(bt0) = boost_t0 {
             menu_open_boost_ms = bt0.elapsed().as_secs_f32() * 1000.0;
@@ -1577,7 +1571,18 @@ pub fn run_ui(
                     );
                 }
             }
-            state.last_activity = Instant::now();
+            let input_now = Instant::now();
+            state.last_activity = input_now;
+            menu_anim_hold_until =
+                Some(input_now + std::time::Duration::from_millis(MENU_ANIM_BOOST_HOLD_MS));
+            if menu_perf_ctx != Some(hwctrl::PerfContext::MenuAnim) {
+                hwctrl::apply_perf_profile_for_context(
+                    state.user_prefs.perf_profile,
+                    None,
+                    hwctrl::PerfContext::MenuAnim,
+                );
+                menu_perf_ctx = Some(hwctrl::PerfContext::MenuAnim);
+            }
         } else if state.user_prefs.sleep_timeout_secs > 0
             && state.last_activity.elapsed()
                 >= std::time::Duration::from_secs(state.user_prefs.sleep_timeout_secs as u64)
@@ -1594,7 +1599,7 @@ pub fn run_ui(
                 &mut dirty_frames,
                 allow_deep_sleep,
             );
-            menu_anim_boosted = false;
+            menu_perf_ctx = None;
             menu_anim_hold_until = None;
             if state.sleeping {
                 sleep_was_on_external_power =
@@ -1639,7 +1644,7 @@ pub fn run_ui(
                         &mut dirty_frames,
                         allow_deep_sleep,
                     );
-                    menu_anim_boosted = false;
+                    menu_perf_ctx = None;
                     menu_anim_hold_until = None;
                     if state.sleeping {
                         sleep_was_on_external_power =
@@ -1780,7 +1785,7 @@ pub fn run_ui(
                                     &mut dirty_frames,
                                     allow_deep_sleep,
                                 );
-                                menu_anim_boosted = false;
+                                menu_perf_ctx = None;
                                 menu_anim_hold_until = None;
                                 if state.sleeping {
                                     sleep_was_on_external_power =
@@ -2096,7 +2101,7 @@ pub fn run_ui(
                             )? {
                                 return Ok(());
                             }
-                            menu_anim_boosted = false;
+                            menu_perf_ctx = None;
                             menu_anim_hold_until = None;
                             confirm_guard.arm(Instant::now(), 500);
                         }
@@ -2170,7 +2175,7 @@ pub fn run_ui(
                             )? {
                                 return Ok(());
                             }
-                            menu_anim_boosted = false;
+                            menu_perf_ctx = None;
                             menu_anim_hold_until = None;
                             confirm_guard.arm(Instant::now(), 500);
                         }
@@ -2511,7 +2516,7 @@ pub fn run_ui(
                     )? {
                         return Ok(());
                     }
-                    menu_anim_boosted = false;
+                    menu_perf_ctx = None;
                     menu_anim_hold_until = None;
                     confirm_guard.arm(Instant::now(), 500);
                 }
@@ -3708,7 +3713,7 @@ pub fn run_ui(
                             &led,
                             &mut dirty_frames,
                         );
-                        menu_anim_boosted = false;
+                        menu_perf_ctx = None;
                         menu_anim_hold_until = None;
                         confirm_guard.arm(Instant::now(), 500);
                         if bench_fps {
@@ -3740,7 +3745,7 @@ pub fn run_ui(
                             )? {
                                 return Ok(());
                             }
-                            menu_anim_boosted = false;
+                            menu_perf_ctx = None;
                             menu_anim_hold_until = None;
                             confirm_guard.arm(Instant::now(), 500);
                             if bench_fps {
@@ -4889,13 +4894,18 @@ fn launch_game_now_opts(
                 canvas,
                 launch_style,
                 exit_anim_speed,
-                LaunchTransitionDir::ExitGame,
+                menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
             );
         }
     }
-    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    let post_ctx = if state.dynamic_bg_uniforms(Instant::now()).is_active() {
+        hwctrl::PerfContext::MenuDynamic
+    } else {
+        hwctrl::PerfContext::Menu
+    };
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, post_ctx);
     Ok(false)
 }
 
@@ -4910,6 +4920,29 @@ fn resolve_theme_launch_style(
             Some(LaunchTransitionStyle::HandheldLcd)
         }
         flux_mod::LaunchTransitionPref::None => None,
+    }
+}
+
+const MENU_ANIM_BOOST_HOLD_MS: u64 = 1000;
+
+fn select_menu_perf_context(
+    interactive_animating: bool,
+    hold_active: bool,
+    ambient_or_dynamic_active: bool,
+) -> hwctrl::PerfContext {
+    if interactive_animating || hold_active {
+        hwctrl::PerfContext::MenuAnim
+    } else if ambient_or_dynamic_active {
+        hwctrl::PerfContext::MenuDynamic
+    } else {
+        hwctrl::PerfContext::Menu
+    }
+}
+
+fn menu_return_transition_dir(style: LaunchTransitionStyle) -> LaunchTransitionDir {
+    match style {
+        LaunchTransitionStyle::Crt => LaunchTransitionDir::EnterGame,
+        LaunchTransitionStyle::HandheldLcd => LaunchTransitionDir::ExitGame,
     }
 }
 
@@ -5127,7 +5160,7 @@ fn finish_ingame_return(
                 canvas,
                 launch_style,
                 exit_anim_speed,
-                LaunchTransitionDir::ExitGame,
+                menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
             );
@@ -5141,7 +5174,12 @@ fn finish_ingame_return(
         *expires_at = Instant::now() + std::time::Duration::from_millis(1800);
     }
     let perf_t0 = Instant::now();
-    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::Menu);
+    let post_ctx = if state.dynamic_bg_uniforms(Instant::now()).is_active() {
+        hwctrl::PerfContext::MenuDynamic
+    } else {
+        hwctrl::PerfContext::Menu
+    };
+    hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, post_ctx);
     let perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
     if bench_fps {
         eprintln!(
@@ -5341,6 +5379,38 @@ mod tests {
         assert!(!should_wake_on_power_unplug(&mut was_ext_later, true));
         assert!(was_ext_later);
         assert!(should_wake_on_power_unplug(&mut was_ext_later, false));
+    }
+
+    #[test]
+    fn select_menu_perf_context_covers_interactive_dynamic_and_static_idle() {
+        assert_eq!(
+            super::select_menu_perf_context(true, false, false),
+            super::hwctrl::PerfContext::MenuAnim
+        );
+        assert_eq!(
+            super::select_menu_perf_context(false, true, false),
+            super::hwctrl::PerfContext::MenuAnim
+        );
+        assert_eq!(
+            super::select_menu_perf_context(false, false, true),
+            super::hwctrl::PerfContext::MenuDynamic
+        );
+        assert_eq!(
+            super::select_menu_perf_context(false, false, false),
+            super::hwctrl::PerfContext::Menu
+        );
+    }
+
+    #[test]
+    fn menu_return_transition_dir_expands_crt_and_fades_in_lcd() {
+        assert_eq!(
+            super::menu_return_transition_dir(super::LaunchTransitionStyle::Crt),
+            super::LaunchTransitionDir::EnterGame
+        );
+        assert_eq!(
+            super::menu_return_transition_dir(super::LaunchTransitionStyle::HandheldLcd),
+            super::LaunchTransitionDir::ExitGame
+        );
     }
 
     #[test]
