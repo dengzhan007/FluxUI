@@ -95,28 +95,61 @@ pub fn default_bezels_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Bezels"))
 }
 
-/// List all `.png` bezel filenames inside `<bezels_dir>/<platform_id>/`, sorted alphabetically.
-pub fn discover_platform_bezels(bezels_dir: &Path, platform_id: &str) -> Vec<String> {
-    let dir = bezels_dir.join(platform_id);
-    let Ok(rd) = fs::read_dir(&dir) else {
+fn bezel_mode_subdir(aspect_mode: AspectMode) -> Option<&'static str> {
+    match aspect_mode {
+        AspectMode::AspectFit => Some("fit"),
+        AspectMode::Integer | AspectMode::SmartInteger => Some("integer"),
+        AspectMode::Full => None,
+    }
+}
+
+fn collect_png_names(dir: &Path, out: &mut Vec<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("png") {
+            continue;
+        }
+        if let Some(name) = e.file_name().to_str() {
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+                out.push(name.to_string());
+            }
+        }
+    }
+}
+
+/// List all `.png` bezel style filenames for `platform_id` under the active scaling mode:
+/// `<bezels_dir>/<integer|fit>/<platform_id>/` (plus legacy `<bezels_dir>/<platform_id>/`
+/// in integer mode), sorted alphabetically.
+pub fn discover_platform_bezels_for_aspect(
+    bezels_dir: &Path,
+    platform_id: &str,
+    aspect_mode: AspectMode,
+) -> Vec<String> {
+    let Some(mode) = bezel_mode_subdir(aspect_mode) else {
         return Vec::new();
     };
-    let mut out: Vec<String> = rd
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            if !path.is_file() {
-                return None;
-            }
-            let ext = path.extension().and_then(|s| s.to_str())?;
-            if !ext.eq_ignore_ascii_case("png") {
-                return None;
-            }
-            e.file_name().to_str().map(|s| s.to_string())
-        })
-        .collect();
+    let mut out = Vec::new();
+    collect_png_names(&bezels_dir.join(mode).join(platform_id), &mut out);
+    if mode == "integer" {
+        collect_png_names(&bezels_dir.join(platform_id), &mut out);
+    }
     out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
     out
+}
+
+/// List all `.png` bezel filenames inside `<bezels_dir>/integer/<platform_id>/`
+/// (and legacy `<bezels_dir>/<platform_id>/`), sorted alphabetically.
+pub fn discover_platform_bezels(bezels_dir: &Path, platform_id: &str) -> Vec<String> {
+    discover_platform_bezels_for_aspect(bezels_dir, platform_id, AspectMode::Integer)
 }
 
 /// Resolve the bezel PNG path for a game.
@@ -134,45 +167,110 @@ pub fn find_bezel_path(
     rom_path: &Path,
     platform_bezel_pref: Option<&str>,
 ) -> Option<PathBuf> {
+    find_bezel_path_for_aspect(
+        bezels_dir,
+        mod_root,
+        platform_id,
+        rom_path,
+        platform_bezel_pref,
+        AspectMode::Integer,
+    )
+}
+
+/// Resolve bezel PNG path with symmetric mode folders (`Bezels/integer/` & `Bezels/fit/`):
+/// - `AspectMode::Full` => `None` (no bezel)
+/// - `AspectMode::AspectFit` => looks up under `Bezels/fit/` (`<plat>/<rom>.png` -> `<plat>/<pref>` -> `<plat>.png` -> theme `bezels/fit/<plat>.png`),
+///   never falling back to `integer/` or root legacy files so 4:3 consoles (FC/SFC) render uncropped full-screen
+/// - `AspectMode::Integer` / `SmartInteger` => looks up under `Bezels/integer/` with legacy root fallback (`Bezels/<plat>/...`, `Bezels/<plat>.png`)
+pub fn find_bezel_path_for_aspect(
+    bezels_dir: &Path,
+    mod_root: Option<&Path>,
+    platform_id: &str,
+    rom_path: &Path,
+    platform_bezel_pref: Option<&str>,
+    aspect_mode: AspectMode,
+) -> Option<PathBuf> {
     if platform_bezel_pref.is_some_and(|p| p.eq_ignore_ascii_case("off")) {
         return None;
     }
+    let mode = bezel_mode_subdir(aspect_mode)?;
+    let mode_dir = bezels_dir.join(mode);
+    let is_integer = mode == "integer";
+
+    // 1. Per-game override inside `<bezels_dir>/<mode>/<platform_id>/<rom_stem>.png`
     let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if !stem.is_empty() {
-        let per_rom = bezels_dir.join(platform_id).join(format!("{stem}.png"));
+        let per_rom = mode_dir.join(platform_id).join(format!("{stem}.png"));
         if per_rom.is_file() {
             return Some(per_rom);
         }
+        if is_integer {
+            let legacy_per_rom = bezels_dir.join(platform_id).join(format!("{stem}.png"));
+            if legacy_per_rom.is_file() {
+                return Some(legacy_per_rom);
+            }
+        }
     }
+
+    // 2. User-selected style variant inside `<bezels_dir>/<mode>/<platform_id>/<pref>`
     if let Some(pref) = platform_bezel_pref {
         if !pref.is_empty() {
             let p = Path::new(pref);
             if p.is_absolute() && p.is_file() {
                 return Some(p.to_path_buf());
             }
-            let in_plat = bezels_dir.join(platform_id).join(pref);
-            if in_plat.is_file() {
-                return Some(in_plat);
+            let in_mode_plat = mode_dir.join(platform_id).join(pref);
+            if in_mode_plat.is_file() {
+                return Some(in_mode_plat);
             }
-            let in_root = bezels_dir.join(pref);
-            if in_root.is_file() {
-                return Some(in_root);
+            let in_mode_root = mode_dir.join(pref);
+            if in_mode_root.is_file() {
+                return Some(in_mode_root);
+            }
+            if is_integer {
+                let in_plat = bezels_dir.join(platform_id).join(pref);
+                if in_plat.is_file() {
+                    return Some(in_plat);
+                }
+                let in_root = bezels_dir.join(pref);
+                if in_root.is_file() {
+                    return Some(in_root);
+                }
             }
         }
     }
-    let per_plat = bezels_dir.join(format!("{platform_id}.png"));
-    if per_plat.is_file() {
-        return Some(per_plat);
+
+    // 3. Platform default inside `<bezels_dir>/<mode>/<platform_id>.png` or theme `bezels/<mode>/`
+    let mode_plat = mode_dir.join(format!("{platform_id}.png"));
+    if mode_plat.is_file() {
+        return Some(mode_plat);
     }
     if let Some(mroot) = mod_root {
-        let mod_bezel = mroot.join("bezels").join(format!("{platform_id}.png"));
-        if mod_bezel.is_file() {
-            return Some(mod_bezel);
+        let mod_mode = mroot
+            .join("bezels")
+            .join(mode)
+            .join(format!("{platform_id}.png"));
+        if mod_mode.is_file() {
+            return Some(mod_mode);
         }
     }
-    let def = bezels_dir.join("default.png");
-    if def.is_file() {
-        return Some(def);
+
+    // 4. Legacy root fallback (integer mode only)
+    if is_integer {
+        let per_plat = bezels_dir.join(format!("{platform_id}.png"));
+        if per_plat.is_file() {
+            return Some(per_plat);
+        }
+        if let Some(mroot) = mod_root {
+            let mod_bezel = mroot.join("bezels").join(format!("{platform_id}.png"));
+            if mod_bezel.is_file() {
+                return Some(mod_bezel);
+            }
+        }
+        let def = bezels_dir.join("default.png");
+        if def.is_file() {
+            return Some(def);
+        }
     }
     None
 }
@@ -203,8 +301,16 @@ fn load_bezel_for_game(
     platform_id: &str,
     rom_path: &Path,
     platform_bezel_pref: Option<&str>,
+    aspect_mode: AspectMode,
 ) -> Option<Vec<u32>> {
-    let path = find_bezel_path(bezels_dir, mod_root, platform_id, rom_path, platform_bezel_pref)?;
+    let path = find_bezel_path_for_aspect(
+        bezels_dir,
+        mod_root,
+        platform_id,
+        rom_path,
+        platform_bezel_pref,
+        aspect_mode,
+    )?;
     load_and_scale_bezel_png(&path)
 }
 
@@ -1060,7 +1166,8 @@ pub fn run_ingame_loop_with_prewarm(
     // Bezel overlay (loaded at game start; hot-reloadable from the live display panel)
     let bezels_dir = default_bezels_dir();
     let mod_root_owned: Option<PathBuf> = state.themes[state.theme_idx].root_dir.clone();
-    let platform_bezel_files = discover_platform_bezels(&bezels_dir, &platform.id);
+    let mut platform_bezel_files =
+        discover_platform_bezels_for_aspect(&bezels_dir, &platform.id, session.aspect_mode);
     let platform_bezel_pref = state.user_prefs.effective_platform_bezel(&platform.id);
     let mut bezel_pixels = load_bezel_for_game(
         &bezels_dir,
@@ -1068,6 +1175,7 @@ pub fn run_ingame_loop_with_prewarm(
         &platform.id,
         &game.rom_path,
         platform_bezel_pref,
+        session.aspect_mode,
     );
     if let Some(bez) = &bezel_pixels {
         sdl.upload_bezel(bez, SCREEN_W as i32, SCREEN_H as i32)?;
@@ -2865,6 +2973,50 @@ pub fn run_ingame_loop_with_prewarm(
                             session.aspect_mode.as_str().to_string(),
                         );
                         state.save_user_prefs();
+                        platform_bezel_files = discover_platform_bezels_for_aspect(
+                            &bezels_dir,
+                            &platform.id,
+                            session.aspect_mode,
+                        );
+                        if state.user_prefs.bezel_enabled {
+                            let cur_pref =
+                                state.user_prefs.effective_platform_bezel(&platform.id);
+                            bezel_pixels = load_bezel_for_game(
+                                &bezels_dir,
+                                mod_root_owned.as_deref(),
+                                &platform.id,
+                                &game.rom_path,
+                                cur_pref,
+                                session.aspect_mode,
+                            );
+                            if let Some(bez) = &bezel_pixels {
+                                if let Some(ref presenter) = async_presenter {
+                                    presenter.upload_bezel(
+                                        bez.clone(),
+                                        SCREEN_W as i32,
+                                        SCREEN_H as i32,
+                                    );
+                                } else if let Some(ref hp) = hw_presenter {
+                                    hp.upload_bezel(
+                                        bez.clone(),
+                                        SCREEN_W as i32,
+                                        SCREEN_H as i32,
+                                    );
+                                } else {
+                                    let _ = sdl.upload_bezel(
+                                        bez,
+                                        SCREEN_W as i32,
+                                        SCREEN_H as i32,
+                                    );
+                                }
+                            } else if let Some(ref presenter) = async_presenter {
+                                presenter.clear_bezel();
+                            } else if let Some(ref hp) = hw_presenter {
+                                hp.clear_bezel();
+                            } else {
+                                sdl.clear_bezel();
+                            }
+                        }
                         ingame_toast = Some((
                             format!("画面比例: {}", session.aspect_mode.label()),
                             Instant::now() + Duration::from_millis(1200),
@@ -3020,6 +3172,53 @@ pub fn run_ingame_loop_with_prewarm(
                                                 session.aspect_mode.as_str().to_string(),
                                             );
                                             state.save_user_prefs();
+                                            platform_bezel_files =
+                                                discover_platform_bezels_for_aspect(
+                                                    &bezels_dir,
+                                                    &platform.id,
+                                                    session.aspect_mode,
+                                                );
+                                            if state.user_prefs.bezel_enabled {
+                                                let cur_pref = state
+                                                    .user_prefs
+                                                    .effective_platform_bezel(&platform.id);
+                                                bezel_pixels = load_bezel_for_game(
+                                                    &bezels_dir,
+                                                    mod_root_owned.as_deref(),
+                                                    &platform.id,
+                                                    &game.rom_path,
+                                                    cur_pref,
+                                                    session.aspect_mode,
+                                                );
+                                                if let Some(bez) = &bezel_pixels {
+                                                    if let Some(ref presenter) = async_presenter {
+                                                        presenter.upload_bezel(
+                                                            bez.clone(),
+                                                            SCREEN_W as i32,
+                                                            SCREEN_H as i32,
+                                                        );
+                                                    } else if let Some(ref hp) = hw_presenter {
+                                                        hp.upload_bezel(
+                                                            bez.clone(),
+                                                            SCREEN_W as i32,
+                                                            SCREEN_H as i32,
+                                                        );
+                                                    } else {
+                                                        let _ = sdl.upload_bezel(
+                                                            bez,
+                                                            SCREEN_W as i32,
+                                                            SCREEN_H as i32,
+                                                        );
+                                                    }
+                                                } else if let Some(ref presenter) = async_presenter
+                                                {
+                                                    presenter.clear_bezel();
+                                                } else if let Some(ref hp) = hw_presenter {
+                                                    hp.clear_bezel();
+                                                } else {
+                                                    sdl.clear_bezel();
+                                                }
+                                            }
                                         }
                                         DisplayPanelItem::TateRotate => {
                                             tate_mode = !tate_mode;
@@ -3106,6 +3305,7 @@ pub fn run_ingame_loop_with_prewarm(
                                                         &platform.id,
                                                         &game.rom_path,
                                                         new_pref,
+                                                        session.aspect_mode,
                                                     );
                                                     if let Some(bez) = &bezel_pixels {
                                                         if let Some(ref presenter) = async_presenter
@@ -3449,6 +3649,7 @@ pub fn run_ingame_loop_with_prewarm(
                     render_ingame_toast(canvas, &theme, msg, accent);
                 }
                 render_ingame_osd_pills(canvas, &theme, state, accent, now);
+                let mut keep_overlay_dirty = osd_animating;
                 if shader_panel.open {
                     let (sp_a, sp_dy, sp_anim) =
                         shader_panel_anim.sample(now, osd_speed, true);
@@ -3474,11 +3675,8 @@ pub fn run_ingame_loop_with_prewarm(
                     render_shader_panel_overlay(canvas, &theme, accent, &view);
                     canvas.reset_draw_transform();
                     if sp_anim {
-                        overlay_dirty = true;
+                        keep_overlay_dirty = true;
                     }
-                }
-                if osd_animating {
-                    overlay_dirty = true;
                 }
                 if let Some(ref presenter) = async_presenter {
                     presenter.upload_overlay(canvas.pixels.clone(), SCREEN_W as i32, SCREEN_H as i32);
@@ -3487,7 +3685,7 @@ pub fn run_ingame_loop_with_prewarm(
                 } else {
                     let _ = sdl.upload_overlay(&canvas.pixels, SCREEN_W as i32, SCREEN_H as i32);
                 }
-                overlay_dirty = false;
+                overlay_dirty = keep_overlay_dirty;
             }
             let t2 = Instant::now();
 
@@ -4945,6 +5143,96 @@ mod tests {
         assert_eq!(
             find_bezel_path(&root, None, "gba", rom, Some("sp_silver.png")),
             Some(plat_dir.join("Metroid.png"))
+        );
+
+        // Symmetric mode folders (`Bezels/integer/` & `Bezels/fit/`):
+        // per-game overrides, multi-style lists, and platform defaults auto-match the active mode.
+        let int_dir = root.join("integer");
+        let int_gba = int_dir.join("gba");
+        let fit_dir = root.join("fit");
+        let fit_gba = fit_dir.join("gba");
+        fs::create_dir_all(&int_gba).unwrap();
+        fs::create_dir_all(&fit_gba).unwrap();
+        fs::write(int_dir.join("gba.png"), b"PNG").unwrap();
+        fs::write(int_dir.join("fc.png"), b"PNG").unwrap();
+        fs::write(int_gba.join("classic.png"), b"PNG").unwrap();
+        fs::write(int_gba.join("Zelda.png"), b"PNG").unwrap();
+        fs::write(fit_dir.join("gba.png"), b"PNG").unwrap();
+        fs::write(fit_gba.join("classic.png"), b"PNG").unwrap();
+        fs::write(fit_gba.join("wide_alt.png"), b"PNG").unwrap();
+
+        let fit_list = discover_platform_bezels_for_aspect(&root, "gba", AspectMode::AspectFit);
+        assert_eq!(fit_list, vec!["classic.png", "wide_alt.png"]);
+        let int_list = discover_platform_bezels_for_aspect(&root, "gba", AspectMode::Integer);
+        assert!(int_list.contains(&"classic.png".to_string()));
+        assert!(int_list.contains(&"sp_black.png".to_string()));
+        assert!(discover_platform_bezels_for_aspect(&root, "gba", AspectMode::Full).is_empty());
+
+        let gba_other = Path::new("/mnt/sdcard/Games/GBA/Kirby.gba");
+        let gba_zelda = Path::new("/mnt/sdcard/Games/GBA/Zelda.gba");
+        let fc_rom = Path::new("/mnt/sdcard/Games/FC/Mario.nes");
+
+        // Platform defaults follow active mode folder
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "gba", gba_other, None, AspectMode::AspectFit),
+            Some(fit_dir.join("gba.png"))
+        );
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "gba", gba_other, None, AspectMode::Integer),
+            Some(int_dir.join("gba.png"))
+        );
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "gba", gba_other, None, AspectMode::Full),
+            None
+        );
+
+        // Matching style name auto-switches across modes; integer-only style falls back to fit default
+        assert_eq!(
+            find_bezel_path_for_aspect(
+                &root,
+                None,
+                "gba",
+                gba_other,
+                Some("classic.png"),
+                AspectMode::AspectFit
+            ),
+            Some(fit_gba.join("classic.png"))
+        );
+        assert_eq!(
+            find_bezel_path_for_aspect(
+                &root,
+                None,
+                "gba",
+                gba_other,
+                Some("sp_silver.png"),
+                AspectMode::AspectFit
+            ),
+            Some(fit_dir.join("gba.png"))
+        );
+
+        // Per-game override is isolated per mode (`integer/gba/Zelda.png` doesn't leak into AspectFit)
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "gba", gba_zelda, None, AspectMode::Integer),
+            Some(int_gba.join("Zelda.png"))
+        );
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "gba", gba_zelda, None, AspectMode::AspectFit),
+            Some(fit_dir.join("gba.png"))
+        );
+        fs::write(fit_gba.join("Zelda.png"), b"PNG").unwrap();
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "gba", gba_zelda, None, AspectMode::AspectFit),
+            Some(fit_gba.join("Zelda.png"))
+        );
+
+        // 4:3 consoles (FC) stay uncropped full-screen in AspectFit and use integer/fc.png in Integer
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "fc", fc_rom, None, AspectMode::AspectFit),
+            None
+        );
+        assert_eq!(
+            find_bezel_path_for_aspect(&root, None, "fc", fc_rom, None, AspectMode::Integer),
+            Some(int_dir.join("fc.png"))
         );
 
         let _ = fs::remove_dir_all(&root);
