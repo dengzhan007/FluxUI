@@ -5,17 +5,22 @@
    from Wikimedia Commons + open-license icons for arcade/computer/fantasy/port platforms
    (Libretro retroarch-assets CC-BY 4.0, PortMaster MIT, Ruffle MIT/Apache-2.0)
    -> <out>/platform_icons/<platform_id>.png (max 180x120 RGBA).
-2. Platform bezels from AveyondFly/bezels (AveyondFly/distribution_rocknix retroarch-bezels)
-   for Pocket AIS 1024x768 (4:3), validated for FluxUI transparent-hole auto-alignment
-   -> <out>/bezels/<platform_id>.png.
+2. Dual-mode 1024x768 (4:3) platform bezels from AveyondFly/bezels (ROCKNIX) and
+   curated 1024x768 community repositories (LoveRetro/nextui-community-overlays
+   [KrutzOtrem, SkyWalker541], mugwomp93/1024x768_overlays, chrizzo-hb/knulli-bezels,
+   svera/vertical-bezels-4-3), validated for FluxUI transparent-hole auto-alignment:
+   - <out>/bezels/integer/<platform_id>.png            (Integer-scale default)
+   - <out>/bezels/integer/<platform_id>/<style>.png    (Integer-scale multi-styles)
+   - <out>/bezels/fit/<platform_id>.png                (AspectFit default)
+   - <out>/bezels/fit/<platform_id>/<style>.png        (AspectFit multi-styles)
 """
 
 from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import io
-import os
 import sys
 import time
 import urllib.error
@@ -126,6 +131,150 @@ ASPECT_FIT_VIEWPORTS: dict[str, tuple[int, int]] = {
     "ws": (1024, 658),
     "psp": (1024, 580),
 }
+
+NEXTUI_BASE = "https://raw.githubusercontent.com/LoveRetro/nextui-community-overlays/main/"
+MUGWOMP_BASE = "https://raw.githubusercontent.com/mugwomp93/1024x768_overlays/main/"
+KNULLI_BASE = "https://raw.githubusercontent.com/chrizzo-hb/knulli-bezels/main/"
+SVERA_BASE = "https://raw.githubusercontent.com/svera/vertical-bezels-4-3/master/"
+
+# Curated 1024x768 community bezels across platforms & styles (all distinct variants retained
+# under integer/<plat>/<style>.png & fit/<plat>/<style>.png for live preview on real hardware).
+# Tuple: (mode, platform_id, style_name, base_url, rel_path, adapt_viewport_or_None, set_as_default)
+COMMUNITY_BEZELS: list[tuple[str, str, str, str, str, tuple[int, int] | None, bool]] = [
+    # --- GB (integer: 5x 800x720, fit: 853x768) ---
+    ("integer", "gb", "sky_red_led", NEXTUI_BASE, "GB/768p/SkyWalker541/native/BRICK_GB_NATIVE_RED_LED.png", None, True),
+    ("integer", "gb", "sky_blue_led", NEXTUI_BASE, "GB/768p/SkyWalker541/native/BRICK_GB_NATIVE_BLUE_LED.png", None, False),
+    ("integer", "gb", "sky_dmg_stn", NEXTUI_BASE, "GB/768p/SkyWalker541/native/BRICK_DMG_NATIVE_STN.png", None, False),
+    ("integer", "gb", "mugwomp_gbp", MUGWOMP_BASE, "GB-GBP/GBP_1024x768_noshader_version.png", None, False),
+    ("integer", "gb", "krutz_vanilla", NEXTUI_BASE, "GB/768p/KrutzOtrem/native/Native - Vanilla - Blank.png", None, False),
+    ("integer", "gb", "krutz_deep_space", NEXTUI_BASE, "GB/768p/KrutzOtrem/native/Native - Deep Space - Blank.png", None, False),
+    ("integer", "gb", "krutz_pearly_gate", NEXTUI_BASE, "GB/768p/KrutzOtrem/native/Native - Pearly Gate - Blank.png", None, False),
+    ("integer", "gb", "krutz_bottomless_ocean", NEXTUI_BASE, "GB/768p/KrutzOtrem/native/Native - Bottomless Ocean - Blank.png", None, False),
+    ("integer", "gb", "krutz_next_pixel", NEXTUI_BASE, "GB/768p/KrutzOtrem/native/Native - Next Pixel - Blank.png", None, False),
+    ("integer", "gb", "krutz_pokemon", NEXTUI_BASE, "GB/768p/KrutzOtrem/native/Native - Special Pokemon E. - Blank.png", None, False),
+    ("integer", "gb", "krutz_pokemon_light", NEXTUI_BASE, "GB/768p/KrutzOtrem/native/Native - Special Pokemon E. Light - Blank.png", None, False),
+
+    ("fit", "gb", "mugwomp_dmg", MUGWOMP_BASE, "GB-DMG/dmg-1024x768.png", None, True),
+    ("fit", "gb", "mugwomp_dmg_nolight", MUGWOMP_BASE, "GB-DMG/dmg-1024x768-nolight.png", None, False),
+    ("fit", "gb", "sky_red_led", NEXTUI_BASE, "GB/768p/SkyWalker541/aspect/BRICK_GB_ASPECT_RED_LED.png", None, False),
+    ("fit", "gb", "sky_blue_led", NEXTUI_BASE, "GB/768p/SkyWalker541/aspect/BRICK_GB_ASPECT_BLUE_LED.png", None, False),
+    ("fit", "gb", "krutz_vanilla", NEXTUI_BASE, "GB/768p/KrutzOtrem/aspect/Aspect - Vanilla - Blank.png", None, False),
+    ("fit", "gb", "krutz_deep_space", NEXTUI_BASE, "GB/768p/KrutzOtrem/aspect/Aspect - Deep Space - Blank.png", None, False),
+    ("fit", "gb", "krutz_pearly_gate", NEXTUI_BASE, "GB/768p/KrutzOtrem/aspect/Aspect - Pearly Gate - Blank.png", None, False),
+    ("fit", "gb", "knulli_gb", KNULLI_BASE, "default-knulli/systems/gb-4_3.png", None, False),
+
+    # --- GBC (integer: 5x 800x720, fit: 853x768) ---
+    ("integer", "gbc", "sky_red_led", NEXTUI_BASE, "GBC/768p/SkyWalker541/native/BRICK_GBC_NATIVE_RED_LED.png", None, True),
+    ("integer", "gbc", "sky_blue_led", NEXTUI_BASE, "GBC/768p/SkyWalker541/native/BRICK_GBC_NATIVE_BLUE_LED.png", None, False),
+    ("integer", "gbc", "sky_red_led_jp", NEXTUI_BASE, "GBC/768p/SkyWalker541/native/BRICK_GBC_NATIVE_RED_LED_JAPANESE.png", None, False),
+    ("integer", "gbc", "sky_og", NEXTUI_BASE, "GBC/768p/SkyWalker541/native/BRICK_NATIVE_GBC_OG.png", None, False),
+    ("integer", "gbc", "sky_pokemon", NEXTUI_BASE, "GBC/768p/SkyWalker541/native/BRICK_GBC_NATIVE_POKEMON.png", None, False),
+    ("integer", "gbc", "krutz_vanilla", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Vanilla - Blank.png", None, False),
+    ("integer", "gbc", "krutz_deep_space", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Deep Space - Black.png", None, False),
+    ("integer", "gbc", "krutz_pearly_gate", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Pearly Gate - Blank.png", None, False),
+    ("integer", "gbc", "krutz_bottomless_ocean", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Bottomless Ocean - Blank.png", None, False),
+    ("integer", "gbc", "krutz_next_pixel", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Next Pixel - Blank.png", None, False),
+    ("integer", "gbc", "krutz_jusco_mario", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Jusco Mario Special E. - Blank.png", None, False),
+    ("integer", "gbc", "krutz_pokemon", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Pokémon Special E. - Blank.png", None, False),
+    ("integer", "gbc", "krutz_pokemon_gs", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Pokémon GS Special E. - Blank.png", None, False),
+    ("integer", "gbc", "krutz_pokemon_yellow", NEXTUI_BASE, "GBC/768p/KrutzOtrem/native/Native - Pokémon Yellow Special E. - Blank.png", None, False),
+
+    ("fit", "gbc", "mugwomp_gbc", MUGWOMP_BASE, "GBC/gbc-1024x768.png", None, True),
+    ("fit", "gbc", "mugwomp_gbc_nolight", MUGWOMP_BASE, "GBC/gbc-1024x768-nolight.png", None, False),
+    ("fit", "gbc", "sky_red_led", NEXTUI_BASE, "GBC/768p/SkyWalker541/aspect/BRICK_GBC_ASPECT_RED_LED.png", None, False),
+    ("fit", "gbc", "sky_blue_led", NEXTUI_BASE, "GBC/768p/SkyWalker541/aspect/BRICK_GBC_ASPECT_BLUE_LED.png", None, False),
+    ("fit", "gbc", "sky_red_led_jp", NEXTUI_BASE, "GBC/768p/SkyWalker541/aspect/BRICK_GBC_ASPECT_RED_LED_JAPANESE.png", None, False),
+    ("fit", "gbc", "krutz_vanilla", NEXTUI_BASE, "GBC/768p/KrutzOtrem/aspect/Aspect - Vanilla - Blank.png", None, False),
+    ("fit", "gbc", "krutz_deep_space", NEXTUI_BASE, "GBC/768p/KrutzOtrem/aspect/Aspect - Deep Space - Blank.png", None, False),
+    ("fit", "gbc", "krutz_pearly_gate", NEXTUI_BASE, "GBC/768p/KrutzOtrem/aspect/Aspect - Pearly Gate - Blank.png", None, False),
+    ("fit", "gbc", "krutz_jusco_mario", NEXTUI_BASE, "GBC/768p/KrutzOtrem/aspect/Aspect - Jusco Mario Special E. - Blank.png", None, False),
+    ("fit", "gbc", "krutz_pokemon", NEXTUI_BASE, "GBC/768p/KrutzOtrem/aspect/Aspect - Pokémon Special E. - Blank.png", None, False),
+    ("fit", "gbc", "knulli_gbc", KNULLI_BASE, "default-knulli/systems/gbc-4_3.png", None, False),
+
+    # --- GBA (integer: 4x 960x640, fit: 1024x683) ---
+    ("integer", "gba", "sky_og", NEXTUI_BASE, "GBA/768p/SkyWalker541/native/BRICK_GBA_NATIVE_OG.png", None, True),
+    ("integer", "gba", "sky_holographic", NEXTUI_BASE, "GBA/768p/SkyWalker541/native/BRICK_GBA_NATIVE_HOLOGRAPHIC.png", None, False),
+    ("integer", "gba", "sky_og_pokemon", NEXTUI_BASE, "GBA/768p/SkyWalker541/native/BRICK_GBA_NATIVE_OG_POKEMON.png", None, False),
+    ("integer", "gba", "sky_holographic_pokemon", NEXTUI_BASE, "GBA/768p/SkyWalker541/native/BRICK_GBA_NATIVE_HOLOGRAPHIC_POKEMON.png", None, False),
+    ("integer", "gba", "krutz_vanilla", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Vanilla - Blank.png", None, False),
+    ("integer", "gba", "krutz_deep_space", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Deep Space - Blank.png", None, False),
+    ("integer", "gba", "krutz_pearly_gate", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Pearly Gate - Blank.png", None, False),
+    ("integer", "gba", "krutz_bottomless_ocean", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Bottomless Ocean - Blank.png", None, False),
+    ("integer", "gba", "krutz_next_pixel", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Next Pixel - Blank.png", None, False),
+    ("integer", "gba", "krutz_celebi", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Celebi Special E. - Blank (20 Y).png", None, False),
+    ("integer", "gba", "krutz_latios_latias", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Latios and Latias Special E. - Blank (20 Y).png", None, False),
+    ("integer", "gba", "krutz_mario_luigi", NEXTUI_BASE, "GBA/768p/KrutzOtrem/native/Native - Mario & Luigi Special E. - Blank (20 Y).png", None, False),
+
+    ("fit", "gba", "sky_og", NEXTUI_BASE, "GBA/768p/SkyWalker541/aspect/BRICK_GBA_ASPECT_OG.png", None, True),
+    ("fit", "gba", "sky_holographic", NEXTUI_BASE, "GBA/768p/SkyWalker541/aspect/BRICK_GBA_ASPECT_HOLOGRAPHIC.png", None, False),
+    ("fit", "gba", "krutz_vanilla", NEXTUI_BASE, "GBA/768p/KrutzOtrem/aspect/Aspect - Vanilla - Blank.png", None, False),
+    ("fit", "gba", "krutz_deep_space", NEXTUI_BASE, "GBA/768p/KrutzOtrem/aspect/Aspect - Deep Space - Blank.png", None, False),
+    ("fit", "gba", "krutz_pearly_gate", NEXTUI_BASE, "GBA/768p/KrutzOtrem/aspect/Aspect - Pearly Gate - Blank.png", None, False),
+    ("fit", "gba", "mugwomp_gba", MUGWOMP_BASE, "GBA/GBA_logo_centered_1024x768.png", (1024, 683), False),
+    ("fit", "gba", "mugwomp_gba_sp", MUGWOMP_BASE, "GBA/GBA_SP_1024x768.png", (1024, 683), False),
+
+    # --- GG (integer: 5x 800x720, fit: 853x768) ---
+    ("integer", "gg", "krutz_deep_space", NEXTUI_BASE, "GG/768p/KrutzOtrem/native/Native - Deep Space - Blank.png", None, True),
+    ("integer", "gg", "krutz_vanilla", NEXTUI_BASE, "GG/768p/KrutzOtrem/native/Native - Vanilla - Blank.png", None, False),
+    ("integer", "gg", "krutz_pearly_gate", NEXTUI_BASE, "GG/768p/KrutzOtrem/native/Native - Pearly Gate - Blank.png", None, False),
+    ("integer", "gg", "krutz_bottomless_ocean", NEXTUI_BASE, "GG/768p/KrutzOtrem/native/Native - Bottomless Ocean - Blank.png", None, False),
+    ("integer", "gg", "krutz_next_pixel", NEXTUI_BASE, "GG/768p/KrutzOtrem/native/Native - Next Pixel - Blank.png", None, False),
+
+    ("fit", "gg", "krutz_deep_space", NEXTUI_BASE, "GG/768p/KrutzOtrem/aspect/Aspect - Deep Space - Blank.png", None, True),
+    ("fit", "gg", "krutz_vanilla", NEXTUI_BASE, "GG/768p/KrutzOtrem/aspect/Aspect - Vanilla - Blank.png", None, False),
+    ("fit", "gg", "krutz_pearly_gate", NEXTUI_BASE, "GG/768p/KrutzOtrem/aspect/Aspect - Pearly Gate - Blank.png", None, False),
+
+    # --- LYNX (integer: 6x 960x612, fit: 1024x652) ---
+    ("integer", "lynx", "krutz_deep_space", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/native/Native - Deep Space - Blank.png", None, True),
+    ("integer", "lynx", "krutz_vanilla", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/native/Native - Vanilla - Blank.png", None, False),
+    ("integer", "lynx", "krutz_pearly_gate", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/native/Native - Pearly Gate - Blank.png", None, False),
+    ("integer", "lynx", "krutz_bottomless_ocean", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/native/Native - Bottomless Ocean - Blank.png", None, False),
+    ("integer", "lynx", "krutz_next_pixel", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/native/Native - Next Pixel - Blank.png", None, False),
+
+    ("fit", "lynx", "knulli_lynx", KNULLI_BASE, "default-knulli/systems/lynx-4_3.png", None, True),
+    ("fit", "lynx", "krutz_deep_space", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/aspect/Aspect - Deep Space - Blank.png", None, False),
+    ("fit", "lynx", "krutz_vanilla", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/aspect/Aspect - Vanilla - Blank.png", None, False),
+    ("fit", "lynx", "krutz_pearly_gate", NEXTUI_BASE, "LYNX/768p/KrutzOtrem/aspect/Aspect - Pearly Gate - Blank.png", None, False),
+
+    # --- NGP / NGPC (integer: 5x 800x760, fit: 808x768) ---
+    ("integer", "ngp", "mugwomp_ngpc", MUGWOMP_BASE, "NGP_NGPC/ngpc-1024x768-integer.png", None, True),
+    ("integer", "ngp", "mugwomp_ngp", MUGWOMP_BASE, "NGP_NGPC/ngp-1024x768-integer.png", None, False),
+    ("integer", "ngp", "krutz_deep_space", NEXTUI_BASE, "NGPC/768p/KrutzOtrem/native/Native - Deep Space - Blank.png", None, False),
+    ("integer", "ngp", "krutz_vanilla", NEXTUI_BASE, "NGPC/768p/KrutzOtrem/native/Native - Vanilla - Blank.png", None, False),
+    ("integer", "ngp", "krutz_pearly_gate", NEXTUI_BASE, "NGPC/768p/KrutzOtrem/native/Native - Pearly Gate - Blank.png", None, False),
+    ("integer", "ngp", "krutz_bottomless_ocean", NEXTUI_BASE, "NGPC/768p/KrutzOtrem/native/Native - Bottomless Ocean - Blank.png", None, False),
+    ("integer", "ngp", "krutz_next_pixel", NEXTUI_BASE, "NGPC/768p/KrutzOtrem/native/Native - Next Pixel - Blank.png", None, False),
+
+    ("fit", "ngp", "mugwomp_ngpc", MUGWOMP_BASE, "NGP_NGPC/ngpc-1024x768-noninteger.png", None, True),
+    ("fit", "ngp", "mugwomp_ngp", MUGWOMP_BASE, "NGP_NGPC/ngp-1024x768-noninteger.png", None, False),
+    ("fit", "ngp", "knulli_ngpc", KNULLI_BASE, "default-knulli/systems/ngpc-4_3.png", None, False),
+    ("fit", "ngp", "krutz_deep_space", NEXTUI_BASE, "NGPC/768p/KrutzOtrem/aspect/Aspect (Native) - Deep Space - Blank.png", None, False),
+    ("fit", "ngp", "krutz_vanilla", NEXTUI_BASE, "NGPC/768p/KrutzOtrem/aspect/Aspect (Native) - Vanilla - Blank.png", None, False),
+
+    # --- WS / WSC / PSP / PICO8 / VB / POKEMINI ---
+    ("fit", "ws", "knulli_ws", KNULLI_BASE, "default-knulli/systems/wswan-4_3.png", None, True),
+    ("fit", "wsc", "knulli_wsc", KNULLI_BASE, "default-knulli/systems/wswanc-4_3.png", None, True),
+    ("integer", "psp", "knulli_psp", KNULLI_BASE, "default-knulli/systems/psp-4_3.png", None, True),
+    ("fit", "psp", "knulli_psp", KNULLI_BASE, "default-knulli/systems/psp-4_3.png", None, True),
+    ("integer", "pico8", "sky_pico8", NEXTUI_BASE, "P8/768p/SkyWalker541/Native/Pico8.png", None, True),
+    ("integer", "pico8", "knulli_pico8", KNULLI_BASE, "default-knulli/systems/pico8-4_3.png", None, False),
+    ("fit", "pico8", "sky_pico8", NEXTUI_BASE, "P8/768p/SkyWalker541/Native/Pico8.png", None, True),
+    ("fit", "pico8", "knulli_pico8", KNULLI_BASE, "default-knulli/systems/pico8-4_3.png", None, False),
+    ("integer", "vb", "knulli_vb", KNULLI_BASE, "default-knulli/systems/virtualboy-4_3.png", None, True),
+    ("fit", "vb", "knulli_vb", KNULLI_BASE, "default-knulli/systems/virtualboy-4_3.png", None, True),
+    ("integer", "pokemini", "knulli_pokemini", KNULLI_BASE, "default-knulli/systems/pokemini-4_3.png", None, True),
+    ("fit", "pokemini", "knulli_pokemini", KNULLI_BASE, "default-knulli/systems/pokemini-4_3.png", None, True),
+
+    # --- Arcade Vertical (opt-in styles; do NOT override horizontal 4:3 default) ---
+    ("integer", "fbneo", "svera_vertical", SVERA_BASE, "1024/generic.png", None, False),
+    ("fit", "fbneo", "svera_vertical", SVERA_BASE, "1024/generic.png", None, False),
+    ("integer", "mame", "svera_vertical", SVERA_BASE, "1024/generic.png", None, False),
+    ("fit", "mame", "svera_vertical", SVERA_BASE, "1024/generic.png", None, False),
+    ("integer", "mame", "knulli_vertical", KNULLI_BASE, "default-knulli/systems/mame-90-4_3.png", None, False),
+    ("fit", "mame", "knulli_vertical", KNULLI_BASE, "default-knulli/systems/mame-90-4_3.png", None, False),
+    ("integer", "fbneo", "knulli_vertical", KNULLI_BASE, "default-knulli/systems/fbneo-90-4_3.png", None, False),
+    ("fit", "fbneo", "knulli_vertical", KNULLI_BASE, "default-knulli/systems/fbneo-90-4_3.png", None, False),
+]
 
 SCREEN_W = 1024
 SCREEN_H = 768
@@ -343,6 +492,9 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
             im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
         hole = validate_fluxui_bezel_hole(im)
         im.save(int_dir / f"{plat_id}.png", format="PNG", optimize=True)
+        int_style_dir = int_dir / plat_id
+        int_style_dir.mkdir(parents=True, exist_ok=True)
+        im.save(int_style_dir / "rocknix.png", format="PNG", optimize=True)
         ok += 1
         print(f"[bezel] {plat_id:6s} <- {src_label} (int hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]})")
         if plat_id in ASPECT_FIT_VIEWPORTS:
@@ -350,6 +502,9 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
             fit_im = build_aspect_fit_bezel(im, hole, tw, th)
             fit_hole = validate_fluxui_bezel_hole(fit_im)
             fit_im.save(fit_dir / f"{plat_id}.png", format="PNG", optimize=True)
+            fit_style_dir = fit_dir / plat_id
+            fit_style_dir.mkdir(parents=True, exist_ok=True)
+            fit_im.save(fit_style_dir / "rocknix.png", format="PNG", optimize=True)
             print(f"[bezel] fit/{plat_id:6s} (fit hole={fit_hole[2]}x{fit_hole[3]}@{fit_hole[0]},{fit_hole[1]})")
 
     for plat_id, member in ROCKNIX_ZIP_BEZELS:
@@ -371,10 +526,71 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
         except Exception as e:  # noqa: BLE001
             print(f"[bezel] WARN {plat_id}: {e}", file=sys.stderr)
 
+    return ok
+
+
+def fetch_community_bezels(out_dir: Path) -> int:
+    """Download curated 1024x768 community bezels (deduplicated by URL), validate transparent
+    holes, save every distinct style under <mode>/<plat>/<style>.png, and promote chosen
+    defaults to <mode>/<plat>.png."""
+    unique_urls = sorted({base + urllib.parse.quote(rel, safe="/") for _, _, _, base, rel, _, _ in COMMUNITY_BEZELS})
+    url_cache: dict[str, bytes] = {}
+
+    def fetch_url(url: str) -> tuple[str, bytes | None, str | None]:
+        try:
+            return url, download_bytes(url), None
+        except Exception as e:  # noqa: BLE001
+            return url, None, str(e)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        for url, data, err in pool.map(fetch_url, unique_urls):
+            if data is not None:
+                url_cache[url] = data
+            else:
+                print(f"[community] WARN download {url}: {err}", file=sys.stderr)
+
+    ok = 0
+    for mode, plat_id, style_name, base_url, rel_path, adapt_vp, set_default in COMMUNITY_BEZELS:
+        url = base_url + urllib.parse.quote(rel_path, safe="/")
+        raw = url_cache.get(url)
+        if raw is None:
+            continue
+        try:
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            if im.size != (SCREEN_W, SCREEN_H):
+                im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
+            hole = validate_fluxui_bezel_hole(im)
+            if adapt_vp is not None:
+                im = build_aspect_fit_bezel(im, hole, adapt_vp[0], adapt_vp[1])
+                hole = validate_fluxui_bezel_hole(im)
+
+            mode_dir = out_dir / mode
+            style_dir = mode_dir / plat_id
+            style_dir.mkdir(parents=True, exist_ok=True)
+            im.save(style_dir / f"{style_name}.png", format="PNG", optimize=True)
+            if set_default:
+                im.save(mode_dir / f"{plat_id}.png", format="PNG", optimize=True)
+            ok += 1
+            tag = " [DEFAULT]" if set_default else ""
+            print(
+                f"[community] {mode}/{plat_id}/{style_name} "
+                f"(hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]}){tag}"
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[community] WARN {mode}/{plat_id}/{style_name}: {e}", file=sys.stderr)
+
     (out_dir / "ATTRIBUTION.txt").write_text(
-        "Platform bezels sourced from AveyondFly/bezels (used by AveyondFly/distribution_rocknix\n"
-        "retroarch-bezels package: https://github.com/AveyondFly/bezels),\n"
-        "packaged for Pocket AIS 1024x768 (4:3) in dual sets: integer root (*.png) and AspectFit (fit/*.png).\n",
+        "Platform bezels bundled in FluxUI (1024x768 4:3, dual-mode integer/ & fit/ + multi-style):\n"
+        "- LoveRetro/nextui-community-overlays (KrutzOtrem & SkyWalker541 768p overlays):\n"
+        "  https://github.com/LoveRetro/nextui-community-overlays\n"
+        "- mugwomp93/1024x768_overlays (DMG, GBP, GBC, GBA, NGP/NGPC):\n"
+        "  https://github.com/mugwomp93/1024x768_overlays\n"
+        "- chrizzo-hb/knulli-bezels (default-knulli 4:3 system bezels):\n"
+        "  https://github.com/chrizzo-hb/knulli-bezels\n"
+        "- svera/vertical-bezels-4-3 (1024x768 vertical arcade generic bezel):\n"
+        "  https://github.com/svera/vertical-bezels-4-3\n"
+        "- AveyondFly/bezels (ROCKNIX retroarch-bezels baseline):\n"
+        "  https://github.com/AveyondFly/bezels\n",
         encoding="utf-8",
     )
     return ok
@@ -383,20 +599,31 @@ def fetch_rocknix_bezels(out_dir: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch bundled FluxUI icons & bezels")
     parser.add_argument("--out", required=True, help="Output directory")
+    parser.add_argument("--skip-icons", action="store_true", help="Skip downloading platform icons")
     args = parser.parse_args()
 
     out_root = Path(args.out)
     total_icons = len(VANAMO_ICONS) + len(EXTRA_OPEN_ICONS)
-    total_bezels = len(ROCKNIX_ZIP_BEZELS) + len(ROCKNIX_SCALED_BEZELS)
-    icon_ok = fetch_vanamo_icons(out_root / "platform_icons")
-    bezel_ok = fetch_rocknix_bezels(out_root / "bezels")
-    print(f"Bundled assets summary: {icon_ok}/{total_icons} icons, {bezel_ok}/{total_bezels} bezels")
+    total_rocknix = len(ROCKNIX_ZIP_BEZELS) + len(ROCKNIX_SCALED_BEZELS)
+    total_community = len(COMMUNITY_BEZELS)
 
-    if icon_ok < 38:
+    icon_ok = total_icons if args.skip_icons else fetch_vanamo_icons(out_root / "platform_icons")
+    rocknix_ok = fetch_rocknix_bezels(out_root / "bezels")
+    community_ok = fetch_community_bezels(out_root / "bezels")
+    print(
+        f"Bundled assets summary: {icon_ok}/{total_icons} icons, "
+        f"{rocknix_ok}/{total_rocknix} ROCKNIX bezels, "
+        f"{community_ok}/{total_community} community bezels"
+    )
+
+    if not args.skip_icons and icon_ok < 38:
         print(f"ERROR: too few platform icons fetched ({icon_ok})", file=sys.stderr)
         return 1
-    if bezel_ok < 8:
-        print(f"ERROR: too few ROCKNIX bezels fetched ({bezel_ok})", file=sys.stderr)
+    if rocknix_ok < 8:
+        print(f"ERROR: too few ROCKNIX bezels fetched ({rocknix_ok})", file=sys.stderr)
+        return 1
+    if community_ok < 105:
+        print(f"ERROR: too few community bezels fetched ({community_ok})", file=sys.stderr)
         return 1
     return 0
 
