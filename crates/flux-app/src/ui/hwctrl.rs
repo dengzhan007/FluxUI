@@ -452,10 +452,10 @@ pub fn resolve_effective_perf_profile_for_game(
             PerfProfile::Performance => PerfProfile::Performance,
             _ => PerfProfile::Balanced,
         },
-        // Short-lived menu interaction/page-switch burst (~1000ms): pin CPU/GPU/DMC to Max
-        // immediately so GPU dynamic backgrounds (e.g. `waves`) + page-turn animations never
-        // stall waiting for `schedutil` / `simple_ondemand` frequency ramp-up.
-        PerfContext::MenuAnim => PerfProfile::Max,
+        // Short-lived menu interaction/page-switch burst (~1000ms): lift CPU/DMC via Performance
+        // (`schedutil` up to 2016 MHz) while keeping GPU on `simple_ondemand` (300–600 MHz)
+        // since GPU dynamic backgrounds use only ~24% @ 300 MHz and don't benefit from 900 MHz Max.
+        PerfContext::MenuAnim => PerfProfile::Performance,
         PerfContext::InGame => {
             if let Some(gov) = game_override.filter(|&p| p != PerfProfile::Auto) {
                 gov
@@ -1370,7 +1370,7 @@ mod tests {
             PerfProfile::Performance
         );
 
-        // Short-lived menu animation boost: pins CPU/GPU/DMC to Max for zero ramp-lag under dynamic backgrounds
+        // Short-lived menu animation boost: lifts CPU/DMC via Performance without pinning GPU to 900 MHz Max
         for global in [
             PerfProfile::Auto,
             PerfProfile::PowerSave,
@@ -1380,7 +1380,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_effective_perf_profile(global, None, PerfContext::MenuAnim),
-                PerfProfile::Max
+                PerfProfile::Performance
             );
         }
     }
