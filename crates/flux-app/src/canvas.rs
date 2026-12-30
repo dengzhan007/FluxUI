@@ -1755,7 +1755,8 @@ impl Canvas {
         inner_hole_r: i32,
         angle_rad: f32,
     ) {
-        if img.width == 0 || img.height == 0 || outer_r <= 2 {
+        let alpha_mul = self.draw_alpha_mul;
+        if img.width == 0 || img.height == 0 || outer_r <= 2 || alpha_mul == 0 {
             return;
         }
         let outer_r2 = outer_r * outer_r;
@@ -1774,36 +1775,84 @@ impl Canvas {
         let cy = cy + self.draw_y_offset;
         let y0 = (cy - outer_r).max(0);
         let y1 = (cy + outer_r + 1).min(SCREEN_H as i32);
-        for py in y0..y1 {
-            let dy = py - cy;
-            let dy2 = dy * dy;
-            if dy2 > outer_r2 {
-                continue;
-            }
-            let max_dx = ((outer_r2 - dy2) as f32).sqrt().floor() as i32;
-            let px0 = (cx - max_dx).max(0);
-            let px1 = (cx + max_dx + 1).min(SCREEN_W as i32);
-            if px0 >= px1 {
-                continue;
-            }
-            let dy_f = dy as f32;
-            let base_u = src_cx - dy_f * sin_a;
-            let base_v = src_cy + dy_f * cos_a;
-            let row = py as usize * SCREEN_W;
-            for px in px0..px1 {
-                let dx = px - cx;
-                if inner_r2 > 0 && dx * dx + dy2 < inner_r2 {
-                    continue;
-                }
-                let dx_f = dx as f32;
-                let sx = ((base_u + dx_f * cos_a) as i32).clamp(0, max_sx) as usize;
-                let sy = ((base_v + dx_f * sin_a) as i32).clamp(0, max_sy) as usize;
-                let src = img.pixels[sy * img.width + sx];
-                let idx = row + px as usize;
-                let dst_val = self.pixels[idx];
-                self.pixels[idx] = self.blend_src_with_alpha(dst_val, src);
-            }
+        if y0 >= y1 {
+            return;
         }
+        let est_px = ((y1 - y0) as usize).saturating_mul(((outer_r * 2) as usize).min(SCREEN_W));
+
+        crate::canvas_mt::parallel_rows_mut(
+            &mut self.pixels,
+            SCREEN_W,
+            y0 as usize,
+            y1 as usize,
+            est_px,
+            |sy0, sy1, band| {
+                for py_u in sy0..sy1 {
+                    let py = py_u as i32;
+                    let dy = py - cy;
+                    let dy2 = dy * dy;
+                    if dy2 > outer_r2 {
+                        continue;
+                    }
+                    let max_dx = ((outer_r2 - dy2) as f32).sqrt().floor() as i32;
+                    let px0 = (cx - max_dx).max(0);
+                    let px1 = (cx + max_dx + 1).min(SCREEN_W as i32);
+                    if px0 >= px1 {
+                        continue;
+                    }
+                    let dy_f = dy as f32;
+                    let base_u = src_cx - dy_f * sin_a;
+                    let base_v = src_cy + dy_f * cos_a;
+                    let row = (py_u - sy0) * SCREEN_W;
+                    if alpha_mul == 255 && img.is_opaque {
+                        for px in px0..px1 {
+                            let dx = px - cx;
+                            if inner_r2 > 0 && dx * dx + dy2 < inner_r2 {
+                                continue;
+                            }
+                            let dx_f = dx as f32;
+                            let sx = ((base_u + dx_f * cos_a) as i32).clamp(0, max_sx) as usize;
+                            let sy = ((base_v + dx_f * sin_a) as i32).clamp(0, max_sy) as usize;
+                            band[row + px as usize] = img.pixels[sy * img.width + sx];
+                        }
+                    } else if alpha_mul == 255 {
+                        for px in px0..px1 {
+                            let dx = px - cx;
+                            if inner_r2 > 0 && dx * dx + dy2 < inner_r2 {
+                                continue;
+                            }
+                            let dx_f = dx as f32;
+                            let sx = ((base_u + dx_f * cos_a) as i32).clamp(0, max_sx) as usize;
+                            let sy = ((base_v + dx_f * sin_a) as i32).clamp(0, max_sy) as usize;
+                            let src = img.pixels[sy * img.width + sx];
+                            let dst = &mut band[row + px as usize];
+                            if (src >> 24) == 255 {
+                                *dst = src;
+                            } else {
+                                *dst = blend_pixel(*dst, src);
+                            }
+                        }
+                    } else {
+                        let am = alpha_mul as u32;
+                        for px in px0..px1 {
+                            let dx = px - cx;
+                            if inner_r2 > 0 && dx * dx + dy2 < inner_r2 {
+                                continue;
+                            }
+                            let dx_f = dx as f32;
+                            let sx = ((base_u + dx_f * cos_a) as i32).clamp(0, max_sx) as usize;
+                            let sy = ((base_v + dx_f * sin_a) as i32).clamp(0, max_sy) as usize;
+                            let src = img.pixels[sy * img.width + sx];
+                            let sa = div255(((src >> 24) & 0xFF) * am);
+                            if sa > 0 {
+                                let dst = &mut band[row + px as usize];
+                                *dst = blend_pixel(*dst, (sa << 24) | (src & 0x00FF_FFFF));
+                            }
+                        }
+                    }
+                }
+            },
+        );
     }
 
     pub fn measure_text(&mut self, size: u16, text: &str) -> i32 {
