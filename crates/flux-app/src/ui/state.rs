@@ -4464,14 +4464,15 @@ mod tests {
         let mut state = AppState::new_for_snapshot(test_catalog());
         assert!(state.wallpaper_image.is_some());
         // Default background is Aurora dynamic shader (WYSIWYG label)
-        assert_eq!(state.wallpaper_label(), "动态 · 极光");
+        let aurora_lbl = format!("动态 · {}", flux_mod::BgShaderPreset::Aurora.label());
+        assert_eq!(state.wallpaper_label(), aurora_lbl);
         // Cycling backwards once wraps cleanly to static built-in wallpaper without Aurora re-activating
         let lbl = state.cycle_wallpaper(-1);
         assert_eq!(lbl, "静态 · 内置深空光带");
         assert_eq!(state.effective_dynamic_bg_shader(), flux_mod::BgShaderPreset::None);
         assert!(!state.has_active_dynamic_bg_shader());
         // Cycling forwards returns to Aurora
-        assert_eq!(state.cycle_wallpaper(1), "动态 · 极光");
+        assert_eq!(state.cycle_wallpaper(1), aurora_lbl);
         assert!(state.has_active_dynamic_bg_shader());
     }
 
