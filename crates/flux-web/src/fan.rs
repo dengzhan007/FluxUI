@@ -1144,11 +1144,10 @@ mod tests {
         let target_pwm = pct_to_pwm(65);
 
         // Tick 0 at 65°C from 0 -> jumps cleanly to min_spin_pwm (41), skipping 1..40 deadband
-        let mut prev_pwm = 0u8;
         let s0 = apply_fan_smooth_in(&user, None, None, &hwmon, &thermal, &mut state, 0.0);
         let p0 = s0.pwm_raw.unwrap();
         assert_eq!(p0, min_spin_pwm);
-        prev_pwm = p0;
+        let mut prev_pwm = p0;
 
         // Subsequent 1s ticks ramp smoothly by <= MAX_PWM_STEP_UP_PER_SEC until target_pwm
         let mut t = 1.0;
