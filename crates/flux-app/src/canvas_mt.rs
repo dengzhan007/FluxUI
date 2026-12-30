@@ -18,8 +18,9 @@ pub(crate) const PARALLEL_MIN_PIXELS: usize = 20_000;
 pub(crate) const PARALLEL_MIN_ROWS: usize = 16;
 /// Maximum total rasterization threads (calling thread + background workers).
 const MAX_RASTER_THREADS: usize = 4;
-/// Spin iterations before a worker parks on `Condvar` (~100-200us on Cortex-A53).
-const SPIN_BEFORE_PARK: u32 = 4096;
+/// Spin iterations before a worker parks on `Condvar` (~15-25us on Cortex-A53,
+/// avoiding end-of-frame CPU/bus contention with `glTexSubImage2D` / Mali upload).
+const SPIN_BEFORE_PARK: u32 = 512;
 
 #[derive(Clone, Copy)]
 struct Job {
