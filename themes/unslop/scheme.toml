@@ -1,0 +1,75 @@
+# FluxUI Theme Pack — Atelier Unslop
+# Warm architectural charcoal & unbleached bone-paper ink palette, terracotta hairline accent,
+# calm 50/50 folio composition, restrained fade motion, and cohesive overlay/OSD/dialog styling.
+
+id = "unslop"
+name = "Atelier Unslop"
+author = "FluxUI"
+variant = "dark"
+
+bg_color = "#161513"
+bg_bottom = "#11100E"
+panel_color = "#1D1B18"
+surface_color = "#24211D"
+card_color = "#1A1815"
+text_primary = "#F1ECE3"
+text_muted = "#9A9285"
+accent_color = "#D46A43"
+badge_bg = "#2A2621"
+badge_text = "#E3DCD0"
+divider_color = "#2F2B25"
+
+ambient_glow = 0.0
+shadow_strength = 0.22
+hairline_alpha = 0.10
+card_radius = 6
+item_radius = 4
+silhouette_style = "minimal"
+
+list_ratio = 0.50
+visible_rows = 7
+font_scale = 1.0
+show_status_bar = true
+show_category_bar = true
+show_key_hints = true
+show_media_stage = true
+anim_speed = "full"
+ui_sfx = true
+layout_file = "layout.toml"
+
+[motion]
+page_transition = "fade"
+easing = "ease_out"
+duration_ms = 180
+cursor_glide = "smooth"
+launch_transition = "auto"
+
+[overlay]
+scrim_color = "#0C0B0A"
+scrim_alpha = 0.72
+toast_bg = "#1F1D19"
+toast_border = "#4A433A"
+toast_text = "#F1ECE3"
+toast_radius = 6
+toast_y = 648
+
+[osd]
+position = "top"
+bg = "#1F1D19"
+track = "#2F2B25"
+fill = "#D46A43"
+border = "#4A433A"
+text = "#F1ECE3"
+radius = 6
+width = 340
+height = 44
+
+[dialog]
+bg = "#1B1916"
+surface = "#24211D"
+border = "#3E3830"
+divider = "#2F2B25"
+title_color = "#F1ECE3"
+text_color = "#DCD5C9"
+radius = 8
+shadow = 0.28

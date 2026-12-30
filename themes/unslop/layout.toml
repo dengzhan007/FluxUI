@@ -1,0 +1,235 @@
+# FluxUI Declarative Layout — Atelier Unslop (1024×768 4:3 Pocket AIS)
+# Strict 32px outer margins, 24px central gutter, 50/50 architectural folio split.
+
+version = 1
+base_width = 1024
+base_height = 768
+ambient_glow = false
+
+[motion]
+page_transition = "fade"
+easing = "ease_out"
+duration_ms = 180
+cursor_glide = "smooth"
+launch_transition = "auto"
+
+[background]
+shader = "none"
+
+# 1. Top navigation plate + hairline + vermilion registration mark
+[[elements]]
+id = "top-plate"
+type = "rect"
+rect = [0, 0, 1024, 58]
+z_index = 5
+fill = "#12110F"
+alpha = 0.92
+
+[[elements]]
+id = "top-rule"
+type = "rect"
+rect = [32, 58, 960, 1]
+z_index = 6
+fill = "divider"
+alpha = 0.95
+
+[[elements]]
+id = "top-mark"
+type = "rect"
+rect = [32, 57, 36, 3]
+z_index = 7
+fill = "accent"
+
+[[elements]]
+id = "cat-bar"
+type = "category_bar"
+rect = [32, 6, 680, 46]
+z_index = 15
+font_size = 21
+show_brand = true
+category_highlight = "underline"
+
+[[elements]]
+id = "status-bar"
+type = "status_bar"
+rect = [712, 6, 280, 46]
+z_index = 15
+font_size = 19
+
+# 2. Central architectural spine dividing index and exhibition stage
+[[elements]]
+id = "center-spine"
+type = "rect"
+rect = [512, 78, 1, 610]
+z_index = 10
+fill = "divider"
+alpha = 0.78
+
+# 3. Left folio column: platform index header + divider + calm vertical list + colophon
+[[elements]]
+id = "folio-index"
+type = "text"
+rect = [32, 76, 380, 20]
+z_index = 20
+text = "NO. {platform_index} / {platform_count}  ·  {platform_upper}"
+font_size = 13
+color = "muted"
+
+[[elements]]
+id = "plat-title"
+type = "text"
+rect = [32, 98, 412, 42]
+z_index = 20
+text = "{platform_name}"
+font_size = 34
+color = "text"
+
+[[elements]]
+id = "plat-icon"
+type = "platform_icon"
+rect = [456, 86, 44, 44]
+z_index = 20
+
+[[elements]]
+id = "header-rule"
+type = "rect"
+rect = [32, 152, 468, 1]
+z_index = 12
+fill = "divider"
+alpha = 0.85
+
+[[elements]]
+id = "index-list"
+type = "game_list"
+rect = [32, 166, 468, 452]
+z_index = 25
+list_style = "vertical"
+visible_rows = 7
+radius = 2
+font_size = 21
+selected_font_size = 24
+selection_style = "bar"
+rapid_scroll_damping = true
+show_stars = true
+show_badges = true
+enter = { kind = "fade", delay_ms = 0, duration_ms = 160, distance_px = 0 }
+
+[[elements]]
+id = "index-footer-rule"
+type = "rect"
+rect = [32, 628, 468, 1]
+z_index = 12
+fill = "divider"
+alpha = 0.72
+
+[[elements]]
+id = "index-counter"
+type = "text"
+rect = [32, 642, 260, 26]
+z_index = 20
+text = "{game_index} / {game_count}  ·  {category}"
+font_size = 15
+color = "muted"
+
+[[elements]]
+id = "theme-stamp"
+type = "text"
+rect = [300, 642, 200, 26]
+z_index = 20
+text = "{theme_name}"
+font_size = 14
+color = "muted"
+align = "right"
+
+# 4. Right monograph column: recessed gallery mat + cover + colophon + metrics
+[[elements]]
+id = "exhibit-mat"
+type = "rect"
+rect = [524, 78, 468, 412]
+z_index = 12
+fill = "card"
+stroke = "divider"
+radius = 4
+alpha = 0.88
+shadow = false
+
+[[elements]]
+id = "media-stage"
+type = "media_stage"
+rect = [544, 98, 428, 372]
+z_index = 25
+radius = 2
+cover_mode = "auto"
+show_suspended_badge = true
+enter = { kind = "fade", delay_ms = 20, duration_ms = 180, distance_px = 0 }
+
+[[elements]]
+id = "caption-mark"
+type = "rect"
+rect = [524, 512, 28, 3]
+z_index = 20
+fill = "accent"
+
+[[elements]]
+id = "game-title"
+type = "text"
+rect = [524, 524, 468, 36]
+z_index = 25
+text = "{game_title}"
+font_size = 24
+color = "text"
+marquee = true
+
+[[elements]]
+id = "game-hw-spec"
+type = "text"
+rect = [524, 562, 468, 24]
+z_index = 25
+text = "{platform_spec}"
+font_size = 15
+color = "muted"
+
+[[elements]]
+id = "spec-rule"
+type = "rect"
+rect = [524, 598, 468, 1]
+z_index = 12
+fill = "divider"
+alpha = 0.72
+
+[[elements]]
+id = "spec-plate"
+type = "spec_plate"
+rect = [524, 608, 468, 76]
+z_index = 25
+show_hardware_spec = false
+show_backdrop = false
+
+# 5. Bottom keycap footer plate + hairline
+[[elements]]
+id = "bottom-plate"
+type = "rect"
+rect = [0, 708, 1024, 60]
+z_index = 30
+fill = "#12110F"
+alpha = 0.92
+
+[[elements]]
+id = "bottom-rule"
+type = "rect"
+rect = [32, 708, 960, 1]
+z_index = 31
+fill = "divider"
+alpha = 0.92
+
+[[elements]]
+id = "key-hints"
+type = "key_hints"
+rect = [32, 712, 680, 52]
+z_index = 35
+
+[[elements]]
+id = "suspended-pill"
+type = "suspended_pill"
+rect = [720, 718, 272, 40]
+z_index = 35

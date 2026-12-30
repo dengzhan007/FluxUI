@@ -466,6 +466,284 @@ impl ThemeLayout {
             ],
         }
     }
+
+    /// Built-in architectural monograph theme (`unslop`):
+    /// calm 50/50 folio split on a strict 32px grid, zero ambient radial glow,
+    /// crisp 1px hairlines, left-bar index selection, and recessed museum artwork mat.
+    pub fn unslop_preset() -> Self {
+        Self {
+            version: 1,
+            base_width: DEFAULT_BASE_WIDTH,
+            base_height: DEFAULT_BASE_HEIGHT,
+            ambient_glow: false,
+            motion: Some(ThemeMotion {
+                page_transition: PageTransitionKind::Fade,
+                easing: EasingCurve::EaseOut,
+                duration_ms: Some(180),
+                cursor_glide: CursorGlideMode::Smooth,
+                launch_transition: LaunchTransitionPref::Auto,
+            }),
+            background: Some(ThemeBackground {
+                shader: BgShaderPreset::None,
+                ..ThemeBackground::default()
+            }),
+            elements: vec![
+                // 1. Top navigation plate + hairline + vermilion registration mark
+                LayoutElement {
+                    id: Some("top-plate".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(0, 0, 1024, 58),
+                    z_index: 5,
+                    fill: Some("#12110F".into()),
+                    alpha: 0.92,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("top-rule".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(32, 58, 960, 1),
+                    z_index: 6,
+                    fill: Some("divider".into()),
+                    alpha: 0.95,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("top-mark".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(32, 57, 36, 3),
+                    z_index: 7,
+                    fill: Some("accent".into()),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("cat-bar".into()),
+                    kind: ElementKind::CategoryBar,
+                    rect: LayoutRect::new(32, 6, 680, 46),
+                    z_index: 15,
+                    font_size: Some(21),
+                    show_brand: true,
+                    category_highlight: CategoryHighlightStyle::Underline,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("status-bar".into()),
+                    kind: ElementKind::StatusBar,
+                    rect: LayoutRect::new(712, 6, 280, 46),
+                    z_index: 15,
+                    font_size: Some(19),
+                    ..LayoutElement::default()
+                },
+                // 2. Central architectural spine dividing index and exhibition stage
+                LayoutElement {
+                    id: Some("center-spine".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(512, 78, 1, 610),
+                    z_index: 10,
+                    fill: Some("divider".into()),
+                    alpha: 0.78,
+                    ..LayoutElement::default()
+                },
+                // 3. Left folio column: platform index header + divider + calm vertical list + colophon
+                LayoutElement {
+                    id: Some("folio-index".into()),
+                    kind: ElementKind::Text,
+                    rect: LayoutRect::new(32, 76, 380, 20),
+                    z_index: 20,
+                    text: Some("NO. {platform_index} / {platform_count}  ·  {platform_upper}".into()),
+                    font_size: Some(13),
+                    color: Some("muted".into()),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("plat-title".into()),
+                    kind: ElementKind::Text,
+                    rect: LayoutRect::new(32, 98, 412, 42),
+                    z_index: 20,
+                    text: Some("{platform_name}".into()),
+                    font_size: Some(34),
+                    color: Some("text".into()),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("plat-icon".into()),
+                    kind: ElementKind::PlatformIcon,
+                    rect: LayoutRect::new(456, 86, 44, 44),
+                    z_index: 20,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("header-rule".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(32, 152, 468, 1),
+                    z_index: 12,
+                    fill: Some("divider".into()),
+                    alpha: 0.85,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("index-list".into()),
+                    kind: ElementKind::GameList,
+                    rect: LayoutRect::new(32, 166, 468, 452),
+                    z_index: 25,
+                    list_style: ListStyle::Vertical,
+                    visible_rows: 7,
+                    radius: 2,
+                    font_size: Some(21),
+                    selected_font_size: Some(24),
+                    selection_style: SelectionStyle::Bar,
+                    rapid_scroll_damping: true,
+                    show_stars: true,
+                    show_badges: true,
+                    enter: Some(ElementEnterAnim {
+                        kind: ElementEnterKind::Fade,
+                        delay_ms: 0,
+                        duration_ms: 160,
+                        distance_px: 0,
+                    }),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("index-footer-rule".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(32, 628, 468, 1),
+                    z_index: 12,
+                    fill: Some("divider".into()),
+                    alpha: 0.72,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("index-counter".into()),
+                    kind: ElementKind::Text,
+                    rect: LayoutRect::new(32, 642, 260, 26),
+                    z_index: 20,
+                    text: Some("{game_index} / {game_count}  ·  {category}".into()),
+                    font_size: Some(15),
+                    color: Some("muted".into()),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("theme-stamp".into()),
+                    kind: ElementKind::Text,
+                    rect: LayoutRect::new(300, 642, 200, 26),
+                    z_index: 20,
+                    text: Some("{theme_name}".into()),
+                    font_size: Some(14),
+                    color: Some("muted".into()),
+                    align: TextAlign::Right,
+                    ..LayoutElement::default()
+                },
+                // 4. Right monograph column: recessed gallery mat + cover + colophon + metrics
+                LayoutElement {
+                    id: Some("exhibit-mat".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(524, 78, 468, 412),
+                    z_index: 12,
+                    fill: Some("card".into()),
+                    stroke: Some("divider".into()),
+                    radius: 4,
+                    alpha: 0.88,
+                    shadow: false,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("media-stage".into()),
+                    kind: ElementKind::MediaStage,
+                    rect: LayoutRect::new(544, 98, 428, 372),
+                    z_index: 25,
+                    radius: 2,
+                    cover_mode: CoverMode::Auto,
+                    show_suspended_badge: true,
+                    enter: Some(ElementEnterAnim {
+                        kind: ElementEnterKind::Fade,
+                        delay_ms: 20,
+                        duration_ms: 180,
+                        distance_px: 0,
+                    }),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("caption-mark".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(524, 512, 28, 3),
+                    z_index: 20,
+                    fill: Some("accent".into()),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("game-title".into()),
+                    kind: ElementKind::Text,
+                    rect: LayoutRect::new(524, 524, 468, 36),
+                    z_index: 25,
+                    text: Some("{game_title}".into()),
+                    font_size: Some(24),
+                    color: Some("text".into()),
+                    marquee: true,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("game-hw-spec".into()),
+                    kind: ElementKind::Text,
+                    rect: LayoutRect::new(524, 562, 468, 24),
+                    z_index: 25,
+                    text: Some("{platform_spec}".into()),
+                    font_size: Some(15),
+                    color: Some("muted".into()),
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("spec-rule".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(524, 598, 468, 1),
+                    z_index: 12,
+                    fill: Some("divider".into()),
+                    alpha: 0.72,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("spec-plate".into()),
+                    kind: ElementKind::SpecPlate,
+                    rect: LayoutRect::new(524, 608, 468, 76),
+                    z_index: 25,
+                    show_hardware_spec: false,
+                    show_backdrop: false,
+                    ..LayoutElement::default()
+                },
+                // 5. Bottom keycap footer plate + hairline
+                LayoutElement {
+                    id: Some("bottom-plate".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(0, 708, 1024, 60),
+                    z_index: 30,
+                    fill: Some("#12110F".into()),
+                    alpha: 0.92,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("bottom-rule".into()),
+                    kind: ElementKind::Rect,
+                    rect: LayoutRect::new(32, 708, 960, 1),
+                    z_index: 31,
+                    fill: Some("divider".into()),
+                    alpha: 0.92,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("key-hints".into()),
+                    kind: ElementKind::KeyHints,
+                    rect: LayoutRect::new(32, 712, 680, 52),
+                    z_index: 35,
+                    ..LayoutElement::default()
+                },
+                LayoutElement {
+                    id: Some("suspended-pill".into()),
+                    kind: ElementKind::SuspendedPill,
+                    rect: LayoutRect::new(720, 718, 272, 40),
+                    z_index: 35,
+                    ..LayoutElement::default()
+                },
+            ],
+        }
+    }
 }
 
 /// `[x, y, w, h]` rectangle in the layout's reference coordinate space.
@@ -1344,6 +1622,32 @@ align = "center"
         let order = preset.sorted_element_indices();
         assert_eq!(order.len(), preset.elements.len());
         assert_eq!(preset.elements[order[0]].kind, ElementKind::Wallpaper);
+    }
+
+    #[test]
+    fn unslop_preset_has_valid_bounds_and_vertical_index() {
+        let preset = ThemeLayout::unslop_preset();
+        assert_eq!(preset.base_width, 1024);
+        assert_eq!(preset.base_height, 768);
+        assert!(!preset.ambient_glow);
+        assert_eq!(preset.primary_list_style(), Some(ListStyle::Vertical));
+        assert_eq!(preset.primary_list_window_size(), Some(7));
+        let motion = preset.motion.expect("unslop defines motion");
+        assert_eq!(motion.page_transition, PageTransitionKind::Fade);
+        assert_eq!(motion.easing, EasingCurve::EaseOut);
+        assert_eq!(motion.duration_ms, Some(180));
+        for el in &preset.elements {
+            assert!(el.rect.w > 0 && el.rect.h > 0, "element {:?} has non-positive size", el.id);
+            assert!(
+                el.rect.x >= 0
+                    && el.rect.y >= 0
+                    && el.rect.x + el.rect.w <= preset.base_width as i32
+                    && el.rect.y + el.rect.h <= preset.base_height as i32,
+                "element {:?} out of 1024x768 bounds: {:?}",
+                el.id,
+                el.rect
+            );
+        }
     }
 
     #[test]

@@ -1268,6 +1268,7 @@ impl AppState {
             LoadedTheme::builtin(ThemeScheme::editorial_dark()),
             LoadedTheme::builtin(ThemeScheme::editorial_paper()),
             LoadedTheme::builtin(ThemeScheme::cover_gallery()),
+            LoadedTheme::builtin(ThemeScheme::unslop()),
         ];
 
         let pick = |id: &str| -> Option<PlatformDef> {
