@@ -1382,14 +1382,31 @@ pub fn run_ingame_loop_with_prewarm(
         }
         let (src_w, src_h) = core.frame_size();
         if src_w > 0 && src_h > 0 {
-            blit_game_frame_to_canvas(
+            let enter_filter = state.user_prefs.effective_video_filter(&platform.id);
+            let enter_handheld = state
+                .user_prefs
+                .display_color
+                .effective_handheld_mode(&platform.id);
+            let enter_gb_pal = state
+                .user_prefs
+                .display_color
+                .effective_gb_palette(&platform.id);
+            blit_styled_game_frame_to_canvas(
                 canvas,
                 core.frame_pixels(),
                 src_w,
                 src_h,
                 core.aspect_ratio(),
                 session.aspect_mode,
+                enter_filter,
+                enter_handheld,
+                enter_gb_pal,
             );
+            if state.user_prefs.bezel_enabled && session.aspect_mode != AspectMode::Full {
+                if let Some(bez) = &bezel_pixels {
+                    blend_bezel_overlay(&mut canvas.pixels, bez);
+                }
+            }
             // CRT: 开屏展开 (EnterGame). HandheldLcd: 渐亮 (ExitGame = 1 -> 0).
             let enter_dir = match fx_style {
                 super::page_fx::LaunchTransitionStyle::Crt => {
@@ -3578,6 +3595,7 @@ pub fn run_ingame_loop_with_prewarm(
             let active_bezel_label = format_panel_bezel_label(
                 state.user_prefs.bezel_enabled,
                 state.user_prefs.effective_platform_bezel(&platform.id),
+                &platform_bezel_files,
             );
             let cur_shader_panel_key = shader_panel.open.then(|| DisplayPanelRenderKey {
                 row: shader_panel.row,
@@ -3787,13 +3805,25 @@ pub fn run_ingame_loop_with_prewarm(
                 if !paused {
                     let (src_w, src_h) = core.frame_size();
                     if src_w > 0 && src_h > 0 {
-                        blit_game_frame_to_canvas(
+                        let exit_filter = state.user_prefs.effective_video_filter(&platform.id);
+                        let exit_handheld = state
+                            .user_prefs
+                            .display_color
+                            .effective_handheld_mode(&platform.id);
+                        let exit_gb_pal = state
+                            .user_prefs
+                            .display_color
+                            .effective_gb_palette(&platform.id);
+                        blit_styled_game_frame_to_canvas(
                             canvas,
                             core.frame_pixels(),
                             src_w,
                             src_h,
                             core.aspect_ratio(),
                             session.aspect_mode,
+                            exit_filter,
+                            exit_handheld,
+                            exit_gb_pal,
                         );
                         if state.user_prefs.bezel_enabled
                             && session.aspect_mode != AspectMode::Full
@@ -3839,37 +3869,155 @@ pub fn run_ingame_loop_with_prewarm(
     res
 }
 
-/// Nearest-neighbor blit of a live libretro ARGB8888 frame into `canvas.pixels`, honoring
-/// the active aspect ratio / bezel hole rectangle over opaque black.
-fn blit_game_frame_to_canvas(
+/// Blit a live libretro ARGB8888 frame into `canvas.pixels` with the active software/LCD
+/// filter and handheld color-correction / GB 4-shade palette applied so enter/exit transitions
+/// match the in-game GLES2 look with zero raw-color flash.
+#[allow(clippy::too_many_arguments)]
+fn blit_styled_game_frame_to_canvas(
     canvas: &mut Canvas,
     src: &[u32],
     src_w: usize,
     src_h: usize,
     aspect_ratio: f32,
     aspect_mode: AspectMode,
+    filter: flux_libretro::VideoFilter,
+    handheld_mode: i32,
+    gb_palette: i32,
 ) {
     canvas.pixels.fill(0xFF00_0000);
     if src_w == 0 || src_h == 0 || src.len() < src_w * src_h {
         return;
     }
-    let (dx0, dy0, dw, dh) =
-        flux_libretro::compute_dest_rect(src_w, src_h, aspect_ratio, SCREEN_W, SCREEN_H, aspect_mode);
+    let cpu_filter = match filter {
+        flux_libretro::VideoFilter::FourPass => flux_libretro::VideoFilter::Lcd3x,
+        other => other,
+    };
+    flux_libretro::blit_to_canvas_filtered(
+        src,
+        src_w,
+        src_h,
+        aspect_ratio,
+        &mut canvas.pixels,
+        SCREEN_W,
+        SCREEN_H,
+        aspect_mode,
+        cpu_filter,
+    );
+    if gb_palette <= 0 && handheld_mode <= 0 {
+        return;
+    }
+    let (dx0, dy0, dw, dh) = flux_libretro::compute_dest_rect(
+        src_w,
+        src_h,
+        aspect_ratio,
+        SCREEN_W,
+        SCREEN_H,
+        aspect_mode,
+    );
     if dw == 0 || dh == 0 {
         return;
     }
     let x_end = (dx0 + dw).min(SCREEN_W);
     let y_end = (dy0 + dh).min(SCREEN_H);
-    let dst_w = x_end - dx0;
-    let dst_h = y_end - dy0;
-    for ry in 0..dst_h {
-        let sy = ((ry * src_h) / dh).min(src_h - 1);
-        let src_row = sy * src_w;
-        let dst_row = (dy0 + ry) * SCREEN_W + dx0;
-        for rx in 0..dst_w {
-            let sx = ((rx * src_w) / dw).min(src_w - 1);
-            canvas.pixels[dst_row + rx] = 0xFF00_0000 | (src[src_row + sx] & 0x00FF_FFFF);
+    for y in dy0..y_end {
+        let row = &mut canvas.pixels[y * SCREEN_W + dx0..y * SCREEN_W + x_end];
+        for px in row.iter_mut() {
+            let r = ((*px >> 16) & 0xFF) as f32 / 255.0;
+            let g = ((*px >> 8) & 0xFF) as f32 / 255.0;
+            let b = (*px & 0xFF) as f32 / 255.0;
+            let out = if gb_palette > 0 {
+                let luma = r * 0.299 + g * 0.587 + b * 0.114;
+                sample_gb_palette_cpu(luma, gb_palette)
+            } else {
+                apply_handheld_color_cpu([r, g, b], handheld_mode)
+            };
+            let ro = (out[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+            let go = (out[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+            let bo = (out[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+            *px = 0xFF00_0000 | (ro << 16) | (go << 8) | bo;
         }
+    }
+}
+
+fn sample_gb_palette_cpu(g: f32, pal: i32) -> [f32; 3] {
+    let (c0, c1, c2, c3) = match pal {
+        2 => (
+            [0.106_f32, 0.118, 0.106],
+            [0.337, 0.369, 0.337],
+            [0.604, 0.651, 0.588],
+            [0.863, 0.894, 0.839],
+        ),
+        3 => (
+            [0.024, 0.196, 0.251],
+            [0.059, 0.388, 0.443],
+            [0.165, 0.675, 0.690],
+            [0.420, 0.878, 0.871],
+        ),
+        4 => (
+            [0.165, 0.086, 0.016],
+            [0.459, 0.251, 0.039],
+            [0.784, 0.510, 0.098],
+            [0.980, 0.816, 0.420],
+        ),
+        5 => (
+            [0.196, 0.129, 0.086],
+            [0.478, 0.314, 0.204],
+            [0.769, 0.592, 0.412],
+            [0.961, 0.902, 0.784],
+        ),
+        _ => (
+            [0.059, 0.220, 0.059],
+            [0.188, 0.384, 0.188],
+            [0.545, 0.675, 0.059],
+            [0.608, 0.737, 0.059],
+        ),
+    };
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    let t = (g * 3.0).clamp(0.0, 3.0);
+    if t < 1.0 {
+        mix(c0, c1, t)
+    } else if t < 2.0 {
+        mix(c1, c2, t - 1.0)
+    } else {
+        mix(c2, c3, t - 2.0)
+    }
+}
+
+fn apply_handheld_color_cpu(col: [f32; 3], mode: i32) -> [f32; 3] {
+    match mode {
+        1 => {
+            let lr = col[0].clamp(0.0, 1.0).powf(2.8);
+            let lg = col[1].clamp(0.0, 1.0).powf(2.8);
+            let lb = col[2].clamp(0.0, 1.0).powf(2.8);
+            let cr = (lr * 0.84 + lg * 0.12 + lb * 0.04).clamp(0.0, 1.0);
+            let cg = (lr * 0.07 + lg * 0.76 + lb * 0.17).clamp(0.0, 1.0);
+            let cb = (lr * 0.04 + lg * 0.18 + lb * 0.78).clamp(0.0, 1.0);
+            [cr.powf(1.0 / 2.2), cg.powf(1.0 / 2.2), cb.powf(1.0 / 2.2)]
+        }
+        2 => {
+            let lr = col[0].clamp(0.0, 1.0).powf(2.4);
+            let lg = col[1].clamp(0.0, 1.0).powf(2.4);
+            let lb = col[2].clamp(0.0, 1.0).powf(2.4);
+            let cr = (lr * 0.82 + lg * 0.14 + lb * 0.04).clamp(0.0, 1.0);
+            let cg = (lr * 0.06 + lg * 0.78 + lb * 0.16).clamp(0.0, 1.0);
+            let cb = (lr * 0.03 + lg * 0.14 + lb * 0.83).clamp(0.0, 1.0);
+            [cr.powf(1.0 / 2.2), cg.powf(1.0 / 2.2), cb.powf(1.0 / 2.2)]
+        }
+        3 => {
+            let g = col[0] * 0.299 + col[1] * 0.587 + col[2] * 0.114;
+            [
+                0.09 + (0.62 - 0.09) * g,
+                0.21 + (0.74 - 0.21) * g,
+                0.07 + (0.24 - 0.07) * g,
+            ]
+        }
+        _ => col,
     }
 }
 
@@ -3984,17 +4132,26 @@ fn display_panel_items(platform_id: &str) -> Vec<DisplayPanelItem> {
     items
 }
 
-fn format_panel_bezel_label(bezel_enabled: bool, pref: Option<&str>) -> String {
+fn format_panel_bezel_label(
+    bezel_enabled: bool,
+    pref: Option<&str>,
+    available_files: &[String],
+) -> String {
     if !bezel_enabled || pref.is_some_and(|p| p.eq_ignore_ascii_case("off")) {
         return "关闭".to_string();
     }
     match pref {
         None => "自动".to_string(),
-        Some(fname) => fname
-            .strip_suffix(".png")
-            .or_else(|| fname.strip_suffix(".PNG"))
-            .unwrap_or(fname)
-            .to_string(),
+        Some(fname) => {
+            if !available_files.iter().any(|f| f == fname) {
+                return "自动".to_string();
+            }
+            fname
+                .strip_suffix(".png")
+                .or_else(|| fname.strip_suffix(".PNG"))
+                .unwrap_or(fname)
+                .to_string()
+        }
     }
 }
 
@@ -5389,10 +5546,18 @@ mod tests {
         assert_eq!(gb_items.len(), 9);
         assert!(gb_items.contains(&DisplayPanelItem::GbPalette));
 
-        assert_eq!(format_panel_bezel_label(false, None), "关闭");
-        assert_eq!(format_panel_bezel_label(true, Some("off")), "关闭");
-        assert_eq!(format_panel_bezel_label(true, None), "自动");
-        assert_eq!(format_panel_bezel_label(true, Some("sp_black.png")), "sp_black");
+        let avail = vec!["sp_black.png".to_string()];
+        assert_eq!(format_panel_bezel_label(false, None, &avail), "关闭");
+        assert_eq!(format_panel_bezel_label(true, Some("off"), &avail), "关闭");
+        assert_eq!(format_panel_bezel_label(true, None, &avail), "自动");
+        assert_eq!(
+            format_panel_bezel_label(true, Some("sp_black.png"), &avail),
+            "sp_black"
+        );
+        assert_eq!(
+            format_panel_bezel_label(true, Some("integer_only.png"), &avail),
+            "自动"
+        );
 
         let mut canvas = Canvas::new();
         let theme = ThemeScheme::editorial_dark();
