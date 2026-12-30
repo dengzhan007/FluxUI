@@ -5,8 +5,9 @@
    from Wikimedia Commons + open-license icons for arcade/computer/fantasy/port platforms
    (Libretro retroarch-assets CC-BY 4.0, PortMaster MIT, Ruffle MIT/Apache-2.0)
    -> <out>/platform_icons/<platform_id>.png (max 180x120 RGBA).
-2. Non-4:3 handheld bezels from llj503/dArkOS4RK3562 (libretro console-border shaders)
-   cropped & calibrated to 1024x768 (4:3) AspectFit viewports -> <out>/bezels/<platform_id>.png.
+2. Platform bezels from AveyondFly/bezels (AveyondFly/distribution_rocknix retroarch-bezels)
+   for Pocket AIS 1024x768 (4:3), validated for FluxUI transparent-hole auto-alignment
+   -> <out>/bezels/<platform_id>.png.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 from PIL import Image
@@ -87,20 +89,29 @@ EXTRA_OPEN_ICONS: list[tuple[str, str]] = [
     ("flash", "https://raw.githubusercontent.com/ruffle-rs/ruffle/master/web/packages/extension/assets/images/icon128.png"),
 ]
 
-DARKOS_BEZEL_BASE = (
-    "https://raw.githubusercontent.com/llj503/dArkOS4RK3562/main/"
-    "rootfs/home/ark/.config/retroarch/shaders/shaders_slang/"
-    "handheld/console-border/resources/"
+# AveyondFly/distribution_rocknix packages bezels from AveyondFly/bezels
+# (projects/ROCKNIX/packages/emulators/libretro/retroarch-bezels/package.mk).
+ROCKNIX_BEZELS_ZIP_URL = (
+    "https://github.com/AveyondFly/bezels/releases/latest/download/bezels_1024x768.zip"
 )
+ROCKNIX_BEZELS_RAW_BASE = "https://raw.githubusercontent.com/AveyondFly/bezels/main/"
 
-# (platform_id, filename, native_aspect_ratio, dual_screen_nds)
-DARKOS_BEZELS: list[tuple[str, str, float, bool]] = [
-    ("gb", "dmg-border-square-4x.png", 160.0 / 144.0, False),
-    ("gbc", "color-border-square-4x.png", 160.0 / 144.0, False),
-    ("gba", "gba-border-square-4x.png", 240.0 / 160.0, False),
-    ("ngp", "ngpc-border-square-4x.png", 160.0 / 152.0, False),
-    ("psp", "psp border.png", 480.0 / 272.0, False),
-    ("nds", "nds-border-4x.png", 256.0 / 384.0, True),
+# Native 1024x768 bezels inside bezels_1024x768.zip: (fluxui_platform_id, zip_member)
+ROCKNIX_ZIP_BEZELS: list[tuple[str, str]] = [
+    ("gb", "gb/default.png"),
+    ("gbc", "gbc/default.png"),
+    ("gba", "gba/default.png"),
+    ("ngp", "ngp/default.png"),
+    ("nds", "nds/bg_vertical.png"),
+    ("fc", "nes/default.png"),
+    ("sfc", "sfc/default.png"),
+    ("wsc", "wonderswancolor/default.png"),
+    ("ws", "wonderswancolor/default.png"),
+]
+
+# 4:3 bezels from other folders in AveyondFly/bezels scaled cleanly to 1024x768
+ROCKNIX_SCALED_BEZELS: list[tuple[str, str]] = [
+    ("psp", "bezels_640x480/psp/default.png"),
 ]
 
 SCREEN_W = 1024
@@ -230,100 +241,81 @@ def fetch_vanamo_icons(out_dir: Path) -> int:
     return ok
 
 
-def detect_bezel_hole(im: Image.Image, dual_nds: bool) -> tuple[int, int, int, int]:
+def validate_fluxui_bezel_hole(im: Image.Image) -> tuple[int, int, int, int]:
+    """Validate that a 1024x768 RGBA bezel passes FluxUI's detect_bezel_transparent_hole."""
     w, h = im.size
+    if (w, h) != (SCREEN_W, SCREEN_H):
+        raise ValueError(f"expected {SCREEN_W}x{SCREEN_H}, got {w}x{h}")
     px = im.load()
-    if dual_nds:
-        xs: list[int] = []
-        ys: list[int] = []
-        for y in range(int(h * 0.05), int(h * 0.95)):
-            for x in range(int(w * 0.20), int(w * 0.80)):
-                if px[x, y][3] < 128:
-                    xs.append(x)
-                    ys.append(y)
-        return min(xs), min(ys), max(xs), max(ys)
-
-    cx, cy = w // 2, h // 2
-    left = cx
-    while left > 0 and px[left, cy][3] < 200:
-        left -= 1
-    right = cx
-    while right < w - 1 and px[right, cy][3] < 200:
-        right += 1
-    top = cy
-    while top > 0 and px[cx, top][3] < 200:
-        top -= 1
-    bot = cy
-    while bot < h - 1 and px[cx, bot][3] < 200:
-        bot += 1
-    return left + 1, top + 1, right - 1, bot - 1
+    min_x, min_y, max_x, max_y = w, h, -1, -1
+    count = 0
+    for y in range(h):
+        for x in range(w):
+            if px[x, y][3] < 64:
+                count += 1
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if count < 64 * 64 or min_x >= max_x or min_y >= max_y:
+        raise ValueError(f"no valid transparent hole (count={count})")
+    bw = max_x - min_x + 1
+    bh = max_y - min_y + 1
+    if bw < 64 or bh < 64 or (bw == w and bh == h):
+        raise ValueError(f"invalid transparent hole bbox ({min_x},{min_y}) {bw}x{bh}")
+    return min_x, min_y, bw, bh
 
 
-def calibrate_bezel_to_4_3(im: Image.Image, native_ar: float, dual_nds: bool) -> Image.Image:
-    w, h = im.size
-    hx0, hy0, hx1, hy1 = detect_bezel_hole(im, dual_nds)
-    hw = max(1, hx1 - hx0 + 1)
-    hh = max(1, hy1 - hy0 + 1)
-    cx = (hx0 + hx1) / 2.0
-    cy = (hy0 + hy1) / 2.0
-
-    screen_ar = SCREEN_W / SCREEN_H  # 4/3 = 1.3333
-    if native_ar < screen_ar:
-        # Pillarboxed on 4:3 (GB, GBC, NGP, NDS): match crop height to hole height
-        crop_h = float(hh)
-        crop_w = crop_h * screen_ar
-    else:
-        # Letterboxed on 4:3 (GBA, PSP): match crop width to hole width
-        crop_w = float(hw)
-        crop_h = crop_w / screen_ar
-
-    x0 = int(round(cx - crop_w / 2.0))
-    y0 = int(round(cy - crop_h / 2.0))
-    x1 = int(round(cx + crop_w / 2.0))
-    y1 = int(round(cy + crop_h / 2.0))
-    x0 = max(0, x0)
-    y0 = max(0, y0)
-    x1 = min(w, x1)
-    y1 = min(h, y1)
-
-    cropped = im.crop((x0, y0, x1, y1)).resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
-
-    # Guarantee 0px occlusion of FluxUI's centered AspectFit game viewport
-    if native_ar < screen_ar:
-        game_h = SCREEN_H
-        game_w = min(SCREEN_W, int(round(SCREEN_H * native_ar)))
-    else:
-        game_w = SCREEN_W
-        game_h = min(SCREEN_H, int(round(SCREEN_W / native_ar)))
-    gx0 = (SCREEN_W - game_w) // 2
-    gy0 = (SCREEN_H - game_h) // 2
-    gx1 = gx0 + game_w
-    gy1 = gy0 + game_h
-    clear_box = Image.new("RGBA", (gx1 - gx0, gy1 - gy0), (0, 0, 0, 0))
-    cropped.paste(clear_box, (gx0, gy0))
-    return cropped
-
-
-def fetch_darkos_bezels(out_dir: Path) -> int:
+def fetch_rocknix_bezels(out_dir: Path) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     ok = 0
-    for plat_id, filename, native_ar, dual_nds in DARKOS_BEZELS:
-        url = DARKOS_BEZEL_BASE + urllib.parse.quote(filename)
+
+    zf: zipfile.ZipFile | None = None
+    try:
+        zip_raw = download_bytes(ROCKNIX_BEZELS_ZIP_URL)
+        zf = zipfile.ZipFile(io.BytesIO(zip_raw))
+    except Exception as e:  # noqa: BLE001
+        print(f"[bezel] WARN zip download failed ({e}), falling back to raw files", file=sys.stderr)
+
+    for plat_id, member in ROCKNIX_ZIP_BEZELS:
         try:
-            raw = download_bytes(url)
+            if zf is not None:
+                raw = zf.read(member)
+            else:
+                raw = download_bytes(ROCKNIX_BEZELS_RAW_BASE + "bezels_1024x768/" + member)
             im = Image.open(io.BytesIO(raw)).convert("RGBA")
-            bezel = calibrate_bezel_to_4_3(im, native_ar, dual_nds)
+            if im.size != (SCREEN_W, SCREEN_H):
+                im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
+            hole = validate_fluxui_bezel_hole(im)
             dest = out_dir / f"{plat_id}.png"
-            bezel.save(dest, format="PNG", optimize=True)
+            im.save(dest, format="PNG", optimize=True)
             ok += 1
-            print(f"[bezel] {plat_id:6s} <- {filename} ({bezel.size[0]}x{bezel.size[1]})")
+            print(f"[bezel] {plat_id:6s} <- {member} (hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]})")
+        except Exception as e:  # noqa: BLE001
+            print(f"[bezel] WARN {plat_id}: {e}", file=sys.stderr)
+
+    for plat_id, rel_path in ROCKNIX_SCALED_BEZELS:
+        try:
+            raw = download_bytes(ROCKNIX_BEZELS_RAW_BASE + rel_path)
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            if im.size != (SCREEN_W, SCREEN_H):
+                im = im.resize((SCREEN_W, SCREEN_H), Image.Resampling.LANCZOS)
+            hole = validate_fluxui_bezel_hole(im)
+            dest = out_dir / f"{plat_id}.png"
+            im.save(dest, format="PNG", optimize=True)
+            ok += 1
+            print(f"[bezel] {plat_id:6s} <- {rel_path} (hole={hole[2]}x{hole[3]}@{hole[0]},{hole[1]})")
         except Exception as e:  # noqa: BLE001
             print(f"[bezel] WARN {plat_id}: {e}", file=sys.stderr)
 
     (out_dir / "ATTRIBUTION.txt").write_text(
-        "Handheld console-border bezels sourced from dArkOS4RK3562\n"
-        "(https://github.com/llj503/dArkOS4RK3562, libretro slang-shaders console-border),\n"
-        "calibrated to 1024x768 (4:3) AspectFit viewports for Pocket AIS.\n",
+        "Platform bezels sourced from AveyondFly/bezels (used by AveyondFly/distribution_rocknix\n"
+        "retroarch-bezels package: https://github.com/AveyondFly/bezels),\n"
+        "packaged for Pocket AIS 1024x768 (4:3) with FluxUI transparent-hole alignment.\n",
         encoding="utf-8",
     )
     return ok
@@ -336,15 +328,16 @@ def main() -> int:
 
     out_root = Path(args.out)
     total_icons = len(VANAMO_ICONS) + len(EXTRA_OPEN_ICONS)
+    total_bezels = len(ROCKNIX_ZIP_BEZELS) + len(ROCKNIX_SCALED_BEZELS)
     icon_ok = fetch_vanamo_icons(out_root / "platform_icons")
-    bezel_ok = fetch_darkos_bezels(out_root / "bezels")
-    print(f"Bundled assets summary: {icon_ok}/{total_icons} icons, {bezel_ok}/{len(DARKOS_BEZELS)} bezels")
+    bezel_ok = fetch_rocknix_bezels(out_root / "bezels")
+    print(f"Bundled assets summary: {icon_ok}/{total_icons} icons, {bezel_ok}/{total_bezels} bezels")
 
     if icon_ok < 38:
         print(f"ERROR: too few platform icons fetched ({icon_ok})", file=sys.stderr)
         return 1
-    if bezel_ok < 5:
-        print(f"ERROR: too few dArkOS bezels fetched ({bezel_ok})", file=sys.stderr)
+    if bezel_ok < 8:
+        print(f"ERROR: too few ROCKNIX bezels fetched ({bezel_ok})", file=sys.stderr)
         return 1
     return 0
 
