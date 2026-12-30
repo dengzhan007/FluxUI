@@ -64,6 +64,18 @@ impl PowerButtonTracker {
         }
         None
     }
+
+    /// Returns `true` while `KEY_POWER` is actively being tracked (press down, not cancelled).
+    pub fn is_active(&self) -> bool {
+        self.down_at.is_some()
+    }
+
+    /// Cancel the active `KEY_POWER` press (e.g. when another key is pressed concurrently
+    /// as a combo such as `POWER + Vol-`), suppressing both short-press sleep and long-press menu.
+    pub fn cancel(&mut self) {
+        self.down_at = None;
+        self.long_fired = false;
+    }
 }
 
 /// Tracks physical `Y` (`BTN_WEST`) hold duration with three distinct zones:
@@ -127,6 +139,18 @@ impl YButtonTracker {
         }
         let span_ms = (Self::LONG_PRESS_MS - Self::SHORT_PRESS_MAX_MS) as f32;
         ((elapsed_ms - start_ms) / span_ms).clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` while `Y` is actively being tracked (press down, not cancelled).
+    pub fn is_active(&self) -> bool {
+        self.down_at.is_some()
+    }
+
+    /// Cancel the active `Y` press (e.g. when used as a modifier or pressed concurrently with
+    /// another key), clearing the progress ramp and suppressing both short-press and long-press.
+    pub fn cancel(&mut self) {
+        self.down_at = None;
+        self.long_fired = false;
     }
 }
 
