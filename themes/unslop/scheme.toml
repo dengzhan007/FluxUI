@@ -1,0 +1,79 @@
+# FluxUI Theme Pack — Atelier Unslop
+# Informed by `unslop` by Damir Sokolovsky (@heydamir, https://github.com/heydamir/unslop),
+# licensed under CC BY 4.0. Credit retained per CC BY 4.0 attribution terms.
+#
+# Single warm neutral ramp (#12110F..#EFE9DE), 3 text roles (#EFE9DE / #AAA398 / #8A847A),
+# 1 accent (#D46A43), hairline at 8%, strict 4px grid, nested radii (16 = 4 + 12),
+# zero ambient glow or shader noise so the game artwork is the single bright focal element.
+
+id = "unslop"
+name = "Atelier Unslop"
+author = "FluxUI (after heydamir/unslop, CC BY 4.0)"
+variant = "dark"
+
+bg_color = "#161513"
+bg_bottom = "#161513"
+panel_color = "#1C1A18"
+surface_color = "#262421"
+card_color = "#1C1A18"
+text_primary = "#EFE9DE"
+text_muted = "#8A847A"
+accent_color = "#D46A43"
+badge_bg = "#262421"
+badge_text = "#AAA398"
+divider_color = "#2D2A26"
+
+ambient_glow = 0.0
+shadow_strength = 0.12
+hairline_alpha = 0.08
+card_radius = 16
+item_radius = 8
+silhouette_style = "minimal"
+
+list_ratio = 0.50
+visible_rows = 7
+font_scale = 1.0
+show_status_bar = true
+show_category_bar = true
+show_key_hints = true
+show_media_stage = true
+anim_speed = "full"
+ui_sfx = true
+layout_file = "layout.toml"
+
+[motion]
+page_transition = "fade"
+easing = "ease_out"
+duration_ms = 180
+cursor_glide = "smooth"
+launch_transition = "auto"
+
+[overlay]
+scrim_color = "#12110F"
+scrim_alpha = 0.72
+toast_bg = "#1C1A18"
+toast_border = "#38342E"
+toast_text = "#EFE9DE"
+toast_radius = 8
+toast_y = 648
+
+[osd]
+position = "top"
+bg = "#1C1A18"
+track = "#2D2A26"
+fill = "#D46A43"
+border = "#38342E"
+text = "#EFE9DE"
+radius = 8
+width = 340
+height = 44
+
+[dialog]
+bg = "#1C1A18"
+surface = "#262421"
+border = "#38342E"
+divider = "#2D2A26"
+title_color = "#EFE9DE"
+text_color = "#AAA398"
+radius = 16
+shadow = 0.18
