@@ -2242,15 +2242,19 @@ impl AppState {
         }
     }
 
-    /// Cycle bezel selection for the active platform: 自动 -> 关闭 -> each `.png` in `Bezels/<platform_id>/`.
+    /// Cycle bezel selection for the active platform under its current AspectMode:
+    /// 自动 -> 关闭 -> each `.png` in `Bezels/{integer,fit}/<platform_id>/`.
     pub fn cycle_platform_bezel(&mut self, dir: i8) -> String {
         let Some(pid) = self.active_platform_id() else {
             return "自动".to_string();
         };
+        let aspect_mode =
+            flux_libretro::AspectMode::from_str_lossy(self.user_prefs.effective_platform_aspect(&pid));
         let mut options: Vec<Option<String>> = vec![None, Some("off".to_string())];
-        for fname in super::ingame::discover_platform_bezels(
+        for fname in super::ingame::discover_platform_bezels_for_aspect(
             &super::ingame::default_bezels_dir(),
             &pid,
+            aspect_mode,
         ) {
             options.push(Some(fname));
         }
