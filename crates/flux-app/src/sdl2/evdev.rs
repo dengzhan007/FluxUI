@@ -64,6 +64,18 @@ impl PowerButtonTracker {
         }
         None
     }
+
+    /// Returns `true` while `KEY_POWER` is actively being tracked (press down, not cancelled).
+    pub fn is_active(&self) -> bool {
+        self.down_at.is_some()
+    }
+
+    /// Cancel the active `KEY_POWER` press (e.g. when another key is pressed concurrently
+    /// as a combo such as `POWER + Vol-`), suppressing both short-press sleep and long-press menu.
+    pub fn cancel(&mut self) {
+        self.down_at = None;
+        self.long_fired = false;
+    }
 }
 
 /// Tracks physical `Y` (`BTN_WEST`) hold duration with three distinct zones:
@@ -127,6 +139,18 @@ impl YButtonTracker {
         }
         let span_ms = (Self::LONG_PRESS_MS - Self::SHORT_PRESS_MAX_MS) as f32;
         ((elapsed_ms - start_ms) / span_ms).clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` while `Y` is actively being tracked (press down, not cancelled).
+    pub fn is_active(&self) -> bool {
+        self.down_at.is_some()
+    }
+
+    /// Cancel the active `Y` press (e.g. when used as a modifier or pressed concurrently with
+    /// another key), clearing the progress ramp and suppressing both short-press and long-press.
+    pub fn cancel(&mut self) {
+        self.down_at = None;
+        self.long_fired = false;
     }
 }
 
@@ -457,6 +481,7 @@ mod linux_impl {
         nav_repeat: super::NavRepeatTracker,
         power_tracker: super::PowerButtonTracker,
         y_tracker: super::YButtonTracker,
+        deferred_modifiers: Vec<super::HotkeyButton>,
     }
 
     impl EvdevDevice {
@@ -581,6 +606,7 @@ mod linux_impl {
                     nav_repeat: super::NavRepeatTracker::default(),
                     power_tracker: super::PowerButtonTracker::default(),
                     y_tracker: super::YButtonTracker::default(),
+                    deferred_modifiers: flux_mod::HotkeyConfig::default().modifiers,
                 });
             }
             devs
@@ -646,6 +672,41 @@ mod linux_impl {
                 super::HotkeyButton::Left => self.held.dpad_left,
                 super::HotkeyButton::Right => self.held.dpad_right,
             }
+        }
+
+        pub fn set_deferred_modifiers(&mut self, modifiers: &[super::HotkeyButton]) {
+            self.deferred_modifiers = modifiers.to_vec();
+        }
+
+        pub fn power_held(&self) -> bool {
+            self.power_tracker.is_active()
+        }
+
+        pub fn cancel_power_tracker(&mut self) {
+            self.power_tracker.cancel();
+        }
+
+        pub fn cancel_y_tracker(&mut self) {
+            self.y_tracker.cancel();
+        }
+
+        fn is_deferred_code(&self, code: u16) -> bool {
+            let btn = match code {
+                BTN_MODE => super::HotkeyButton::Home,
+                BTN_SELECT => super::HotkeyButton::Select,
+                BTN_TRIGGER_HAPPY1 | KEY_BACK => super::HotkeyButton::Back,
+                BTN_START => super::HotkeyButton::Start,
+                BTN_EAST => super::HotkeyButton::A,
+                BTN_SOUTH => super::HotkeyButton::B,
+                BTN_NORTH => super::HotkeyButton::X,
+                BTN_WEST => super::HotkeyButton::Y,
+                BTN_TL => super::HotkeyButton::L1,
+                BTN_TR => super::HotkeyButton::R1,
+                BTN_TL2 => super::HotkeyButton::L2,
+                BTN_TR2 => super::HotkeyButton::R2,
+                _ => return false,
+            };
+            btn == super::HotkeyButton::Home || self.deferred_modifiers.contains(&btn)
         }
 
         pub fn y_hold_progress(&self) -> f32 {
@@ -753,23 +814,47 @@ mod linux_impl {
                             }
                             _ => {}
                         }
+                        if ev.value == 1 {
+                            if ev.code != KEY_POWER && self.power_tracker.is_active() {
+                                self.power_tracker.cancel();
+                            }
+                            if ev.code != BTN_WEST && self.y_tracker.is_active() {
+                                self.y_tracker.cancel();
+                            }
+                        }
                         if ev.value == 1 || ev.value == 2 {
+                            let deferred = self.is_deferred_code(ev.code);
                             match ev.code {
-                                BTN_EAST if ev.value == 1 => out.push(InputAction::Confirm),
-                                BTN_SOUTH if ev.value == 1 => out.push(InputAction::Back),
-                                BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 => {
+                                BTN_EAST if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::Confirm)
+                                }
+                                BTN_SOUTH if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::Back)
+                                }
+                                BTN_TRIGGER_HAPPY1 | KEY_BACK if ev.value == 1 && !deferred => {
                                     out.push(InputAction::Menu)
                                 }
-                                // BTN_MODE (HOME) short-press is emitted on release in SdlVideo::poll_actions
-                                // when not consumed by a HOME + Vol+/Vol- brightness combo.
-                                BTN_NORTH if ev.value == 1 => out.push(InputAction::ToggleTheme),
-                                // BTN_SELECT (ToggleFavorite) is emitted in SdlVideo::poll_actions
-                                // so SELECT + Vol+/Vol- can adjust brightness without toggling favorite.
-                                BTN_TL if ev.value == 1 => out.push(InputAction::PrevCat),
-                                BTN_TR if ev.value == 1 => out.push(InputAction::NextCat),
-                                BTN_TL2 if ev.value == 1 => out.push(InputAction::JumpPrev),
-                                BTN_TR2 if ev.value == 1 => out.push(InputAction::JumpNext),
-                                BTN_START if ev.value == 1 => out.push(InputAction::Exit),
+                                // BTN_MODE (HOME) and any configured hotkey modifier emit their
+                                // tap action on release in SdlVideo::poll_actions unless consumed
+                                // by a combo.
+                                BTN_NORTH if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::ToggleTheme)
+                                }
+                                BTN_TL if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::PrevCat)
+                                }
+                                BTN_TR if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::NextCat)
+                                }
+                                BTN_TL2 if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::JumpPrev)
+                                }
+                                BTN_TR2 if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::JumpNext)
+                                }
+                                BTN_START if ev.value == 1 && !deferred => {
+                                    out.push(InputAction::Exit)
+                                }
                                 KEY_VOLUMEDOWN => out.push(InputAction::VolumeDown),
                                 KEY_VOLUMEUP => out.push(InputAction::VolumeUp),
                                 _ => {}
@@ -886,7 +971,10 @@ mod linux_impl {
                                     self.l2_active,
                                     self.trigger_digital,
                                 );
-                                if pressed && !self.l2_active {
+                                if pressed
+                                    && !self.l2_active
+                                    && !self.deferred_modifiers.contains(&super::HotkeyButton::L2)
+                                {
                                     out.push(InputAction::JumpPrev);
                                 }
                                 self.l2_active = pressed;
@@ -907,7 +995,10 @@ mod linux_impl {
                                     self.r2_active,
                                     self.trigger_digital,
                                 );
-                                if pressed && !self.r2_active {
+                                if pressed
+                                    && !self.r2_active
+                                    && !self.deferred_modifiers.contains(&super::HotkeyButton::R2)
+                                {
                                     out.push(InputAction::JumpNext);
                                 }
                                 self.r2_active = pressed;
@@ -1587,5 +1678,27 @@ mod tests {
             None
         );
         assert_eq!(tr.active_dir(), None);
+    }
+
+    #[test]
+    fn power_and_y_trackers_cancel_cleanly_on_combo() {
+        let t0 = Instant::now();
+        let mut p = PowerButtonTracker::default();
+        p.on_press(t0);
+        assert!(p.is_active());
+        p.cancel();
+        assert!(!p.is_active());
+        assert_eq!(p.poll(t0 + Duration::from_millis(1000)), None);
+        assert_eq!(p.on_release(t0 + Duration::from_millis(100)), None);
+
+        let mut y = YButtonTracker::default();
+        y.on_press(t0);
+        assert!(y.is_active());
+        assert!(y.hold_progress(t0 + Duration::from_millis(900)) > 0.4);
+        y.cancel();
+        assert!(!y.is_active());
+        assert_eq!(y.hold_progress(t0 + Duration::from_millis(900)), 0.0);
+        assert_eq!(y.poll(t0 + Duration::from_millis(1600)), None);
+        assert_eq!(y.on_release(t0 + Duration::from_millis(100)), None);
     }
 }

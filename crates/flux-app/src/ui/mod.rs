@@ -964,6 +964,7 @@ pub fn run_ui(
     let mut menu_anim_hold_until: Option<Instant> = None;
     let mut was_led_preview_locked = false;
     let mut post_exit_diag: Option<(Instant, bool)> = None;
+    let mut fast_swap_streak: u8 = 0;
     loop {
         if state.sleeping {
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
@@ -1150,6 +1151,10 @@ pub fn run_ui(
 
         if poll_emmc_hook_probe(&mut emmc_hook_probe_rx, &mut state) {
             dirty_frames = dirty_frames.max(2);
+        }
+
+        if state.poll_async_covers() {
+            dirty_frames = dirty_frames.max(1);
         }
 
         if sys.refresh_if_needed() {
@@ -3796,10 +3801,21 @@ pub fn run_ui(
 
         if let Some(t0) = frame_started {
             let elapsed_us = t0.elapsed().as_micros() as u64;
-            if elapsed_us < 16_600 {
+            // With KMSDRM `SDL_GL_SetSwapInterval(1)` active, `eglSwapBuffers` paces to
+            // hardware VOP2 vblank at exact 60.0 Hz once the 3-buffer swapchain fills.
+            // Sleeping on top of VSync adds kernel timer-slack overshoot (~59.1 FPS idle)
+            // and can push active frames past vblank into 30 FPS stalls. Only engage the
+            // software 16.6ms pacer if >=4 consecutive frames finish in <6ms (VSync off).
+            if elapsed_us < 6_000 {
+                fast_swap_streak = fast_swap_streak.saturating_add(1);
+            } else {
+                fast_swap_streak = 0;
+            }
+            if fast_swap_streak >= 4 && elapsed_us < 16_600 {
                 std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
             }
         } else if !animating && dirty_frames == 0 {
+            fast_swap_streak = 0;
             sdl_slot.as_mut().unwrap().delay(16);
         }
     }
