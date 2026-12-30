@@ -46,16 +46,16 @@ export FLUXUI_BIOS_DIR="${BASEOS_BIOS_DIR:-/mnt/sdcard/Bios}"
 export FLUXUI_INSTANCE_DIR="${FLUXUI_INSTANCE_DIR:-/mnt/sdcard/.baseos/instances/fluxui--pocket-ais}"
 export FLUXUI_LED_SOCKET="${FLUXUI_LED_SOCKET:-/run/baseos-led.sock}"
 
-# Seed bundled dArkOS 4:3 handheld bezels once into /mnt/sdcard/Bezels.
-# Fast-skip on steady-state boots via marker file to avoid per-file FAT32 stat/fork before first frame.
-if [ -d "$PKG_DIR/assets/bezels" ] && [ ! -f /mnt/sdcard/Bezels/.seeded ]; then
+# Seed bundled ROCKNIX (AveyondFly/bezels) 1024x768 platform bezels once into /mnt/sdcard/Bezels.
+# Fast-skip on steady-state boots via versioned marker file to avoid per-file FAT32 stat/fork before first frame.
+if [ -d "$PKG_DIR/assets/bezels" ] && [ ! -f /mnt/sdcard/Bezels/.seeded-rocknix-v1 ]; then
   if mkdir -p /mnt/sdcard/Bezels 2>/dev/null; then
     for bz in "$PKG_DIR/assets/bezels/"*.png; do
       [ -f "$bz" ] || continue
       base="${bz##*/}"
-      [ -f "/mnt/sdcard/Bezels/$base" ] || cp "$bz" "/mnt/sdcard/Bezels/$base" 2>/dev/null || true
+      cp -f "$bz" "/mnt/sdcard/Bezels/$base" 2>/dev/null || true
     done
-    : > /mnt/sdcard/Bezels/.seeded 2>/dev/null || true
+    : > /mnt/sdcard/Bezels/.seeded-rocknix-v1 2>/dev/null || true
   elif [ -z "${FLUXUI_BEZELS_DIR:-}" ]; then
     export FLUXUI_BEZELS_DIR="$PKG_DIR/assets/bezels"
   fi
