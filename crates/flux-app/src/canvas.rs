@@ -805,7 +805,9 @@ impl Canvas {
             } else {
                 let da_inv = div255(da * inv);
                 let out_a = (sa + da_inv).min(255);
-                if out_a == 0 {
+                if (d & 0x00FF_FFFF) == 0 {
+                    *dst = out_a << 24;
+                } else if out_a == 0 {
                     *dst = 0;
                 } else {
                     let r = div_by_u8(((d >> 16) & 0xFF) * da_inv, out_a);
