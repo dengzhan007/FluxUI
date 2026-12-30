@@ -1033,7 +1033,7 @@ fn render_frame_with_net_inner(
             let lbl_sz = theme.scaled_font(19);
             let mut kx = 28;
             let ky = 738;
-            let a_lbl = match browse_items.get(state.game_idx) {
+            let a_lbl = match state.active_browse_item_at(state.game_idx) {
                 Some(BrowseItem::Folder { .. }) => "进入",
                 Some(BrowseItem::Game(row)) if state.is_suspended_rom(&row.game.rom_path) => "继续",
                 _ => "启动",
