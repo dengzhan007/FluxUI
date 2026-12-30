@@ -48,15 +48,21 @@ export FLUXUI_LED_SOCKET="${FLUXUI_LED_SOCKET:-/run/baseos-led.sock}"
 
 # Seed bundled dual-mode community + ROCKNIX 1024x768 bezel sets (defaults + multi-style subdirs)
 # once into /mnt/sdcard/Bezels/{integer,fit}/.
-# Fast-skip on steady-state boots via versioned marker file (.seeded-community-v4).
-if [ -d "$PKG_DIR/assets/bezels" ] && [ ! -f /mnt/sdcard/Bezels/.seeded-community-v4 ]; then
+# Fast-skip on steady-state boots via versioned marker file (.seeded-community-v5).
+if [ -d "$PKG_DIR/assets/bezels" ] && [ ! -f /mnt/sdcard/Bezels/.seeded-community-v5 ]; then
   if mkdir -p /mnt/sdcard/Bezels/integer /mnt/sdcard/Bezels/fit 2>/dev/null; then
     for _mode in integer fit; do
       if [ -d "$PKG_DIR/assets/bezels/$_mode" ]; then
         cp -rf "$PKG_DIR/assets/bezels/$_mode"/. "/mnt/sdcard/Bezels/$_mode/" 2>/dev/null || true
       fi
     done
-    : > /mnt/sdcard/Bezels/.seeded-community-v4 2>/dev/null || true
+    # v5 pruning: remove retired gb/gba/psp ROCKNIX bezels from existing TF cards
+    for _mode in integer fit; do
+      for _plat in gb gba psp; do
+        rm -f "/mnt/sdcard/Bezels/$_mode/$_plat/rocknix.png" 2>/dev/null || true
+      done
+    done
+    : > /mnt/sdcard/Bezels/.seeded-community-v5 2>/dev/null || true
   elif [ -z "${FLUXUI_BEZELS_DIR:-}" ]; then
     export FLUXUI_BEZELS_DIR="$PKG_DIR/assets/bezels"
   fi
