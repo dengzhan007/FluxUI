@@ -48,7 +48,7 @@ impl SysCategory {
             SysCategory::DisplayAudio => "亮度 · 蓝光 · 刷新率 · 音量 · 音效与背景音乐",
             SysCategory::GameVideo => "快进 · FPS · 回溯 · 自动存档 · 着色器 · 遮罩",
             SysCategory::Controls => "按键映射 · 按键与快捷键说明 · 防抖 · 霍尔扳机",
-            SysCategory::Network => "Wi-Fi · 蓝牙 · 网络服务 · 云存档",
+            SysCategory::Network => "Wi-Fi · 网络服务 · 云存档",
             SysCategory::System => "性能 · 风扇 · 息屏 · 摇杆灯效 · Mod · 扫描 · 关于",
         }
     }
@@ -128,7 +128,6 @@ impl SysSubPage {
 /// Dynamic visibility flags controlling true conditional hiding of dependent menu rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SysMenuVisibility {
-    pub bt_available: bool,
     pub has_custom_wallpaper: bool,
     pub bezel_enabled: bool,
     pub cloud_enabled: bool,
@@ -141,7 +140,6 @@ pub struct SysMenuVisibility {
 impl Default for SysMenuVisibility {
     fn default() -> Self {
         Self {
-            bt_available: true,
             has_custom_wallpaper: false,
             bezel_enabled: true,
             cloud_enabled: false,
@@ -199,7 +197,6 @@ pub enum SysMenuItem {
 
     // 5. 网络与共享 (Network)
     WifiManager,
-    BluetoothManager,
     NetworkServices,
     CloudSyncProfile,
     CloudSyncContent,
@@ -267,7 +264,6 @@ impl SysMenuItem {
             Self::TriggerTest => "摇杆与扳机校准",
 
             Self::WifiManager => "Wi-Fi 网络",
-            Self::BluetoothManager => "蓝牙设备",
             Self::NetworkServices => "网络服务 (Web/SMB/FTP/SSH)",
             Self::CloudSyncProfile => "云存档方式",
             Self::CloudSyncContent => "云同步内容",
@@ -367,9 +363,6 @@ impl SysMenuItem {
             ],
             SysCategory::Network => {
                 let mut v = vec![Self::WifiManager];
-                if vis.bt_available {
-                    v.push(Self::BluetoothManager);
-                }
                 v.push(Self::NetworkServices);
                 v.push(Self::CloudSyncProfile);
                 if vis.cloud_enabled {
