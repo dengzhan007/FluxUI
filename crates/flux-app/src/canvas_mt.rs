@@ -137,6 +137,13 @@ fn worker_loop(state: Arc<PoolState>, worker_idx: usize) {
         seen_epoch = cur_epoch;
         let active = state.active_workers.load(Ordering::Relaxed);
         if worker_idx <= active {
+            struct RemainingGuard<'a>(&'a AtomicUsize);
+            impl Drop for RemainingGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
+            }
+            let _done = RemainingGuard(&state.remaining);
             // SAFETY: Dispatcher published `job` before advancing `epoch` with SeqCst/Release,
             // and will not mutate `job` or return until `remaining` reaches 0.
             let job = unsafe { *state.job.get() };
@@ -146,7 +153,6 @@ fn worker_loop(state: Arc<PoolState>, worker_idx: usize) {
                     (job.invoke)(job.ctx, r0, r1);
                 }
             }
-            state.remaining.fetch_sub(1, Ordering::Release);
         }
     }
 }
