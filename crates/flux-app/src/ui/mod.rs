@@ -1323,6 +1323,8 @@ pub fn run_ui(
         // or switches sub-page inside `sys_menu` / `network_page`.
         let next_overlay_key: u16 = if state.power_menu.open {
             12
+        } else if state.screenshot_gallery.is_some() {
+            16
         } else if state.game_switcher.is_some() {
             15
         } else if state.bios_alert_modal.is_some() {
@@ -1864,6 +1866,7 @@ pub fn run_ui(
                 || state.emmc_hook_modal.is_some()
                 || state.trigger_test_modal.is_some()
                 || state.game_switcher.is_some()
+                || state.screenshot_gallery.is_some()
                 || state.bios_alert_modal.is_some()
                 || state.info_modal.is_some()
                 || state.guide_reader.is_some()
@@ -1888,6 +1891,7 @@ pub fn run_ui(
                 state.emmc_hook_modal = None;
                 state.trigger_test_modal = None;
                 state.game_switcher = None;
+                state.screenshot_gallery = None;
                 state.bios_alert_modal = None;
                 state.info_modal = None;
                 state.guide_reader = None;
@@ -2161,6 +2165,43 @@ pub fn run_ui(
                         }
                         state.emmc_hook_modal = None;
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if state.screenshot_gallery.is_some() {
+                match action {
+                    InputAction::Back | InputAction::Menu => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.screenshot_gallery = None;
+                    }
+                    InputAction::Left | InputAction::PrevCat => {
+                        if let Some(ref mut gal) = state.screenshot_gallery {
+                            if !gal.items.is_empty() {
+                                gal.selected_idx = if gal.selected_idx == 0 {
+                                    gal.items.len() - 1
+                                } else {
+                                    gal.selected_idx - 1
+                                };
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                        }
+                    }
+                    InputAction::Right | InputAction::NextCat => {
+                        if let Some(ref mut gal) = state.screenshot_gallery {
+                            if !gal.items.is_empty() {
+                                gal.selected_idx = (gal.selected_idx + 1) % gal.items.len();
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                        }
+                    }
+                    InputAction::PlatformMenu => {
+                        if let Some(name) = state.delete_selected_screenshot() {
+                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                            state.set_toast(format!("已删除截图: {name}"));
+                        }
                     }
                     _ => {}
                 }
@@ -3605,6 +3646,13 @@ pub fn run_ui(
                                             "也可在 Web 管理后台校准时区与时间".to_string(),
                                         ],
                                     ));
+                                }
+                                SysMenuItem::Screenshots if action == InputAction::Confirm => {
+                                    if state.open_screenshot_gallery() {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    }
                                 }
                                 SysMenuItem::About if action == InputAction::Confirm => {
                                     trigger_sfx(&state, &mut audio, SfxKind::Confirm);
