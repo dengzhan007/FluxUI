@@ -559,14 +559,51 @@ pub fn detect_audio_output_route() -> AudioOutputRoute {
     )
 }
 
-/// Non-blocking call to `/usr/sbin/baseos-rk817-audio route <spk|hp|bt>`.
+/// Non-blocking call to `/usr/sbin/baseos-rk817-audio route <spk|hp|bt>` with legacy fallback.
+#[allow(dead_code)]
 pub fn apply_audio_output_route_async(route: AudioOutputRoute) {
     if !Path::new(RK817_AUDIO_BIN).exists() {
         return;
     }
     let arg = route.cli_arg();
     std::thread::spawn(move || {
-        let _ = Command::new(RK817_AUDIO_BIN).args(["route", arg]).status();
+        let ok = Command::new(RK817_AUDIO_BIN)
+            .args(["route", arg])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let legacy = match route {
+                AudioOutputRoute::Speaker => "spk",
+                AudioOutputRoute::Headphone => "hp",
+                AudioOutputRoute::Bluetooth => "off",
+            };
+            let _ = Command::new(RK817_AUDIO_BIN).arg(legacy).status();
+        }
+    });
+}
+
+/// Atomically switch audio output route and apply RK817 DAC volume in a single serialized
+/// worker thread, preventing route/volume thread races and RK817 path-switch DAC resets.
+pub fn apply_audio_route_and_volume_async(route: AudioOutputRoute, ui_pct: u8) {
+    if !Path::new(RK817_AUDIO_BIN).exists() {
+        return;
+    }
+    let arg = route.cli_arg();
+    let raw = ui_vol_to_rk817_raw(ui_pct).to_string();
+    std::thread::spawn(move || {
+        let ok = Command::new(RK817_AUDIO_BIN)
+            .args(["route", arg, &raw])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let legacy = match route {
+                AudioOutputRoute::Speaker => "spk",
+                AudioOutputRoute::Headphone => "hp",
+                AudioOutputRoute::Bluetooth => "off",
+            };
+            let _ = Command::new(RK817_AUDIO_BIN).arg(legacy).status();
+            let _ = Command::new(RK817_AUDIO_BIN).args(["vol", &raw]).status();
+        }
     });
 }
 
@@ -751,5 +788,33 @@ mod tests {
         );
         // Subsequent samples do not re-trigger poweroff
         assert_eq!(guard.update(Some(3), false), LowBatteryAction::None);
+    }
+
+    #[test]
+    fn resolve_output_volume_on_switch_remembers_speaker_and_headphone_across_cycles() {
+        // Initial speaker volume 70%, no saved headphone volume yet
+        let mut vol_spk: Option<u8> = Some(70);
+        let mut vol_hp: Option<u8> = None;
+
+        // 1st headphone insert -> capped at 40%
+        let hp1 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, 70, vol_spk, vol_hp, None);
+        assert_eq!(hp1, HEADPHONE_FIRST_INSERT_MAX_VOL);
+        vol_hp = Some(hp1);
+
+        // 1st headphone unplug -> restores speaker 70%
+        let spk1 = resolve_output_volume_on_switch(AudioOutputRoute::Speaker, hp1, vol_spk, vol_hp, None);
+        assert_eq!(spk1, 70);
+        vol_spk = Some(spk1);
+
+        // 2nd headphone insert -> restores remembered headphone 40%
+        let hp2 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, spk1, vol_spk, vol_hp, None);
+        assert_eq!(hp2, 40);
+
+        // User raises headphone to 55%, unplugs -> 70%, re-inserts -> 55%
+        vol_hp = Some(55);
+        let spk2 = resolve_output_volume_on_switch(AudioOutputRoute::Speaker, 55, vol_spk, vol_hp, None);
+        assert_eq!(spk2, 70);
+        let hp3 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, spk2, vol_spk, vol_hp, None);
+        assert_eq!(hp3, 55);
     }
 }
