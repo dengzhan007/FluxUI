@@ -593,6 +593,9 @@ impl ConfirmGuard {
     }
 }
 
+pub(crate) static WEB_RELOAD_SEQ: std::sync::OnceLock<Arc<AtomicU64>> =
+    std::sync::OnceLock::new();
+
 pub fn run_ui(
     base_platforms_path: PathBuf,
     games_dir: PathBuf,
@@ -1020,7 +1023,7 @@ pub fn run_ui(
     };
     let web_port = _web_handle.as_ref().map(|h| h.port);
     state.web_listen_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
-    state.web_reload_seq = Some(Arc::clone(&reload_seq));
+    let _ = WEB_RELOAD_SEQ.set(Arc::clone(&reload_seq));
     spawn_save_cached_boot_prewarm_text(collect_boot_prewarm_text(&state));
     canvas.spawn_background_font_preread();
     hwctrl::apply_perf_profile_for_context(
