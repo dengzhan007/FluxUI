@@ -4727,12 +4727,6 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_circle(cx + 2, cy - 2, 5, color);
             canvas.fill_round_rect(cx - 7, cy, 14, 5, 2, color);
         }
-        SysMenuItem::BluetoothManager => {
-            canvas.fill_rect(cx - 1, cy - 7, 2, 14, color);
-            canvas.fill_rect(cx + 1, cy - 5, 4, 2, color);
-            canvas.fill_rect(cx + 1, cy + 3, 4, 2, color);
-            canvas.fill_rect(cx + 3, cy - 3, 2, 6, with_alpha(color, 180));
-        }
         SysMenuItem::PowerProfile
         | SysMenuItem::FanMode
         | SysMenuItem::AutoSleep
@@ -5248,13 +5242,6 @@ fn sys_item_value_label(
                 "未联网 ›".into()
             }
         }
-        SysMenuItem::BluetoothManager => {
-            if net.is_some_and(|n| n.bt_powered) {
-                "已开启 ›".into()
-            } else {
-                "A 进入管理 ›".into()
-            }
-        }
         SysMenuItem::PowerProfile => format!("◀  {}  ▶", state.global_perf_display_label()),
         SysMenuItem::FanMode => format!("◀  {}  ▶", state.global_fan_mode_label()),
         SysMenuItem::AutoSleep => format!("◀  {}  ▶", state.sleep_timeout_label()),
@@ -5423,8 +5410,7 @@ fn render_system_menu(
     let mh = 676;
 
     let hint_sz = theme.scaled_font(19);
-    let bt_available = net.map(|n| n.bt_available).unwrap_or(true);
-    let vis = state.sys_menu_visibility(bt_available);
+    let vis = state.sys_menu_visibility();
 
     if state.sys_menu.active_category.is_some() || state.sys_menu.sub_page.is_some() {
         // Level 2 / Level 3: Item list with uniform label baseline and compact section strips
@@ -6488,80 +6474,6 @@ fn render_network_modal(
             .last_result
             .as_deref()
             .unwrap_or("A 连接/断开 · X 忘记网络 · Y 断开 · B 返回");
-        canvas.draw_text_ellipsis(mx + 28, my + mh - 38, hint_sz, txt_subtle, mw - 56, foot);
-    } else if state.network_page == NetworkPage::Bluetooth {
-        canvas.draw_text(mx + 28, my + 20, title_sz, txt_main, 240, "蓝牙设备");
-        let status_txt = if let Some(busy) = &snap.busy_msg {
-            busy.clone()
-        } else if !snap.bt_available {
-            "当前固件未启用蓝牙".to_string()
-        } else if snap.bt_powered {
-            "蓝牙已开启".to_string()
-        } else {
-            "蓝牙已关闭".to_string()
-        };
-        let sw = canvas.measure_text(hint_sz, &status_txt).min(380);
-        canvas.draw_text_ellipsis(mx + mw - 28 - sw, my + 24, hint_sz, accent, 380, &status_txt);
-        canvas.fill_rect(mx + 28, my + 62, mw - 56, 1, with_alpha(divider, 160));
-
-        let total = 2 + snap.bt_devices.len();
-        let (ws, we) = visible_window(total, state.bt_idx, 9);
-        let row_h = 52;
-        let start_y = my + 74;
-        for (vis_i, idx) in (ws..we).enumerate() {
-            let ry = start_y + vis_i as i32 * row_h;
-            let sel = idx == state.bt_idx;
-            if sel {
-                draw_borderless_selection_row(
-                    canvas,
-                    mx + 24,
-                    ry,
-                    mw - 48,
-                    row_h - 6,
-                    accent,
-                    is_light,
-                    false,
-                    false,
-                    None,
-                    0,
-                    false,
-                );
-            }
-            let (left, right) = match idx {
-                0 => (
-                    "蓝牙电源".to_string(),
-                    if !snap.bt_available {
-                        "当前固件不支持"
-                    } else if snap.bt_powered {
-                        "开启 (A 切换)"
-                    } else {
-                        "关闭 (A 切换)"
-                    }
-                    .to_string(),
-                ),
-                1 => ("扫描附近蓝牙设备".to_string(), "A 扫描".to_string()),
-                _ => {
-                    let dev = &snap.bt_devices[idx - 2];
-                    let state_str = if dev.connected {
-                        "✓ 已连接 (A 断开)"
-                    } else if dev.paired {
-                        "已配对 (A 连接 / X 移除)"
-                    } else {
-                        "未配对 (A 配对连接)"
-                    };
-                    (dev.name.clone(), state_str.to_string())
-                }
-            };
-            let lcol = if sel { txt_main } else { txt_subtle };
-            let rcol = if sel { accent } else { txt_subtle };
-            canvas.draw_text_ellipsis(mx + 42, ry + 11, lbl_sz, lcol, 370, &left);
-            let rw = canvas.measure_text(val_sz, &right).min(300);
-            canvas.draw_text_ellipsis(mx + mw - 42 - rw, ry + 13, val_sz, rcol, 300, &right);
-        }
-        let foot = snap
-            .last_result
-            .as_deref()
-            .unwrap_or("A 配对/连接/断开 · X 移除设备 · B 返回");
         canvas.draw_text_ellipsis(mx + 28, my + mh - 38, hint_sz, txt_subtle, mw - 56, foot);
     }
 }
