@@ -1243,6 +1243,7 @@ mod unix_core {
     av_info_dirty: bool,
     inputs: [JoypadState; 4],
     netpacket: Option<RetroNetpacketCallback>,
+    disk_control: Option<RetroDiskControlExtCallback>,
     netpacket_protocol_version: Option<String>,
     netpacket_started: bool,
     netpacket_local_id: u16,
@@ -1298,6 +1299,7 @@ impl CallbackContext {
             av_info_dirty: false,
             inputs: [JoypadState::default(); 4],
             netpacket: None,
+            disk_control: None,
             netpacket_protocol_version: None,
             netpacket_started: false,
             netpacket_local_id: 0,
@@ -1647,10 +1649,32 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
             | RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME
             | RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS
             | RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY
-            | RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE
-            | RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE
             | RETRO_ENVIRONMENT_SET_MEMORY_MAPS
             | RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS => true,
+            RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE => {
+                if !data.is_null() {
+                    let v0 = *(data as *const RetroDiskControlCallback);
+                    ctx.disk_control = Some(RetroDiskControlExtCallback {
+                        set_eject_state: v0.set_eject_state,
+                        get_eject_state: v0.get_eject_state,
+                        get_image_index: v0.get_image_index,
+                        set_image_index: v0.set_image_index,
+                        get_num_images: v0.get_num_images,
+                        replace_image_index: v0.replace_image_index,
+                        add_image_index: v0.add_image_index,
+                        set_initial_image: None,
+                        get_image_path: None,
+                        get_image_label: None,
+                    });
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE => {
+                if !data.is_null() {
+                    ctx.disk_control = Some(*(data as *const RetroDiskControlExtCallback));
+                }
+                true
+            }
             RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE => {
                 if !data.is_null() {
                     *(data as *mut c_uint) = 0b11; // video + audio enabled
@@ -2563,6 +2587,109 @@ impl LibretroCore {
         }
     }
 
+    /// Number of discs reported by the core's disk control interface (`0` if unsupported).
+    pub fn disk_count(&self) -> usize {
+        let Some(dc) = self.ctx.disk_control else {
+            return 0;
+        };
+        let Some(get_num) = dc.get_num_images else {
+            return 0;
+        };
+        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        unsafe { get_num() as usize }
+    }
+
+    /// Currently active disc index (0-based), or `None` if unsupported or ejected.
+    pub fn disk_index(&self) -> Option<usize> {
+        let dc = self.ctx.disk_control?;
+        let get_idx = dc.get_image_index?;
+        let count = self.disk_count();
+        if count == 0 {
+            return None;
+        }
+        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        let idx = unsafe { get_idx() as usize };
+        (idx < count).then_some(idx)
+    }
+
+    /// Whether the virtual disc tray is currently ejected.
+    pub fn disk_ejected(&self) -> bool {
+        let Some(dc) = self.ctx.disk_control else {
+            return false;
+        };
+        let Some(get_eject) = dc.get_eject_state else {
+            return false;
+        };
+        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        unsafe { get_eject() }
+    }
+
+    /// Human-readable label for a disc slot (prefers EXT label, then path filename, then `光盘 N`).
+    pub fn disk_label(&self, index: usize) -> Option<String> {
+        let dc = self.ctx.disk_control?;
+        let count = self.disk_count();
+        if index >= count {
+            return None;
+        }
+        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        if let Some(get_label) = dc.get_image_label {
+            let mut buf = [0u8; 256];
+            if unsafe { get_label(index as c_uint, buf.as_mut_ptr() as *mut c_char, buf.len()) } {
+                if let Ok(s) = CStr::from_bytes_until_nul(&buf).map(|c| c.to_string_lossy().trim().to_string()) {
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        if let Some(get_path) = dc.get_image_path {
+            let mut buf = [0u8; 512];
+            if unsafe { get_path(index as c_uint, buf.as_mut_ptr() as *mut c_char, buf.len()) } {
+                if let Ok(s) = CStr::from_bytes_until_nul(&buf).map(|c| c.to_string_lossy().trim().to_string()) {
+                    if let Some(stem) = Path::new(&s).file_stem().and_then(|v| v.to_str()) {
+                        if !stem.is_empty() {
+                            return Some(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Some(format!("光盘 {}", index + 1))
+    }
+
+    /// Eject virtual tray, switch to `index`, and close tray (P1-2 multi-disc swap).
+    pub fn swap_disk(&mut self, index: usize) -> Result<(), String> {
+        let dc = self
+            .ctx
+            .disk_control
+            .ok_or_else(|| "当前核心不支持多盘切换".to_string())?;
+        let count = self.disk_count();
+        if count == 0 || index >= count {
+            return Err(format!("光盘索引 {index} 超出范围 (共 {count} 张)"));
+        }
+        let set_eject = dc
+            .set_eject_state
+            .ok_or_else(|| "核心未提供光驱弹出接口".to_string())?;
+        let set_idx = dc
+            .set_image_index
+            .ok_or_else(|| "核心未提供切盘接口".to_string())?;
+        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        unsafe {
+            let already_ejected = dc.get_eject_state.map(|f| f()).unwrap_or(false);
+            if !already_ejected && !set_eject(true) {
+                return Err("弹出虚拟光驱失败".to_string());
+            }
+            if !set_idx(index as c_uint) {
+                let _ = set_eject(false);
+                return Err(format!("切换至光盘 {} 失败", index + 1));
+            }
+            if !set_eject(false) {
+                return Err("关闭虚拟光驱失败".to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub fn frame_size(&self) -> (usize, usize) {
         (self.ctx.frame_width, self.ctx.frame_height)
     }
@@ -3087,6 +3214,26 @@ impl LibretroCore {
 
     pub fn aspect_ratio(&self) -> f32 {
         4.0 / 3.0
+    }
+
+    pub fn disk_count(&self) -> usize {
+        0
+    }
+
+    pub fn disk_index(&self) -> Option<usize> {
+        None
+    }
+
+    pub fn disk_ejected(&self) -> bool {
+        false
+    }
+
+    pub fn disk_label(&self, _index: usize) -> Option<String> {
+        None
+    }
+
+    pub fn swap_disk(&mut self, _index: usize) -> Result<(), String> {
+        Err("当前平台不支持多盘切换".to_string())
     }
 
     pub fn frame_size(&self) -> (usize, usize) {
