@@ -1,6 +1,6 @@
 //! Asynchronous Wi-Fi (`nmcli` with BusyBox BaseOS `rfkill`/`ip`/`iw`/`wpa_cli`/`udhcpc` fallback)
-//! and Bluetooth (`bluetoothctl`) management backend for Pocket AIS. All subprocess calls run on a
-//! dedicated background worker thread so the 60 FPS UI loop is never blocked.
+//! management backend for Pocket AIS. All subprocess calls run on a dedicated background worker
+//! thread so the 60 FPS UI loop is never blocked.
 //!
 //! Supports unlimited persistent saved Wi-Fi networks in `/data/wpa_supplicant.conf`, smartphone-like
 //! auto-connect on radio enable, and RAII auto-Wi-Fi bring-up/tear-down for manual cloud save sync.
@@ -21,7 +21,6 @@ const BASEOS_WPA_CTRL_DIR: &str = "/run/wpa_supplicant";
 const FLUXUI_WPA_FALLBACK_CONF_PATH: &str = "/tmp/fluxui_wpa.conf";
 const UDHCPC_DEFAULT_SCRIPT: &str = "/usr/share/udhcpc/default.script";
 const WPA_DEFAULT_HEADER: &str = "ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n";
-const BT_UNSUPPORTED_MSG: &str = "当前固件未安装蓝牙驱动/BlueZ，暂不支持蓝牙";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
@@ -48,14 +47,6 @@ pub struct SavedWifiNetwork {
     pub signal: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BtDevice {
-    pub mac: String,
-    pub name: String,
-    pub paired: bool,
-    pub connected: bool,
-    pub trusted: bool,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct NetworkSnapshot {
@@ -65,9 +56,6 @@ pub struct NetworkSnapshot {
     pub wifi_ip: Option<String>,
     pub wifi_networks: Vec<WifiNetwork>,
     pub saved_networks: Vec<SavedWifiNetwork>,
-    pub bt_available: bool,
-    pub bt_powered: bool,
-    pub bt_devices: Vec<BtDevice>,
     pub busy_msg: Option<String>,
     pub last_result: Option<String>,
 }
@@ -82,16 +70,10 @@ pub enum NetworkCommand {
     },
     DisconnectWifi,
     ForgetWifi(String),
-    RefreshBt,
-    ToggleBt(bool),
-    ConnectBt(String),
-    DisconnectBt(String),
-    RemoveBt(String),
 }
 
 enum WorkerEvent {
     WifiState(WifiStateUpdate),
-    BtState(BtStateUpdate),
     Status(Option<String>, Option<String>),
 }
 
@@ -104,11 +86,6 @@ struct WifiStateUpdate {
     saved_networks: Vec<SavedWifiNetwork>,
 }
 
-struct BtStateUpdate {
-    available: bool,
-    powered: bool,
-    devices: Vec<BtDevice>,
-}
 
 /// RAII session guard for temporary Wi-Fi activation during manual cloud save sync.
 /// If cloud sync turned Wi-Fi on from an OFF state, calling `finish()` or dropping the guard
@@ -220,55 +197,6 @@ impl NetworkManager {
                         let _ = ev_tx.send(WorkerEvent::WifiState(upd));
                         let _ = ev_tx.send(WorkerEvent::Status(None, Some(msg)));
                     }
-                    NetworkCommand::RefreshBt => {
-                        let _ = ev_tx.send(WorkerEvent::Status(
-                            Some("正在扫描蓝牙设备...".to_string()),
-                            None,
-                        ));
-                        let upd = query_bt_state(true);
-                        let _ = ev_tx.send(WorkerEvent::BtState(upd));
-                        let _ = ev_tx.send(WorkerEvent::Status(None, None));
-                    }
-                    NetworkCommand::ToggleBt(on) => {
-                        let _ = ev_tx.send(WorkerEvent::Status(
-                            Some(if on { "正在开启蓝牙..." } else { "正在关闭蓝牙..." }.to_string()),
-                            None,
-                        ));
-                        let msg = toggle_bt_power(on);
-                        let upd = query_bt_state(false);
-                        let _ = ev_tx.send(WorkerEvent::BtState(upd));
-                        let _ = ev_tx.send(WorkerEvent::Status(None, Some(msg)));
-                    }
-                    NetworkCommand::ConnectBt(mac) => {
-                        let _ = ev_tx.send(WorkerEvent::Status(
-                            Some(format!("正在连接 {mac}...")),
-                            None,
-                        ));
-                        let msg = connect_bt_device(&mac);
-                        let upd = query_bt_state(false);
-                        let _ = ev_tx.send(WorkerEvent::BtState(upd));
-                        let _ = ev_tx.send(WorkerEvent::Status(None, Some(msg)));
-                    }
-                    NetworkCommand::DisconnectBt(mac) => {
-                        let _ = ev_tx.send(WorkerEvent::Status(
-                            Some(format!("正在断开 {mac}...")),
-                            None,
-                        ));
-                        let msg = disconnect_bt_device(&mac);
-                        let upd = query_bt_state(false);
-                        let _ = ev_tx.send(WorkerEvent::BtState(upd));
-                        let _ = ev_tx.send(WorkerEvent::Status(None, Some(msg)));
-                    }
-                    NetworkCommand::RemoveBt(mac) => {
-                        let _ = ev_tx.send(WorkerEvent::Status(
-                            Some(format!("正在移除 {mac}...")),
-                            None,
-                        ));
-                        let msg = remove_bt_device(&mac);
-                        let upd = query_bt_state(false);
-                        let _ = ev_tx.send(WorkerEvent::BtState(upd));
-                        let _ = ev_tx.send(WorkerEvent::Status(None, Some(msg)));
-                    }
                 }
             }
         });
@@ -296,11 +224,6 @@ impl NetworkManager {
                     self.snapshot.wifi_ip = w.ip;
                     self.snapshot.wifi_networks = w.networks;
                     self.snapshot.saved_networks = w.saved_networks;
-                }
-                WorkerEvent::BtState(b) => {
-                    self.snapshot.bt_available = b.available;
-                    self.snapshot.bt_powered = b.powered;
-                    self.snapshot.bt_devices = b.devices;
                 }
                 WorkerEvent::Status(busy, res) => {
                     self.snapshot.busy_msg = busy;
@@ -1425,52 +1348,6 @@ pub fn parse_ipv4_addr(raw: &str) -> Option<String> {
     None
 }
 
-fn is_mac_only_name(name: &str) -> bool {
-    let t = name.trim();
-    if t.is_empty() {
-        return true;
-    }
-    let sep_count = t.chars().filter(|&c| c == ':' || c == '-').count();
-    sep_count == 5
-        && t.len() == 17
-        && t.chars()
-            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-')
-}
-
-pub fn parse_bluetoothctl_show_powered(raw: &str) -> (bool, bool) {
-    let has_ctrl = raw.contains("Controller ");
-    let powered = raw
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("Powered: yes"));
-    (has_ctrl, powered)
-}
-
-/// Parse `bluetoothctl devices` output, filtering nameless/MAC-only noise.
-pub fn parse_bluetoothctl_devices(raw: &str) -> Vec<BtDevice> {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("Device ") else {
-            continue;
-        };
-        let mut parts = rest.splitn(2, ' ');
-        let mac = parts.next().unwrap_or("").trim();
-        let name = parts.next().unwrap_or("").trim();
-        if mac.is_empty() || is_mac_only_name(name) {
-            continue;
-        }
-        if !out.iter().any(|d: &BtDevice| d.mac == mac) {
-            out.push(BtDevice {
-                mac: mac.to_string(),
-                name: name.to_string(),
-                paired: false,
-                connected: false,
-                trusted: false,
-            });
-        }
-    }
-    out
-}
 
 fn query_saved_wifi_ssids() -> Vec<String> {
     let Some((ok, raw)) = run_cmd("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"]) else {
@@ -1856,100 +1733,6 @@ fn forget_wifi(ssid: &str) -> String {
     }
 }
 
-fn query_bt_state(scan: bool) -> BtStateUpdate {
-    let has_fluxos_bt = Path::new("/usr/sbin/fluxos-bt-load").exists();
-    let mut show_res = run_cmd("bluetoothctl", &["show"]);
-    let needs_start = match &show_res {
-        Some((true, raw)) => !parse_bluetoothctl_show_powered(raw).0,
-        _ => true,
-    };
-    if needs_start && has_fluxos_bt {
-        let _ = run_cmd("/usr/sbin/fluxos-bt-load", &[]);
-        show_res = run_cmd("bluetoothctl", &["show"]);
-    }
-    let Some((ok, show_raw)) = show_res else {
-        return BtStateUpdate {
-            available: has_fluxos_bt,
-            powered: false,
-            devices: Vec::new(),
-        };
-    };
-    if !ok {
-        return BtStateUpdate {
-            available: has_fluxos_bt,
-            powered: false,
-            devices: Vec::new(),
-        };
-    }
-    let (has_ctrl, powered) = parse_bluetoothctl_show_powered(&show_raw);
-    if !has_ctrl {
-        return BtStateUpdate {
-            available: has_fluxos_bt,
-            powered: false,
-            devices: Vec::new(),
-        };
-    }
-    if scan && powered {
-        let _ = run_cmd("bluetoothctl", &["--timeout", "3", "scan", "on"]);
-    }
-    let dev_raw = run_cmd("bluetoothctl", &["devices"])
-        .map(|(_, s)| s)
-        .unwrap_or_default();
-    let mut devices = parse_bluetoothctl_devices(&dev_raw);
-    for dev in &mut devices {
-        if let Some((true, info)) = run_cmd("bluetoothctl", &["info", &dev.mac]) {
-            dev.paired = info.contains("Paired: yes");
-            dev.connected = info.contains("Connected: yes");
-            dev.trusted = info.contains("Trusted: yes");
-        }
-    }
-    devices.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.paired.cmp(&a.paired))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    BtStateUpdate {
-        available: true,
-        powered,
-        devices,
-    }
-}
-
-fn toggle_bt_power(on: bool) -> String {
-    let arg = if on { "on" } else { "off" };
-    match run_cmd("bluetoothctl", &["power", arg]) {
-        Some((true, _)) => if on { "蓝牙已开启" } else { "蓝牙已关闭" }.to_string(),
-        Some((false, _)) => "蓝牙开关操作失败".to_string(),
-        None => BT_UNSUPPORTED_MSG.to_string(),
-    }
-}
-
-fn connect_bt_device(mac: &str) -> String {
-    let _ = run_cmd("bluetoothctl", &["pair", mac]);
-    let _ = run_cmd("bluetoothctl", &["trust", mac]);
-    match run_cmd("bluetoothctl", &["connect", mac]) {
-        Some((true, _)) => "蓝牙设备已连接".to_string(),
-        Some((false, _)) => "蓝牙连接失败".to_string(),
-        None => BT_UNSUPPORTED_MSG.to_string(),
-    }
-}
-
-fn disconnect_bt_device(mac: &str) -> String {
-    match run_cmd("bluetoothctl", &["disconnect", mac]) {
-        Some((true, _)) => "蓝牙设备已断开".to_string(),
-        Some((false, _)) => "蓝牙断开失败".to_string(),
-        None => BT_UNSUPPORTED_MSG.to_string(),
-    }
-}
-
-fn remove_bt_device(mac: &str) -> String {
-    match run_cmd("bluetoothctl", &["remove", mac]) {
-        Some((true, _)) => "已移除蓝牙设备".to_string(),
-        Some((false, _)) => "移除蓝牙设备失败".to_string(),
-        None => BT_UNSUPPORTED_MSG.to_string(),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2098,26 +1881,6 @@ BSS 77:88:99:aa:bb:cc(on wlan0)
         assert_eq!(parse_ipv4_addr("1: lo    inet 127.0.0.1/8"), None);
     }
 
-    #[test]
-    fn bluetoothctl_parser_filters_mac_noise() {
-        let show = "Controller 11:22:33:44:55:66 (public)\n\tPowered: yes\n";
-        assert_eq!(parse_bluetoothctl_show_powered(show), (true, true));
-        assert_eq!(
-            parse_bluetoothctl_show_powered("No default controller available"),
-            (false, false)
-        );
-
-        let devs = "\
-Device AA:BB:CC:DD:EE:FF AA-BB-CC-DD-EE-FF
-Device 12:34:56:78:9A:BC Sony WH-1000XM5
-Device 12:34:56:78:9A:BC Sony WH-1000XM5
-Device 98:76:54:32:10:FE 8BitDo Pro 2
-";
-        let parsed = parse_bluetoothctl_devices(devs);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].name, "Sony WH-1000XM5");
-        assert_eq!(parsed[1].name, "8BitDo Pro 2");
-    }
 
     #[test]
     fn decode_wpa_ssid_handles_quoted_escaped_and_hex_cjk() {
