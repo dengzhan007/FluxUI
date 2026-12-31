@@ -6,7 +6,11 @@ use super::details::GameDetailState;
 use super::guide::GuideReaderState;
 use super::menu::{PowerMenuState, SysMenuState};
 use super::page_fx::{PageTransitionFrame, PageTransitionState, TransitionAxis};
-use super::sysinfo::{apply_rk817_volume_async, read_rk817_volume};
+use super::hwctrl::{UsbOtgMode, apply_usb_otg_mode, read_usb_otg_mode};
+use super::sysinfo::{
+    AudioOutputRoute, apply_audio_output_route_async, apply_rk817_volume_async,
+    detect_audio_output_route, read_rk817_volume, resolve_output_volume_on_switch,
+};
 use crate::canvas::{
     Canvas, DecodedImage, extract_dominant_color, load_image, load_png, parse_hex_color,
 };
@@ -1020,6 +1024,8 @@ pub struct AppState {
     pub bios_alert_modal: Option<BiosAlertModalState>,
     pub emmc_hook_status: EmmcHookStatus,
     pub system_volume: u8,
+    pub active_audio_output: AudioOutputRoute,
+    pub usb_otg_mode: UsbOtgMode,
     pub volume_osd: Option<(u8, Instant)>,
     pub volume_osd_anim: OsdAnim,
     pub brightness_osd: Option<(u8, Instant)>,
@@ -1334,6 +1340,8 @@ impl AppState {
             bios_alert_modal: None,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
+            active_audio_output: AudioOutputRoute::Speaker,
+            usb_otg_mode: UsbOtgMode::Adb,
             volume_osd: None,
             volume_osd_anim: OsdAnim::default(),
             brightness_osd: None,
@@ -1435,7 +1443,16 @@ impl AppState {
         let mods_roots = default_mods_roots(&pkg_dir);
         self.core_mods = discover_all_core_mods(&mods_roots);
         self.reload_cloud_config();
-        self.system_volume = read_rk817_volume().unwrap_or(85);
+        self.active_audio_output = detect_audio_output_route();
+        let hw_vol = read_rk817_volume().unwrap_or(85);
+        self.system_volume = resolve_output_volume_on_switch(
+            self.active_audio_output,
+            hw_vol,
+            self.user_prefs.volume_speaker,
+            self.user_prefs.volume_headphone,
+            self.user_prefs.volume_bt,
+        );
+        self.usb_otg_mode = read_usb_otg_mode();
         self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
         if self.fonts.is_empty() {
             self.fonts = discover_fonts(&self.fonts_dir);
@@ -1558,6 +1575,8 @@ impl AppState {
             bios_alert_modal: None,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
+            active_audio_output: AudioOutputRoute::Speaker,
+            usb_otg_mode: UsbOtgMode::Adb,
             volume_osd: None,
             volume_osd_anim: OsdAnim::default(),
             brightness_osd: None,
@@ -3077,11 +3096,65 @@ impl AppState {
     pub fn adjust_volume(&mut self, delta: i8) {
         let next = (self.system_volume as i16 + delta as i16).clamp(0, 100) as u8;
         self.system_volume = next;
+        match self.active_audio_output {
+            AudioOutputRoute::Speaker => self.user_prefs.volume_speaker = Some(next),
+            AudioOutputRoute::Headphone => self.user_prefs.volume_headphone = Some(next),
+            AudioOutputRoute::Bluetooth => self.user_prefs.volume_bt = Some(next),
+        }
+        self.save_user_prefs();
         let now = Instant::now();
         let speed = self.effective_anim_speed();
         self.volume_osd = Some((next, now + Duration::from_millis(OsdAnim::HOLD_MS + OsdAnim::exit_ms(speed))));
         self.volume_osd_anim.show(next, now, speed);
         apply_rk817_volume_async(next);
+    }
+
+    /// Poll 3.5mm headphone / Bluetooth audio state and switch output + memory volume (P1-5).
+    pub fn poll_audio_output_switch(&mut self) -> Option<String> {
+        let detected = detect_audio_output_route();
+        if detected == self.active_audio_output {
+            return None;
+        }
+        match self.active_audio_output {
+            AudioOutputRoute::Speaker => self.user_prefs.volume_speaker = Some(self.system_volume),
+            AudioOutputRoute::Headphone => {
+                self.user_prefs.volume_headphone = Some(self.system_volume);
+            }
+            AudioOutputRoute::Bluetooth => self.user_prefs.volume_bt = Some(self.system_volume),
+        }
+        self.active_audio_output = detected;
+        let target_vol = resolve_output_volume_on_switch(
+            detected,
+            self.system_volume,
+            self.user_prefs.volume_speaker,
+            self.user_prefs.volume_headphone,
+            self.user_prefs.volume_bt,
+        );
+        self.system_volume = target_vol;
+        match detected {
+            AudioOutputRoute::Speaker => self.user_prefs.volume_speaker = Some(target_vol),
+            AudioOutputRoute::Headphone => self.user_prefs.volume_headphone = Some(target_vol),
+            AudioOutputRoute::Bluetooth => self.user_prefs.volume_bt = Some(target_vol),
+        }
+        self.save_user_prefs();
+        apply_audio_output_route_async(detected);
+        apply_rk817_volume_async(target_vol);
+        let now = Instant::now();
+        let speed = self.effective_anim_speed();
+        self.volume_osd = Some((
+            target_vol,
+            now + Duration::from_millis(OsdAnim::HOLD_MS + OsdAnim::exit_ms(speed)),
+        ));
+        self.volume_osd_anim.show(target_vol, now, speed);
+        Some(format!("音频输出: {}（音量 {target_vol}%）", detected.label()))
+    }
+
+    /// Switch USB-C OTG / gadget role mode (P1-6). Reboot always defaults back to ADB.
+    pub fn cycle_usb_otg_mode(&mut self, dir: i8) -> Result<String, String> {
+        let next = self.usb_otg_mode.cycle(dir);
+        apply_usb_otg_mode(next)?;
+        self.usb_otg_mode = next;
+        Ok(format!("USB 模式已切换: {}（重启恢复默认）", next.label()))
     }
 
     pub fn apply_theme_assets(&mut self, canvas: &mut Canvas) {
