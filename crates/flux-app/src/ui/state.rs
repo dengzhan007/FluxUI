@@ -1078,6 +1078,16 @@ pub enum DynamicBgTick {
     AnimatedImage,
 }
 
+pub struct DeferredBootInitResult {
+    pub core_mods: Vec<DiscoveredCoreMod>,
+    pub cloud_config: flux_cloud::CloudSyncConfig,
+    pub active_audio_output: AudioOutputRoute,
+    pub hw_vol: u8,
+    pub usb_otg_mode: UsbOtgMode,
+    pub wallpapers: Vec<PathBuf>,
+    pub fonts: Option<Vec<PathBuf>>,
+}
+
 pub struct AppState {
     pub catalog: PlatformCatalog,
     pub libraries: Vec<PlatformLibrary>,
@@ -1544,6 +1554,82 @@ impl AppState {
         self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
         if self.fonts.is_empty() {
             self.fonts = discover_fonts(&self.fonts_dir);
+        }
+    }
+
+    /// Run the I/O-heavy deferred boot initialization on a background thread so the
+    /// main UI loop can begin animating dynamic backgrounds and accepting input
+    /// immediately after the boot crossfade completes.
+    pub fn spawn_deferred_boot_init(
+        &mut self,
+    ) -> Option<std::sync::mpsc::Receiver<DeferredBootInitResult>> {
+        if self.deferred_boot_init_done {
+            return None;
+        }
+        self.deferred_boot_init_done = true;
+
+        let libraries = self.libraries.clone();
+        let wallpapers_dir = self.wallpapers_dir.clone();
+        let fonts_dir = self.fonts_dir.clone();
+        let need_fonts = self.fonts.is_empty();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let _ = std::thread::Builder::new()
+            .name("fluxui-deferred-init".to_string())
+            .spawn(move || {
+                ensure_platform_media_dirs(
+                    &flux_libretro::default_cheats_dir(),
+                    &super::ingame::default_bezels_dir(),
+                    &libraries,
+                );
+                let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let mods_roots = default_mods_roots(&pkg_dir);
+                let core_mods = discover_all_core_mods(&mods_roots);
+                let mut cloud_config =
+                    flux_cloud::CloudSyncConfig::load(&flux_cloud::default_cloud_config_path());
+                cloud_config.ensure_profiles();
+                let active_audio_output = detect_audio_output_route();
+                let hw_vol = read_rk817_volume().unwrap_or(85);
+                let usb_otg_mode = read_usb_otg_mode();
+                let wallpapers = discover_wallpapers(&wallpapers_dir);
+                let fonts = if need_fonts {
+                    Some(discover_fonts(&fonts_dir))
+                } else {
+                    None
+                };
+                let _ = tx.send(DeferredBootInitResult {
+                    core_mods,
+                    cloud_config,
+                    active_audio_output,
+                    hw_vol,
+                    usb_otg_mode,
+                    wallpapers,
+                    fonts,
+                });
+            });
+
+        Some(rx)
+    }
+
+    pub fn apply_deferred_boot_init(&mut self, res: DeferredBootInitResult) {
+        self.core_mods = res.core_mods;
+        self.cloud_config = res.cloud_config;
+        self.active_audio_output = res.active_audio_output;
+        self.system_volume = resolve_output_volume_on_switch(
+            self.active_audio_output,
+            res.hw_vol,
+            self.user_prefs.volume_speaker,
+            self.user_prefs.volume_headphone,
+            self.user_prefs.volume_bt,
+        );
+        self.usb_otg_mode = res.usb_otg_mode;
+        self.wallpapers = res.wallpapers;
+        if let Some(fonts) = res.fonts {
+            if self.fonts.is_empty() {
+                self.fonts = fonts;
+            }
         }
     }
 
