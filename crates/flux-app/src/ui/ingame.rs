@@ -6161,7 +6161,7 @@ mod tests {
         render_hotkey_overview_submenu(&mut canvas, &theme, &HotkeyConfig::default(), 0xFF4B_5EAA);
         render_fps_capsule(&mut canvas, &theme, 59.7, false, 4, false);
         render_rewind_indicator(&mut canvas, &theme, 0xFF4B_5EAA, 72, 14.5);
-        render_ingame_volume_osd(&mut canvas, &theme, 75, 0xFF4B_5EAA);
+        render_ingame_volume_osd(&mut canvas, &theme, "扬声器音量", 75, 0xFF4B_5EAA);
         render_ingame_toast(&mut canvas, &theme, "即时存档已保存 (槽位 0)", 0xFF4B_5EAA);
         assert_eq!(canvas.pixels.len(), SCREEN_W * SCREEN_H);
     }
