@@ -1372,7 +1372,6 @@ pub fn run_ui(
                 NetworkPage::Wifi => 1,
                 NetworkPage::WifiSaved => 2,
                 NetworkPage::WifiOsk => 3,
-                NetworkPage::Bluetooth => 4,
                 NetworkPage::None => 0,
             };
             0x0300 | sub
@@ -3126,60 +3125,6 @@ pub fn run_ui(
                             _ => {}
                         }
                     }
-                    NetworkPage::Bluetooth => {
-                        let total = 2 + net_mgr.snapshot.bt_devices.len();
-                        match action {
-                            InputAction::Back | InputAction::Menu => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Back);
-                                state.network_page = NetworkPage::None;
-                            }
-                            InputAction::Up => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                                state.bt_idx = if state.bt_idx == 0 {
-                                    total.saturating_sub(1)
-                                } else {
-                                    state.bt_idx - 1
-                                };
-                            }
-                            InputAction::Down => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                                state.bt_idx = (state.bt_idx + 1) % total.max(1);
-                            }
-                            InputAction::Confirm => {
-                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                match state.bt_idx {
-                                    0 => net_mgr.send(NetworkCommand::ToggleBt(
-                                        !net_mgr.snapshot.bt_powered,
-                                    )),
-                                    1 => net_mgr.send(NetworkCommand::RefreshBt),
-                                    idx => {
-                                        if let Some(dev) = net_mgr.snapshot.bt_devices.get(idx - 2) {
-                                            if dev.connected {
-                                                net_mgr.send(NetworkCommand::DisconnectBt(
-                                                    dev.mac.clone(),
-                                                ));
-                                            } else {
-                                                net_mgr.send(NetworkCommand::ConnectBt(
-                                                    dev.mac.clone(),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            InputAction::ToggleTheme => {
-                                if state.bt_idx >= 2 {
-                                    if let Some(dev) =
-                                        net_mgr.snapshot.bt_devices.get(state.bt_idx - 2)
-                                    {
-                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
-                                        net_mgr.send(NetworkCommand::RemoveBt(dev.mac.clone()));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
                     NetworkPage::None => {}
                 }
                 continue;
@@ -3187,8 +3132,7 @@ pub fn run_ui(
 
             // 6-category redesigned UI Settings Menu (Level-1 -> Level-2 -> Level-3 subpages)
             if state.sys_menu.open {
-                let bt_available = net_mgr.snapshot.bt_available;
-                let vis = state.sys_menu_visibility(bt_available);
+                let vis = state.sys_menu_visibility();
                 match action {
                     InputAction::Menu => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
@@ -3509,13 +3453,6 @@ pub fn run_ui(
                                         ],
                                     ));
                                 }
-                                SysMenuItem::BluetoothManager if action == InputAction::Confirm => {
-                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
-                                    state.bt_idx = 0;
-                                    net_mgr.snapshot.last_result = None;
-                                    state.network_page = NetworkPage::Bluetooth;
-                                    net_mgr.send(NetworkCommand::RefreshBt);
-                                }
                                 SysMenuItem::CloudSyncProfile => {
                                     state.cycle_cloud_profile(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
@@ -3707,7 +3644,7 @@ pub fn run_ui(
                                 }
                                 _ => {}
                             }
-                            let next_vis = state.sys_menu_visibility(bt_available);
+                            let next_vis = state.sys_menu_visibility();
                             state.sys_menu.clamp_selection(next_vis, 7);
                         }
                     }
