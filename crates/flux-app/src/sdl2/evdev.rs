@@ -1465,7 +1465,7 @@ impl InGameVolumeWatcher {
                 value: 0,
             };
             let mut back_held = false;
-            let mut home_held = false;
+            let mut select_held = false;
             let mut start_held = false;
             let mut mod_states: Vec<(HotkeyButton, bool)> =
                 mods.iter().copied().map(|m| (m, false)).collect();
@@ -1486,7 +1486,7 @@ impl InGameVolumeWatcher {
                             }
                             match ev.code {
                                 BTN_TRIGGER_HAPPY1 | KEY_BACK => back_held = ev.value != 0,
-                                BTN_MODE => home_held = ev.value != 0,
+                                BTN_SELECT => select_held = ev.value != 0,
                                 BTN_START => start_held = ev.value != 0,
                                 KEY_VOLUMEUP | KEY_VOLUMEDOWN if ev.value == 1 || ev.value == 2 => {
                                     let delta: i16 = if ev.code == KEY_VOLUMEUP { 5 } else { -5 };
@@ -1507,7 +1507,7 @@ impl InGameVolumeWatcher {
                         }
                     }
                 }
-                if exit_tracker.update(back_held, home_held, start_held, Instant::now()) {
+                if exit_tracker.update(back_held, select_held, start_held, Instant::now()) {
                     force_bg.store(true, Ordering::Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -1558,18 +1558,26 @@ impl InGameVolumeWatcher {
     }
 }
 
-/// Tracks long-press `BACK` (1.3s) or `HOME+START` (1.5s) to cleanly exit external emulators.
+/// Tracks physical exit chords for external emulators / Ruffle Flash:
+/// - Long-press `BACK` (1.3s)
+/// - `SELECT + START` (350ms)
 #[derive(Default)]
 struct ExternalExitTracker {
     back_since: Option<Instant>,
-    combo_since: Option<Instant>,
+    select_start_since: Option<Instant>,
 }
 
 impl ExternalExitTracker {
     const BACK_EXIT_MS: u64 = 1300;
-    const COMBO_EXIT_MS: u64 = 1500;
+    const SELECT_START_EXIT_MS: u64 = 350;
 
-    fn update(&mut self, back_held: bool, home_held: bool, start_held: bool, now: Instant) -> bool {
+    fn update(
+        &mut self,
+        back_held: bool,
+        select_held: bool,
+        start_held: bool,
+        now: Instant,
+    ) -> bool {
         let mut trigger = false;
         if back_held {
             let t0 = self.back_since.get_or_insert(now);
@@ -1579,13 +1587,13 @@ impl ExternalExitTracker {
         } else {
             self.back_since = None;
         }
-        if home_held && start_held {
-            let t0 = self.combo_since.get_or_insert(now);
-            if now.duration_since(*t0) >= Duration::from_millis(Self::COMBO_EXIT_MS) {
+        if select_held && start_held {
+            let t0 = self.select_start_since.get_or_insert(now);
+            if now.duration_since(*t0) >= Duration::from_millis(Self::SELECT_START_EXIT_MS) {
                 trigger = true;
             }
         } else {
-            self.combo_since = None;
+            self.select_start_since = None;
         }
         trigger
     }
@@ -1693,7 +1701,7 @@ mod tests {
     }
 
     #[test]
-    fn external_exit_tracker_requires_long_press_back_or_home_start_combo() {
+    fn external_exit_tracker_supports_back_and_select_start_only() {
         let mut tr = ExternalExitTracker::default();
         let t0 = Instant::now();
 
@@ -1708,12 +1716,12 @@ mod tests {
         assert!(!tr.update(true, false, false, t1 + Duration::from_millis(1299)));
         assert!(tr.update(true, false, false, t1 + Duration::from_millis(1300)));
 
-        // Reset and test HOME+START fallback (>= 1.5s)
+        // SELECT + START (>= 350ms) -> triggers exit
         assert!(!tr.update(false, false, false, t1 + Duration::from_millis(1400)));
         let t2 = t1 + Duration::from_millis(1500);
         assert!(!tr.update(false, true, true, t2));
-        assert!(!tr.update(false, true, true, t2 + Duration::from_millis(1400)));
-        assert!(tr.update(false, true, true, t2 + Duration::from_millis(1500)));
+        assert!(!tr.update(false, true, true, t2 + Duration::from_millis(349)));
+        assert!(tr.update(false, true, true, t2 + Duration::from_millis(350)));
     }
 
     #[test]
