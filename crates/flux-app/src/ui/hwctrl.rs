@@ -557,40 +557,173 @@ pub fn power_supply_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_POWER_SUPPLY_ROOT))
 }
 
-/// Returns `true` when the device is charging, full on external power, or connected to an
-/// online non-battery power supply (USB / AC). Used so idle auto-sleep falls back to soft sleep
-/// and avoids tearing down USB/ADB while plugged in.
-pub fn is_external_power_or_charging_in(root: &Path) -> bool {
+/// RK817 charging current hysteresis thresholds (microamps, positive = charging, negative = discharging).
+pub const CHARGE_CURRENT_ON_UA: i64 = 50_000;
+pub const CHARGE_CURRENT_OFF_UA: i64 = -20_000;
+
+static LAST_CHARGING_STATE: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Resolve charging state with RK817 `current_now` hysteresis fallback:
+/// - `> +50_000 µA`: definitely charging
+/// - `< -20_000 µA`: definitely discharging (overrides bogus RK817 `status=Charging` / `online=1`)
+/// - Deadband `[-20_000, +50_000]`: `Full` stays true, otherwise keep `prev_charging` if known,
+///   or fall back to `status == Charging || external_online`.
+pub fn resolve_charging_with_hysteresis(
+    raw_status: Option<&str>,
+    current_now_ua: Option<i64>,
+    external_online: bool,
+    prev_charging: Option<bool>,
+) -> bool {
+    let status_trimmed = raw_status.map(str::trim).unwrap_or("");
+    let status_is_full = status_trimmed.eq_ignore_ascii_case("full");
+    let status_is_charging = status_trimmed.eq_ignore_ascii_case("charging");
+
+    if let Some(ua) = current_now_ua {
+        if ua > CHARGE_CURRENT_ON_UA {
+            return true;
+        }
+        if ua < CHARGE_CURRENT_OFF_UA {
+            return false;
+        }
+        if status_is_full {
+            return true;
+        }
+        return prev_charging.unwrap_or(status_is_charging || external_online);
+    }
+
+    status_is_charging || status_is_full || external_online
+}
+
+/// Read `(capacity_pct, charging)` from a `power_supply` root using RK817 `current_now` hysteresis.
+pub fn read_battery_status_in(root: &Path, prev_charging: Option<bool>) -> (Option<u8>, bool) {
     let Ok(entries) = fs::read_dir(root) else {
-        return false;
+        return (None, false);
     };
+    let mut capacity: Option<u8> = None;
+    let mut raw_status: Option<String> = None;
+    let mut current_now_ua: Option<i64> = None;
+    let mut external_online = false;
+
     for entry in entries.flatten() {
         let dir = entry.path();
         if !dir.is_dir() {
             continue;
         }
-        if let Ok(status) = fs::read_to_string(dir.join("status")) {
-            let trimmed = status.trim();
-            if trimmed.eq_ignore_ascii_case("charging") || trimmed.eq_ignore_ascii_case("full") {
-                return true;
-            }
-        }
-        if let Ok(online) = fs::read_to_string(dir.join("online")) {
-            if online.trim() == "1" {
-                let is_battery = fs::read_to_string(dir.join("type"))
+        let is_battery = fs::read_to_string(dir.join("type"))
+            .ok()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("battery"))
+            || dir.join("capacity").exists();
+
+        if is_battery {
+            if capacity.is_none() {
+                capacity = fs::read_to_string(dir.join("capacity"))
                     .ok()
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("battery"));
-                if !is_battery {
-                    return true;
-                }
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .map(|p| p.min(100));
+            }
+            if raw_status.is_none() {
+                raw_status = fs::read_to_string(dir.join("status"))
+                    .ok()
+                    .map(|s| s.trim().to_string());
+            }
+            if current_now_ua.is_none() {
+                current_now_ua = fs::read_to_string(dir.join("current_now"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+            }
+        } else if let Ok(online) = fs::read_to_string(dir.join("online")) {
+            if online.trim() == "1" {
+                external_online = true;
             }
         }
     }
-    false
+
+    let charging = resolve_charging_with_hysteresis(
+        raw_status.as_deref(),
+        current_now_ua,
+        external_online,
+        prev_charging,
+    );
+    (capacity, charging)
+}
+
+/// Read `(capacity_pct, charging)` from system `power_supply` root with stateful hysteresis.
+pub fn read_battery_status() -> (Option<u8>, bool) {
+    let mut guard = LAST_CHARGING_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (cap, chg) = read_battery_status_in(&power_supply_root(), *guard);
+    *guard = Some(chg);
+    (cap, chg)
+}
+
+/// Returns `true` when the device is charging, full on external power, or connected to an
+/// online non-battery power supply (USB / AC), filtered by RK817 `current_now` hysteresis.
+pub fn is_external_power_or_charging_in(root: &Path) -> bool {
+    read_battery_status_in(root, None).1
 }
 
 pub fn is_external_power_or_charging() -> bool {
-    is_external_power_or_charging_in(&power_supply_root())
+    read_battery_status().1
+}
+
+const DEFAULT_RTC_ROOT: &str = "/sys/class/rtc/rtc0";
+
+pub fn rtc_root() -> PathBuf {
+    std::env::var_os("FLUXUI_RTC_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_RTC_ROOT))
+}
+
+pub fn read_rtc_epoch_in(rtc_dir: &Path) -> Option<u64> {
+    fs::read_to_string(rtc_dir.join("since_epoch"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+pub fn clear_rtc_wakealarm_in(rtc_dir: &Path) -> bool {
+    let alarm = rtc_dir.join("wakealarm");
+    if !alarm.exists() {
+        return false;
+    }
+    fs::write(&alarm, "0\n").is_ok()
+}
+
+/// Arm RK817 RTC wakealarm `delay_secs` seconds from current `since_epoch`.
+/// Returns the armed target epoch on success, or `None` if disabled (`delay_secs == 0`) or unsupported.
+pub fn arm_rtc_wakealarm_in(rtc_dir: &Path, delay_secs: u64) -> Option<u64> {
+    if delay_secs == 0 {
+        let _ = clear_rtc_wakealarm_in(rtc_dir);
+        return None;
+    }
+    let alarm = rtc_dir.join("wakealarm");
+    if !alarm.exists() {
+        return None;
+    }
+    let now = read_rtc_epoch_in(rtc_dir)?;
+    let target = now.saturating_add(delay_secs);
+    let _ = fs::write(&alarm, "0\n");
+    fs::write(&alarm, format!("{target}\n")).ok()?;
+    Some(target)
+}
+
+/// Returns `true` if the RTC `since_epoch` has reached (within 2s tolerance) the armed wakealarm epoch.
+pub fn did_rtc_wakealarm_expire_in(rtc_dir: &Path, armed_target_epoch: u64) -> bool {
+    read_rtc_epoch_in(rtc_dir)
+        .is_some_and(|now| now >= armed_target_epoch.saturating_sub(2))
+}
+
+pub fn arm_rtc_wakealarm(delay_secs: u64) -> Option<u64> {
+    arm_rtc_wakealarm_in(&rtc_root(), delay_secs)
+}
+
+pub fn clear_rtc_wakealarm() -> bool {
+    clear_rtc_wakealarm_in(&rtc_root())
+}
+
+pub fn did_rtc_wakealarm_expire(armed_target_epoch: u64) -> bool {
+    did_rtc_wakealarm_expire_in(&rtc_root(), armed_target_epoch)
 }
 
 pub fn power_state_path() -> PathBuf {
