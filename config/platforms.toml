@@ -288,8 +288,8 @@ led_color = "magenta"
 rom_dir = "flash"
 extensions = ["swf", "zip"]
 runner = "direct"
-# Native KMSDRM ruffle-pocketais-0.8.6 runs directly via baseos-launch-flash (no bridge required)
-core = "/usr/sbin/baseos-launch-flash"
+# Native KMSDRM ruffle-pocketais-0.8.6 runs directly via fluxos-launch-flash (no bridge required)
+core = "/usr/sbin/fluxos-launch-flash"
 
 # --- M13: Extended classic platforms (verified against eMMC /usr/lib/libretro/*.so) ---
 
