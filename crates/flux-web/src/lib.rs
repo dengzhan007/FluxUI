@@ -1692,7 +1692,7 @@ fn handle_request(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| matches!(s.as_str(), "adb" | "ums" | "host"))
                 .unwrap_or_else(|| "adb".to_string());
-            let supported = Path::new("/usr/sbin/baseos-usb-role").exists();
+            let supported = Path::new("/usr/sbin/fluxos-usb-role").exists();
             json_response(
                 200,
                 json!({
@@ -1717,10 +1717,10 @@ fn handle_request(
                         .to_ascii_lowercase();
                     if !matches!(mode.as_str(), "adb" | "ums" | "host") {
                         json_response(400, json!({ "error": "invalid usb mode (expected adb|ums|host)" }))
-                    } else if !Path::new("/usr/sbin/baseos-usb-role").exists() {
-                        json_response(501, json!({ "error": "baseos-usb-role not installed on host" }))
+                    } else if !Path::new("/usr/sbin/fluxos-usb-role").exists() {
+                        json_response(501, json!({ "error": "fluxos-usb-role not installed on host" }))
                     } else {
-                        match std::process::Command::new("/usr/sbin/baseos-usb-role")
+                        match std::process::Command::new("/usr/sbin/fluxos-usb-role")
                             .args(["set", &mode])
                             .output()
                         {
