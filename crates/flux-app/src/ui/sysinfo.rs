@@ -206,22 +206,62 @@ fn read_local_hhmm() -> String {
     "--:--".to_string()
 }
 
-fn read_battery() -> (Option<u8>, bool) {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return (None, false);
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let cap_path = dir.join("capacity");
-        if let Ok(raw) = fs::read_to_string(&cap_path) {
-            if let Ok(pct) = raw.trim().parse::<u8>() {
-                let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
-                let charging = status.trim().eq_ignore_ascii_case("Charging");
-                return (Some(pct.min(100)), charging);
-            }
+pub const LOW_BATTERY_WARN_PCT: u8 = 10;
+pub const LOW_BATTERY_WARN_RESET_PCT: u8 = 15;
+pub const LOW_BATTERY_CRITICAL_PCT: u8 = 5;
+pub const LOW_BATTERY_CRITICAL_SAMPLES: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LowBatteryAction {
+    None,
+    Warn(u8),
+    CriticalPoweroff(u8),
+}
+
+/// Low-battery protection state machine (P0-1):
+/// - `<= 10%` non-charging: fires one-shot `Warn(pct)` (re-arms once `>= 15%` or charging)
+/// - `<= 5%` non-charging for 2 consecutive samples: fires one-shot `CriticalPoweroff(pct)`
+#[derive(Debug, Default, Clone)]
+pub struct LowBatteryGuard {
+    warned: bool,
+    critical_consecutive: u8,
+    poweroff_triggered: bool,
+}
+
+impl LowBatteryGuard {
+    pub fn update(&mut self, battery_pct: Option<u8>, charging: bool) -> LowBatteryAction {
+        if charging {
+            self.warned = false;
+            self.critical_consecutive = 0;
+            return LowBatteryAction::None;
         }
+        let Some(pct) = battery_pct else {
+            self.critical_consecutive = 0;
+            return LowBatteryAction::None;
+        };
+        if pct >= LOW_BATTERY_WARN_RESET_PCT {
+            self.warned = false;
+        }
+        if pct <= LOW_BATTERY_CRITICAL_PCT {
+            self.critical_consecutive = self.critical_consecutive.saturating_add(1);
+            if self.critical_consecutive >= LOW_BATTERY_CRITICAL_SAMPLES && !self.poweroff_triggered
+            {
+                self.poweroff_triggered = true;
+                return LowBatteryAction::CriticalPoweroff(pct);
+            }
+        } else {
+            self.critical_consecutive = 0;
+        }
+        if pct <= LOW_BATTERY_WARN_PCT && !self.warned {
+            self.warned = true;
+            return LowBatteryAction::Warn(pct);
+        }
+        LowBatteryAction::None
     }
-    (None, false)
+}
+
+pub fn read_battery() -> (Option<u8>, bool) {
+    super::hwctrl::read_battery_status()
 }
 
 fn is_net_iface_up_in(net_root: &Path, iface: &str) -> bool {
