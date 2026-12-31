@@ -559,7 +559,7 @@
     async function refresh() {
       customFiles = {};
       try {
-        const listRes = await fetch('/api/ops/fs/list?root=sdcard&path=Sounds');
+        const listRes = await fetch('/api/ops/fs/list?root=sdcard&path=Sounds&optional=1');
         if (listRes.ok) {
           const data = await listRes.json();
           (data.entries || []).forEach(it => {
@@ -570,8 +570,8 @@
         }
       } catch (_) {}
       try {
-        const pRes = await fetch('/api/ops/fs/download?root=sdcard&path=Sounds/preset.txt&t=' + Date.now());
-        if (pRes.ok) {
+        const pRes = await fetch('/api/ops/fs/download?root=sdcard&path=Sounds/preset.txt&optional=1&t=' + Date.now());
+        if (pRes.status === 200) {
           const txt = (await pRes.text()).trim().toLowerCase();
           if (txt === 'retro_chip' || txt === 'soft_minimal' || txt === 'crisp_wood') {
             presetSel.value = txt;
@@ -686,8 +686,8 @@
 
     async function loadCurrent() {
       try {
-        const r = await fetch('/api/ops/fs/download?root=sdcard&path=Bezels/viewport_align.txt&t=' + Date.now());
-        if (r.ok) {
+        const r = await fetch('/api/ops/fs/download?root=sdcard&path=Bezels/viewport_align.txt&optional=1&t=' + Date.now());
+        if (r.status === 200) {
           const txt = (await r.text()).trim().toLowerCase();
           if (txt === 'center') {
             modeSel.value = 'center';

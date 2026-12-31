@@ -1345,6 +1345,10 @@ pub fn run_ingame_loop_with_prewarm(
     let mut prev_ff_active = session.fast_forward;
     let mut axis_state = (0i8, 0i8);
     let mut hotkeys = HotkeyStateMachine::new(state.user_prefs.hotkeys.clone());
+    eprintln!(
+        "FluxUI ingame: hotkeys modifiers={:?} screenshot={:?}",
+        state.user_prefs.hotkeys.modifiers, state.user_prefs.hotkeys.screenshot
+    );
     hotkeys.set_triggers_passthrough(platform_uses_triggers(&platform.id));
     let (init_joy, _, init_sys) = sdl.poll_ingame(&mut axis_state);
     hotkeys.reset_with_held(init_joy, init_sys);

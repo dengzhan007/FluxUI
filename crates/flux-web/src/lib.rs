@@ -1404,6 +1404,17 @@ fn handle_request(
 
     let resp = match (method, path) {
         (Method::Get, "/") => html_response(&serve_index_html()),
+        (Method::Get, "/favicon.ico") => {
+            const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1e88e5"/><path d="M9 11h14v3h-5v9h-4v-9H9z" fill="#fff"/></svg>"##;
+            let mut r = Response::from_data(FAVICON_SVG.to_vec()).with_status_code(StatusCode(200));
+            if let Ok(h) = Header::from_bytes("Content-Type", "image/svg+xml") {
+                r.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("Cache-Control", "public, max-age=86400") {
+                r.add_header(h);
+            }
+            r
+        }
         (Method::Get, "/api/debug/screenshot") => match &ctx.debug_screenshot {
             None => err_response(404, "debug hooks disabled (set FLUXUI_TEST_HOOK=1)"),
             Some(slot) => {

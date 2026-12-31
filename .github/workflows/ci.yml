@@ -110,8 +110,6 @@ jobs:
           cp target/bundled_assets/platform_icons/* "$STAGE/assets/platform_icons/"
           cp -r target/bundled_assets/bezels/* "$STAGE/assets/bezels/"
           cp config/platforms.toml "$STAGE/config/platforms.toml"
-          cp packaging/baseos/launch.sh "$STAGE/launch.sh"
-          chmod 0755 "$STAGE/launch.sh"
           (cd dist && zip -r fluxui-pocket-ais.zip fluxui)
       - uses: actions/upload-artifact@v4
         with:

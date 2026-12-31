@@ -365,7 +365,12 @@ impl HotkeyStateMachine {
                 HotkeyTrigger::ModifierCombo { key } => {
                     let key_idx = hotkey_button_index(key);
                     if rising[key_idx] {
-                        for &modifier in &self.config.modifiers {
+                        let mods: &[HotkeyButton] = if self.config.modifiers.is_empty() {
+                            &[HotkeyButton::Home]
+                        } else {
+                            &self.config.modifiers
+                        };
+                        for &modifier in mods {
                             if modifier == key {
                                 continue;
                             }
@@ -873,5 +878,92 @@ mod tests {
             t0 + Duration::from_millis(240),
         );
         assert_eq!(u4.commands, vec![HotkeyCommand::SuspendHome]);
+    }
+
+    #[test]
+    fn default_screenshot_modifier_combo_fires_for_home_and_select_without_suspend() {
+        let mut sm = HotkeyStateMachine::new(HotkeyConfig::default());
+        let t0 = Instant::now();
+        let home_held = SystemButtons {
+            back: false,
+            home: true,
+        };
+
+        // HOME held, then DOWN pressed 80ms later -> Screenshot, and releasing HOME must NOT suspend.
+        let _ = sm.update(JoypadState::default(), home_held, t0);
+        let u1 = sm.update(
+            JoypadState {
+                down: true,
+                ..JoypadState::default()
+            },
+            home_held,
+            t0 + Duration::from_millis(80),
+        );
+        assert_eq!(u1.commands, vec![HotkeyCommand::Screenshot]);
+        assert!(!u1.masked_joy.down);
+        let u2 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t0 + Duration::from_millis(200),
+        );
+        assert!(
+            u2.commands.is_empty(),
+            "HOME release after HOME+DOWN screenshot must not fire SuspendHome: {:?}",
+            u2.commands
+        );
+
+        // SELECT held, then DOWN pressed -> Screenshot, and releasing SELECT emits no tap pulse.
+        let t1 = t0 + Duration::from_millis(300);
+        let _ = sm.update(
+            JoypadState {
+                select: true,
+                ..JoypadState::default()
+            },
+            SystemButtons::default(),
+            t1,
+        );
+        let u3 = sm.update(
+            JoypadState {
+                select: true,
+                down: true,
+                ..JoypadState::default()
+            },
+            SystemButtons::default(),
+            t1 + Duration::from_millis(80),
+        );
+        assert_eq!(u3.commands, vec![HotkeyCommand::Screenshot]);
+        assert!(!u3.masked_joy.select);
+        assert!(!u3.masked_joy.down);
+        let u4 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t1 + Duration::from_millis(160),
+        );
+        assert!(!u4.masked_joy.select);
+
+        // Hot-reloading screenshot to ModifierCombo { key: B } with empty modifiers falls back to HOME.
+        let mut cfg = HotkeyConfig::default();
+        cfg.modifiers.clear();
+        cfg.screenshot = HotkeyTrigger::ModifierCombo {
+            key: HotkeyButton::B,
+        };
+        sm.set_config(cfg);
+        let t2 = t0 + Duration::from_millis(500);
+        let _ = sm.update(JoypadState::default(), home_held, t2);
+        let u5 = sm.update(
+            JoypadState {
+                b: true,
+                ..JoypadState::default()
+            },
+            home_held,
+            t2 + Duration::from_millis(60),
+        );
+        assert_eq!(u5.commands, vec![HotkeyCommand::Screenshot]);
+        let u6 = sm.update(
+            JoypadState::default(),
+            SystemButtons::default(),
+            t2 + Duration::from_millis(120),
+        );
+        assert!(u6.commands.is_empty());
     }
 }
