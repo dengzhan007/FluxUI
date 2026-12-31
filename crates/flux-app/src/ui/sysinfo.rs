@@ -609,4 +609,35 @@ mod tests {
         assert_eq!(fs::read_to_string(&flag).unwrap(), "1\n");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn low_battery_guard_warns_at_10_resets_at_15_and_powers_off_after_two_5pct_samples() {
+        let mut guard = LowBatteryGuard::default();
+
+        // Above 10% -> None
+        assert_eq!(guard.update(Some(20), false), LowBatteryAction::None);
+        // 10% non-charging -> one-shot Warn
+        assert_eq!(guard.update(Some(10), false), LowBatteryAction::Warn(10));
+        assert_eq!(guard.update(Some(9), false), LowBatteryAction::None);
+        // Re-arm once >= 15%
+        assert_eq!(guard.update(Some(15), false), LowBatteryAction::None);
+        assert_eq!(guard.update(Some(10), false), LowBatteryAction::Warn(10));
+
+        // Charging resets warning and critical counter
+        assert_eq!(guard.update(Some(4), true), LowBatteryAction::None);
+        assert_eq!(guard.update(Some(8), false), LowBatteryAction::Warn(8));
+
+        // Single 5% sample does NOT trigger immediate poweroff (debounce noise)
+        assert_eq!(guard.update(Some(5), false), LowBatteryAction::None);
+        // Bounce back to 6% resets consecutive critical counter
+        assert_eq!(guard.update(Some(6), false), LowBatteryAction::None);
+        assert_eq!(guard.update(Some(5), false), LowBatteryAction::None);
+        // Second consecutive <= 5% sample triggers CriticalPoweroff once
+        assert_eq!(
+            guard.update(Some(4), false),
+            LowBatteryAction::CriticalPoweroff(4)
+        );
+        // Subsequent samples do not re-trigger poweroff
+        assert_eq!(guard.update(Some(3), false), LowBatteryAction::None);
+    }
 }
