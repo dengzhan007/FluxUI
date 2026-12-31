@@ -21,6 +21,53 @@ pub struct TriggerTelemetry {
     pub r2_max: i32,
     pub r2_pct: u8,
     pub r2_pressed: bool,
+    pub lx_raw: i16,
+    pub ly_raw: i16,
+    pub rx_raw: i16,
+    pub ry_raw: i16,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
+
+/// Analog stick deadzone & center offset calibration (P1-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StickCalibration {
+    pub deadzone_pct: u8,
+    pub center_lx: i16,
+    pub center_ly: i16,
+    pub center_rx: i16,
+    pub center_ry: i16,
+}
+
+impl Default for StickCalibration {
+    fn default() -> Self {
+        Self {
+            deadzone_pct: 8,
+            center_lx: 0,
+            center_ly: 0,
+            center_rx: 0,
+            center_ry: 0,
+        }
+    }
+}
+
+/// Apply center-offset subtraction and linear-rescaled deadzone (`0..=25%`) to a normalized axis.
+pub fn apply_stick_calibration(raw: i16, center_offset: i16, deadzone_pct: u8) -> i16 {
+    let shifted = (raw as i32 - center_offset as i32).clamp(-32_767, 32_767);
+    let dz = (32_767i32 * deadzone_pct.min(25) as i32) / 100;
+    let abs = shifted.abs();
+    if abs <= dz {
+        return 0;
+    }
+    let span = (32_767 - dz).max(1);
+    let rescaled = ((abs - dz) * 32_767) / span;
+    if shifted < 0 {
+        -(rescaled.clamp(0, 32_767) as i16)
+    } else {
+        rescaled.clamp(0, 32_767) as i16
+    }
 }
 
 /// Tracks physical `KEY_POWER` hold duration to distinguish:
@@ -474,6 +521,11 @@ mod linux_impl {
         l2_raw: i32,
         r2_raw: i32,
         trigger_digital: bool,
+        stick_cal: super::StickCalibration,
+        lx_raw: i16,
+        ly_raw: i16,
+        rx_raw: i16,
+        ry_raw: i16,
         hat_x: i8,
         hat_y: i8,
         held: HeldButtons,
@@ -599,6 +651,11 @@ mod linux_impl {
                     l2_raw: 0,
                     r2_raw: 0,
                     trigger_digital: false,
+                    stick_cal: super::StickCalibration::default(),
+                    lx_raw: 0,
+                    ly_raw: 0,
+                    rx_raw: 0,
+                    ry_raw: 0,
                     hat_x: 0,
                     hat_y: 0,
                     held: HeldButtons::default(),
@@ -620,6 +677,14 @@ mod linux_impl {
             self.trigger_digital = digital;
         }
 
+        pub fn set_stick_calibration(&mut self, cal: super::StickCalibration) {
+            self.stick_cal = cal;
+            self.held.lx = super::apply_stick_calibration(self.lx_raw, cal.center_lx, cal.deadzone_pct);
+            self.held.ly = super::apply_stick_calibration(self.ly_raw, cal.center_ly, cal.deadzone_pct);
+            self.held.rx = super::apply_stick_calibration(self.rx_raw, cal.center_rx, cal.deadzone_pct);
+            self.held.ry = super::apply_stick_calibration(self.ry_raw, cal.center_ry, cal.deadzone_pct);
+        }
+
         pub fn merge_trigger_telemetry(&self, out: &mut super::TriggerTelemetry) {
             if let Some(info) = self.abs_z {
                 out.l2_present = true;
@@ -636,6 +701,22 @@ mod linux_impl {
                 out.r2_max = info.maximum;
                 out.r2_pct = trigger_pct(self.r2_raw, info);
                 out.r2_pressed = self.r2_active;
+            }
+            if self.abs_lx.is_some() {
+                out.lx_raw = self.lx_raw;
+                out.lx = self.held.lx;
+            }
+            if self.abs_ly.is_some() {
+                out.ly_raw = self.ly_raw;
+                out.ly = self.held.ly;
+            }
+            if self.abs_rx.is_some() {
+                out.rx_raw = self.rx_raw;
+                out.rx = self.held.rx;
+            }
+            if self.abs_ry.is_some() {
+                out.ry_raw = self.ry_raw;
+                out.ry = self.held.ry;
             }
         }
 
@@ -896,7 +977,12 @@ mod linux_impl {
                         }
                         ABS_X => {
                             if let Some(info) = self.abs_lx {
-                                self.held.lx = axis_norm(ev.value, info);
+                                self.lx_raw = axis_norm(ev.value, info);
+                                self.held.lx = super::apply_stick_calibration(
+                                    self.lx_raw,
+                                    self.stick_cal.center_lx,
+                                    self.stick_cal.deadzone_pct,
+                                );
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.lx_dir {
                                     let d = if dir < 0 {
@@ -912,7 +998,12 @@ mod linux_impl {
                         }
                         ABS_Y => {
                             if let Some(info) = self.abs_ly {
-                                self.held.ly = axis_norm(ev.value, info);
+                                self.ly_raw = axis_norm(ev.value, info);
+                                self.held.ly = super::apply_stick_calibration(
+                                    self.ly_raw,
+                                    self.stick_cal.center_ly,
+                                    self.stick_cal.deadzone_pct,
+                                );
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.ly_dir {
                                     let d = if dir < 0 {
@@ -928,7 +1019,12 @@ mod linux_impl {
                         }
                         ABS_RX => {
                             if let Some(info) = self.abs_rx {
-                                self.held.rx = axis_norm(ev.value, info);
+                                self.rx_raw = axis_norm(ev.value, info);
+                                self.held.rx = super::apply_stick_calibration(
+                                    self.rx_raw,
+                                    self.stick_cal.center_rx,
+                                    self.stick_cal.deadzone_pct,
+                                );
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.rx_dir {
                                     out.push(if dir < 0 {
@@ -942,7 +1038,12 @@ mod linux_impl {
                         }
                         ABS_RY => {
                             if let Some(info) = self.abs_ry {
-                                self.held.ry = axis_norm(ev.value, info);
+                                self.ry_raw = axis_norm(ev.value, info);
+                                self.held.ry = super::apply_stick_calibration(
+                                    self.ry_raw,
+                                    self.stick_cal.center_ry,
+                                    self.stick_cal.deadzone_pct,
+                                );
                                 let dir = axis_dir(ev.value, info);
                                 if dir != 0 && dir != self.ry_dir {
                                     out.push(if dir < 0 {
@@ -1188,6 +1289,8 @@ impl EvdevDevice {
     pub fn set_dpad_debounce(&mut self, _tier: DpadDebounceTier) {}
 
     pub fn set_trigger_digital(&mut self, _digital: bool) {}
+
+    pub fn set_stick_calibration(&mut self, _cal: StickCalibration) {}
 
     pub fn merge_trigger_telemetry(&self, _out: &mut TriggerTelemetry) {}
 
