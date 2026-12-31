@@ -130,6 +130,7 @@ fn render_frame_with_net_inner(
         || state.bios_alert_modal.is_some()
         || state.trigger_test_modal.is_some()
         || state.game_switcher.is_some()
+        || state.screenshot_gallery.is_some()
         || state.closing_overlay_key != 0;
     let can_cache_modal_backdrop = modal_active
         && state.animated_bg.is_none()
@@ -1206,6 +1207,8 @@ fn render_frame_with_net_inner(
     // Determine active overlay key for popup animation transform (applied to topmost overlay only).
     let top_overlay_key: u16 = if state.power_menu.open {
         12
+    } else if state.screenshot_gallery.is_some() {
+        16
     } else if state.game_switcher.is_some() {
         15
     } else if state.trigger_test_modal.is_some() {
@@ -1505,6 +1508,24 @@ fn render_frame_with_net_inner(
             txt_subtle,
             system_accent,
             divider,
+            hairline,
+            is_light,
+        );
+        canvas.reset_draw_transform();
+    }
+
+    // 7.795. Simple Screenshot Gallery Modal (P2-2)
+    if state.screenshot_gallery.is_some() {
+        apply_top_popup(canvas, 16);
+        render_screenshot_gallery_modal(
+            canvas,
+            state,
+            &theme,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            system_accent,
             hairline,
             is_light,
         );
@@ -4739,6 +4760,11 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx - 1, cy - 4, 2, 5, color);
             canvas.fill_rect(cx, cy, 4, 2, color);
         }
+        SysMenuItem::Screenshots => {
+            canvas.stroke_round_rect(cx - 8, cy - 6, 16, 12, 3, color);
+            canvas.fill_circle(cx - 3, cy - 2, 2, color);
+            canvas.fill_rect(cx - 5, cy + 2, 10, 2, color);
+        }
         SysMenuItem::About => {
             canvas.stroke_circle(cx, cy, 7, color);
             canvas.fill_circle(cx, cy - 3, 1, color);
@@ -5311,6 +5337,7 @@ fn sys_item_value_label(
         SysMenuItem::RescanLibrary => "A 立即扫描 ›".into(),
         SysMenuItem::EmmcRomsHook => format!("{} ›", state.emmc_hook_status.label()),
         SysMenuItem::DateTime => "A 查看系统时间 ›".into(),
+        SysMenuItem::Screenshots => "A 浏览 / 管理截图 ›".into(),
         SysMenuItem::About => format!("v{} ›", env!("CARGO_PKG_VERSION")),
     }
 }
@@ -7194,6 +7221,106 @@ fn render_game_switcher_modal(
         txt_subtle,
         SCREEN_W as i32 - 460,
         "◀/▶ 切换卡片   ·   A 秒续/启动   ·   Y 移出快切   ·   B / R2 关闭",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_screenshot_gallery_modal(
+    canvas: &mut Canvas,
+    state: &mut AppState,
+    theme: &ThemeScheme,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let Some(gal) = state.screenshot_gallery.clone() else {
+        return;
+    };
+    if gal.items.is_empty() {
+        return;
+    }
+    let total = gal.items.len();
+    let sel = gal.selected_idx.min(total - 1);
+    let item = &gal.items[sel];
+
+    let veil = if is_light { 0xDCF1_F5F9 } else { 0xE605_080F };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, veil);
+
+    // Header
+    canvas.draw_text(52, 28, theme.scaled_font(28), txt_main, 420, "游戏截图相册");
+    let plat_pill = item.platform_id.to_uppercase();
+    let pw = 96;
+    canvas.fill_round_rect(260, 32, pw, 30, 15, with_alpha(accent, 225));
+    canvas.draw_text_centered(260 + pw / 2, 38, theme.scaled_font(15), 0xFFFF_FFFF, pw - 10, &plat_pill);
+
+    let count_txt = format!("{} / {}", sel + 1, total);
+    let bw = 104;
+    canvas.fill_round_rect(SCREEN_W as i32 - 52 - bw, 30, bw, 34, 17, with_alpha(surface, 235));
+    canvas.stroke_round_rect(SCREEN_W as i32 - 52 - bw, 30, bw, 34, 17, hairline);
+    canvas.draw_text_centered(
+        SCREEN_W as i32 - 52 - bw / 2,
+        37,
+        theme.scaled_font(18),
+        accent,
+        bw - 12,
+        &count_txt,
+    );
+
+    // Main preview card
+    let cx = 120;
+    let cy = 84;
+    let cw = SCREEN_W as i32 - 240;
+    let ch = SCREEN_H as i32 - 196;
+    canvas.draw_drop_shadow(cx, cy, cw, ch, 20, theme.shadow_strength);
+    canvas.fill_round_rect(cx, cy, cw, ch, 20, with_alpha(card_bg, 248));
+    canvas.stroke_round_rect(cx, cy, cw, ch, 20, with_alpha(accent, 190));
+
+    let img_ptr = state
+        .get_cover(&item.path)
+        .map(|img| img as *const DecodedImage);
+    let pad = 14;
+    let ix = cx + pad;
+    let iy = cy + pad;
+    let iw = cw - pad * 2;
+    let ih = ch - pad * 2;
+    if let Some(ptr) = img_ptr {
+        let img = unsafe { &*ptr };
+        canvas.draw_image_round_cover(img, ix, iy, iw, ih, 12);
+    } else {
+        canvas.draw_text_centered(
+            ix + iw / 2,
+            iy + ih / 2 - 14,
+            theme.scaled_font(24),
+            txt_subtle,
+            iw - 32,
+            "正在加载截图...",
+        );
+    }
+
+    // Filename & footer hint bar
+    let center_x = SCREEN_W as i32 / 2;
+    canvas.draw_text_centered(
+        center_x,
+        cy + ch + 14,
+        theme.scaled_font(19),
+        txt_main,
+        SCREEN_W as i32 - 120,
+        &item.filename,
+    );
+    let foot_y = SCREEN_H as i32 - 54;
+    canvas.fill_round_rect(260, foot_y, SCREEN_W as i32 - 520, 36, 18, with_alpha(surface, 228));
+    canvas.stroke_round_rect(260, foot_y, SCREEN_W as i32 - 520, 36, 18, hairline);
+    canvas.draw_text_centered(
+        center_x,
+        foot_y + 9,
+        theme.scaled_font(17),
+        txt_subtle,
+        SCREEN_W as i32 - 540,
+        "◀/▶ / L1/R1 切换截图   ·   Y 删除当前截图   ·   B 关闭",
     );
 }
 
