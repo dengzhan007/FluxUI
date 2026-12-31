@@ -779,6 +779,22 @@ pub struct GameSwitcherState {
     pub selected_idx: usize,
 }
 
+/// One PNG screenshot entry inside the simple Screenshot Gallery (P2-2).
+#[derive(Debug, Clone)]
+pub struct ScreenshotItem {
+    pub path: PathBuf,
+    pub platform_id: String,
+    pub filename: String,
+    pub modified_unix: u64,
+}
+
+/// Full-screen simple Screenshot Gallery overlay state (P2-2).
+#[derive(Debug, Clone)]
+pub struct ScreenshotGalleryState {
+    pub items: Vec<ScreenshotItem>,
+    pub selected_idx: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartQuickItem {
     Core,
@@ -1089,6 +1105,7 @@ pub struct AppState {
     pub trigger_test_modal: Option<crate::sdl2::evdev::TriggerTelemetry>,
     pub bios_alert_modal: Option<BiosAlertModalState>,
     pub game_switcher: Option<GameSwitcherState>,
+    pub screenshot_gallery: Option<ScreenshotGalleryState>,
     pub game_list_sort: GameListSort,
     pub emmc_hook_status: EmmcHookStatus,
     pub system_volume: u8,
@@ -1407,6 +1424,7 @@ impl AppState {
             trigger_test_modal: None,
             bios_alert_modal: None,
             game_switcher: None,
+            screenshot_gallery: None,
             game_list_sort: GameListSort::NameAsc,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
@@ -1644,6 +1662,7 @@ impl AppState {
             trigger_test_modal: None,
             bios_alert_modal: None,
             game_switcher: None,
+            screenshot_gallery: None,
             game_list_sort: GameListSort::NameAsc,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
@@ -3745,6 +3764,92 @@ impl AppState {
         }
 
         ("游玩统计总览".to_string(), lines)
+    }
+
+    pub fn open_screenshot_gallery(&mut self) -> bool {
+        let root = super::ingame::screenshots_root_dir();
+        let mut items: Vec<ScreenshotItem> = Vec::new();
+        if let Ok(plat_dirs) = std::fs::read_dir(&root) {
+            for ent in plat_dirs.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    let plat_id = ent.file_name().to_string_lossy().to_string();
+                    if let Ok(files) = std::fs::read_dir(&p) {
+                        for f in files.flatten() {
+                            let fp = f.path();
+                            if fp
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                            {
+                                let modified_unix = f
+                                    .metadata()
+                                    .ok()
+                                    .and_then(|m| m.modified().ok())
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                items.push(ScreenshotItem {
+                                    filename: f.file_name().to_string_lossy().to_string(),
+                                    platform_id: plat_id.clone(),
+                                    path: fp,
+                                    modified_unix,
+                                });
+                            }
+                        }
+                    }
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                {
+                    let modified_unix = ent
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    items.push(ScreenshotItem {
+                        filename: ent.file_name().to_string_lossy().to_string(),
+                        platform_id: "misc".to_string(),
+                        path: p,
+                        modified_unix,
+                    });
+                }
+            }
+        }
+        items.sort_by(|a, b| {
+            b.modified_unix
+                .cmp(&a.modified_unix)
+                .then_with(|| b.filename.cmp(&a.filename))
+        });
+        if items.is_empty() {
+            self.set_toast("暂无游戏截图 · 游戏中按截图热键即可保存".to_string());
+            return false;
+        }
+        self.screenshot_gallery = Some(ScreenshotGalleryState {
+            items,
+            selected_idx: 0,
+        });
+        true
+    }
+
+    pub fn delete_selected_screenshot(&mut self) -> Option<String> {
+        let gal = self.screenshot_gallery.as_mut()?;
+        if gal.items.is_empty() {
+            self.screenshot_gallery = None;
+            return None;
+        }
+        let idx = gal.selected_idx.min(gal.items.len() - 1);
+        let removed = gal.items.remove(idx);
+        let _ = std::fs::remove_file(&removed.path);
+        if gal.items.is_empty() {
+            self.screenshot_gallery = None;
+        } else {
+            gal.selected_idx = idx.min(gal.items.len() - 1);
+        }
+        Some(removed.filename)
     }
 
     pub fn active_games(&self) -> Vec<ActiveGameRow> {
