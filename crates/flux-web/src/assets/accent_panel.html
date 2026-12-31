@@ -1,12 +1,12 @@
 <script>
 (function initAccentColorPanel() {
   const PRESETS = [
-    { name: '陶土', hex: '#D46A43' },
-    { name: '鼠尾草', hex: '#6E9E7A' },
-    { name: '赭金', hex: '#C99A49' },
-    { name: '靛灰', hex: '#6B8299' },
-    { name: '朱砂', hex: '#C9544D' },
-    { name: '米白', hex: '#EFE9DE' }
+    { name: '冰蓝', hex: '#38BDF8' },
+    { name: '翡翠绿', hex: '#10B981' },
+    { name: '暗夜紫', hex: '#A855F7' },
+    { name: '琥珀金', hex: '#F59E0B' },
+    { name: '珊瑚红', hex: '#F43F5E' },
+    { name: '极简白', hex: '#F4F6FA' }
   ];
 
   function normalizeHex(raw) {
@@ -21,37 +21,91 @@
   }
 
   function mount() {
-    const container = document.getElementById('sub-app-wp') || document.getElementById('sub-app-theme') || document.querySelector('main') || document.body;
-    if (!container || document.getElementById('flux-plat-wp-card')) return;
+    const container = document.getElementById('sub-app-theme') || document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    if (!container || document.getElementById('flux-accent-card')) return;
 
     const card = document.createElement('section');
-    card.id = 'flux-plat-wp-card';
+    card.id = 'flux-accent-card';
     card.className = 'card';
     card.style.marginBottom = '16px';
     card.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
         <div>
-          <h3 style="margin:0;font-size:15px;font-weight:600;">按平台设定壁纸</h3>
-          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">为不同游戏平台指定独立壁纸；未指定的平台自动使用全局壁纸或系统内置默认壁纸。</div>
+          <h3 style="margin:0;font-size:15.5px;">全局强调色 & 壁纸暗化</h3>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">控制主界面选中条、顶部激活胶囊与设置页高亮色；支持自由取色或跟随摇杆灯并热更新至掌机。</div>
         </div>
+        <span id="accent-preview-pill" style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-size:12.5px;font-weight:600;background:var(--accent);color:var(--btn-ink);">
+          <span id="accent-preview-label">跟随平台色</span>
+        </span>
       </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;align-items:end;">
         <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
-          <span>选择平台</span>
-          <select id="plat-wp-platform"></select>
-        </label>
-        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
-          <span>选择壁纸</span>
-          <select id="plat-wp-file">
-            <option value="">跟随全局 / 系统默认壁纸</option>
+          <span>强调色模式</span>
+          <select id="accent-mode-sel" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
+            <option value="follow_platform">跟随平台色 (默认)</option>
+            <option value="follow_led">跟随摇杆灯</option>
+            <option value="custom">自定义强调色</option>
+            <option value="follow_wallpaper">跟随壁纸主色</option>
           </select>
         </label>
-        <button id="plat-wp-bind-btn" type="button">绑定平台壁纸</button>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
+          <span>自定义颜色 (#RRGGBB)</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input id="accent-color-picker" type="color" value="#38BDF8" style="width:44px;height:36px;border:1px solid var(--hairline-strong);border-radius:8px;background:var(--input-bg);cursor:pointer;padding:2px;">
+            <input id="accent-color-hex" type="text" value="#38BDF8" maxlength="7" placeholder="#38BDF8" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);font-family:var(--font-mono);">
+          </div>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
+          <span>壁纸暗化遮罩 <strong id="accent-dim-val">62%</strong></span>
+          <input id="accent-dim-range" type="range" min="0" max="85" step="1" value="62">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
+          <span>封面展示样式</span>
+          <select id="cover-pres-sel" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
+            <option value="framed">卡带与光盘 (默认)</option>
+            <option value="raw">原始封面</option>
+          </select>
+        </label>
       </div>
-      <div id="plat-wp-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"></div>
-    `;
-    container.appendChild(card);
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;">
+        <span style="font-size:12px;color:var(--text-muted);">快捷预设：</span>
+        <div id="accent-presets" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
+        <button id="accent-save-btn" type="button" class="btn-primary" style="margin-left:auto;">保存并应用</button>
+      </div>
+      <div id="accent-status-msg" style="font-size:12px;margin-top:8px;min-height:16px;color:var(--text-subtle);"></div>
 
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--hairline);">
+        <div style="font-size:14px;font-weight:600;margin-bottom:4px;">按平台设定壁纸</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">为不同游戏平台指定独立壁纸；未指定的平台自动使用全局壁纸或系统内置默认壁纸。</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end;">
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
+            <span>选择平台</span>
+            <select id="plat-wp-platform" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);"></select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;margin:0;">
+            <span>选择壁纸</span>
+            <select id="plat-wp-file" style="padding:8px 10px;border-radius:8px;border:1px solid var(--hairline-strong);background:var(--input-bg);color:var(--text);">
+              <option value="">跟随全局 / 系统默认壁纸</option>
+            </select>
+          </label>
+          <button id="plat-wp-bind-btn" type="button">绑定平台壁纸</button>
+        </div>
+        <div id="plat-wp-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"></div>
+      </div>
+    `;
+    container.insertBefore(card, container.firstChild);
+
+    const modeSel = card.querySelector('#accent-mode-sel');
+    const picker = card.querySelector('#accent-color-picker');
+    const hexInput = card.querySelector('#accent-color-hex');
+    const dimRange = card.querySelector('#accent-dim-range');
+    const dimVal = card.querySelector('#accent-dim-val');
+    const coverSel = card.querySelector('#cover-pres-sel');
+    const pill = card.querySelector('#accent-preview-pill');
+    const pillLabel = card.querySelector('#accent-preview-label');
+    const saveBtn = card.querySelector('#accent-save-btn');
+    const statusMsg = card.querySelector('#accent-status-msg');
+    const presetsBox = card.querySelector('#accent-presets');
     const platSel = card.querySelector('#plat-wp-platform');
     const wpSel = card.querySelector('#plat-wp-file');
     const bindBtn = card.querySelector('#plat-wp-bind-btn');
@@ -59,6 +113,23 @@
 
     let currentPlatformWallpapers = {};
     let platformNameMap = {};
+
+    function updatePreview() {
+      const hex = normalizeHex(hexInput.value) || '#38BDF8';
+      picker.value = hex;
+      const mode = modeSel.value;
+      pill.style.background = hex;
+      saveBtn.style.background = hex;
+      saveBtn.style.borderColor = hex;
+      pillLabel.textContent = mode === 'custom'
+        ? `自定义 ${hex}`
+        : mode === 'follow_led'
+          ? '跟随摇杆灯'
+          : mode === 'follow_wallpaper'
+            ? '跟随壁纸主色'
+            : '跟随平台色';
+      dimVal.textContent = `${dimRange.value}%`;
+    }
 
     function renderPlatformBindings() {
       platWpList.innerHTML = '';
@@ -72,7 +143,7 @@
       }
       entries.forEach(([pid, fname]) => {
         const tag = document.createElement('span');
-        tag.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:6px;border:1px solid var(--hairline-strong);background:var(--surface);font-size:12px;color:var(--text);';
+        tag.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--hairline-strong);background:var(--surface);font-size:12px;color:var(--text);';
         const label = platformNameMap[pid] ? `${platformNameMap[pid]} (${pid.toUpperCase()})` : pid.toUpperCase();
         tag.innerHTML = `<span><strong>${label}</strong> → ${fname}</span>`;
         const rm = document.createElement('button');
@@ -83,17 +154,61 @@
         rm.addEventListener('click', async () => {
           delete currentPlatformWallpapers[pid];
           renderPlatformBindings();
-          await savePlatformWallpapers('已移除平台壁纸绑定并热更新');
+          await savePrefs('已移除平台壁纸绑定并热更新。');
         });
         tag.appendChild(rm);
         platWpList.appendChild(tag);
       });
     }
 
-    async function savePlatformWallpapers(okText) {
+    PRESETS.forEach(p => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.title = `${p.name} (${p.hex})`;
+      btn.style.cssText = 'display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--hairline-strong);background:var(--surface);color:var(--text);font-size:12px;cursor:pointer;';
+      btn.innerHTML = `<span style="width:12px;height:12px;border-radius:50%;background:${p.hex};border:1px solid rgba(0,0,0,.2);display:inline-block;"></span>${p.name}`;
+      btn.addEventListener('click', () => {
+        modeSel.value = 'custom';
+        hexInput.value = p.hex;
+        updatePreview();
+        if (typeof window.applyWebAccentHex === 'function') window.applyWebAccentHex(p.hex);
+      });
+      presetsBox.appendChild(btn);
+    });
+
+    picker.addEventListener('input', () => {
+      modeSel.value = 'custom';
+      hexInput.value = picker.value.toUpperCase();
+      updatePreview();
+      if (typeof window.applyWebAccentHex === 'function') window.applyWebAccentHex(hexInput.value);
+    });
+    hexInput.addEventListener('input', () => {
+      const n = normalizeHex(hexInput.value);
+      if (n) {
+        modeSel.value = 'custom';
+        picker.value = n;
+        updatePreview();
+        if (typeof window.applyWebAccentHex === 'function') window.applyWebAccentHex(n);
+      }
+    });
+    modeSel.addEventListener('change', updatePreview);
+    dimRange.addEventListener('input', updatePreview);
+
+    async function savePrefs(okText) {
+      const mode = modeSel.value;
+      const hex = normalizeHex(hexInput.value);
+      if (mode === 'custom' && !hex) {
+        statusMsg.textContent = '请输入有效的 #RRGGBB 十六进制颜色值。';
+        return;
+      }
+      statusMsg.textContent = '正在保存...';
       try {
         const curRes = await fetch('/api/prefs');
         const prefs = curRes.ok ? await curRes.json() : {};
+        prefs.accent_mode = mode;
+        prefs.accent_color = hex || prefs.accent_color || '#38BDF8';
+        prefs.wallpaper_dim = Number(dimRange.value) / 100;
+        prefs.cover_presentation = coverSel.value || 'framed';
         prefs.platform_wallpapers = currentPlatformWallpapers;
         const putRes = await fetch('/api/prefs', {
           method: 'PUT',
@@ -101,12 +216,15 @@
           body: JSON.stringify(prefs)
         });
         if (!putRes.ok) {
-          if (typeof window.toast === 'function') window.toast('保存平台壁纸失败: HTTP ' + putRes.status);
+          statusMsg.textContent = '保存失败: HTTP ' + putRes.status;
           return;
         }
-        if (typeof window.toast === 'function') window.toast(okText || '平台壁纸已保存并热更新');
+        if (mode === 'custom' && hex && typeof window.applyWebAccentHex === 'function') {
+          window.applyWebAccentHex(hex);
+        }
+        statusMsg.textContent = okText || '已保存并热更新至掌机界面。';
       } catch (e) {
-        if (typeof window.toast === 'function') window.toast('保存平台壁纸失败: ' + e);
+        statusMsg.textContent = '保存失败: ' + e;
       }
     }
 
@@ -120,8 +238,10 @@
         currentPlatformWallpapers[pid] = fname;
       }
       renderPlatformBindings();
-      await savePlatformWallpapers('已更新平台壁纸并热更新');
+      await savePrefs('已更新平台壁纸并热更新至掌机界面。');
     });
+
+    saveBtn.addEventListener('click', () => savePrefs('已保存并热更新至掌机界面。'));
 
     async function loadCurrent() {
       try {
@@ -158,7 +278,15 @@
         }
         if (prefsRes && prefsRes.ok) {
           const prefs = await prefsRes.json();
+          modeSel.value = prefs.accent_mode || 'follow_platform';
+          const hex = normalizeHex(prefs.accent_color) || '#38BDF8';
+          hexInput.value = hex;
+          picker.value = hex;
+          const dimPct = Math.round((prefs.wallpaper_dim != null ? prefs.wallpaper_dim : 0.62) * 100);
+          dimRange.value = String(Math.max(0, Math.min(85, dimPct)));
+          coverSel.value = prefs.cover_presentation || 'framed';
           currentPlatformWallpapers = Object.assign({}, prefs.platform_wallpapers || {});
+          updatePreview();
           renderPlatformBindings();
         }
       } catch (_) {}
@@ -270,7 +398,7 @@
   }
 
   function mount() {
-    const container = document.getElementById('sub-app-ctrl') || document.getElementById('tab-themes') || document.querySelector('main') || document.body;
+    const container = document.getElementById('sub-app-font-sfx') || document.getElementById('tab-themes') || document.querySelector('main') || document.body;
     if (!container || document.getElementById('flux-sfx-card')) return;
 
     const card = document.createElement('section');

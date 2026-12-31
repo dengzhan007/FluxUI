@@ -551,7 +551,7 @@
   }
 
   function mountCards() {
-    const container = document.getElementById('sub-plat-assets');
+    const container = document.getElementById('sub-lib-bios');
     if (!container || document.getElementById('bios-unpack-card')) return;
 
     const unpackCard = document.createElement('div');
@@ -631,7 +631,7 @@
       <div id="boot-anim-clip-list" class="bios-pack-grid"></div>
     `;
 
-    // Insert right after the first card (global toggle) inside #sub-plat-assets
+    // Insert right after the first card (global toggle) inside #sub-lib-bios
     const firstCard = container.querySelector('.card');
     if (firstCard && firstCard.nextSibling) {
       container.insertBefore(unpackCard, firstCard.nextSibling);
