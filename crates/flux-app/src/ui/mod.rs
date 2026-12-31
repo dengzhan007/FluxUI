@@ -2205,7 +2205,7 @@ pub fn run_ui(
                                 center_rx: state.user_prefs.stick_cal_rx,
                                 center_ry: state.user_prefs.stick_cal_ry,
                             });
-                        state.show_toast("摇杆中心点已校准");
+                        state.set_toast("摇杆中心点已校准");
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                     }
                     InputAction::ToggleTheme => {
@@ -2227,7 +2227,7 @@ pub fn run_ui(
                             .as_mut()
                             .unwrap()
                             .set_stick_calibration(crate::sdl2::StickCalibration::default());
-                        state.show_toast("已恢复摇杆默认校准 (8%)");
+                        state.set_toast("已恢复摇杆默认校准 (8%)");
                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                     }
                     _ => {}
