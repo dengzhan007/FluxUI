@@ -5040,7 +5040,11 @@ fn sys_item_value_label(
         }
         SysMenuItem::AutoRefreshRate => {
             if state.user_prefs.auto_refresh_rate {
-                "◀  开启 (50/59.7/60.1 Hz)  ▶".into()
+                if super::hwctrl::panel_supports_50hz() {
+                    "◀  开启 (50/59.7/60.1 Hz)  ▶".into()
+                } else {
+                    "◀  开启 (59.7/60.1 Hz)  ▶".into()
+                }
             } else {
                 "◀  关闭 (出厂 59.85 Hz)  ▶".into()
             }
@@ -5354,11 +5358,11 @@ fn render_system_menu(
         // Level 2 / Level 3: Item list with uniform label baseline and compact section strips
         let items = state.sys_menu.visible_items(vis);
         let vis_rows = 7usize;
-        let row_h = 76;
-        let start_y = my + 34;
+        let row_h = 81;
+        let start_y = my + 36;
         let lbl_sz = theme.scaled_font(25);
         let val_sz = theme.scaled_font(21);
-        let grp_sz = theme.scaled_font(13);
+        let grp_sz = theme.scaled_font(18);
         let scroll = state
             .sys_menu
             .item_scroll
@@ -5370,24 +5374,32 @@ fn render_system_menu(
             let ry = start_y + slot as i32 * row_h;
             if state.sys_menu.sub_page.is_none() {
                 if let Some(grp) = item.group_header() {
-                    let sy = ry - 16;
-                    canvas.draw_text(mx + 44, sy, grp_sz, with_alpha(accent, 220), 220, grp);
+                    let sy = ry - (grp_sz as i32 + 2);
+                    canvas.draw_text(mx + 44, sy, grp_sz, with_alpha(accent, 230), 360, grp);
                     let gw = canvas.measure_text(grp_sz, grp);
-                    let line_x = mx + 52 + gw;
+                    let line_x = mx + 54 + gw;
                     let line_w = (mx + mw - 44 - line_x).max(0);
                     if line_w > 12 {
-                        canvas.fill_rect(line_x, sy + 7, line_w, 1, with_alpha(divider, 110));
+                        canvas.fill_rect(
+                            line_x,
+                            sy + grp_sz as i32 / 2 + 1,
+                            line_w,
+                            1,
+                            with_alpha(divider, 110),
+                        );
                     }
                 }
             }
             let selected = idx == state.sys_menu.item_idx;
+            let box_y = ry + 4;
+            let box_h = row_h - 27;
             if selected {
                 draw_borderless_selection_row(
                     canvas,
                     mx + 24,
-                    ry + 2,
+                    box_y,
                     mw - 48,
-                    row_h - 18,
+                    box_h,
                     accent,
                     is_light,
                     false,
@@ -5400,14 +5412,13 @@ fn render_system_menu(
             let lcol = if selected { txt_main } else { txt_subtle };
             let vcol = if selected { accent } else { txt_subtle };
             let icon_col = if selected { accent } else { txt_subtle };
-            let box_h = row_h - 18;
-            draw_item_icon(canvas, item, mx + 44, ry + 2 + (box_h - 28) / 2, 28, icon_col);
+            draw_item_icon(canvas, item, mx + 44, box_y + (box_h - 28) / 2, 28, icon_col);
 
             let val = sys_item_value_label(state, theme, net, item);
-            let ty = ry + 2 + (box_h - lbl_sz as i32) / 2;
+            let ty = box_y + (box_h - lbl_sz as i32) / 2;
             canvas.draw_text_ellipsis(mx + 84, ty, lbl_sz, lcol, 390, item.label());
             let vw = canvas.measure_text(val_sz, &val).min(380);
-            let vy = ry + 2 + (box_h - val_sz as i32) / 2;
+            let vy = box_y + (box_h - val_sz as i32) / 2;
             canvas.draw_text_ellipsis(mx + mw - 44 - vw, vy, val_sz, vcol, 380, &val);
         }
 

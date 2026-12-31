@@ -10,7 +10,7 @@
 use flux_mod::PerfProfile;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// `(profile, is_sleep)` cache so dedicated `Sleep` (`powersave` min OPP) never collides with `PowerSave`.
 static LAST_APPLIED_STATE: Mutex<Option<(PerfProfile, bool)>> = Mutex::new(None);
@@ -89,6 +89,18 @@ pub fn read_panel_refresh_bounds_in(root: &Path, conf_path: &Path) -> (u32, u32,
         safe_max = DEFAULT_PANEL_SAFE_MAX_MHZ;
     }
     (stock, safe_min, safe_max)
+}
+
+/// Cached check whether the active panel's safe refresh-rate lower bound allows 50 Hz PAL mode.
+/// Reads `/sys/kernel/baseos_panel/safe_min_mhz` + `/data/baseos/panel-refresh.conf` once per process
+/// so UI rendering never performs per-frame sysfs I/O.
+pub fn panel_supports_50hz() -> bool {
+    static SUPPORTS_50HZ: OnceLock<bool> = OnceLock::new();
+    *SUPPORTS_50HZ.get_or_init(|| {
+        let (_, safe_min, _) =
+            read_panel_refresh_bounds_in(&panel_refresh_root(), &panel_refresh_conf_path());
+        safe_min <= 50_000
+    })
 }
 
 /// Detect common No-Intro / Redump / GoodTools PAL region tags in a ROM filename.

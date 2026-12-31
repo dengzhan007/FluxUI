@@ -666,6 +666,7 @@ pub fn run_ui(
     boot_timing.mark_audio();
     let mut led_throttler = LedAudioThrottler::default_25hz();
     let mut sys = SystemStatus::new();
+    let sys_poller = sysinfo::SystemStatusPoller::spawn();
 
     let reload_seq = Arc::new(AtomicU64::new(0));
     let mut last_reload_seq = 0u64;
@@ -1030,6 +1031,13 @@ pub fn run_ui(
             continue;
         }
 
+        let loop_t0 = Instant::now();
+        let mut stall_audio_ms = 0.0f32;
+        let mut stall_prefs_ms = 0.0f32;
+        let mut stall_perf_ms = 0.0f32;
+        let mut stall_render_ms = 0.0f32;
+        let mut stall_swap_ms = 0.0f32;
+
         if net_mgr.poll() {
             let wifi_total = 3 + net_mgr.snapshot.wifi_networks.len();
             if state.wifi_idx >= wifi_total {
@@ -1039,7 +1047,7 @@ pub fn run_ui(
             if state.wifi_saved_idx >= saved_total {
                 state.wifi_saved_idx = saved_total.saturating_sub(1);
             }
-            sys.refresh_now();
+            sys_poller.trigger();
             dirty_frames = dirty_frames.max(2);
         }
 
@@ -1089,7 +1097,9 @@ pub fn run_ui(
         }
         was_led_preview_locked = led_preview_locked;
         led_state.tick(&led);
+        let audio_t0 = Instant::now();
         audio.tick_idle();
+        stall_audio_ms = audio_t0.elapsed().as_secs_f32() * 1000.0;
         if state.user_prefs.led_enabled {
             match state.user_prefs.led_bgm_mode {
                 flux_mod::LedBgmMode::Off => {}
@@ -1157,7 +1167,7 @@ pub fn run_ui(
             dirty_frames = dirty_frames.max(1);
         }
 
-        if sys.refresh_if_needed() {
+        if sys_poller.apply_pending(&mut sys) {
             dirty_frames = dirty_frames.max(2);
         }
         let next_web_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
@@ -1432,7 +1442,9 @@ pub fn run_ui(
         }
 
         let boost_now = Instant::now();
+        let prefs_t0 = Instant::now();
         state.flush_nav_prefs_if_due(boost_now, false);
+        stall_prefs_ms = prefs_t0.elapsed().as_secs_f32() * 1000.0;
         let boost_t0 = if bench_fps && menu_open_latency_t0.is_some() {
             Some(boost_now)
         } else {
@@ -1451,11 +1463,13 @@ pub fn run_ui(
         let target_perf_ctx =
             select_menu_perf_context(interactive_animating, hold_active, ambient_or_dynamic);
         if menu_perf_ctx != Some(target_perf_ctx) {
+            let perf_t0 = Instant::now();
             hwctrl::apply_perf_profile_for_context(
                 state.user_prefs.perf_profile,
                 None,
                 target_perf_ctx,
             );
+            stall_perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
             menu_perf_ctx = Some(target_perf_ctx);
         }
         if let Some(bt0) = boost_t0 {
@@ -1472,6 +1486,7 @@ pub fn run_ui(
             let t0 = if bench_fps { Some(frame_t0) } else { None };
             render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
             let t1 = if bench_fps { Some(Instant::now()) } else { None };
+            stall_render_ms = frame_t0.elapsed().as_secs_f32() * 1000.0;
             if let (Some(s0), Some(s1)) = (t0, t1) {
                 menu_open_render_ms = s1.duration_since(s0).as_secs_f32() * 1000.0;
             }
@@ -1480,6 +1495,7 @@ pub fn run_ui(
                 .as_mut()
                 .unwrap()
                 .present_with_dynamic_bg(&canvas.pixels, state.dynamic_bg_uniforms(pres_t0))?;
+            stall_swap_ms = pres_t0.elapsed().as_secs_f32() * 1000.0;
             if bench_fps {
                 if let Some((ret_t0, ref mut frame_logged)) = post_exit_diag {
                     if !*frame_logged {
@@ -1543,6 +1559,7 @@ pub fn run_ui(
                 &canvas.pixels,
                 state.dynamic_bg_uniforms(frame_t0),
             )?;
+            stall_swap_ms = frame_t0.elapsed().as_secs_f32() * 1000.0;
             if bench_fps {
                 bench_present_us += frame_t0.elapsed().as_micros() as u64;
                 bench_frames += 1;
@@ -1563,7 +1580,16 @@ pub fn run_ui(
             }
         }
 
+        let poll_t0 = Instant::now();
         let mut actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
+        let stall_poll_ms = poll_t0.elapsed().as_secs_f32() * 1000.0;
+        let loop_ms = loop_t0.elapsed().as_secs_f32() * 1000.0;
+        if loop_ms >= 250.0 {
+            eprintln!(
+                "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0} swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} queued_actions={})",
+                actions.len()
+            );
+        }
         if let Some(ref rx) = debug_input_rx {
             while let Ok(raw) = rx.try_recv() {
                 if let Some(act) = parse_debug_input_action(&raw) {

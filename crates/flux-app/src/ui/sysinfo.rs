@@ -4,6 +4,8 @@ use std::fs;
 use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub const RK817_AUDIO_BIN: &str = "/usr/sbin/baseos-rk817-audio";
@@ -70,6 +72,7 @@ impl SystemStatus {
         }
     }
 
+    #[allow(dead_code)]
     pub fn refresh_if_needed(&mut self) -> bool {
         if self.last_refresh.elapsed() < Duration::from_secs(2) {
             return false;
@@ -102,6 +105,79 @@ impl SystemStatus {
             || prev_wifi_enabled != self.wifi_enabled
             || prev_wifi != self.wifi_up
             || prev_lan_ip != self.lan_ip
+    }
+}
+
+struct SystemStatusSnapshot {
+    time_str: String,
+    battery_pct: Option<u8>,
+    charging: bool,
+    wifi_enabled: bool,
+    wifi_up: bool,
+    lan_ip: Option<String>,
+}
+
+/// Non-blocking background poller for `SystemStatus` so periodic `/sys/class/power_supply`
+/// (RK817 I2C), `/sys/class/net`, and `/sys/class/rfkill` reads never stall the UI main thread.
+pub struct SystemStatusPoller {
+    wake_tx: mpsc::SyncSender<()>,
+    snap_rx: mpsc::Receiver<SystemStatusSnapshot>,
+}
+
+impl SystemStatusPoller {
+    pub fn spawn() -> Self {
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
+        let (snap_tx, snap_rx) = mpsc::channel::<SystemStatusSnapshot>();
+        let _ = thread::Builder::new()
+            .name("fluxui-sysinfo".into())
+            .spawn(move || loop {
+                match wake_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                let (battery_pct, charging) = read_battery();
+                let (wifi_enabled, wifi_up) = read_wifi_state();
+                let snap = SystemStatusSnapshot {
+                    time_str: read_local_hhmm(),
+                    battery_pct,
+                    charging,
+                    wifi_enabled,
+                    wifi_up,
+                    lan_ip: read_live_lan_ip(wifi_up),
+                };
+                if snap_tx.send(snap).is_err() {
+                    break;
+                }
+            });
+        Self { wake_tx, snap_rx }
+    }
+
+    pub fn trigger(&self) {
+        let _ = self.wake_tx.try_send(());
+    }
+
+    pub fn apply_pending(&self, sys: &mut SystemStatus) -> bool {
+        let mut latest = None;
+        while let Ok(snap) = self.snap_rx.try_recv() {
+            latest = Some(snap);
+        }
+        let Some(snap) = latest else {
+            return false;
+        };
+        sys.last_refresh = Instant::now();
+        let changed = sys.time_str != snap.time_str
+            || sys.battery_pct != snap.battery_pct
+            || sys.charging != snap.charging
+            || sys.wifi_enabled != snap.wifi_enabled
+            || sys.wifi_up != snap.wifi_up
+            || sys.lan_ip != snap.lan_ip;
+        sys.time_str = snap.time_str;
+        sys.battery_pct = snap.battery_pct;
+        sys.charging = snap.charging;
+        sys.wifi_enabled = snap.wifi_enabled;
+        sys.wifi_up = snap.wifi_up;
+        sys.lan_ip = snap.lan_ip;
+        changed
     }
 }
 
