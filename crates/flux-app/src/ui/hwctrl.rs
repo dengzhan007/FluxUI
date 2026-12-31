@@ -594,11 +594,10 @@ pub fn resolve_charging_with_hysteresis(
     status_is_charging || status_is_full || external_online
 }
 
-/// Read `(capacity_pct, charging)` from a `power_supply` root using RK817 `current_now` hysteresis.
-pub fn read_battery_status_in(root: &Path, prev_charging: Option<bool>) -> (Option<u8>, bool) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return (None, false);
-    };
+fn read_power_supply_snapshot_in(
+    root: &Path,
+) -> Option<(Option<u8>, Option<String>, Option<i64>, bool)> {
+    let entries = fs::read_dir(root).ok()?;
     let mut capacity: Option<u8> = None;
     let mut raw_status: Option<String> = None;
     let mut current_now_ua: Option<i64> = None;
@@ -638,6 +637,16 @@ pub fn read_battery_status_in(root: &Path, prev_charging: Option<bool>) -> (Opti
         }
     }
 
+    Some((capacity, raw_status, current_now_ua, external_online))
+}
+
+/// Read `(capacity_pct, charging)` from a `power_supply` root using RK817 `current_now` hysteresis.
+pub fn read_battery_status_in(root: &Path, prev_charging: Option<bool>) -> (Option<u8>, bool) {
+    let Some((capacity, raw_status, current_now_ua, external_online)) =
+        read_power_supply_snapshot_in(root)
+    else {
+        return (None, false);
+    };
     let charging = resolve_charging_with_hysteresis(
         raw_status.as_deref(),
         current_now_ua,
@@ -657,14 +666,26 @@ pub fn read_battery_status() -> (Option<u8>, bool) {
     (cap, chg)
 }
 
-/// Returns `true` when the device is charging, full on external power, or connected to an
-/// online non-battery power supply (USB / AC), filtered by RK817 `current_now` hysteresis.
+/// Returns `true` when external power (USB / AC `online == 1`) is connected OR the battery is
+/// actively charging.
+///
+/// Decoupled from `resolve_charging_with_hysteresis()` for online USB/AC supplies: on RK817 at
+/// 100% / `Full`, transient load spikes can pull `current_now < -20 mA` even while USB-C is
+/// plugged in. An online external power supply MUST always block S3 suspend so ADB / USB stays up.
 pub fn is_external_power_or_charging_in(root: &Path) -> bool {
-    read_battery_status_in(root, None).1
+    let Some((_capacity, raw_status, current_now_ua, external_online)) =
+        read_power_supply_snapshot_in(root)
+    else {
+        return false;
+    };
+    if external_online {
+        return true;
+    }
+    resolve_charging_with_hysteresis(raw_status.as_deref(), current_now_ua, false, None)
 }
 
 pub fn is_external_power_or_charging() -> bool {
-    read_battery_status().1
+    is_external_power_or_charging_in(&power_supply_root())
 }
 
 const DEFAULT_RTC_ROOT: &str = "/sys/class/rtc/rtc0";
@@ -1875,14 +1896,27 @@ mod tests {
         fs::write(usb.join("type"), "USB\n").unwrap();
         fs::write(usb.join("online"), "1\n").unwrap();
 
-        // Bogus status=Charging + usb online=1, but current_now = -350mA => Discharging!
+        // HUD charging icon still respects current_now hysteresis (-350mA => not actively charging),
+        // while S3 auto-sleep guard honors usb/online=1 so plugged-in USB/ADB never suspends.
         fs::write(bat.join("current_now"), "-350000\n").unwrap();
         assert_eq!(read_battery_status_in(&root, Some(true)), (Some(72), false));
+        assert!(is_external_power_or_charging_in(&root));
+
+        // Full battery (100%) on USB with transient negative load spike (-25mA) MUST still block S3!
+        fs::write(bat.join("capacity"), "100\n").unwrap();
+        fs::write(bat.join("status"), "Full\n").unwrap();
+        fs::write(bat.join("current_now"), "-25000\n").unwrap();
+        assert!(is_external_power_or_charging_in(&root));
+
+        // Unplugged (usb online=0) with bogus status=Charging & negative current_now => allows S3!
+        fs::write(bat.join("capacity"), "72\n").unwrap();
+        fs::write(bat.join("status"), "Charging\n").unwrap();
+        fs::write(usb.join("online"), "0\n").unwrap();
+        fs::write(bat.join("current_now"), "-350000\n").unwrap();
         assert!(!is_external_power_or_charging_in(&root));
 
         // Positive current_now > +50mA overrides Discharging status => Charging!
         fs::write(bat.join("status"), "Discharging\n").unwrap();
-        fs::write(usb.join("online"), "0\n").unwrap();
         fs::write(bat.join("current_now"), "620000\n").unwrap();
         assert_eq!(read_battery_status_in(&root, Some(false)), (Some(72), true));
         assert!(is_external_power_or_charging_in(&root));
