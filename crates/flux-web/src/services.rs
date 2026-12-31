@@ -25,7 +25,7 @@ pub const SSH_PORT: u16 = 22;
 pub const ROOT_PASSWORD_SHA512_HASH: &str =
     "$6$fluxui$2RJmfHKcEpBPOxzSUtukGdJnrBqQ8asdiAqnU5GsD6Ftn9ftdpWHHaSMkdR0lAGriSej94qXloOslwq8f6dMB0";
 
-const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
+const EMMC_BRIDGE_BIN: &str = "/usr/sbin/fluxos-emmc-bridge";
 const HOST_SMB_RUN_DIR: &str = "/run/emmc-sys/tmp/fluxui-smb";
 const CHROOT_SMB_RUN_DIR: &str = "/tmp/fluxui-smb";
 const DROPBEAR_BIN: &str = "/usr/sbin/dropbear";
