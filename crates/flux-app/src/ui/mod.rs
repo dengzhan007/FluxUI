@@ -2173,7 +2173,7 @@ pub fn run_ui(
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                         state.game_switcher = None;
                     }
-                    InputAction::Left | InputAction::PrevPlatform => {
+                    InputAction::Left | InputAction::PrevCat => {
                         if let Some(ref mut sw) = state.game_switcher {
                             if !sw.cards.is_empty() {
                                 sw.selected_idx = if sw.selected_idx == 0 {
@@ -2185,7 +2185,7 @@ pub fn run_ui(
                             }
                         }
                     }
-                    InputAction::Right | InputAction::NextPlatform => {
+                    InputAction::Right | InputAction::NextCat => {
                         if let Some(ref mut sw) = state.game_switcher {
                             if !sw.cards.is_empty() {
                                 sw.selected_idx = (sw.selected_idx + 1) % sw.cards.len();
