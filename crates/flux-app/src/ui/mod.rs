@@ -925,6 +925,12 @@ pub fn run_ui(
                 boot_handoff_preuploaded && !from_boot_anim,
             );
             boot_timing.mark_crossfade();
+            if state.has_active_dynamic_bg_shader() {
+                let _ = sdl_slot.as_mut().unwrap().present_with_dynamic_bg(
+                    &canvas.pixels,
+                    state.dynamic_bg_uniforms(Instant::now()),
+                );
+            }
         } else {
             sdl_slot
                 .as_mut()
@@ -953,9 +959,10 @@ pub fn run_ui(
     // preventing both the 1-frame fb0 black flash during takeover and stale boot pixels on exit.
     clear_linux_fb0();
     boot_fx::trace_display_state("after_clear_fb0", "");
-    // Complete non-first-frame AppState scans (core_mods, cloud_config, RK817 volume,
-    // wallpaper list, media dirs) now that the first UI frame is already on screen.
-    state.finish_deferred_boot_init();
+    // Run non-first-frame AppState scans (core_mods, cloud_config, RK817 volume,
+    // wallpaper list, media dirs) on a background thread so the UI loop starts
+    // animating dynamic backgrounds and accepting input immediately after crossfade.
+    let mut deferred_boot_rx = state.spawn_deferred_boot_init();
     // Defer ALSA audio open (~13ms) and HTTP Web UI server spawn (~5-6ms) until right after the
     // first UI frame / boot crossfade is visible so they never sit on the cold-boot critical path.
     let mut audio = match audio_slot {
@@ -1131,6 +1138,20 @@ pub fn run_ui(
         let mut stall_perf_ms = 0.0f32;
         let mut stall_render_ms = 0.0f32;
         let mut stall_swap_ms = 0.0f32;
+
+        if let Some(ref rx) = deferred_boot_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    state.apply_deferred_boot_init(res);
+                    deferred_boot_rx = None;
+                    dirty_frames = dirty_frames.max(1);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    deferred_boot_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
 
         if net_mgr.poll() {
             let wifi_total = 3 + net_mgr.snapshot.wifi_networks.len();
