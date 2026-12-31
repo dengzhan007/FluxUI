@@ -1323,6 +1323,8 @@ pub fn run_ui(
         // or switches sub-page inside `sys_menu` / `network_page`.
         let next_overlay_key: u16 = if state.power_menu.open {
             12
+        } else if state.game_switcher.is_some() {
+            15
         } else if state.bios_alert_modal.is_some() {
             13
         } else if state.trigger_test_modal.is_some() {
@@ -1861,6 +1863,7 @@ pub fn run_ui(
                 || state.cloud_sync_overlay.is_some()
                 || state.emmc_hook_modal.is_some()
                 || state.trigger_test_modal.is_some()
+                || state.game_switcher.is_some()
                 || state.bios_alert_modal.is_some()
                 || state.info_modal.is_some()
                 || state.guide_reader.is_some()
@@ -1884,6 +1887,7 @@ pub fn run_ui(
                 state.cloud_sync_overlay = None;
                 state.emmc_hook_modal = None;
                 state.trigger_test_modal = None;
+                state.game_switcher = None;
                 state.bios_alert_modal = None;
                 state.info_modal = None;
                 state.guide_reader = None;
@@ -2157,6 +2161,75 @@ pub fn run_ui(
                         }
                         state.emmc_hook_modal = None;
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if state.game_switcher.is_some() {
+                match action {
+                    InputAction::Back | InputAction::Menu | InputAction::JumpNext => {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                        state.game_switcher = None;
+                    }
+                    InputAction::Left | InputAction::PrevPlatform => {
+                        if let Some(ref mut sw) = state.game_switcher {
+                            if !sw.cards.is_empty() {
+                                sw.selected_idx = if sw.selected_idx == 0 {
+                                    sw.cards.len() - 1
+                                } else {
+                                    sw.selected_idx - 1
+                                };
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                        }
+                    }
+                    InputAction::Right | InputAction::NextPlatform => {
+                        if let Some(ref mut sw) = state.game_switcher {
+                            if !sw.cards.is_empty() {
+                                sw.selected_idx = (sw.selected_idx + 1) % sw.cards.len();
+                                trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            }
+                        }
+                    }
+                    InputAction::PlatformMenu => {
+                        if let Some(title) = state.remove_selected_switcher_card() {
+                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                            state.set_toast(format!("已从快切器移出: {title}"));
+                        }
+                    }
+                    InputAction::Confirm => {
+                        let chosen = state
+                            .game_switcher
+                            .take()
+                            .and_then(|sw| sw.cards.into_iter().nth(sw.selected_idx))
+                            .map(|c| c.row);
+                        if let Some(row) = chosen {
+                            if launch_or_resume_row(
+                                row,
+                                &mut state,
+                                &mut sdl_slot,
+                                &mut canvas,
+                                &mut audio,
+                                &sys,
+                                &mut suspended_session,
+                                &mut axis_state,
+                                &mut led_throttler,
+                                &mut led_state,
+                                &led,
+                                &web_active_platform,
+                                &mut dirty_frames,
+                            )? {
+                                return Ok(());
+                            }
+                            menu_perf_ctx = None;
+                            menu_anim_hold_until = None;
+                            confirm_guard.arm(Instant::now(), 500);
+                            if bench_fps {
+                                post_exit_diag = Some((Instant::now(), false));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2518,6 +2591,52 @@ pub fn run_ui(
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                     state.set_toast(format!("平台 BIOS: {lbl}"));
                                 }
+                                StartQuickItem::ListSortFilter => {
+                                    let forward = action != InputAction::Left;
+                                    let label = state.cycle_game_list_sort(forward);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    state.set_toast(format!("列表排序/筛选: {label}"));
+                                }
+                                StartQuickItem::RandomGame if action == InputAction::Confirm => {
+                                    state.start_modal = None;
+                                    if let Some(row) = state.pick_random_game() {
+                                        let title = row.game.title.clone();
+                                        state.set_toast(format!("随机抽选: {title}"));
+                                        if launch_or_resume_row(
+                                            row,
+                                            &mut state,
+                                            &mut sdl_slot,
+                                            &mut canvas,
+                                            &mut audio,
+                                            &sys,
+                                            &mut suspended_session,
+                                            &mut axis_state,
+                                            &mut led_throttler,
+                                            &mut led_state,
+                                            &led,
+                                            &web_active_platform,
+                                            &mut dirty_frames,
+                                        )? {
+                                            return Ok(());
+                                        }
+                                        menu_perf_ctx = None;
+                                        menu_anim_hold_until = None;
+                                        confirm_guard.arm(Instant::now(), 500);
+                                        if bench_fps {
+                                            post_exit_diag = Some((Instant::now(), false));
+                                        }
+                                    } else {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                        state.set_toast("当前无可启动游戏".to_string());
+                                    }
+                                }
+                                StartQuickItem::RandomGame => {}
+                                StartQuickItem::PlayStats if action == InputAction::Confirm => {
+                                    state.start_modal = None;
+                                    state.info_modal = Some(state.build_play_stats_modal());
+                                    trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                }
+                                StartQuickItem::PlayStats => {}
                                 StartQuickItem::ManualCloudSync
                                     if action == InputAction::Confirm =>
                                 {
@@ -3701,10 +3820,10 @@ pub fn run_ui(
                     }
                 }
                 InputAction::JumpNext => {
-                    if state.jump_game_initial(true).is_some() {
-                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
-                        let lcol = state.active_led_color().to_string();
-                        led_state.set_color(&led, &lcol);
+                    if state.open_game_switcher() {
+                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                    } else {
+                        trigger_sfx(&state, &mut audio, SfxKind::Back);
                     }
                 }
                 InputAction::PlatformMenu => {
