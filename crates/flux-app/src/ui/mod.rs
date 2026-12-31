@@ -764,6 +764,16 @@ pub fn run_ui(
     sdl_slot
         .as_mut()
         .unwrap()
+        .set_stick_calibration(crate::sdl2::StickCalibration {
+            deadzone_pct: state.user_prefs.stick_deadzone_pct,
+            center_lx: state.user_prefs.stick_cal_lx,
+            center_ly: state.user_prefs.stick_cal_ly,
+            center_rx: state.user_prefs.stick_cal_rx,
+            center_ry: state.user_prefs.stick_cal_ry,
+        });
+    sdl_slot
+        .as_mut()
+        .unwrap()
         .set_hotkey_modifiers(&state.user_prefs.hotkeys.modifiers);
     sdl_slot
         .as_mut()
@@ -1150,6 +1160,16 @@ pub fn run_ui(
                 .as_mut()
                 .unwrap()
                 .set_trigger_digital(state.user_prefs.trigger_digital);
+            sdl_slot
+                .as_mut()
+                .unwrap()
+                .set_stick_calibration(crate::sdl2::StickCalibration {
+                    deadzone_pct: state.user_prefs.stick_deadzone_pct,
+                    center_lx: state.user_prefs.stick_cal_lx,
+                    center_ly: state.user_prefs.stick_cal_ly,
+                    center_rx: state.user_prefs.stick_cal_rx,
+                    center_ry: state.user_prefs.stick_cal_ry,
+                });
             sdl_slot
                 .as_mut()
                 .unwrap()
@@ -2140,18 +2160,74 @@ pub fn run_ui(
                 continue;
             }
 
-            if state.trigger_test_modal.is_some() {
+            if let Some(tm) = state.trigger_test_modal {
                 match action {
                     InputAction::Back | InputAction::Menu => {
                         trigger_sfx(&state, &mut audio, SfxKind::Back);
                         state.trigger_test_modal = None;
                     }
-                    InputAction::Confirm | InputAction::Left | InputAction::Right => {
+                    InputAction::Left | InputAction::Right => {
+                        let cur = state.user_prefs.stick_deadzone_pct.min(25);
+                        let next = if action == InputAction::Left {
+                            cur.saturating_sub(1)
+                        } else {
+                            (cur + 1).min(25)
+                        };
+                        if next != cur {
+                            state.user_prefs.stick_deadzone_pct = next;
+                            state.save_user_prefs();
+                            sdl_slot
+                                .as_mut()
+                                .unwrap()
+                                .set_stick_calibration(crate::sdl2::StickCalibration {
+                                    deadzone_pct: state.user_prefs.stick_deadzone_pct,
+                                    center_lx: state.user_prefs.stick_cal_lx,
+                                    center_ly: state.user_prefs.stick_cal_ly,
+                                    center_rx: state.user_prefs.stick_cal_rx,
+                                    center_ry: state.user_prefs.stick_cal_ry,
+                                });
+                            trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                        }
+                    }
+                    InputAction::Confirm => {
+                        state.user_prefs.stick_cal_lx = tm.lx_raw.clamp(-8000, 8000);
+                        state.user_prefs.stick_cal_ly = tm.ly_raw.clamp(-8000, 8000);
+                        state.user_prefs.stick_cal_rx = tm.rx_raw.clamp(-8000, 8000);
+                        state.user_prefs.stick_cal_ry = tm.ry_raw.clamp(-8000, 8000);
+                        state.save_user_prefs();
+                        sdl_slot
+                            .as_mut()
+                            .unwrap()
+                            .set_stick_calibration(crate::sdl2::StickCalibration {
+                                deadzone_pct: state.user_prefs.stick_deadzone_pct,
+                                center_lx: state.user_prefs.stick_cal_lx,
+                                center_ly: state.user_prefs.stick_cal_ly,
+                                center_rx: state.user_prefs.stick_cal_rx,
+                                center_ry: state.user_prefs.stick_cal_ry,
+                            });
+                        state.set_toast("摇杆中心点已校准");
+                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                    }
+                    InputAction::ToggleTheme => {
                         state.toggle_trigger_digital();
                         sdl_slot
                             .as_mut()
                             .unwrap()
                             .set_trigger_digital(state.user_prefs.trigger_digital);
+                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                    }
+                    InputAction::PlatformMenu => {
+                        state.user_prefs.stick_deadzone_pct = 8;
+                        state.user_prefs.stick_cal_lx = 0;
+                        state.user_prefs.stick_cal_ly = 0;
+                        state.user_prefs.stick_cal_rx = 0;
+                        state.user_prefs.stick_cal_ry = 0;
+                        state.save_user_prefs();
+                        sdl_slot
+                            .as_mut()
+                            .unwrap()
+                            .set_stick_calibration(crate::sdl2::StickCalibration::default());
+                        state.set_toast("已恢复摇杆默认校准 (8%)");
                         trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                     }
                     _ => {}
@@ -5013,6 +5089,16 @@ fn launch_game_now_opts(
         .as_mut()
         .unwrap()
         .set_trigger_digital(state.user_prefs.trigger_digital);
+    sdl_slot
+        .as_mut()
+        .unwrap()
+        .set_stick_calibration(crate::sdl2::StickCalibration {
+            deadzone_pct: state.user_prefs.stick_deadzone_pct,
+            center_lx: state.user_prefs.stick_cal_lx,
+            center_ly: state.user_prefs.stick_cal_ly,
+            center_rx: state.user_prefs.stick_cal_rx,
+            center_ry: state.user_prefs.stick_cal_ry,
+        });
     sdl_slot
         .as_mut()
         .unwrap()

@@ -261,7 +261,7 @@ impl SysMenuItem {
             Self::ControlsGuide => "按键与快捷键说明",
             Self::DpadDebounce => "十字键防抖",
             Self::TriggerMode => "霍尔扳机模式",
-            Self::TriggerTest => "霍尔扳机实时测试",
+            Self::TriggerTest => "摇杆与扳机校准",
 
             Self::WifiManager => "Wi-Fi 网络",
             Self::BluetoothManager => "蓝牙设备",

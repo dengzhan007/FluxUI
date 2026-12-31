@@ -1471,6 +1471,13 @@ fn render_frame_with_net_inner(
             &theme,
             tm,
             state.user_prefs.trigger_digital,
+            state.user_prefs.stick_deadzone_pct,
+            (
+                state.user_prefs.stick_cal_lx,
+                state.user_prefs.stick_cal_ly,
+                state.user_prefs.stick_cal_rx,
+                state.user_prefs.stick_cal_ry,
+            ),
             card_bg,
             surface,
             txt_main,
@@ -5714,6 +5721,8 @@ fn render_trigger_test_modal(
     theme: &ThemeScheme,
     tm: crate::sdl2::evdev::TriggerTelemetry,
     digital_mode: bool,
+    stick_deadzone_pct: u8,
+    stick_cal: (i16, i16, i16, i16),
     card_bg: u32,
     surface: u32,
     txt_main: u32,
@@ -5722,8 +5731,8 @@ fn render_trigger_test_modal(
     divider: u32,
     hairline: u32,
 ) {
-    let mw: i32 = 740;
-    let mh: i32 = 420;
+    let mw: i32 = 780;
+    let mh: i32 = 570;
     let mx: i32 = (SCREEN_W as i32 - mw) / 2;
     let my: i32 = (SCREEN_H as i32 - mh) / 2;
 
@@ -5738,31 +5747,85 @@ fn render_trigger_test_modal(
     let body_sz = theme.scaled_font(16);
     let hint_sz = theme.scaled_font(14);
 
-    canvas.draw_text(mx + 30, my + 24, title_sz, txt_main, mw - 240, "霍尔线性扳机实时测试 (L2 / R2)");
+    canvas.draw_text(mx + 30, my + 22, title_sz, txt_main, mw - 240, "摇杆与霍尔扳机实时校准");
 
     let mode_lbl = if digital_mode { "数字扳机 · 25% 触发" } else { "线性模拟 · 55% 触发" };
     let mode_col = if digital_mode { 0xFF38_BDF8 } else { 0xFF8B_5CF6 };
     let sw = 186;
-    canvas.fill_round_rect(mx + mw - 30 - sw, my + 22, sw, 30, 8, with_alpha(mode_col, 42));
-    canvas.stroke_round_rect(mx + mw - 30 - sw, my + 22, sw, 30, 8, with_alpha(mode_col, 150));
-    canvas.draw_text_centered(mx + mw - 30 - sw / 2, my + 27, hint_sz, mode_col, sw - 10, mode_lbl);
-    canvas.fill_rect(mx + 28, my + 66, mw - 56, 1, with_alpha(divider, 160));
+    canvas.fill_round_rect(mx + mw - 30 - sw, my + 20, sw, 30, 8, with_alpha(mode_col, 42));
+    canvas.stroke_round_rect(mx + mw - 30 - sw, my + 20, sw, 30, 8, with_alpha(mode_col, 150));
+    canvas.draw_text_centered(mx + mw - 30 - sw / 2, my + 25, hint_sz, mode_col, sw - 10, mode_lbl);
+    canvas.fill_rect(mx + 28, my + 62, mw - 56, 1, with_alpha(divider, 160));
 
+    // Top section: Dual Analog Stick live visualizers + deadzone bar (P1-4)
+    let stick_y = my + 78;
+    let stick_card_h = 204;
+    let stick_card_w = (mw - 84) / 2;
+    let sticks = [
+        ("左摇杆 (L-Stick)", tm.lx, tm.ly, stick_cal.0, stick_cal.1, mx + 34),
+        ("右摇杆 (R-Stick)", tm.rx, tm.ry, stick_cal.2, stick_cal.3, mx + 50 + stick_card_w),
+    ];
+    let dz_pct = stick_deadzone_pct.min(25) as i32;
+    for (label, ax, ay, off_x, off_y, sx) in sticks {
+        canvas.fill_round_rect(sx, stick_y, stick_card_w, stick_card_h, 12, with_alpha(surface, 200));
+        canvas.stroke_round_rect(sx, stick_y, stick_card_w, stick_card_h, 12, hairline);
+        canvas.draw_text(sx + 16, stick_y + 12, body_sz, txt_main, stick_card_w - 32, label);
+
+        let box_sz = 126;
+        let bx = sx + 18;
+        let by = stick_y + 48;
+        canvas.fill_round_rect(bx, by, box_sz, box_sz, 10, with_alpha(divider, 55));
+        canvas.stroke_round_rect(bx, by, box_sz, box_sz, 10, with_alpha(divider, 140));
+        let cx = bx + box_sz / 2;
+        let cy = by + box_sz / 2;
+        canvas.fill_rect(bx + 6, cy, box_sz - 12, 1, with_alpha(divider, 120));
+        canvas.fill_rect(cx, by + 6, 1, box_sz - 12, with_alpha(divider, 120));
+
+        // Deadzone box indicator
+        let dz_half = ((box_sz / 2) * dz_pct) / 100;
+        if dz_half > 0 {
+            canvas.stroke_round_rect(
+                cx - dz_half,
+                cy - dz_half,
+                dz_half * 2,
+                dz_half * 2,
+                4,
+                with_alpha(0xFFF5_9E0B, 190),
+            );
+        }
+
+        // Live calibrated dot
+        let dx = ((ax as i32) * (box_sz / 2 - 6)) / 32_767;
+        let dy = ((ay as i32) * (box_sz / 2 - 6)) / 32_767;
+        let dot_col = if ax == 0 && ay == 0 { 0xFF22_C55E } else { accent };
+        canvas.fill_round_rect(cx + dx - 5, cy + dy - 5, 10, 10, 5, dot_col);
+
+        // Numeric readouts
+        let rx_txt = bx + box_sz + 16;
+        let pct_x = (ax as i32 * 100) / 32_767;
+        let pct_y = (ay as i32 * 100) / 32_767;
+        canvas.draw_text(rx_txt, by + 6, hint_sz, txt_main, 160, &format!("X: {pct_x:+}%"));
+        canvas.draw_text(rx_txt, by + 30, hint_sz, txt_main, 160, &format!("Y: {pct_y:+}%"));
+        canvas.draw_text(rx_txt, by + 64, hint_sz, txt_subtle, 170, &format!("中心偏移: {off_x}, {off_y}"));
+        canvas.draw_text(rx_txt, by + 90, hint_sz, 0xFFF5_9E0B, 170, &format!("死区阈值: {dz_pct}%"));
+    }
+
+    // Bottom section: L2 / R2 Hall triggers
     let thresh_pct: i32 = if digital_mode { 25 } else { 55 };
     let rows = [
-        ("L2 左扳机", tm.l2_present, tm.l2_pct, tm.l2_raw, tm.l2_min, tm.l2_max, tm.l2_pressed, my + 94),
-        ("R2 右扳机", tm.r2_present, tm.r2_pct, tm.r2_raw, tm.r2_min, tm.r2_max, tm.r2_pressed, my + 216),
+        ("L2 左扳机", tm.l2_present, tm.l2_pct, tm.l2_raw, tm.l2_min, tm.l2_max, tm.l2_pressed, my + 300),
+        ("R2 右扳机", tm.r2_present, tm.r2_pct, tm.r2_raw, tm.r2_min, tm.r2_max, tm.r2_pressed, my + 400),
     ];
 
     for (label, present, pct, raw, min_v, max_v, pressed, ry) in rows {
         let bx = mx + 34;
         let bw = mw - 68;
-        canvas.fill_round_rect(bx, ry, bw, 98, 12, with_alpha(surface, 200));
+        canvas.fill_round_rect(bx, ry, bw, 86, 12, with_alpha(surface, 200));
         canvas.stroke_round_rect(
             bx,
             ry,
             bw,
-            98,
+            86,
             12,
             if pressed { accent } else { hairline },
         );
@@ -5775,39 +5838,37 @@ fn render_trigger_test_modal(
             "释放中 ○"
         };
         let badge_col = if pressed { 0xFF22_C55E } else { txt_subtle };
-        canvas.draw_text(bx + 18, ry + 14, body_sz, txt_main, 220, label);
+        canvas.draw_text(bx + 18, ry + 12, body_sz, txt_main, 220, label);
         let detail = if present {
             format!("{pct:3}%   raw={raw}  ({min_v}..{max_v})")
         } else {
             "请按压 L2 / R2 或检查手柄连接".to_string()
         };
-        canvas.draw_text(bx + 150, ry + 15, hint_sz, txt_subtle, 340, &detail);
-        canvas.draw_text(bx + bw - 128, ry + 15, hint_sz, badge_col, 114, badge);
+        canvas.draw_text(bx + 150, ry + 13, hint_sz, txt_subtle, 360, &detail);
+        canvas.draw_text(bx + bw - 128, ry + 13, hint_sz, badge_col, 114, badge);
 
-        // Progress bar track
         let bar_x = bx + 18;
-        let bar_y = ry + 54;
+        let bar_y = ry + 48;
         let bar_w = bw - 36;
-        let bar_h = 22;
+        let bar_h = 20;
         canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, 8, with_alpha(divider, 90));
         let fill_w = ((bar_w as i32 * pct as i32) / 100).clamp(0, bar_w);
         if fill_w > 0 {
             let fill_col = if pressed { 0xFF22_C55E } else { accent };
             canvas.fill_round_rect(bar_x, bar_y, fill_w.max(10).min(bar_w), bar_h, 8, fill_col);
         }
-        // Threshold tick marker
         let tx = bar_x + (bar_w * thresh_pct) / 100;
         canvas.fill_rect(tx, bar_y - 4, 2, bar_h + 8, 0xFFF5_9E0B);
     }
 
-    canvas.fill_rect(mx + 28, my + mh - 54, mw - 56, 1, with_alpha(divider, 150));
+    canvas.fill_rect(mx + 28, my + mh - 52, mw - 56, 1, with_alpha(divider, 150));
     canvas.draw_text_centered(
         mx + mw / 2,
-        my + mh - 36,
+        my + mh - 34,
         hint_sz,
         accent,
         mw - 56,
-        "[A / ← / →] 切换线性/数字扳机模式     [B / BACK] 关闭测试",
+        "[←/→] 死区(0-25%)   [A] 校准中心点   [X] 扳机模式   [Y] 恢复默认   [B] 关闭",
     );
 }
 
