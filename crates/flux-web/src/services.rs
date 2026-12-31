@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_SERVICE_USER: &str = "root";
 pub const DEFAULT_SERVICE_PASS: &str = "root";
@@ -31,6 +32,7 @@ const DROPBEAR_BIN: &str = "/usr/sbin/dropbear";
 const DROPBEARKEY_BIN: &str = "/usr/sbin/dropbearkey";
 const DROPBEAR_PID_PATH: &str = "/tmp/fluxui-dropbear.pid";
 const DROPBEAR_HOSTKEY_NAME: &str = "dropbear_ed25519_host_key";
+const SMB_SNAPSHOT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceStatus {
@@ -64,6 +66,7 @@ struct InnerState {
     smb_running: bool,
     smb_child: Option<Child>,
     smb_error: Option<String>,
+    smb_last_attempt: Option<Instant>,
 
     ftp_enabled: bool,
     ftp_handle: Option<FtpServerHandle>,
@@ -83,6 +86,7 @@ impl Default for InnerState {
             smb_running: false,
             smb_child: None,
             smb_error: None,
+            smb_last_attempt: None,
             ftp_enabled: true,
             ftp_handle: None,
             ftp_port: DEFAULT_FTP_PORT,
@@ -133,6 +137,36 @@ impl NetServicesManager {
         reconcile_ftp(&mut st, &self.ftp_root, lan_ip);
         reconcile_smb(&mut st);
         reconcile_ssh(&mut st, &self.config_dir);
+    }
+
+    /// Returns true if the target host provides `baseos-emmc-bridge` for SMB chrooting.
+    pub fn has_emmc_bridge() -> bool {
+        Path::new(EMMC_BRIDGE_BIN).exists()
+    }
+
+    /// Returns true if SMB is currently running (reaping any exited child first).
+    pub fn is_smb_running(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|mut st| {
+                refresh_child_status(&mut st);
+                st.smb_running
+            })
+            .unwrap_or(false)
+    }
+
+    /// Retry starting SMB if it is enabled but not currently running.
+    /// Returns true if SMB is running after the attempt.
+    pub fn retry_smb_if_needed(&self) -> bool {
+        let mut st = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        refresh_child_status(&mut st);
+        if st.smb_enabled && !st.smb_running {
+            reconcile_smb(&mut st);
+        }
+        st.smb_running
     }
 
     /// Update one or more service switches, persist to `user.toml`, and immediately start/stop them.
@@ -193,6 +227,15 @@ impl NetServicesManager {
         };
 
         refresh_child_status(&mut st);
+        if st.smb_enabled
+            && !st.smb_running
+            && Path::new(EMMC_BRIDGE_BIN).exists()
+            && st
+                .smb_last_attempt
+                .map_or(true, |t| t.elapsed() >= SMB_SNAPSHOT_RETRY_INTERVAL)
+        {
+            reconcile_smb(&mut st);
+        }
 
         let ftp_running = st.ftp_handle.is_some();
         let ftp_port = st.ftp_port;
@@ -359,6 +402,7 @@ fn stop_smb(st: &mut InnerState) {
     let _ = fs::remove_file(pid_file);
     st.smb_running = false;
     st.smb_error = None;
+    st.smb_last_attempt = None;
 }
 
 fn reconcile_smb(st: &mut InnerState) {
@@ -370,6 +414,7 @@ fn reconcile_smb(st: &mut InnerState) {
     if st.smb_running {
         return;
     }
+    st.smb_last_attempt = Some(Instant::now());
     if !Path::new(EMMC_BRIDGE_BIN).exists() {
         st.smb_error = Some("baseos-emmc-bridge unavailable on host".to_string());
         return;
