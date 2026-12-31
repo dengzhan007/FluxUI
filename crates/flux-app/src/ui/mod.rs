@@ -1288,7 +1288,7 @@ pub fn run_ui(
             dirty_frames = dirty_frames.max(1);
         }
 
-        if last_audio_poll.elapsed() >= Duration::from_millis(500) {
+        if last_audio_poll.elapsed() >= std::time::Duration::from_millis(500) {
             last_audio_poll = Instant::now();
             if let Some(msg) = state.poll_audio_output_switch() {
                 state.set_toast(msg);
