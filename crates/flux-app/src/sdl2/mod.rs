@@ -1250,20 +1250,22 @@ impl SdlVideo {
         Ok(t0.elapsed().as_millis() as u64)
     }
 
-    pub fn present_boot_crossfade_opts(
-        &self,
+    pub fn present_boot_crossfade_with_bg<F: Fn(Instant) -> DynamicBgUniforms>(
+        &mut self,
         from: &[u32],
         to: &[u32],
         duration_ms: u32,
         smoothstep: bool,
         from_preuploaded: bool,
+        bg_fn: F,
     ) -> Result<bool, String> {
         if duration_ms == 0 {
             return Ok(true);
         }
+        let ui_color = self.ui_color;
         let target = self
             .gl_target
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| "GL render target is currently detached".to_string())?;
         if !target.gles.supports_gpu_crossfade() {
             return Ok(false);
@@ -1279,7 +1281,7 @@ impl SdlVideo {
         // KMSDRM `fbcon -> fluxui` modeset flip with pixel-identical bootlogo content
         // before starting the smooth UI fade-in.
         unsafe {
-            target.gles.draw_crossfade_step(0.0, self.ui_color);
+            target.gles.draw_crossfade_step(0.0, ui_color);
             call_gl_finish();
             crate::ui::boot_fx::trace_display_state(
                 "before_crossfade_first_swap",
@@ -1312,8 +1314,11 @@ impl SdlVideo {
             } else {
                 1.0 - (1.0 - progress).powi(3)
             };
+            let bg = bg_fn(frame_t0);
             unsafe {
-                target.gles.draw_crossfade_step(eased, self.ui_color);
+                target
+                    .gles
+                    .draw_crossfade_step_with_dynamic_bg(eased, ui_color, bg)?;
                 (target.swap_window)(target.window);
             }
             if progress >= 1.0 {
@@ -1993,13 +1998,14 @@ impl SdlVideo {
         Ok(0)
     }
 
-    pub fn present_boot_crossfade_opts(
-        &self,
+    pub fn present_boot_crossfade_with_bg<F: Fn(Instant) -> DynamicBgUniforms>(
+        &mut self,
         _from: &[u32],
         _to: &[u32],
         _duration_ms: u32,
         _smoothstep: bool,
         _from_preuploaded: bool,
+        _bg_fn: F,
     ) -> Result<bool, String> {
         Ok(false)
     }
