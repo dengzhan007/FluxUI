@@ -1549,6 +1549,60 @@ fn handle_request(
                 json_response(200, serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
             }
         }
+        (Method::Get, "/api/system/usb-mode") => {
+            let mode = fs::read_to_string("/run/usb-role-mode")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "adb" | "ums" | "host"))
+                .unwrap_or_else(|| "adb".to_string());
+            let supported = Path::new("/usr/sbin/baseos-usb-role").exists();
+            json_response(
+                200,
+                json!({
+                    "mode": mode,
+                    "supported": supported,
+                    "options": [
+                        { "id": "adb", "label": "充电与 ADB（默认）" },
+                        { "id": "ums", "label": "独占 UMS（U 盘模式）" },
+                        { "id": "host", "label": "OTG 主机（外接手柄/键鼠）" }
+                    ]
+                }),
+            )
+        }
+        (Method::Post, "/api/system/usb-mode") => match read_body_limited(&mut req, 4 * 1024) {
+            Ok(body) => match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(val) => {
+                    let mode = val
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !matches!(mode.as_str(), "adb" | "ums" | "host") {
+                        json_response(400, json!({ "error": "invalid usb mode (expected adb|ums|host)" }))
+                    } else if !Path::new("/usr/sbin/baseos-usb-role").exists() {
+                        json_response(501, json!({ "error": "baseos-usb-role not installed on host" }))
+                    } else {
+                        match std::process::Command::new("/usr/sbin/baseos-usb-role")
+                            .args(["set", &mode])
+                            .output()
+                        {
+                            Ok(out) if out.status.success() => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(200, json!({ "ok": true, "mode": mode }))
+                            }
+                            Ok(out) => json_response(
+                                500,
+                                json!({ "error": String::from_utf8_lossy(&out.stderr).trim().to_string() }),
+                            ),
+                            Err(e) => json_response(500, json!({ "error": e.to_string() })),
+                        }
+                    }
+                }
+                Err(e) => json_response(400, json!({ "error": format!("invalid json: {e}") })),
+            },
+            Err(e) => json_response(413, json!({ "error": e })),
+        },
         (Method::Get, "/api/system/services") => {
             if let Some(ref mgr) = ctx.net_services {
                 let snap = mgr.snapshot(lan_ip);
