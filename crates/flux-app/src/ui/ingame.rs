@@ -49,6 +49,7 @@ pub enum InGameExit {
     Exited,
     Suspended,
     Shutdown,
+    ShutdownKeepResume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -919,6 +920,8 @@ fn load_state_file(core: &mut LibretroCore, path: &Path, slot: u8) -> Result<usi
     }
 }
 
+/// Returns `true` when sleep-to-poweroff RTC alarm (or soft-sleep timer) expired on battery
+/// and the caller should immediately persist state and power off without waking the panel.
 #[allow(clippy::too_many_arguments)]
 fn run_ingame_sleep(
     sdl: &mut SdlVideo,
@@ -933,7 +936,7 @@ fn run_ingame_sleep(
     axis_state: &mut (i8, i8),
     paused: bool,
     fast_forward: bool,
-) {
+) -> bool {
     audio.clear_game_stream();
     audio.end_game_stream();
     audio.pause_and_release();
@@ -956,27 +959,56 @@ fn run_ingame_sleep(
     std::thread::sleep(Duration::from_millis(250));
     let _ = sdl.poll_ingame(axis_state);
 
+    let poweroff_mins = state.user_prefs.sleep_to_poweroff_mins;
+    let wake_target = if poweroff_mins > 0 && !super::hwctrl::is_external_power_or_charging() {
+        super::hwctrl::arm_rtc_wakealarm(u64::from(poweroff_mins) * 60)
+    } else {
+        None
+    };
+
     match super::hwctrl::enter_s3_mem_sleep() {
         Ok(()) => {
+            let expired = wake_target.is_some_and(super::hwctrl::did_rtc_wakealarm_expire);
+            if wake_target.is_some() {
+                super::hwctrl::clear_rtc_wakealarm();
+            }
+            if expired && !super::hwctrl::is_external_power_or_charging() {
+                eprintln!(
+                    "FluxUI ingame sleep: RTC wakealarm expired after {poweroff_mins} min, triggering safe poweroff"
+                );
+                return true;
+            }
             // Drain residual wake-key events so wakeup press doesn't re-trigger sleep.
             std::thread::sleep(Duration::from_millis(180));
             let _ = sdl.poll_ingame(axis_state);
         }
         Err(err) => {
+            if wake_target.is_some() {
+                super::hwctrl::clear_rtc_wakealarm();
+            }
             eprintln!(
                 "FluxUI ingame sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep"
             );
             let mut was_ext_power = super::hwctrl::is_external_power_or_charging();
             let mut last_power_poll = Instant::now();
+            let sleep_started = Instant::now();
             loop {
                 sdl.delay(50);
                 let wake_actions = sdl.poll_actions(axis_state);
                 let unplugged_wake = if last_power_poll.elapsed() >= Duration::from_millis(250) {
                     last_power_poll = Instant::now();
-                    super::should_wake_on_power_unplug(
-                        &mut was_ext_power,
-                        super::hwctrl::is_external_power_or_charging(),
-                    )
+                    let ext_now = super::hwctrl::is_external_power_or_charging();
+                    if poweroff_mins > 0
+                        && !ext_now
+                        && sleep_started.elapsed()
+                            >= Duration::from_secs(u64::from(poweroff_mins) * 60)
+                    {
+                        eprintln!(
+                            "FluxUI ingame soft sleep: elapsed {poweroff_mins} min on battery, triggering safe poweroff"
+                        );
+                        return true;
+                    }
+                    super::should_wake_on_power_unplug(&mut was_ext_power, ext_now)
                 } else {
                     false
                 };
@@ -1022,6 +1054,7 @@ fn run_ingame_sleep(
     }
     audio.resume();
     audio.begin_game_stream();
+    false
 }
 
 /// Outcome of the background prewarm thread overlapped with the UI dim-out transition.
@@ -1231,6 +1264,8 @@ pub fn run_ingame_loop_with_prewarm(
     hotkeys.reset_with_held(init_joy, init_sys);
     let mut resume_mask = false;
     let mut ingame_toast: Option<(String, Instant)> = None;
+    let mut low_battery_guard = super::sysinfo::LowBatteryGuard::new();
+    let mut last_battery_poll = Instant::now();
     let mut shader_panel = ShaderPanelState::default();
     let mut shader_panel_wait_release = false;
     let mut prev_shader_panel_key: Option<DisplayPanelRenderKey> = None;
@@ -1534,6 +1569,51 @@ pub fn run_ingame_loop_with_prewarm(
                 }
             }
 
+            if last_battery_poll.elapsed() >= Duration::from_secs(5) {
+                last_battery_poll = now;
+                let (batt_pct, batt_charging) = super::sysinfo::read_battery();
+                match low_battery_guard.update(batt_pct, batt_charging) {
+                    super::sysinfo::LowBatteryAction::None => {}
+                    super::sysinfo::LowBatteryAction::Warn(pct) => {
+                        ingame_toast = Some((
+                            format!("电量低 ({pct}%)，请及时充电"),
+                            now + Duration::from_millis(3500),
+                        ));
+                        if power_menu.open {
+                            power_dirty = power_dirty.max(2);
+                        } else if paused {
+                            pause_dirty = pause_dirty.max(2);
+                        } else {
+                            overlay_dirty = true;
+                        }
+                        let led = flux_led::LedClient::from_env();
+                        led.brightness(state.user_prefs.effective_led_brightness().max(2));
+                        led.mode("red");
+                    }
+                    super::sysinfo::LowBatteryAction::CriticalPoweroff(pct) => {
+                        eprintln!(
+                            "FluxUI ingame: critical low battery ({pct}%), auto-saving and powering off"
+                        );
+                        auto_save_resume_state_on_exit(
+                            core,
+                            state,
+                            &resume_state_path,
+                            &sram_path,
+                            &saves_root,
+                            &platform.id,
+                            &game.rom_path,
+                        );
+                        if !state.netplay.guardrails().guest_sram_write_blocked {
+                            let _ = core.save_sram(&sram_path);
+                        }
+                        let _ = std::process::Command::new("sync").status();
+                        let _ = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff");
+                        persist_sram_and_finish(core, audio, state, &sram_path);
+                        return Ok(InGameExit::ShutdownKeepResume);
+                    }
+                }
+            }
+
             let (joy, actions, sys_btns) = sdl.poll_ingame(&mut axis_state);
 
             // System termination signal (SIGTERM -> SDL_QUIT): persist saves and exit cleanly
@@ -1570,7 +1650,7 @@ pub fn run_ingame_loop_with_prewarm(
 
             // Short-press Power enters S3 deep sleep directly (unless Power menu is open).
             if actions.contains(&InputAction::PowerButton) && !power_menu.open {
-                run_ingame_sleep(
+                if run_ingame_sleep(
                     sdl,
                     audio,
                     state,
@@ -1583,7 +1663,24 @@ pub fn run_ingame_loop_with_prewarm(
                     &mut axis_state,
                     paused,
                     session.fast_forward,
-                );
+                ) {
+                    auto_save_resume_state_on_exit(
+                        core,
+                        state,
+                        &resume_state_path,
+                        &sram_path,
+                        &saves_root,
+                        &platform.id,
+                        &game.rom_path,
+                    );
+                    if !state.netplay.guardrails().guest_sram_write_blocked {
+                        let _ = core.save_sram(&sram_path);
+                    }
+                    let _ = std::process::Command::new("sync").status();
+                    let _ = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff");
+                    persist_sram_and_finish(core, audio, state, &sram_path);
+                    return Ok(InGameExit::ShutdownKeepResume);
+                }
                 let (w_joy, _, w_sys) = sdl.poll_ingame(&mut axis_state);
                 hotkeys.reset_with_held(w_joy, w_sys);
                 next_frame = Instant::now();
@@ -1710,7 +1807,7 @@ pub fn run_ingame_loop_with_prewarm(
                                 }
                                 PowerAction::Sleep => {
                                     power_menu.close();
-                                    run_ingame_sleep(
+                                    if run_ingame_sleep(
                                         sdl,
                                         audio,
                                         state,
@@ -1723,7 +1820,24 @@ pub fn run_ingame_loop_with_prewarm(
                                         &mut axis_state,
                                         paused,
                                         session.fast_forward,
-                                    );
+                                    ) {
+                                        auto_save_resume_state_on_exit(
+                                            core,
+                                            state,
+                                            &resume_state_path,
+                                            &sram_path,
+                                            &saves_root,
+                                            &platform.id,
+                                            &game.rom_path,
+                                        );
+                                        if !state.netplay.guardrails().guest_sram_write_blocked {
+                                            let _ = core.save_sram(&sram_path);
+                                        }
+                                        let _ = std::process::Command::new("sync").status();
+                                        let _ = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff");
+                                        persist_sram_and_finish(core, audio, state, &sram_path);
+                                        return Ok(InGameExit::ShutdownKeepResume);
+                                    }
                                     let (w_joy, _, w_sys) = sdl.poll_ingame(&mut axis_state);
                                     hotkeys.reset_with_held(w_joy, w_sys);
                                     next_frame = Instant::now();
@@ -4144,6 +4258,23 @@ pub fn persist_sram_for_suspended(suspended: &SuspendedSession) {
     if let Err(err) = suspended.core.save_sram(&sram_path) {
         eprintln!("FluxUI libretro: failed to save SRAM before dropping suspended session: {err}");
     }
+}
+
+pub fn persist_resume_for_suspended(suspended: &SuspendedSession, state: &mut AppState) {
+    let saves_root = saves_root_dir();
+    let (sram_path, _) =
+        rom_save_paths(&saves_root, &suspended.platform.id, &suspended.game.rom_path);
+    let resume_path =
+        rom_resume_state_path(&saves_root, &suspended.platform.id, &suspended.game.rom_path);
+    auto_save_resume_state_on_exit(
+        &suspended.core,
+        state,
+        &resume_path,
+        &sram_path,
+        &saves_root,
+        &suspended.platform.id,
+        &suspended.game.rom_path,
+    );
 }
 
 fn auto_save_resume_state_on_exit(

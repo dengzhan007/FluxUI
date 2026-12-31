@@ -207,6 +207,7 @@ pub enum SysMenuItem {
     PowerProfile,
     FanMode,
     AutoSleep,
+    SleepToPoweroff,
     LedSubmenu,
     ModsManager,
     RescanLibrary,
@@ -271,6 +272,7 @@ impl SysMenuItem {
             Self::PowerProfile => "性能模式",
             Self::FanMode => "风扇模式",
             Self::AutoSleep => "自动息屏",
+            Self::SleepToPoweroff => "休眠转关机",
             Self::LedSubmenu => "摇杆灯效",
             Self::ModsManager => "Mod 与扩展包",
             Self::RescanLibrary => "重新扫描游戏库",
@@ -374,6 +376,7 @@ impl SysMenuItem {
                 Self::PowerProfile,
                 Self::FanMode,
                 Self::AutoSleep,
+                Self::SleepToPoweroff,
                 Self::LedSubmenu,
                 Self::ModsManager,
                 Self::RescanLibrary,
@@ -777,7 +780,7 @@ mod tests {
         m.open_menu();
         m.category_idx = SysCategory::System.index();
         m.enter_selected_category();
-        m.item_idx = 3; // LedSubmenu
+        m.item_idx = 4; // LedSubmenu
         m.item_scroll = 1;
 
         m.enter_sub_page(SysSubPage::Led);
@@ -794,7 +797,7 @@ mod tests {
         assert!(!m.go_back());
         assert_eq!(m.sub_page, None);
         assert_eq!(m.active_category, Some(SysCategory::System));
-        assert_eq!(m.item_idx, 3);
+        assert_eq!(m.item_idx, 4);
         assert_eq!(m.item_scroll, 1);
 
         // Second B pops Level-2 -> Level-1

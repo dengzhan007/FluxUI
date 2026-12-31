@@ -4677,7 +4677,10 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_rect(cx + 1, cy + 3, 4, 2, color);
             canvas.fill_rect(cx + 3, cy - 3, 2, 6, with_alpha(color, 180));
         }
-        SysMenuItem::PowerProfile | SysMenuItem::FanMode | SysMenuItem::AutoSleep => {
+        SysMenuItem::PowerProfile
+        | SysMenuItem::FanMode
+        | SysMenuItem::AutoSleep
+        | SysMenuItem::SleepToPoweroff => {
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_rect(cx - 1, cy - 8, 2, 6, color);
         }
@@ -5189,6 +5192,7 @@ fn sys_item_value_label(
         SysMenuItem::PowerProfile => format!("◀  {}  ▶", state.global_perf_display_label()),
         SysMenuItem::FanMode => format!("◀  {}  ▶", state.global_fan_mode_label()),
         SysMenuItem::AutoSleep => format!("◀  {}  ▶", state.sleep_timeout_label()),
+        SysMenuItem::SleepToPoweroff => format!("◀  {}  ▶", state.sleep_to_poweroff_label()),
         SysMenuItem::LedSubmenu => {
             if state.user_prefs.led_enabled {
                 format!(

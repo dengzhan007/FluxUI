@@ -36,8 +36,9 @@ use flux_mod::{
 use flux_web::{NetServicesManager, WebConfig, WebServerContext, spawn_server};
 use guide::GuideReaderState;
 use ingame::{
-    InGameExit, InGameSessionState, SuspendedSession, persist_sram_for_suspended,
-    prewarm_direct_core, rom_resume_state_path, run_ingame_loop, run_ingame_loop_with_prewarm,
+    InGameExit, InGameSessionState, SuspendedSession, persist_resume_for_suspended,
+    persist_sram_for_suspended, prewarm_direct_core, rom_resume_state_path, run_ingame_loop,
+    run_ingame_loop_with_prewarm,
     saves_root_dir, try_load_direct_core_with_hw_scale_and_bios,
 };
 use launch_fx::{
@@ -65,8 +66,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{
-    BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command,
-    request_usb_storage_next_boot,
+    BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, LowBatteryAction, LowBatteryGuard, SystemStatus,
+    exec_power_command, request_usb_storage_next_boot,
 };
 
 /// Cloud save sync is strictly manual (triggered by long-press Y, START modal, or Web UI),
@@ -326,6 +327,46 @@ pub(crate) fn should_wake_on_power_unplug(
     false
 }
 
+fn execute_safe_menu_poweroff(
+    state: &mut AppState,
+    suspended_session: &mut Option<SuspendedSession>,
+    audio: &mut AudioEngine,
+    sdl_slot: &mut Option<SdlVideo>,
+    reason: &str,
+) {
+    eprintln!("FluxUI safe poweroff ({reason}): persisting state and syncing");
+    state.remember_nav_state();
+    state.flush_nav_prefs_if_due(Instant::now(), true);
+    let mut kept_fast_resume = false;
+    if let Some(old) = suspended_session.take() {
+        persist_sram_for_suspended(&old);
+        if state.user_prefs.effective_auto_save_state(&old.platform.id) {
+            persist_resume_for_suspended(&old, state);
+        }
+        if state.user_prefs.fast_resume {
+            let _ = flux_core::save_fast_resume(
+                &default_fast_resume_dir(),
+                &FastResumeEntry::new(&old.platform.id, &old.game.rom_path, &old.game.title, "direct"),
+            );
+            kept_fast_resume = true;
+        }
+        drop(old);
+        state.suspended_game = None;
+    }
+    if !kept_fast_resume {
+        clear_fast_resume(&default_fast_resume_dir());
+    }
+    audio.pause_and_release();
+    hwctrl::reset_panel_refresh();
+    drop(sdl_slot.take());
+    let _ = std::process::Command::new("sync").status();
+    if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
+        eprintln!("FluxUI safe poweroff error ({reason}): {err}");
+    }
+}
+
+/// Returns `true` when RTC wakealarm expired after `sleep_to_poweroff_mins` on battery,
+/// indicating the caller should immediately run `execute_safe_menu_poweroff` without waking the panel.
 #[allow(clippy::too_many_arguments)]
 fn enter_menu_sleep(
     state: &mut AppState,
@@ -337,7 +378,7 @@ fn enter_menu_sleep(
     axis_state: &mut (i8, i8),
     dirty_frames: &mut u8,
     allow_deep_sleep: bool,
-) {
+) -> bool {
     if let Some(sess) = suspended_session {
         persist_sram_for_suspended(sess);
     }
@@ -356,15 +397,32 @@ fn enter_menu_sleep(
         );
         led.set_soft_sleep_indicator();
         state.sleeping = true;
-        return;
+        return false;
     }
 
     led.brightness(0);
     std::thread::sleep(std::time::Duration::from_millis(250));
     let _ = sdl.poll_actions(axis_state);
 
+    let poweroff_mins = state.user_prefs.sleep_to_poweroff_mins;
+    let wake_target = if poweroff_mins > 0 {
+        hwctrl::arm_rtc_wakealarm(u64::from(poweroff_mins) * 60)
+    } else {
+        None
+    };
+
     match hwctrl::enter_s3_mem_sleep() {
         Ok(()) => {
+            let expired = wake_target.is_some_and(hwctrl::did_rtc_wakealarm_expire);
+            if wake_target.is_some() {
+                hwctrl::clear_rtc_wakealarm();
+            }
+            if expired && !hwctrl::is_external_power_or_charging() {
+                eprintln!(
+                    "FluxUI sleep: RTC wakealarm expired after {poweroff_mins} min, triggering safe poweroff"
+                );
+                return true;
+            }
             std::thread::sleep(std::time::Duration::from_millis(180));
             let _ = sdl.poll_actions(axis_state);
             let _ = sdl.poll_actions(axis_state);
@@ -388,11 +446,16 @@ fn enter_menu_sleep(
             audio.resume();
             sync_theme_bgm(state, audio);
             *dirty_frames = 2;
+            false
         }
         Err(err) => {
+            if wake_target.is_some() {
+                hwctrl::clear_rtc_wakealarm();
+            }
             eprintln!("FluxUI sleep: S3 mem sleep unavailable ({err}), falling back to soft sleep");
             led.set_soft_sleep_indicator();
             state.sleeping = true;
+            false
         }
     }
 }
@@ -966,6 +1029,8 @@ pub fn run_ui(
     let mut was_led_preview_locked = false;
     let mut post_exit_diag: Option<(Instant, bool)> = None;
     let mut fast_swap_streak: u8 = 0;
+    let mut sleep_entered_at: Option<Instant> = None;
+    let mut low_battery_guard = LowBatteryGuard::new();
     loop {
         if state.sleeping {
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
@@ -980,10 +1045,24 @@ pub fn run_ui(
                 >= std::time::Duration::from_millis(250)
             {
                 last_sleep_power_poll = Instant::now();
-                should_wake_on_power_unplug(
-                    &mut sleep_was_on_external_power,
-                    hwctrl::is_external_power_or_charging(),
-                )
+                let ext_now = hwctrl::is_external_power_or_charging();
+                let poweroff_mins = state.user_prefs.sleep_to_poweroff_mins;
+                if poweroff_mins > 0
+                    && !ext_now
+                    && sleep_entered_at.is_some_and(|t| {
+                        t.elapsed() >= std::time::Duration::from_secs(u64::from(poweroff_mins) * 60)
+                    })
+                {
+                    execute_safe_menu_poweroff(
+                        &mut state,
+                        &mut suspended_session,
+                        &mut audio,
+                        &mut sdl_slot,
+                        "soft_sleep_timeout",
+                    );
+                    return Ok(());
+                }
+                should_wake_on_power_unplug(&mut sleep_was_on_external_power, ext_now)
             } else {
                 false
             };
@@ -1006,6 +1085,7 @@ pub fn run_ui(
                     );
                 }
                 state.sleeping = false;
+                sleep_entered_at = None;
                 sleep_was_on_external_power = false;
                 state.last_activity = Instant::now();
                 hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
@@ -1169,6 +1249,25 @@ pub fn run_ui(
 
         if sys_poller.apply_pending(&mut sys) {
             dirty_frames = dirty_frames.max(2);
+            match low_battery_guard.update(sys.battery_pct, sys.charging) {
+                LowBatteryAction::None => {}
+                LowBatteryAction::Warn(pct) => {
+                    state.set_toast(format!("电量低 ({pct}%)，请及时充电"));
+                    led.brightness(state.user_prefs.effective_led_brightness().max(2));
+                    led.mode("red");
+                }
+                LowBatteryAction::CriticalPoweroff(pct) => {
+                    state.set_toast(format!("电量极低 ({pct}%)，正在安全关机..."));
+                    execute_safe_menu_poweroff(
+                        &mut state,
+                        &mut suspended_session,
+                        &mut audio,
+                        &mut sdl_slot,
+                        "low_battery_menu",
+                    );
+                    return Ok(());
+                }
+            }
         }
         let next_web_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
         if state.web_listen_addr != next_web_addr {
@@ -1624,7 +1723,7 @@ pub fn run_ui(
         {
             state.flush_nav_prefs_if_due(Instant::now(), true);
             let allow_deep_sleep = !hwctrl::is_external_power_or_charging();
-            enter_menu_sleep(
+            if enter_menu_sleep(
                 &mut state,
                 sdl_slot.as_mut().unwrap(),
                 &mut audio,
@@ -1634,10 +1733,20 @@ pub fn run_ui(
                 &mut axis_state,
                 &mut dirty_frames,
                 allow_deep_sleep,
-            );
+            ) {
+                execute_safe_menu_poweroff(
+                    &mut state,
+                    &mut suspended_session,
+                    &mut audio,
+                    &mut sdl_slot,
+                    "rtc_sleep_timeout_idle",
+                );
+                return Ok(());
+            }
             menu_perf_ctx = None;
             menu_anim_hold_until = None;
             if state.sleeping {
+                sleep_entered_at = Some(Instant::now());
                 sleep_was_on_external_power =
                     !allow_deep_sleep || hwctrl::is_external_power_or_charging();
                 last_sleep_power_poll = Instant::now();
@@ -1669,7 +1778,7 @@ pub fn run_ui(
                 }
                 InputAction::PowerButton => {
                     let allow_deep_sleep = !hwctrl::is_external_power_or_charging();
-                    enter_menu_sleep(
+                    if enter_menu_sleep(
                         &mut state,
                         sdl_slot.as_mut().unwrap(),
                         &mut audio,
@@ -1679,10 +1788,20 @@ pub fn run_ui(
                         &mut axis_state,
                         &mut dirty_frames,
                         allow_deep_sleep,
-                    );
+                    ) {
+                        execute_safe_menu_poweroff(
+                            &mut state,
+                            &mut suspended_session,
+                            &mut audio,
+                            &mut sdl_slot,
+                            "rtc_sleep_timeout_power_btn",
+                        );
+                        return Ok(());
+                    }
                     menu_perf_ctx = None;
                     menu_anim_hold_until = None;
                     if state.sleeping {
+                        sleep_entered_at = Some(Instant::now());
                         sleep_was_on_external_power =
                             !allow_deep_sleep || hwctrl::is_external_power_or_charging();
                         last_sleep_power_poll = Instant::now();
@@ -1810,7 +1929,7 @@ pub fn run_ui(
                             }
                             PowerAction::Sleep => {
                                 let allow_deep_sleep = !hwctrl::is_external_power_or_charging();
-                                enter_menu_sleep(
+                                if enter_menu_sleep(
                                     &mut state,
                                     sdl_slot.as_mut().unwrap(),
                                     &mut audio,
@@ -1820,10 +1939,20 @@ pub fn run_ui(
                                     &mut axis_state,
                                     &mut dirty_frames,
                                     allow_deep_sleep,
-                                );
+                                ) {
+                                    execute_safe_menu_poweroff(
+                                        &mut state,
+                                        &mut suspended_session,
+                                        &mut audio,
+                                        &mut sdl_slot,
+                                        "rtc_sleep_timeout_power_menu",
+                                    );
+                                    return Ok(());
+                                }
                                 menu_perf_ctx = None;
                                 menu_anim_hold_until = None;
                                 if state.sleeping {
+                                    sleep_entered_at = Some(Instant::now());
                                     sleep_was_on_external_power =
                                         !allow_deep_sleep || hwctrl::is_external_power_or_charging();
                                     last_sleep_power_poll = Instant::now();
@@ -3144,6 +3273,10 @@ pub fn run_ui(
                                     state.cycle_sleep_timeout(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::SleepToPoweroff => {
+                                    state.cycle_sleep_to_poweroff(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                }
                                 SysMenuItem::LedSubmenu
                                     if matches!(action, InputAction::Confirm | InputAction::Right) =>
                                 {
@@ -3688,9 +3821,15 @@ pub fn run_ui(
                             &mut sess.session,
                         );
                         let play_secs = play_start.elapsed().as_secs();
-                        if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                        if matches!(
+                            run_res,
+                            Ok(InGameExit::Shutdown | InGameExit::ShutdownKeepResume)
+                        ) {
                             state.remember_nav_state();
-                            clear_fast_resume(&default_fast_resume_dir());
+                            state.flush_nav_prefs_if_due(Instant::now(), true);
+                            if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                                clear_fast_resume(&default_fast_resume_dir());
+                            }
                             drop(sess);
                             audio.pause_and_release();
                             drop(sdl_slot.take());
@@ -3877,9 +4016,15 @@ fn launch_or_resume_row(
                 &mut sess.session,
             );
             let play_secs = play_start.elapsed().as_secs();
-            if matches!(run_res, Ok(InGameExit::Shutdown)) {
+            if matches!(
+                run_res,
+                Ok(InGameExit::Shutdown | InGameExit::ShutdownKeepResume)
+            ) {
                 state.remember_nav_state();
-                clear_fast_resume(&default_fast_resume_dir());
+                state.flush_nav_prefs_if_due(Instant::now(), true);
+                if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                    clear_fast_resume(&default_fast_resume_dir());
+                }
                 drop(sess);
                 audio.pause_and_release();
                 drop(sdl_slot.take());
@@ -4631,9 +4776,15 @@ fn launch_game_now_opts(
                     prewarmed,
                 );
                 let play_secs = play_start.elapsed().as_secs();
-                if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                if matches!(
+                    run_res,
+                    Ok(InGameExit::Shutdown | InGameExit::ShutdownKeepResume)
+                ) {
                     state.remember_nav_state();
-                    clear_fast_resume(&default_fast_resume_dir());
+                    state.flush_nav_prefs_if_due(Instant::now(), true);
+                    if matches!(run_res, Ok(InGameExit::Shutdown)) {
+                        clear_fast_resume(&default_fast_resume_dir());
+                    }
                     drop(sess);
                     audio.pause_and_release();
                     drop(sdl_slot.take());
@@ -5137,7 +5288,7 @@ fn finish_ingame_return(
             });
             *suspended_slot = Some(sess);
         }
-        Ok(InGameExit::Exited | InGameExit::Shutdown) => {
+        Ok(InGameExit::Exited | InGameExit::Shutdown | InGameExit::ShutdownKeepResume) => {
             drop(sess);
             *suspended_slot = None;
             state.suspended_game = None;
