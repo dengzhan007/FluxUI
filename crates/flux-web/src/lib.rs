@@ -2038,7 +2038,7 @@ fn handle_request(
             Err(e) => err_response(400, e),
         },
         (Method::Get, "/api/backup/export") => {
-            let include_states = query_param(raw_url, "include_states")
+            let include_states = query_param(&raw_url, "include_states")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             let cfg_dir = config_dir_of(ctx);
