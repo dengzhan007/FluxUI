@@ -68,7 +68,21 @@ fn hotkey_studio_html_rendered() -> String {
         .filter(|b| !b.is_ascii_whitespace())
         .map(|b| b as char)
         .collect();
-    HOTKEY_STUDIO_HTML.replace("__POCKET_AIS_DUAL_B64__", &b64)
+    if HOTKEY_STUDIO_HTML.contains("__POCKET_AIS_DUAL_B64__") {
+        return HOTKEY_STUDIO_HTML.replace("__POCKET_AIS_DUAL_B64__", &b64);
+    }
+    const PREFIX: &str = "const POCKET_AIS_DUAL_WEBP = 'data:image/webp;base64,";
+    if let Some(start) = HOTKEY_STUDIO_HTML.find(PREFIX) {
+        let val_start = start + PREFIX.len();
+        if let Some(rel_end) = HOTKEY_STUDIO_HTML[val_start..].find("';") {
+            let mut out = String::with_capacity(HOTKEY_STUDIO_HTML.len() + 64);
+            out.push_str(&HOTKEY_STUDIO_HTML[..val_start]);
+            out.push_str(&b64);
+            out.push_str(&HOTKEY_STUDIO_HTML[val_start + rel_end..]);
+            return out;
+        }
+    }
+    HOTKEY_STUDIO_HTML.to_string()
 }
 
 fn serve_index_html() -> String {
