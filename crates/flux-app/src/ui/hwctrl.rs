@@ -1331,6 +1331,85 @@ pub fn read_gpu_freq_info() -> (String, Option<u32>) {
     read_gpu_freq_info_in(&devfreq_root())
 }
 
+/// USB-C OTG / gadget role mode (P1-6). Always resets to `Adb` on reboot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsbOtgMode {
+    #[default]
+    Adb,
+    Ums,
+    Host,
+}
+
+impl UsbOtgMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adb => "adb",
+            Self::Ums => "ums",
+            Self::Host => "host",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ums" | "storage" => Self::Ums,
+            "host" | "otg" => Self::Host,
+            _ => Self::Adb,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Adb => "充电与 ADB",
+            Self::Ums => "独占 UMS",
+            Self::Host => "OTG 主机",
+        }
+    }
+
+    pub fn cycle(self, dir: i8) -> Self {
+        const ORDER: [UsbOtgMode; 3] = [UsbOtgMode::Adb, UsbOtgMode::Ums, UsbOtgMode::Host];
+        let idx = ORDER.iter().position(|&m| m == self).unwrap_or(0) as i32;
+        let next = (idx + if dir < 0 { -1 } else { 1 }).rem_euclid(ORDER.len() as i32) as usize;
+        ORDER[next]
+    }
+}
+
+pub const USB_ROLE_BIN: &str = "/usr/sbin/baseos-usb-role";
+pub const USB_ROLE_STATE_FILE: &str = "/run/usb-role-mode";
+
+pub fn read_usb_otg_mode() -> UsbOtgMode {
+    if let Ok(raw) = fs::read_to_string(USB_ROLE_STATE_FILE) {
+        return UsbOtgMode::from_str_lossy(&raw);
+    }
+    if Path::new(USB_ROLE_BIN).exists() {
+        if let Ok(out) = std::process::Command::new(USB_ROLE_BIN).arg("status").output() {
+            if out.status.success() {
+                return UsbOtgMode::from_str_lossy(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+    UsbOtgMode::Adb
+}
+
+pub fn apply_usb_otg_mode(mode: UsbOtgMode) -> Result<(), String> {
+    if !Path::new(USB_ROLE_BIN).exists() {
+        return Err("未检测到 /usr/sbin/baseos-usb-role".to_string());
+    }
+    let out = std::process::Command::new(USB_ROLE_BIN)
+        .args(["set", mode.as_str()])
+        .output()
+        .map_err(|e| format!("执行 USB 角色切换失败: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err(format!("切换至 {} 失败", mode.label()))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
