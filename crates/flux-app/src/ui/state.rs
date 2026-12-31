@@ -1140,6 +1140,7 @@ pub struct AppState {
     pub cloud_config: flux_cloud::CloudSyncConfig,
     pub y_hold_progress: f32,
     pub info_modal: Option<(String, Vec<String>)>,
+    pub about_scroll: usize,
     pub emmc_hook_modal: Option<EmmcHookModalState>,
     pub trigger_test_modal: Option<crate::sdl2::evdev::TriggerTelemetry>,
     pub bios_alert_modal: Option<BiosAlertModalState>,
@@ -1184,6 +1185,9 @@ pub struct AppState {
     pub animated_bg_frame: usize,
     pub dynamic_bg_epoch: Instant,
     pub dynamic_bg_last_tick: Instant,
+    /// Monotonic clamped-dt shader clock so boot init / sleep / I/O stalls never jump `u_time`.
+    pub dynamic_bg_time_secs: std::cell::Cell<f64>,
+    pub dynamic_bg_last_sample: std::cell::Cell<Option<Instant>>,
     pub bg_cache: Vec<BgCache>,
     /// Cached main-UI framebuffer snapshot reused while a modal overlay is open (`(key, alpha_mode, pixels)`).
     pub modal_backdrop: Option<(u64, bool, Vec<u32>)>,
@@ -1457,6 +1461,7 @@ impl AppState {
             cloud_config,
             y_hold_progress: 0.0,
             info_modal: None,
+            about_scroll: 0,
             emmc_hook_modal: None,
             trigger_test_modal: None,
             bios_alert_modal: None,
@@ -1498,6 +1503,8 @@ impl AppState {
             animated_bg_frame: 0,
             dynamic_bg_epoch: Instant::now(),
             dynamic_bg_last_tick: Instant::now(),
+            dynamic_bg_time_secs: std::cell::Cell::new(0.0),
+            dynamic_bg_last_sample: std::cell::Cell::new(None),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             modal_backdrop: None,
             sys_menu_chrome: None,
@@ -1767,6 +1774,7 @@ impl AppState {
             cloud_config,
             y_hold_progress: 0.0,
             info_modal: None,
+            about_scroll: 0,
             emmc_hook_modal: None,
             trigger_test_modal: None,
             bios_alert_modal: None,
@@ -1808,6 +1816,8 @@ impl AppState {
             animated_bg_frame: 0,
             dynamic_bg_epoch: Instant::now(),
             dynamic_bg_last_tick: Instant::now(),
+            dynamic_bg_time_secs: std::cell::Cell::new(0.0),
+            dynamic_bg_last_sample: std::cell::Cell::new(None),
             bg_cache: Vec::with_capacity(Self::BG_CACHE_MAX_SLOTS),
             modal_backdrop: None,
             sys_menu_chrome: None,
@@ -3405,6 +3415,8 @@ impl AppState {
         let now = Instant::now();
         self.dynamic_bg_epoch = now;
         self.dynamic_bg_last_tick = now;
+        self.dynamic_bg_time_secs.set(0.0);
+        self.dynamic_bg_last_sample.set(None);
     }
 
     /// Resolve the active GPU dynamic background shader preset:
@@ -3487,12 +3499,22 @@ impl AppState {
             AnimationSpeed::Full => 1.0,
         };
         const DYNAMIC_BG_TIME_WRAP_SECS: f64 = 3600.0;
-        let elapsed = (now
-            .saturating_duration_since(self.dynamic_bg_epoch)
-            .as_secs_f64()
-            * bg.effective_speed() as f64
-            * speed_mul as f64)
-            .rem_euclid(DYNAMIC_BG_TIME_WRAP_SECS) as f32;
+        // Clamp per-frame delta to 50ms (~3 frames) so post-boot init stalls, shader compile,
+        // or sleep/wake pauses resume smoothly from the exact frozen frame with zero jump.
+        const DYNAMIC_BG_MAX_FRAME_DT_SECS: f64 = 0.05;
+        let dt = match self.dynamic_bg_last_sample.get() {
+            Some(prev) => now
+                .saturating_duration_since(prev)
+                .as_secs_f64()
+                .min(DYNAMIC_BG_MAX_FRAME_DT_SECS),
+            None => 0.0,
+        };
+        let next_time = (self.dynamic_bg_time_secs.get()
+            + dt * bg.effective_speed() as f64 * speed_mul as f64)
+            .rem_euclid(DYNAMIC_BG_TIME_WRAP_SECS);
+        self.dynamic_bg_time_secs.set(next_time);
+        self.dynamic_bg_last_sample.set(Some(now));
+        let elapsed = next_time as f32;
         crate::sdl2::DynamicBgUniforms {
             preset: shader.as_uniform_id(),
             time_secs: elapsed,
@@ -4523,6 +4545,8 @@ impl AppState {
             let now = Instant::now();
             self.dynamic_bg_epoch = now;
             self.dynamic_bg_last_tick = now;
+            self.dynamic_bg_time_secs.set(0.0);
+            self.dynamic_bg_last_sample.set(None);
         } else if next_idx == static_builtin_idx {
             self.user_prefs.dynamic_bg_shader = Some(flux_mod::BgShaderPreset::None);
             self.user_prefs.wallpaper = None;
@@ -6172,10 +6196,23 @@ mod tests {
         state.themes[state.theme_idx].scheme.background.fps = Some(20);
         state.themes[state.theme_idx].scheme.anim_speed = AnimationSpeed::Full;
         assert!(state.has_active_dynamic_bg_shader());
-        let u = state.dynamic_bg_uniforms(t0 + Duration::from_millis(500));
-        assert_eq!(u.preset, 4);
-        assert!(u.is_active());
-        assert!(u.time_secs > 0.4);
+        state.dynamic_bg_time_secs.set(0.0);
+        state.dynamic_bg_last_sample.set(None);
+        let u0 = state.dynamic_bg_uniforms(t0);
+        assert_eq!(u0.preset, 4);
+        assert!(u0.is_active());
+        assert_eq!(u0.time_secs, 0.0);
+        // Normal frame step advances smoothly.
+        let u1 = state.dynamic_bg_uniforms(t0 + Duration::from_millis(30));
+        assert!(u1.time_secs > 0.02 && u1.time_secs < 0.04, "u1={}", u1.time_secs);
+        // Long boot/init stall (2s) is clamped to <= 50ms so wallpaper never jumps.
+        let u2 = state.dynamic_bg_uniforms(t0 + Duration::from_secs(2));
+        assert!(
+            u2.time_secs - u1.time_secs <= 0.055,
+            "stall jump detected: {} -> {}",
+            u1.time_secs,
+            u2.time_secs
+        );
         assert!(!state.tick_dynamic_bg(t0 + Duration::from_millis(20)));
         assert!(state.tick_dynamic_bg(t0 + Duration::from_millis(60)));
 
