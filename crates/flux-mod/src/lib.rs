@@ -2343,6 +2343,10 @@ fn default_sleep_to_poweroff_mins() -> u32 {
     60
 }
 
+fn default_stick_deadzone_pct() -> u8 {
+    8
+}
+
 /// Pocket AIS hardware joystick LED effect style (driven by MCU via `baseos-ledd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -2820,6 +2824,21 @@ pub struct UserPrefs {
     pub sleep_timeout_secs: u32,
     #[serde(default = "default_sleep_to_poweroff_mins")]
     pub sleep_to_poweroff_mins: u32,
+    /// Auto-increment instant save slot (0..9) after each save (P1-3, default OFF).
+    #[serde(default)]
+    pub auto_increment_save_slot: bool,
+    /// Analog stick circular/axis deadzone percentage (0..=25, default 8%, P1-4).
+    #[serde(default = "default_stick_deadzone_pct")]
+    pub stick_deadzone_pct: u8,
+    /// Analog stick center calibration offsets in normalized -32767..32767 units (P1-4).
+    #[serde(default)]
+    pub stick_cal_lx: i16,
+    #[serde(default)]
+    pub stick_cal_ly: i16,
+    #[serde(default)]
+    pub stick_cal_rx: i16,
+    #[serde(default)]
+    pub stick_cal_ry: i16,
     #[serde(default = "default_enabled")]
     pub led_enabled: bool,
     #[serde(default)]
@@ -2944,6 +2963,12 @@ impl Default for UserPrefs {
             brightness_pct: None,
             sleep_timeout_secs: 180,
             sleep_to_poweroff_mins: 60,
+            auto_increment_save_slot: false,
+            stick_deadzone_pct: 8,
+            stick_cal_lx: 0,
+            stick_cal_ly: 0,
+            stick_cal_rx: 0,
+            stick_cal_ry: 0,
             led_enabled: true,
             led_off_in_game: false,
             led_brightness: 3,
