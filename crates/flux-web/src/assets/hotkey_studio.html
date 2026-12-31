@@ -1,0 +1,1027 @@
+<style>
+/* FluxOS Web Hotkey Studio (Pocket AIS Interactive Keymapper) */
+.hks-shell{display:flex;flex-direction:column;gap:16px}
+.hks-topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 16px;background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-lg);box-shadow:var(--shadow)}
+.hks-preset-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hks-preset-btn{padding:6px 12px;font-size:12.5px;border-radius:999px;border:1px solid var(--hairline-strong);background:var(--surface);color:var(--text-subtle);cursor:pointer;transition:var(--transition)}
+.hks-preset-btn:hover{border-color:var(--accent);color:var(--text)}
+.hks-preset-btn.active{background:rgba(var(--accent-rgb),0.16);border-color:var(--accent);color:var(--text)}
+.hks-actions-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hks-grid{display:grid;grid-template-columns:minmax(290px,370px) minmax(0,1fr);gap:16px;align-items:start}
+@media (max-width:1020px){.hks-grid{grid-template-columns:1fr}}
+.hks-pad-card{position:sticky;top:76px;background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-lg);padding:16px;box-shadow:var(--shadow)}
+@media (max-width:1020px){.hks-pad-card{position:static}}
+.hks-svg-wrap{background:radial-gradient(circle at 50% 35%,rgba(var(--accent-rgb),0.09),transparent 72%),var(--surface);border:1px solid var(--hairline);border-radius:var(--radius-md);padding:12px 10px 8px;margin-top:10px}
+.hks-svg{width:100%;height:auto;display:block;user-select:none}
+.hks-svg .pad-btn{cursor:pointer;transition:140ms ease}
+.hks-svg .pad-btn .btn-shape{fill:var(--card);stroke:var(--hairline-strong);stroke-width:1.6;transition:140ms ease}
+.hks-svg .pad-btn .btn-lbl{fill:var(--text-subtle);font-family:var(--font-mono);font-size:9.5px;font-weight:700;pointer-events:none;text-anchor:middle;dominant-baseline:central}
+.hks-svg .pad-btn.is-mod .btn-shape{stroke:rgba(var(--accent-rgb),0.75);fill:rgba(var(--accent-rgb),0.13)}
+.hks-svg .pad-btn.is-mod .btn-lbl{fill:var(--accent)}
+.hks-svg .pad-btn.is-bound .btn-shape{stroke:rgba(255,255,255,0.28)}
+.hks-svg .pad-btn:hover .btn-shape,.hks-svg .pad-btn.is-hot .btn-shape{fill:var(--accent);stroke:var(--accent);filter:drop-shadow(0 0 6px rgba(var(--accent-rgb),0.65))}
+.hks-svg .pad-btn:hover .btn-lbl,.hks-svg .pad-btn.is-hot .btn-lbl{fill:var(--btn-ink)}
+.hks-svg .pad-btn.is-conflict .btn-shape{stroke:var(--warn);stroke-width:2.2}
+.hks-inspector{margin-top:10px;padding:10px 12px;background:var(--surface);border:1px solid var(--hairline);border-radius:var(--radius-sm);font-size:12px;min-height:54px}
+.hks-insp-title{font-weight:650;color:var(--text);display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px}
+.hks-insp-chips{display:flex;flex-wrap:wrap;gap:6px}
+.hks-insp-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:var(--card);border:1px solid var(--hairline-strong);color:var(--text);font-size:11.5px;cursor:pointer;transition:var(--transition)}
+.hks-insp-chip:hover{border-color:var(--accent);color:var(--accent)}
+.hks-mod-bar{margin-top:12px;padding-top:12px;border-top:1px solid var(--hairline)}
+.hks-mod-pills{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.hks-mod-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:7px;border:1px solid var(--hairline-strong);background:var(--surface);color:var(--text-subtle);font-family:var(--font-mono);font-size:11.5px;font-weight:650;cursor:pointer;transition:var(--transition)}
+.hks-mod-pill.active{background:rgba(var(--accent-rgb),0.18);border-color:var(--accent);color:var(--text)}
+.hks-adv{margin-top:12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--surface);overflow:hidden}
+.hks-adv summary{padding:9px 12px;font-size:12.5px;font-weight:600;color:var(--text-subtle);cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between}
+.hks-adv summary::-webkit-details-marker{display:none}
+.hks-adv[open] summary{border-bottom:1px solid var(--hairline);color:var(--text)}
+.hks-adv-body{padding:12px;display:flex;flex-direction:column;gap:12px}
+.hks-groups{display:flex;flex-direction:column;gap:14px}
+.hks-group-card{background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-lg);padding:14px 16px;box-shadow:var(--shadow)}
+.hks-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.hks-group-title{font-size:14px;font-weight:700;display:flex;align-items:center;gap:8px}
+.hks-group-count{font-family:var(--font-mono);font-size:11px;color:var(--text-muted)}
+.hks-rows{display:flex;flex-direction:column;gap:6px}
+.hks-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:var(--radius-md);background:var(--surface);border:1px solid var(--hairline);cursor:pointer;transition:var(--transition)}
+.hks-row:hover,.hks-row.is-hot{border-color:var(--accent);background:color-mix(in srgb,var(--surface) 84%,var(--accent) 16%)}
+.hks-row.is-conflict{border-color:rgba(245,158,11,0.55)}
+.hks-row-left{min-width:0;display:flex;flex-direction:column;gap:2px}
+.hks-row-name{font-size:13.5px;font-weight:650;color:var(--text);display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.hks-row-desc{font-size:11.5px;color:var(--text-muted)}
+.hks-dot-custom{width:6px;height:6px;border-radius:50%;background:var(--accent);display:inline-block}
+.hks-row-right{display:flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
+.hks-keycaps{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.hks-cap{display:inline-flex;align-items:center;justify-content:center;min-width:28px;padding:3px 8px;border-radius:6px;background:var(--card);border:1px solid var(--hairline-strong);border-bottom-width:2px;font-family:var(--font-mono);font-size:11.5px;font-weight:700;color:var(--text);letter-spacing:0.02em}
+.hks-cap.mod{background:rgba(var(--accent-rgb),0.15);border-color:rgba(var(--accent-rgb),0.5);color:var(--accent)}
+.hks-cap.tag{font-family:var(--font-sans);font-weight:600;font-size:11px;background:var(--badge-bg);border-bottom-width:1px;color:var(--text-subtle)}
+.hks-cap.off{opacity:0.55;font-family:var(--font-sans);font-weight:500}
+.hks-plus{font-family:var(--font-mono);font-size:11px;color:var(--text-muted);font-weight:700}
+/* Editor Modal */
+.hks-modal-backdrop{position:fixed;inset:0;z-index:120;background:rgba(4,7,12,0.68);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px}
+.hks-modal-backdrop.open{display:flex}
+.hks-modal{width:min(620px,100%);max-height:92vh;overflow-y:auto;background:var(--card);border:1px solid var(--hairline-strong);border-radius:var(--radius-lg);padding:20px;box-shadow:0 24px 60px rgba(0,0,0,0.55);animation:fadeIn 150ms ease}
+.hks-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+.hks-modal-title{font-size:17px;font-weight:700}
+.hks-modal-sub{font-size:12.5px;color:var(--text-muted);margin-top:2px}
+.hks-seg{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.hks-seg button{padding:6px 11px;font-size:12px;border-radius:8px;background:var(--surface);border:1px solid var(--hairline-strong);color:var(--text-subtle)}
+.hks-seg button.active{background:var(--accent);border-color:var(--accent);color:var(--btn-ink)}
+.hks-capture-box{margin-top:12px;padding:12px;border-radius:var(--radius-md);background:rgba(var(--accent-rgb),0.08);border:1px dashed rgba(var(--accent-rgb),0.45);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.hks-capture-box.capturing{background:rgba(var(--accent-rgb),0.16);border-style:solid;border-color:var(--accent)}
+.hks-btn-bank{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.hks-bank-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hks-bank-lbl{width:54px;font-size:11px;color:var(--text-muted);flex-shrink:0}
+.hks-pick-btn{min-width:44px;padding:5px 9px;border-radius:7px;font-family:var(--font-mono);font-size:11.5px;font-weight:700;background:var(--surface);border:1px solid var(--hairline-strong);color:var(--text-subtle);cursor:pointer}
+.hks-pick-btn:hover{border-color:var(--accent);color:var(--text)}
+.hks-pick-btn.active{background:var(--accent);border-color:var(--accent);color:var(--btn-ink)}
+.hks-conflict-banner{margin-top:12px;padding:12px;border-radius:var(--radius-md);background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.45);font-size:12.5px}
+.hks-modal-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:18px;padding-top:14px;border-top:1px solid var(--hairline)}
+</style>
+
+<div class="hks-modal-backdrop" id="hks-modal-backdrop" onclick="if(event.target===this)hksCloseModal()">
+  <div class="hks-modal" role="dialog" aria-modal="true" aria-labelledby="hks-m-title">
+    <div class="hks-modal-head">
+      <div>
+        <div class="hks-modal-title" id="hks-m-title">编辑热键</div>
+        <div class="hks-modal-sub" id="hks-m-sub"></div>
+      </div>
+      <div class="row" style="gap:6px">
+        <button type="button" class="btn-sm" onclick="hksResetSingleAction()">恢复此项默认</button>
+        <button type="button" class="btn-sm" onclick="hksCloseModal()">✕</button>
+      </div>
+    </div>
+
+    <div>
+      <label>触发方式</label>
+      <div class="hks-seg" id="hks-m-kinds"></div>
+    </div>
+
+    <div id="hks-m-capture-wrap" class="hks-capture-box">
+      <div style="min-width:180px;flex:1">
+        <div style="font-size:13px;font-weight:650" id="hks-m-cap-title">真机实测按键录入</div>
+        <div style="font-size:11.5px;color:var(--text-muted)" id="hks-m-cap-msg">点击后 5 秒内在 Pocket AIS 掌机上按下任意键或「修饰键 + 按键」组合</div>
+      </div>
+      <button type="button" class="btn-primary btn-sm" id="hks-m-cap-btn" onclick="hksStartCapture()">在掌机上按键录入 (5s)</button>
+    </div>
+
+    <div id="hks-m-combo-mod-wrap" style="margin-top:12px;display:none">
+      <label>指定修饰键 (Modifier)</label>
+      <div class="hks-bank-row" id="hks-m-combo-mods"></div>
+    </div>
+
+    <div id="hks-m-btn-wrap" style="margin-top:12px">
+      <label id="hks-m-btn-lbl">绑定物理按键（可直接点选，或点击页面左侧手柄图）</label>
+      <div class="hks-btn-bank" id="hks-m-btn-bank"></div>
+    </div>
+
+    <div id="hks-m-ms-wrap" style="margin-top:14px;display:none">
+      <label><span id="hks-m-ms-title">长按时长阈值</span>：<strong id="hks-m-ms-val">700 ms</strong></label>
+      <input type="range" id="hks-m-ms" min="150" max="2000" step="20" value="700" oninput="hksOnMsChange(this.value)">
+    </div>
+
+    <div id="hks-m-conflict-box" class="hks-conflict-banner" style="display:none"></div>
+
+    <div class="hks-modal-foot">
+      <div id="hks-m-preview" class="hks-keycaps"></div>
+      <div class="row" style="gap:8px">
+        <button type="button" onclick="hksCloseModal()">取消</button>
+        <button type="button" class="btn-primary" onclick="hksApplyModal()">应用到草稿</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function initHotkeyStudio() {
+  const DEFAULT_HOTKEYS = {
+    modifiers: ['home', 'select'],
+    back_short_max_ms: 600,
+    modifier_tap_hold_ms: 150,
+    pause_menu: { kind: 'short_press', button: 'back' },
+    exit_game: { kind: 'long_press', button: 'back', hold_ms: 700 },
+    suspend_home: { kind: 'short_press', button: 'home' },
+    quick_save: { kind: 'modifier_combo', key: 'r1' },
+    quick_load: { kind: 'modifier_combo', key: 'l1' },
+    slot_prev: { kind: 'modifier_combo', key: 'left' },
+    slot_next: { kind: 'modifier_combo', key: 'right' },
+    aspect_cycle: { kind: 'modifier_combo', key: 'up' },
+    fast_forward_hold: { kind: 'hold', button: 'r2' },
+    fast_forward: { kind: 'double_tap', button: 'r2', window_ms: 320 },
+    rewind: { kind: 'hold', button: 'l2' },
+    open_guide: { kind: 'modifier_combo', key: 'x' },
+    toggle_fps: { kind: 'modifier_combo', key: 'y' },
+    shader_panel: { kind: 'modifier_combo', key: 'a' },
+    screenshot: { kind: 'modifier_combo', key: 'down' }
+  };
+
+  const PRESETS = {
+    fluxos: {
+      name: 'FluxOS 默认',
+      desc: 'Pocket AIS 原生人体工学：BACK 暂停/长按退出、L2 回溯、R2 快进',
+      config: DEFAULT_HOTKEYS
+    },
+    retroarch: {
+      name: 'RetroArch 习惯',
+      desc: 'SELECT 单引导键：SELECT+X 菜单、SELECT+START 退出、SELECT+R1/L1 存档读档',
+      config: {
+        modifiers: ['select'],
+        back_short_max_ms: 600,
+        modifier_tap_hold_ms: 160,
+        pause_menu: { kind: 'modifier_combo', key: 'x' },
+        exit_game: { kind: 'modifier_combo', key: 'start' },
+        suspend_home: { kind: 'short_press', button: 'home' },
+        quick_save: { kind: 'modifier_combo', key: 'r1' },
+        quick_load: { kind: 'modifier_combo', key: 'l1' },
+        slot_prev: { kind: 'modifier_combo', key: 'left' },
+        slot_next: { kind: 'modifier_combo', key: 'right' },
+        aspect_cycle: { kind: 'modifier_combo', key: 'up' },
+        fast_forward_hold: { kind: 'modifier_combo', key: 'r2' },
+        fast_forward: { kind: 'disabled' },
+        rewind: { kind: 'modifier_combo', key: 'l2' },
+        open_guide: { kind: 'modifier_combo', key: 'b' },
+        toggle_fps: { kind: 'modifier_combo', key: 'y' },
+        shader_panel: { kind: 'modifier_combo', key: 'a' },
+        screenshot: { kind: 'modifier_combo', key: 'down' }
+      }
+    },
+    safe: {
+      name: '精简防误触',
+      desc: '取消单键快进/回溯与双击，全部功能收拢至引导键组合，适合动作/格斗游戏',
+      config: {
+        modifiers: ['home', 'select'],
+        back_short_max_ms: 450,
+        modifier_tap_hold_ms: 200,
+        pause_menu: { kind: 'short_press', button: 'back' },
+        exit_game: { kind: 'long_press', button: 'back', hold_ms: 900 },
+        suspend_home: { kind: 'short_press', button: 'home' },
+        quick_save: { kind: 'modifier_combo', key: 'r1' },
+        quick_load: { kind: 'modifier_combo', key: 'l1' },
+        slot_prev: { kind: 'modifier_combo', key: 'left' },
+        slot_next: { kind: 'modifier_combo', key: 'right' },
+        aspect_cycle: { kind: 'modifier_combo', key: 'up' },
+        fast_forward_hold: { kind: 'modifier_combo', key: 'r2' },
+        fast_forward: { kind: 'disabled' },
+        rewind: { kind: 'modifier_combo', key: 'l2' },
+        open_guide: { kind: 'modifier_combo', key: 'x' },
+        toggle_fps: { kind: 'modifier_combo', key: 'y' },
+        shader_panel: { kind: 'modifier_combo', key: 'a' },
+        screenshot: { kind: 'modifier_combo', key: 'down' }
+      }
+    }
+  };
+
+  const GROUPS = [
+    {
+      id: 'sys',
+      title: '系统与菜单',
+      items: [
+        ['pause_menu', '暂停菜单', '呼出游戏内设置与快捷功能面板'],
+        ['exit_game', '退出游戏', '自动保存进度并返回 FluxOS 主界面'],
+        ['suspend_home', 'HOME 挂起', '秒回主界面并保持当前游戏后台驻留']
+      ]
+    },
+    {
+      id: 'save',
+      title: '存档与槽位',
+      items: [
+        ['quick_save', '即时存档', '将当前画面与内存写入当前槽位'],
+        ['quick_load', '即时读档', '立刻恢复当前槽位的即时存档'],
+        ['slot_prev', '上一槽位', '切换至前一个即时存档编号'],
+        ['slot_next', '下一槽位', '切换至下一个即时存档编号']
+      ]
+    },
+    {
+      id: 'speed',
+      title: '速度与画面',
+      items: [
+        ['fast_forward_hold', '按住快进', '按住期间以设定倍率加速，松手恢复'],
+        ['fast_forward', '锁定快进', '开关式快进锁定，适合刷级与过场'],
+        ['rewind', '实时回溯', '按住即可时光倒流（2D 机种默认开启）'],
+        ['aspect_cycle', '画面比例', '循环切换点对点 / 4:3 / 全屏等比例'],
+        ['shader_panel', '实时画面预览', '呼出滤镜、网格与色彩实时对比面板']
+      ]
+    },
+    {
+      id: 'util',
+      title: '截图与辅助',
+      items: [
+        ['screenshot', '游戏内截图', '保存当前游戏原生帧 PNG 至 Screenshots 目录'],
+        ['open_guide', '打开攻略', '悬浮阅读同目录 TXT / EPUB 游戏攻略'],
+        ['toggle_fps', '切换 FPS', '显示或隐藏左上角帧率与性能悬浮条']
+      ]
+    }
+  ];
+
+  const ACTION_META = {};
+  GROUPS.forEach(g => g.items.forEach(([k, label, desc]) => { ACTION_META[k] = { key: k, label, desc, group: g.title }; }));
+
+  const KIND_OPTIONS = [
+    ['modifier_combo', '修饰键组合'],
+    ['hold', '按住触发'],
+    ['double_tap', '双击触发'],
+    ['short_press', '短按'],
+    ['long_press', '长按'],
+    ['combo', '指定组合'],
+    ['disabled', '禁用']
+  ];
+
+  const BUTTON_BANKS = [
+    ['肩键', ['l1', 'r1', 'l2', 'r2']],
+    ['功能', ['home', 'back', 'select', 'start']],
+    ['动作', ['a', 'b', 'x', 'y']],
+    ['方向', ['up', 'down', 'left', 'right']],
+    ['摇杆', ['l3', 'r3']]
+  ];
+
+  const MOD_CANDIDATES = ['home', 'select', 'back', 'start', 'l1', 'r1', 'l2', 'r2'];
+
+  let hksDraft = null;
+  let hksSavedJson = '';
+  let hksSelectedPadBtn = null;
+  let hksHoverBtns = new Set();
+  let hksEditKey = null;
+  let hksEditDraft = null;
+  let hksCapturing = false;
+  let hksCapTimer = null;
+
+  function clone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function normHotkeys(hk) {
+    const out = clone(DEFAULT_HOTKEYS);
+    if (!hk || typeof hk !== 'object') return out;
+    if (Array.isArray(hk.modifiers)) out.modifiers = hk.modifiers.slice();
+    if (typeof hk.back_short_max_ms === 'number') out.back_short_max_ms = hk.back_short_max_ms;
+    if (typeof hk.modifier_tap_hold_ms === 'number') out.modifier_tap_hold_ms = hk.modifier_tap_hold_ms;
+    Object.keys(ACTION_META).forEach(k => {
+      if (hk[k] && typeof hk[k] === 'object') out[k] = clone(hk[k]);
+    });
+    return out;
+  }
+
+  function btnLabel(b) {
+    const map = { up: '▲', down: '▼', left: '◀', right: '▶', select: 'SEL', start: 'START', home: 'HOME', back: 'BACK' };
+    return map[b] || String(b || '').toUpperCase();
+  }
+
+  function triggerButtons(tr, modifiers) {
+    if (!tr || tr.kind === 'disabled') return [];
+    if (tr.kind === 'modifier_combo') return [tr.key].filter(Boolean);
+    if (tr.kind === 'combo') return [tr.modifier, tr.key].filter(Boolean);
+    return [tr.button].filter(Boolean);
+  }
+
+  function triggerSignature(tr) {
+    if (!tr || tr.kind === 'disabled') return null;
+    if (tr.kind === 'modifier_combo') return `mod+${tr.key || ''}`;
+    if (tr.kind === 'combo') return `combo:${tr.modifier || ''}+${tr.key || ''}`;
+    if (tr.kind === 'short_press') return `short:${tr.button || ''}`;
+    if (tr.kind === 'long_press') return `long:${tr.button || ''}`;
+    if (tr.kind === 'hold') return `hold:${tr.button || ''}`;
+    if (tr.kind === 'double_tap') return `dbl:${tr.button || ''}`;
+    return null;
+  }
+
+  function triggersConflict(a, b, modifiers) {
+    const sa = triggerSignature(a);
+    const sb = triggerSignature(b);
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    // modifier_combo(K) conflicts with combo(M, K) if M is in shared modifiers
+    const mods = new Set(modifiers || []);
+    if (a.kind === 'modifier_combo' && b.kind === 'combo' && a.key === b.key && mods.has(b.modifier)) return true;
+    if (b.kind === 'modifier_combo' && a.kind === 'combo' && a.key === b.key && mods.has(a.modifier)) return true;
+    return false;
+  }
+
+  function findConflicts(hk) {
+    const map = {};
+    const keys = Object.keys(ACTION_META);
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) {
+        const ka = keys[i], kb = keys[j];
+        if (triggersConflict(hk[ka], hk[kb], hk.modifiers)) {
+          (map[ka] = map[ka] || []).push(kb);
+          (map[kb] = map[kb] || []).push(ka);
+        }
+      }
+    }
+    return map;
+  }
+
+  function isSameTrigger(a, b) {
+    return JSON.stringify(a || { kind: 'disabled' }) === JSON.stringify(b || { kind: 'disabled' });
+  }
+
+  function renderKeycapsHtml(tr) {
+    if (!tr || tr.kind === 'disabled') {
+      return '<span class="hks-cap off">已禁用</span>';
+    }
+    if (tr.kind === 'modifier_combo') {
+      return `<span class="hks-cap mod">MOD</span><span class="hks-plus">+</span><span class="hks-cap">${esc(btnLabel(tr.key))}</span>`;
+    }
+    if (tr.kind === 'combo') {
+      return `<span class="hks-cap mod">${esc(btnLabel(tr.modifier))}</span><span class="hks-plus">+</span><span class="hks-cap">${esc(btnLabel(tr.key))}</span>`;
+    }
+    if (tr.kind === 'short_press') {
+      return `<span class="hks-cap tag">短按</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    if (tr.kind === 'long_press') {
+      return `<span class="hks-cap tag">长按 ${esc(tr.hold_ms || 700)}ms</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    if (tr.kind === 'hold') {
+      return `<span class="hks-cap tag">按住</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    if (tr.kind === 'double_tap') {
+      return `<span class="hks-cap tag">双击 ${esc(tr.window_ms || 320)}ms</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    return '<span class="hks-cap off">未配置</span>';
+  }
+
+  function buildControllerSvg() {
+    return `
+<svg class="hks-svg" id="hks-pad-svg" viewBox="0 0 380 218" aria-label="Pocket AIS 掌机按键交互图">
+  <!-- Triggers L2/R2 -->
+  <g class="pad-btn" data-btn="l2" onclick="hksOnPadClick('l2')" onmouseenter="hksPadHover('l2')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="28" y="6" width="66" height="19" rx="7"/>
+    <text class="btn-lbl" x="61" y="16">L2</text>
+  </g>
+  <g class="pad-btn" data-btn="r2" onclick="hksOnPadClick('r2')" onmouseenter="hksPadHover('r2')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="286" y="6" width="66" height="19" rx="7"/>
+    <text class="btn-lbl" x="319" y="16">R2</text>
+  </g>
+  <!-- Bumpers L1/R1 -->
+  <g class="pad-btn" data-btn="l1" onclick="hksOnPadClick('l1')" onmouseenter="hksPadHover('l1')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="20" y="29" width="76" height="20" rx="8"/>
+    <text class="btn-lbl" x="58" y="39">L1</text>
+  </g>
+  <g class="pad-btn" data-btn="r1" onclick="hksOnPadClick('r1')" onmouseenter="hksPadHover('r1')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="284" y="29" width="76" height="20" rx="8"/>
+    <text class="btn-lbl" x="322" y="39">R1</text>
+  </g>
+  <!-- Shell body -->
+  <rect x="10" y="52" width="360" height="156" rx="28" fill="var(--card)" stroke="var(--hairline-strong)" stroke-width="1.6"/>
+  <!-- 4:3 Screen -->
+  <rect x="116" y="66" width="148" height="111" rx="8" fill="var(--input-bg)" stroke="var(--hairline)" stroke-width="1.4"/>
+  <text x="190" y="114" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text-subtle)" font-family="var(--font-sans)">Pocket AIS</text>
+  <text x="190" y="131" text-anchor="middle" font-size="9" fill="var(--text-muted)" font-family="var(--font-mono)">1024×768 · 4:3</text>
+  <!-- D-Pad -->
+  <g class="pad-btn" data-btn="up" onclick="hksOnPadClick('up')" onmouseenter="hksPadHover('up')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="49" y="72" width="22" height="22" rx="5"/>
+    <text class="btn-lbl" x="60" y="83">▲</text>
+  </g>
+  <g class="pad-btn" data-btn="down" onclick="hksOnPadClick('down')" onmouseenter="hksPadHover('down')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="49" y="118" width="22" height="22" rx="5"/>
+    <text class="btn-lbl" x="60" y="129">▼</text>
+  </g>
+  <g class="pad-btn" data-btn="left" onclick="hksOnPadClick('left')" onmouseenter="hksPadHover('left')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="26" y="95" width="22" height="22" rx="5"/>
+    <text class="btn-lbl" x="37" y="106">◀</text>
+  </g>
+  <g class="pad-btn" data-btn="right" onclick="hksOnPadClick('right')" onmouseenter="hksPadHover('right')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="72" y="95" width="22" height="22" rx="5"/>
+    <text class="btn-lbl" x="83" y="106">▶</text>
+  </g>
+  <!-- Face Buttons (Nintendo/Pocket AIS layout: X top, Y left, A right, B bottom) -->
+  <g class="pad-btn" data-btn="x" onclick="hksOnPadClick('x')" onmouseenter="hksPadHover('x')" onmouseleave="hksPadHover(null)">
+    <circle class="btn-shape" cx="320" cy="83" r="12.5"/>
+    <text class="btn-lbl" x="320" y="83.5">X</text>
+  </g>
+  <g class="pad-btn" data-btn="y" onclick="hksOnPadClick('y')" onmouseenter="hksPadHover('y')" onmouseleave="hksPadHover(null)">
+    <circle class="btn-shape" cx="295" cy="106" r="12.5"/>
+    <text class="btn-lbl" x="295" y="106.5">Y</text>
+  </g>
+  <g class="pad-btn" data-btn="a" onclick="hksOnPadClick('a')" onmouseenter="hksPadHover('a')" onmouseleave="hksPadHover(null)">
+    <circle class="btn-shape" cx="345" cy="106" r="12.5"/>
+    <text class="btn-lbl" x="345" y="106.5">A</text>
+  </g>
+  <g class="pad-btn" data-btn="b" onclick="hksOnPadClick('b')" onmouseenter="hksPadHover('b')" onmouseleave="hksPadHover(null)">
+    <circle class="btn-shape" cx="320" cy="129" r="12.5"/>
+    <text class="btn-lbl" x="320" y="129.5">B</text>
+  </g>
+  <!-- Dual Analog Sticks L3 / R3 -->
+  <g class="pad-btn" data-btn="l3" onclick="hksOnPadClick('l3')" onmouseenter="hksPadHover('l3')" onmouseleave="hksPadHover(null)">
+    <circle class="btn-shape" cx="72" cy="171" r="16"/>
+    <text class="btn-lbl" x="72" y="171.5">L3</text>
+  </g>
+  <g class="pad-btn" data-btn="r3" onclick="hksOnPadClick('r3')" onmouseenter="hksPadHover('r3')" onmouseleave="hksPadHover(null)">
+    <circle class="btn-shape" cx="308" cy="171" r="16"/>
+    <text class="btn-lbl" x="308" y="171.5">R3</text>
+  </g>
+  <!-- System Row below screen: SELECT, BACK, HOME, START -->
+  <g class="pad-btn" data-btn="select" onclick="hksOnPadClick('select')" onmouseenter="hksPadHover('select')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="116" y="184" width="34" height="16" rx="8"/>
+    <text class="btn-lbl" x="133" y="192.5" style="font-size:8px">SEL</text>
+  </g>
+  <g class="pad-btn" data-btn="back" onclick="hksOnPadClick('back')" onmouseenter="hksPadHover('back')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="155" y="184" width="33" height="16" rx="8"/>
+    <text class="btn-lbl" x="171.5" y="192.5" style="font-size:8px">BACK</text>
+  </g>
+  <g class="pad-btn" data-btn="home" onclick="hksOnPadClick('home')" onmouseenter="hksPadHover('home')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="193" y="184" width="34" height="16" rx="8"/>
+    <text class="btn-lbl" x="210" y="192.5" style="font-size:8px">HOME</text>
+  </g>
+  <g class="pad-btn" data-btn="start" onclick="hksOnPadClick('start')" onmouseenter="hksPadHover('start')" onmouseleave="hksPadHover(null)">
+    <rect class="btn-shape" x="232" y="184" width="34" height="16" rx="8"/>
+    <text class="btn-lbl" x="249" y="192.5" style="font-size:8px">STRT</text>
+  </g>
+</svg>`;
+  }
+
+  function ensureStudioMount() {
+    const pane = document.getElementById('sub-app-hotkeys');
+    if (!pane || pane.dataset.studioMounted === '1') return;
+    pane.dataset.studioMounted = '1';
+    // Preserve existing hardware values before replacing innerHTML
+    const prevDpad = document.getElementById('hw-dpad')?.value || 'off';
+    const prevTrig = document.getElementById('hw-trigger-digital')?.value || 'false';
+    pane.innerHTML = `
+<div class="hks-shell" id="hotkey-studio">
+  <div class="hks-topbar">
+    <div class="hks-preset-row">
+      <span style="font-size:12px;color:var(--text-muted);font-weight:600">预设方案：</span>
+      <button type="button" class="hks-preset-btn" data-preset="fluxos" onclick="hksApplyPreset('fluxos')">FluxOS 默认</button>
+      <button type="button" class="hks-preset-btn" data-preset="retroarch" onclick="hksApplyPreset('retroarch')">RetroArch 习惯</button>
+      <button type="button" class="hks-preset-btn" data-preset="safe" onclick="hksApplyPreset('safe')">精简防误触</button>
+    </div>
+    <div class="hks-actions-bar">
+      <span class="badge warn" id="hks-dirty-badge" style="display:none">有未保存更改</span>
+      <span class="badge err" id="hks-conflict-badge" style="display:none">0 项冲突</span>
+      <button type="button" class="btn-danger btn-sm" onclick="resetHotkeys()">恢复默认</button>
+      <button type="button" class="btn-primary btn-sm" onclick="saveHotkeys()">保存并热生效</button>
+    </div>
+  </div>
+
+  <div class="hks-grid">
+    <div class="hks-pad-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <div>
+          <div style="font-size:14.5px;font-weight:700">Pocket AIS 交互按键图</div>
+          <div style="font-size:11.5px;color:var(--text-muted)">悬停右侧列表联动高亮 · 点击实体键查看绑定</div>
+        </div>
+        <span class="badge overlay" id="hks-bound-count">15 项</span>
+      </div>
+      <div class="hks-svg-wrap">${buildControllerSvg()}</div>
+      <div class="hks-inspector" id="hks-inspector"></div>
+
+      <div class="hks-mod-bar">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span style="font-size:12.5px;font-weight:650">共享修饰键 (MOD)</span>
+          <span style="font-size:11px;color:var(--text-muted)">可多选，默认 HOME + SELECT</span>
+        </div>
+        <div class="hks-mod-pills" id="hks-mod-pills"></div>
+      </div>
+
+      <details class="hks-adv">
+        <summary><span>高级时序与硬件微调</span><span style="font-size:11px;color:var(--text-muted)">展开 / 收起 ▾</span></summary>
+        <div class="hks-adv-body">
+          <div>
+            <label>修饰键 Tap-Hold 阈值: <strong id="hk-tap-lbl">150ms</strong></label>
+            <input type="range" id="hk-tap-ms" min="50" max="400" step="10" value="150" oninput="hksOnTimingChange('modifier_tap_hold_ms',this.value,'hk-tap-lbl')">
+          </div>
+          <div>
+            <label>BACK 短按上限: <strong id="hk-back-lbl">600ms</strong></label>
+            <input type="range" id="hk-back-ms" min="250" max="1200" step="50" value="600" oninput="hksOnTimingChange('back_short_max_ms',this.value,'hk-back-lbl')">
+          </div>
+          <div>
+            <label>分体十字键防抖</label>
+            <div class="row" style="gap:8px;flex-wrap:nowrap">
+              <select id="hw-dpad" style="flex:1">
+                <option value="off">关闭 (0ms)</option>
+                <option value="light">轻度 (12ms)</option>
+                <option value="medium">标准 (20ms)</option>
+                <option value="strong">强力 (30ms)</option>
+              </select>
+              <button type="button" class="btn-sm" onclick="saveHardware()">应用</button>
+            </div>
+          </div>
+          <div>
+            <label>霍尔扳机模式 (L2 / R2)</label>
+            <div class="row" style="gap:8px;flex-wrap:nowrap">
+              <select id="hw-trigger-digital" style="flex:1">
+                <option value="false">线性模拟（霍尔全行程）</option>
+                <option value="true">数字扳机（25% 瞬发）</option>
+              </select>
+              <button type="button" class="btn-sm" onclick="saveHardware()">应用</button>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="hks-groups" id="hks-groups"></div>
+  </div>
+</div>`;
+    const dpadEl = document.getElementById('hw-dpad');
+    const trigEl = document.getElementById('hw-trigger-digital');
+    if (dpadEl) dpadEl.value = prevDpad;
+    if (trigEl) trigEl.value = prevTrig;
+  }
+
+  function refreshStudioView() {
+    if (!hksDraft) return;
+    const conflicts = findConflicts(hksDraft);
+    const conflictKeys = Object.keys(conflicts);
+
+    // Dirty & conflict badges
+    const isDirty = JSON.stringify(hksDraft) !== hksSavedJson;
+    const dirtyEl = document.getElementById('hks-dirty-badge');
+    if (dirtyEl) dirtyEl.style.display = isDirty ? 'inline-flex' : 'none';
+    const cfBadge = document.getElementById('hks-conflict-badge');
+    if (cfBadge) {
+      cfBadge.style.display = conflictKeys.length ? 'inline-flex' : 'none';
+      cfBadge.textContent = `${conflictKeys.length} 项存在冲突`;
+    }
+
+    // Active preset highlight
+    document.querySelectorAll('.hks-preset-btn').forEach(btn => {
+      const pid = btn.dataset.preset;
+      const preset = PRESETS[pid];
+      btn.classList.toggle('active', !!preset && JSON.stringify(normHotkeys(preset.config)) === JSON.stringify(hksDraft));
+    });
+
+    // Modifier pills
+    const mods = new Set(hksDraft.modifiers || []);
+    const allModBtns = [...MOD_CANDIDATES];
+    (hksDraft.modifiers || []).forEach(m => { if (!allModBtns.includes(m)) allModBtns.push(m); });
+    const modBox = document.getElementById('hks-mod-pills');
+    if (modBox) {
+      modBox.innerHTML = allModBtns.map(b =>
+        `<button type="button" class="hks-mod-pill ${mods.has(b) ? 'active' : ''}" onclick="hksToggleModifier('${b}')">${esc(btnLabel(b))}</button>`
+      ).join('');
+    }
+
+    // Timing sliders
+    const tapEl = document.getElementById('hk-tap-ms');
+    const backEl = document.getElementById('hk-back-ms');
+    if (tapEl) { tapEl.value = hksDraft.modifier_tap_hold_ms || 150; document.getElementById('hk-tap-lbl').textContent = tapEl.value + 'ms'; }
+    if (backEl) { backEl.value = hksDraft.back_short_max_ms || 600; document.getElementById('hk-back-lbl').textContent = backEl.value + 'ms'; }
+
+    // Bound count
+    const activeCount = Object.keys(ACTION_META).filter(k => hksDraft[k] && hksDraft[k].kind !== 'disabled').length;
+    const bc = document.getElementById('hks-bound-count');
+    if (bc) bc.textContent = `${activeCount} / ${Object.keys(ACTION_META).length} 已启用`;
+
+    // Render 4 groups
+    const groupsEl = document.getElementById('hks-groups');
+    if (groupsEl) {
+      groupsEl.innerHTML = GROUPS.map(g => {
+        const enabledInGroup = g.items.filter(([k]) => hksDraft[k] && hksDraft[k].kind !== 'disabled').length;
+        const rowsHtml = g.items.map(([key, label, desc]) => {
+          const tr = hksDraft[key] || { kind: 'disabled' };
+          const isCustom = !isSameTrigger(tr, DEFAULT_HOTKEYS[key]);
+          const hasCf = !!(conflicts[key] && conflicts[key].length);
+          const hot = hksSelectedPadBtn && (
+            triggerButtons(tr, hksDraft.modifiers).includes(hksSelectedPadBtn) ||
+            (tr.kind === 'modifier_combo' && mods.has(hksSelectedPadBtn))
+          );
+          return `<div class="hks-row ${hasCf ? 'is-conflict' : ''} ${hot ? 'is-hot' : ''}" data-action="${key}" onclick="hksOpenModal('${key}')" onmouseenter="hksRowHover('${key}')" onmouseleave="hksRowHover(null)">
+            <div class="hks-row-left">
+              <div class="hks-row-name">${esc(label)}${isCustom ? '<span class="hks-dot-custom" title="已自定义"></span>' : ''}${hasCf ? '<span class="badge warn" style="font-size:10.5px;padding:1px 7px">冲突</span>' : ''}</div>
+              <div class="hks-row-desc">${esc(desc)}</div>
+            </div>
+            <div class="hks-row-right">
+              <div class="hks-keycaps">${renderKeycapsHtml(tr)}</div>
+            </div>
+          </div>`;
+        }).join('');
+        return `<div class="hks-group-card">
+          <div class="hks-group-head">
+            <div class="hks-group-title">${esc(g.title)}</div>
+            <span class="hks-group-count">${enabledInGroup} / ${g.items.length} 启用</span>
+          </div>
+          <div class="hks-rows">${rowsHtml}</div>
+        </div>`;
+      }).join('');
+    }
+
+    syncSvgHighlights(conflicts);
+    renderInspector();
+  }
+
+  function syncSvgHighlights(conflicts) {
+    const svg = document.getElementById('hks-pad-svg');
+    if (!svg || !hksDraft) return;
+    const mods = new Set(hksDraft.modifiers || []);
+    const bound = new Set();
+    const conflictBtns = new Set();
+    Object.keys(ACTION_META).forEach(k => {
+      const btns = triggerButtons(hksDraft[k], hksDraft.modifiers);
+      btns.forEach(b => bound.add(b));
+      if (conflicts && conflicts[k] && conflicts[k].length) {
+        btns.forEach(b => conflictBtns.add(b));
+      }
+    });
+    svg.querySelectorAll('.pad-btn').forEach(g => {
+      const b = g.dataset.btn;
+      g.classList.toggle('is-mod', mods.has(b));
+      g.classList.toggle('is-bound', bound.has(b));
+      g.classList.toggle('is-conflict', conflictBtns.has(b));
+      g.classList.toggle('is-hot', hksHoverBtns.has(b) || hksSelectedPadBtn === b);
+    });
+  }
+
+  function renderInspector() {
+    const box = document.getElementById('hks-inspector');
+    if (!box || !hksDraft) return;
+    const btn = hksSelectedPadBtn;
+    if (!btn) {
+      box.innerHTML = '<div style="color:var(--text-muted);line-height:1.55">点击上方任意实体按键查看其绑定的全部动作；点击右侧任意动作行即可打开精简改键弹窗或使用「掌机实体按键录入」。</div>';
+      return;
+    }
+    const mods = new Set(hksDraft.modifiers || []);
+    const matched = Object.keys(ACTION_META).filter(k => {
+      const tr = hksDraft[k];
+      if (!tr || tr.kind === 'disabled') return false;
+      return triggerButtons(tr, hksDraft.modifiers).includes(btn);
+    });
+    const isMod = mods.has(btn);
+    const chips = matched.map(k =>
+      `<button type="button" class="hks-insp-chip" onclick="hksOpenModal('${k}')">${esc(ACTION_META[k].label)} · ${renderKeycapsHtml(hksDraft[k])}</button>`
+    ).join('');
+    box.innerHTML = `
+      <div class="hks-insp-title">
+        <span>实体键 <code style="color:var(--accent)">${esc(btnLabel(btn))}</code>${isMod ? ' <span class="badge overlay" style="font-size:10px">共享修饰键</span>' : ''}</span>
+        <button type="button" class="btn-sm" style="padding:2px 8px;font-size:11px" onclick="hksSelectPadBtn(null)">清除选中</button>
+      </div>
+      <div class="hks-insp-chips">${chips || '<span style="color:var(--text-muted)">当前无直接绑定动作</span>'}</div>`;
+  }
+
+  window.hksRowHover = function (key) {
+    hksHoverBtns = new Set();
+    if (key && hksDraft && hksDraft[key]) {
+      const tr = hksDraft[key];
+      triggerButtons(tr, hksDraft.modifiers).forEach(b => hksHoverBtns.add(b));
+      if (tr.kind === 'modifier_combo') {
+        (hksDraft.modifiers || []).forEach(m => hksHoverBtns.add(m));
+      }
+    }
+    syncSvgHighlights(hksDraft ? findConflicts(hksDraft) : null);
+  };
+
+  window.hksPadHover = function (btn) {
+    document.querySelectorAll('#hks-groups .hks-row').forEach(row => {
+      const k = row.dataset.action;
+      if (!btn || !hksDraft || !hksDraft[k]) {
+        const active = hksSelectedPadBtn && triggerButtons(hksDraft[k], hksDraft.modifiers).includes(hksSelectedPadBtn);
+        row.classList.toggle('is-hot', !!active);
+        return;
+      }
+      const tr = hksDraft[k];
+      const hit = triggerButtons(tr, hksDraft.modifiers).includes(btn) ||
+        (tr.kind === 'modifier_combo' && (hksDraft.modifiers || []).includes(btn));
+      row.classList.toggle('is-hot', hit);
+    });
+  };
+
+  window.hksSelectPadBtn = function (btn) {
+    hksSelectedPadBtn = btn;
+    refreshStudioView();
+  };
+
+  window.hksOnPadClick = function (btn) {
+    if (hksEditKey && hksEditDraft && hksEditDraft.kind !== 'disabled') {
+      hksPickButton(btn);
+      return;
+    }
+    hksSelectedPadBtn = (hksSelectedPadBtn === btn) ? null : btn;
+    refreshStudioView();
+  };
+
+  window.hksToggleModifier = function (btn) {
+    if (!hksDraft) return;
+    const set = new Set(hksDraft.modifiers || []);
+    if (set.has(btn)) {
+      if (set.size <= 1) {
+        toast('至少保留 1 个共享修饰键');
+        return;
+      }
+      set.delete(btn);
+    } else {
+      set.add(btn);
+    }
+    hksDraft.modifiers = Array.from(set);
+    refreshStudioView();
+  };
+
+  window.hksOnTimingChange = function (field, val, lblId) {
+    if (!hksDraft) return;
+    hksDraft[field] = Number(val);
+    const lbl = document.getElementById(lblId);
+    if (lbl) lbl.textContent = val + 'ms';
+    const dirtyEl = document.getElementById('hks-dirty-badge');
+    if (dirtyEl) dirtyEl.style.display = (JSON.stringify(hksDraft) !== hksSavedJson) ? 'inline-flex' : 'none';
+  };
+
+  window.hksApplyPreset = function (pid) {
+    const preset = PRESETS[pid];
+    if (!preset) return;
+    hksDraft = normHotkeys(preset.config);
+    refreshStudioView();
+    toast(`已套用「${preset.name}」预设，点击「保存并热生效」即可下发到掌机`);
+  };
+
+  // --- Modal Editor ---
+  window.hksOpenModal = function (key) {
+    if (!hksDraft || !ACTION_META[key]) return;
+    hksEditKey = key;
+    hksEditDraft = clone(hksDraft[key] || { kind: 'disabled' });
+    document.getElementById('hks-m-title').textContent = `编辑热键 · ${ACTION_META[key].label}`;
+    document.getElementById('hks-m-sub').textContent = ACTION_META[key].desc;
+    document.getElementById('hks-modal-backdrop').classList.add('open');
+    renderModalBody();
+  };
+
+  window.hksCloseModal = function () {
+    hksEditKey = null;
+    hksEditDraft = null;
+    hksStopCaptureUi();
+    document.getElementById('hks-modal-backdrop').classList.remove('open');
+  };
+
+  function currentDraftButton() {
+    if (!hksEditDraft) return 'r1';
+    if (hksEditDraft.kind === 'modifier_combo' || hksEditDraft.kind === 'combo') return hksEditDraft.key || 'r1';
+    return hksEditDraft.button || 'r1';
+  }
+
+  window.hksSetModalKind = function (kind) {
+    if (!hksEditDraft) return;
+    const prevBtn = currentDraftButton();
+    if (kind === 'modifier_combo') hksEditDraft = { kind, key: prevBtn };
+    else if (kind === 'combo') hksEditDraft = { kind, modifier: (hksDraft.modifiers && hksDraft.modifiers[0]) || 'select', key: prevBtn };
+    else if (kind === 'hold') hksEditDraft = { kind, button: prevBtn };
+    else if (kind === 'short_press') hksEditDraft = { kind, button: prevBtn };
+    else if (kind === 'long_press') hksEditDraft = { kind, button: prevBtn, hold_ms: hksEditDraft.hold_ms || 700 };
+    else if (kind === 'double_tap') hksEditDraft = { kind, button: prevBtn, window_ms: hksEditDraft.window_ms || 320 };
+    else hksEditDraft = { kind: 'disabled' };
+    renderModalBody();
+  };
+
+  window.hksPickButton = function (btn) {
+    if (!hksEditDraft || hksEditDraft.kind === 'disabled') return;
+    if (hksEditDraft.kind === 'modifier_combo' || hksEditDraft.kind === 'combo') hksEditDraft.key = btn;
+    else hksEditDraft.button = btn;
+    renderModalBody();
+  };
+
+  window.hksPickComboMod = function (btn) {
+    if (!hksEditDraft || hksEditDraft.kind !== 'combo') return;
+    hksEditDraft.modifier = btn;
+    renderModalBody();
+  };
+
+  window.hksOnMsChange = function (val) {
+    if (!hksEditDraft) return;
+    const n = Number(val);
+    if (hksEditDraft.kind === 'long_press') hksEditDraft.hold_ms = n;
+    else if (hksEditDraft.kind === 'double_tap') hksEditDraft.window_ms = n;
+    document.getElementById('hks-m-ms-val').textContent = n + ' ms';
+    document.getElementById('hks-m-preview').innerHTML = renderKeycapsHtml(hksEditDraft);
+  };
+
+  window.hksResetSingleAction = function () {
+    if (!hksEditKey) return;
+    hksEditDraft = clone(DEFAULT_HOTKEYS[hksEditKey] || { kind: 'disabled' });
+    renderModalBody();
+  };
+
+  function renderModalBody() {
+    if (!hksEditKey || !hksEditDraft) return;
+    const kind = hksEditDraft.kind || 'disabled';
+    const isDisabled = kind === 'disabled';
+    const curBtn = currentDraftButton();
+
+    // Kind segmented buttons
+    document.getElementById('hks-m-kinds').innerHTML = KIND_OPTIONS.map(([k, lbl]) =>
+      `<button type="button" class="${kind === k ? 'active' : ''}" onclick="hksSetModalKind('${k}')">${esc(lbl)}</button>`
+    ).join('');
+
+    // Visibility toggling (hide irrelevant fields!)
+    document.getElementById('hks-m-capture-wrap').style.display = isDisabled ? 'none' : 'flex';
+    document.getElementById('hks-m-btn-wrap').style.display = isDisabled ? 'none' : 'block';
+    document.getElementById('hks-m-combo-mod-wrap').style.display = (kind === 'combo') ? 'block' : 'none';
+
+    if (kind === 'combo') {
+      document.getElementById('hks-m-combo-mods').innerHTML = MOD_CANDIDATES.map(b =>
+        `<button type="button" class="hks-pick-btn ${hksEditDraft.modifier === b ? 'active' : ''}" onclick="hksPickComboMod('${b}')">${esc(btnLabel(b))}</button>`
+      ).join('');
+    }
+
+    if (!isDisabled) {
+      document.getElementById('hks-m-btn-lbl').textContent =
+        (kind === 'modifier_combo' || kind === 'combo') ? '选择配合修饰键按下的目标键' : '选择触发按键';
+      document.getElementById('hks-m-btn-bank').innerHTML = BUTTON_BANKS.map(([grp, list]) =>
+        `<div class="hks-bank-row"><span class="hks-bank-lbl">${esc(grp)}</span>${list.map(b =>
+          `<button type="button" class="hks-pick-btn ${curBtn === b ? 'active' : ''}" onclick="hksPickButton('${b}')">${esc(btnLabel(b))}</button>`
+        ).join('')}</div>`
+      ).join('');
+    }
+
+    // Dynamic ms slider (only shown for long_press and double_tap)
+    const msWrap = document.getElementById('hks-m-ms-wrap');
+    const msSlider = document.getElementById('hks-m-ms');
+    if (kind === 'long_press') {
+      msWrap.style.display = 'block';
+      document.getElementById('hks-m-ms-title').textContent = '长按触发时长 (hold_ms)';
+      msSlider.min = '250'; msSlider.max = '2000'; msSlider.step = '50';
+      const v = hksEditDraft.hold_ms || 700;
+      msSlider.value = String(v);
+      document.getElementById('hks-m-ms-val').textContent = v + ' ms';
+    } else if (kind === 'double_tap') {
+      msWrap.style.display = 'block';
+      document.getElementById('hks-m-ms-title').textContent = '双击判定窗口 (window_ms)';
+      msSlider.min = '150'; msSlider.max = '600'; msSlider.step = '10';
+      const v = hksEditDraft.window_ms || 320;
+      msSlider.value = String(v);
+      document.getElementById('hks-m-ms-val').textContent = v + ' ms';
+    } else {
+      msWrap.style.display = 'none';
+    }
+
+    // Live conflict detection against other actions in draft
+    const cfBox = document.getElementById('hks-m-conflict-box');
+    const colliding = Object.keys(ACTION_META).filter(k =>
+      k !== hksEditKey && triggersConflict(hksEditDraft, hksDraft[k], hksDraft.modifiers)
+    );
+    if (colliding.length) {
+      const targetKey = colliding[0];
+      const names = colliding.map(k => `「${ACTION_META[k].label}」`).join('、');
+      cfBox.style.display = 'block';
+      cfBox.innerHTML = `
+        <div style="font-weight:650;margin-bottom:6px;color:var(--warn)">⚠ 检测到热键冲突：与 ${esc(names)} 的触发方式重叠</div>
+        <div class="row" style="gap:8px">
+          <button type="button" class="btn-sm btn-primary" onclick="hksResolveConflict('swap','${targetKey}')">一键互换绑定</button>
+          <button type="button" class="btn-sm btn-danger" onclick="hksResolveConflict('override','${targetKey}')">覆盖原绑定（禁用对方）</button>
+        </div>`;
+    } else {
+      cfBox.style.display = 'none';
+      cfBox.innerHTML = '';
+    }
+
+    document.getElementById('hks-m-preview').innerHTML = renderKeycapsHtml(hksEditDraft);
+  }
+
+  window.hksResolveConflict = function (mode, otherKey) {
+    if (!hksEditKey || !hksEditDraft || !hksDraft) return;
+    if (mode === 'swap') {
+      const oldMine = clone(hksDraft[hksEditKey] || { kind: 'disabled' });
+      hksDraft[hksEditKey] = clone(hksEditDraft);
+      hksDraft[otherKey] = oldMine;
+      toast(`已与「${ACTION_META[otherKey].label}」互换绑定`);
+    } else if (mode === 'override') {
+      hksDraft[hksEditKey] = clone(hksEditDraft);
+      Object.keys(ACTION_META).forEach(k => {
+        if (k !== hksEditKey && triggersConflict(hksEditDraft, hksDraft[k], hksDraft.modifiers)) {
+          hksDraft[k] = { kind: 'disabled' };
+        }
+      });
+      toast('已覆盖并禁用原冲突热键');
+    }
+    hksCloseModal();
+    refreshStudioView();
+  };
+
+  window.hksApplyModal = function () {
+    if (!hksEditKey || !hksEditDraft || !hksDraft) return;
+    hksDraft[hksEditKey] = clone(hksEditDraft);
+    hksCloseModal();
+    refreshStudioView();
+  };
+
+  function hksStopCaptureUi() {
+    hksCapturing = false;
+    if (hksCapTimer) { clearInterval(hksCapTimer); hksCapTimer = null; }
+    const box = document.getElementById('hks-m-capture-wrap');
+    const btn = document.getElementById('hks-m-cap-btn');
+    if (box) box.classList.remove('capturing');
+    if (btn) { btn.disabled = false; btn.textContent = '在掌机上按键录入 (5s)'; }
+  }
+
+  window.hksStartCapture = async function () {
+    if (hksCapturing || !hksEditDraft) return;
+    hksCapturing = true;
+    const box = document.getElementById('hks-m-capture-wrap');
+    const btn = document.getElementById('hks-m-cap-btn');
+    const msg = document.getElementById('hks-m-cap-msg');
+    if (box) box.classList.add('capturing');
+    if (btn) btn.disabled = true;
+    const endAt = Date.now() + 5000;
+    const tick = () => {
+      const left = Math.max(0, (endAt - Date.now()) / 1000);
+      if (btn) btn.textContent = `等待掌机按键... ${left.toFixed(1)}s`;
+    };
+    tick();
+    hksCapTimer = setInterval(tick, 100);
+    if (msg) msg.textContent = '请在 Pocket AIS 掌机上直接按下目标键（按住修饰键再按目标键可自动识别组合键）...';
+
+    try {
+      const res = await api('/api/prefs/hotkeys/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeout_ms: 5000 })
+      });
+      if (!hksEditDraft) return;
+      if (res && res.ok && res.button) {
+        if (res.suggested_kind === 'modifier_combo') {
+          hksEditDraft = { kind: 'modifier_combo', key: res.button };
+        } else if (hksEditDraft.kind === 'modifier_combo' || hksEditDraft.kind === 'combo') {
+          hksEditDraft.key = res.button;
+        } else if (hksEditDraft.kind === 'disabled') {
+          hksEditDraft = { kind: 'short_press', button: res.button };
+        } else {
+          hksEditDraft.button = res.button;
+        }
+        if (msg) msg.textContent = res.message || `已录入按键：${btnLabel(res.button)}`;
+        toast(res.message || `已录入按键：${btnLabel(res.button)}`);
+        renderModalBody();
+      } else {
+        const text = (res && res.message) || '未捕获到按键，请重试或手动点选';
+        if (msg) msg.textContent = text;
+        toast(text);
+      }
+    } catch (e) {
+      if (msg) msg.textContent = '录入失败：' + e.message;
+      toast('按键录入失败: ' + e.message);
+    } finally {
+      hksStopCaptureUi();
+    }
+  };
+
+  // Override index.html's legacy renderHotkeys / saveHotkeys / resetHotkeys cleanly
+  window.renderHotkeys = function (hk) {
+    ensureStudioMount();
+    hksDraft = normHotkeys(hk);
+    hksSavedJson = JSON.stringify(hksDraft);
+    refreshStudioView();
+  };
+
+  window.saveHotkeys = async function () {
+    if (!hksDraft) return;
+    gPrefs.hotkeys = clone(hksDraft);
+    await api('/api/prefs', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(gPrefs)
+    });
+    hksSavedJson = JSON.stringify(hksDraft);
+    toast('热键方案已保存并在掌机端免重启生效');
+    await refreshAll();
+  };
+
+  window.resetHotkeys = async function () {
+    if (!confirm('确认将全部 15 项热键与修饰键恢复为 FluxOS 默认方案？')) return;
+    await api('/api/prefs/hotkeys/reset', { method: 'POST' });
+    toast('已恢复默认热键方案');
+    await refreshAll();
+  };
+
+  // If refreshAll() already ran before this injected script executed, upgrade immediately
+  if (typeof gPrefs === 'object' && gPrefs && gPrefs.hotkeys) {
+    window.renderHotkeys(gPrefs.hotkeys);
+  } else {
+    ensureStudioMount();
+  }
+})();
+</script>
