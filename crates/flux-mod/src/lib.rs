@@ -2065,6 +2065,12 @@ fn default_shader_panel_trigger() -> HotkeyTrigger {
     }
 }
 
+fn default_screenshot_trigger() -> HotkeyTrigger {
+    HotkeyTrigger::ModifierCombo {
+        key: HotkeyButton::Down,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
@@ -2100,6 +2106,9 @@ pub struct HotkeyConfig {
     /// Toggle non-pausing live shader & frame-blend overlay (default: Modifier + A).
     #[serde(default = "default_shader_panel_trigger")]
     pub shader_panel: HotkeyTrigger,
+    /// Capture full-resolution PNG screenshot (default: Modifier + Down, customizable on handheld & Web).
+    #[serde(default = "default_screenshot_trigger")]
+    pub screenshot: HotkeyTrigger,
 }
 
 impl Default for HotkeyConfig {
@@ -2139,6 +2148,7 @@ impl Default for HotkeyConfig {
             open_guide: default_open_guide_trigger(),
             toggle_fps: default_toggle_fps_trigger(),
             shader_panel: default_shader_panel_trigger(),
+            screenshot: default_screenshot_trigger(),
         }
     }
 }
