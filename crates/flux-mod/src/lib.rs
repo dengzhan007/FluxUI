@@ -40,7 +40,6 @@ pub fn discover_themes_in_roots(themes_root: &Path, mods_roots: &[PathBuf]) -> V
         LoadedTheme::builtin(ThemeScheme::editorial_dark()),
         LoadedTheme::builtin(ThemeScheme::editorial_paper()),
         LoadedTheme::builtin(ThemeScheme::cover_gallery()),
-        LoadedTheme::builtin(ThemeScheme::unslop()),
     ];
 
     if let Ok(entries) = fs::read_dir(themes_root) {
@@ -1112,98 +1111,6 @@ impl ThemeScheme {
         }
     }
 
-    /// Built-in anti-slop theme (`unslop`), informed by Damir Sokolovsky's
-    /// `heydamir/unslop` (CC BY 4.0, https://github.com/heydamir/unslop):
-    /// single warm neutral ramp (`#12110F`..`#EFE9DE`), 3 text roles, 1 accent (`#D46A43`),
-    /// strict 4px grid, nested radii (`16 = 4 + 12`), zero radial glow or shader noise,
-    /// restrained fade motion, and cohesive overlay/OSD/dialog chrome.
-    pub fn unslop() -> Self {
-        let motion = ThemeMotion {
-            page_transition: PageTransitionKind::Fade,
-            easing: EasingCurve::EaseOut,
-            duration_ms: Some(180),
-            cursor_glide: CursorGlideMode::Smooth,
-            launch_transition: LaunchTransitionPref::Auto,
-        };
-        Self {
-            id: "unslop".into(),
-            name: "Atelier Unslop".into(),
-            author: "FluxUI (after heydamir/unslop, CC BY 4.0)".into(),
-            variant: ThemeVariant::Dark,
-            bg_color: "#161513".into(),
-            bg_bottom: "#161513".into(),
-            panel_color: "#1C1A18".into(),
-            surface_color: "#262421".into(),
-            card_color: "#1C1A18".into(),
-            text_primary: "#EFE9DE".into(),
-            text_muted: "#8A847A".into(),
-            accent_color: "#D46A43".into(),
-            badge_bg: "#262421".into(),
-            badge_text: "#AAA398".into(),
-            divider_color: "#2D2A26".into(),
-            ambient_glow: 0.0,
-            shadow_strength: 0.12,
-            hairline_alpha: 0.08,
-            card_radius: 16,
-            item_radius: 8,
-            silhouette_style: SilhouetteStyle::Minimal,
-            silhouette_shell_color: None,
-            silhouette_label_color: None,
-            silhouette_accent_color: None,
-            silhouette_palette: BTreeMap::new(),
-            list_ratio: 0.50,
-            visible_rows: 7,
-            font_scale: 1.0,
-            show_status_bar: true,
-            show_category_bar: true,
-            show_key_hints: true,
-            show_media_stage: true,
-            anim_speed: AnimationSpeed::Full,
-            font_file: None,
-            background_image: None,
-            bgm_file: None,
-            ui_sfx: true,
-            sfx_dir: None,
-            layout_file: None,
-            layout: Some(ThemeLayout::unslop_preset()),
-            motion,
-            overlay: OverlayTheme {
-                scrim_color: Some("#12110F".into()),
-                scrim_alpha: Some(0.72),
-                toast_bg: Some("#1C1A18".into()),
-                toast_border: Some("#38342E".into()),
-                toast_text: Some("#EFE9DE".into()),
-                toast_radius: Some(8),
-                toast_y: Some(648),
-                toast_frame: None,
-            },
-            osd: OsdTheme {
-                position: OsdPosition::Top,
-                bg: Some("#1C1A18".into()),
-                track: Some("#2D2A26".into()),
-                fill: Some("#D46A43".into()),
-                border: Some("#38342E".into()),
-                text: Some("#EFE9DE".into()),
-                radius: Some(8),
-                width: Some(340),
-                height: Some(44),
-                frame: None,
-            },
-            dialog: DialogTheme {
-                bg: Some("#1C1A18".into()),
-                surface: Some("#262421".into()),
-                border: Some("#38342E".into()),
-                divider: Some("#2D2A26".into()),
-                title_color: Some("#EFE9DE".into()),
-                text_color: Some("#AAA398".into()),
-                radius: Some(16),
-                shadow: Some(0.18),
-                frame: None,
-            },
-            frames: ThemeFrames::default(),
-            background: ThemeBackground::default(),
-        }
-    }
 
     /// Resolve effective accent hex color for a platform's placeholder silhouette:
     /// `silhouette_palette[platform_id]` > `silhouette_accent_color` > `fallback_color`.
@@ -1826,7 +1733,6 @@ pub fn discover_themes(themes_root: &Path, mods_root: &Path) -> Vec<LoadedTheme>
         LoadedTheme::builtin(ThemeScheme::editorial_dark()),
         LoadedTheme::builtin(ThemeScheme::editorial_paper()),
         LoadedTheme::builtin(ThemeScheme::cover_gallery()),
-        LoadedTheme::builtin(ThemeScheme::unslop()),
     ];
 
     if let Ok(entries) = fs::read_dir(themes_root) {
@@ -3567,7 +3473,6 @@ rows = 2
 
         let themes = discover_themes(&themes_dir, &mods_dir);
         assert!(themes.iter().any(|t| t.scheme.id == "cover-gallery" && t.scheme.layout.is_some()));
-        assert!(themes.iter().any(|t| t.scheme.id == "unslop" && t.scheme.layout.is_some()));
         let custom = themes
             .iter()
             .find(|t| t.scheme.id == "retro-wall")
@@ -3581,50 +3486,6 @@ rows = 2
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn unslop_builtin_matches_bundled_theme_pack() {
-        let builtin = ThemeScheme::unslop();
-        assert_eq!(builtin.id, "unslop");
-        assert_eq!(builtin.name, "Atelier Unslop");
-        assert_eq!(builtin.variant, ThemeVariant::Dark);
-        assert_eq!(builtin.ambient_glow, 0.0);
-        assert_eq!(builtin.silhouette_style, SilhouetteStyle::Minimal);
-        assert!(builtin.layout.is_some());
-
-        let scheme_toml = include_str!("../../../themes/unslop/scheme.toml");
-        let layout_toml = include_str!("../../../themes/unslop/layout.toml");
-        let parsed_scheme: ThemeScheme =
-            toml::from_str(scheme_toml).expect("themes/unslop/scheme.toml must parse");
-        let parsed_layout: ThemeLayout =
-            toml::from_str(layout_toml).expect("themes/unslop/layout.toml must parse");
-
-        assert_eq!(parsed_scheme.id, builtin.id);
-        assert_eq!(parsed_scheme.name, builtin.name);
-        assert_eq!(parsed_scheme.author, builtin.author);
-        assert_eq!(parsed_scheme.bg_color, builtin.bg_color);
-        assert_eq!(parsed_scheme.bg_bottom, builtin.bg_bottom);
-        assert_eq!(parsed_scheme.panel_color, builtin.panel_color);
-        assert_eq!(parsed_scheme.surface_color, builtin.surface_color);
-        assert_eq!(parsed_scheme.card_color, builtin.card_color);
-        assert_eq!(parsed_scheme.accent_color, builtin.accent_color);
-        assert_eq!(parsed_scheme.text_primary, builtin.text_primary);
-        assert_eq!(parsed_scheme.text_muted, builtin.text_muted);
-        assert_eq!(parsed_scheme.badge_bg, builtin.badge_bg);
-        assert_eq!(parsed_scheme.badge_text, builtin.badge_text);
-        assert_eq!(parsed_scheme.divider_color, builtin.divider_color);
-        assert_eq!(parsed_scheme.ambient_glow, builtin.ambient_glow);
-        assert_eq!(parsed_scheme.shadow_strength, builtin.shadow_strength);
-        assert_eq!(parsed_scheme.hairline_alpha, builtin.hairline_alpha);
-        assert_eq!(parsed_scheme.card_radius, builtin.card_radius);
-        assert_eq!(parsed_scheme.item_radius, builtin.item_radius);
-        assert_eq!(parsed_scheme.silhouette_style, builtin.silhouette_style);
-        assert_eq!(parsed_scheme.motion, builtin.motion);
-        assert_eq!(parsed_scheme.overlay, builtin.overlay);
-        assert_eq!(parsed_scheme.osd, builtin.osd);
-        assert_eq!(parsed_scheme.dialog, builtin.dialog);
-        assert_eq!(parsed_scheme.background, builtin.background);
-        assert_eq!(Some(parsed_layout), builtin.layout);
-    }
 
     #[test]
     fn accent_color_mode_hex_normalization_and_wallpaper_dim_default() {
