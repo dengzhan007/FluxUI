@@ -27,7 +27,7 @@ FluxUI/
 │  ├─ BACKLOG.md               待办已统一迁至 FluxOS/docs/TODO.md（重定向占位）
 │  ├─ BEZEL_GUIDE.md           遮罩（Bezel）PNG 制作与自动镂空对齐规范
 │  └─ THEME_AND_MOD_GUIDE.md   面向社区的 scheme.toml / mod.toml 字段速查与示例
-├─ packaging/baseos/           FluxOS 打包清单与兼容启动脚本
+├─ packaging/baseos/           [已退役占位] 旧多前端兼容层（Pocket AIS 统一由 FluxOS 原生拉起）
 └─ .github/workflows/ci.yml    单元测试与 aarch64 交叉构建流水线
 ```
 
