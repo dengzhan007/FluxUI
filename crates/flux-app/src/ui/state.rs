@@ -811,8 +811,28 @@ pub enum StartQuickItem {
     ManualCloudSync,
 }
 
+impl StartQuickItem {
+    /// Logical section heading inside the `START` quick modal.
+    pub fn section_title(self, has_game: bool) -> &'static str {
+        match self {
+            Self::Core if has_game => "当前游戏",
+            Self::GamePerf | Self::GameRenderScale => "当前游戏",
+            Self::Core
+            | Self::PlatformPerf
+            | Self::PlatformRenderScale
+            | Self::PlatformFan
+            | Self::PlatformBezel
+            | Self::PlatformBios => "当前平台",
+            Self::ListSortFilter
+            | Self::ManualCloudSync
+            | Self::RandomGame
+            | Self::PlayStats => "列表与快捷工具",
+        }
+    }
+}
+
 /// Handheld `START` quick modal on the main screen:
-/// pure "current platform / current game" override hub plus direct manual cloud sync trigger.
+/// grouped into Current Game (when selected), Current Platform, and List & Tools.
 #[derive(Debug, Clone)]
 pub struct StartQuickModalState {
     pub platform: PlatformDef,
@@ -823,7 +843,7 @@ pub struct StartQuickModalState {
 }
 
 impl StartQuickModalState {
-    pub const VISIBLE_ROWS: usize = 7;
+    pub const VISIBLE_ROWS: usize = 6;
 
     #[allow(dead_code)]
     pub fn new(platform: PlatformDef, game: Option<GameEntry>) -> Self {
@@ -845,14 +865,23 @@ impl StartQuickModalState {
     }
 
     pub fn items(&self) -> Vec<StartQuickItem> {
-        let mut items = vec![
-            StartQuickItem::Core,
-            StartQuickItem::PlatformPerf,
-            StartQuickItem::GamePerf,
-        ];
-        if self.has_render_scale() {
-            items.push(StartQuickItem::PlatformRenderScale);
-            items.push(StartQuickItem::GameRenderScale);
+        let mut items = Vec::with_capacity(12);
+        if self.game.is_some() {
+            items.push(StartQuickItem::Core);
+            items.push(StartQuickItem::GamePerf);
+            if self.has_render_scale() {
+                items.push(StartQuickItem::GameRenderScale);
+            }
+            items.push(StartQuickItem::PlatformPerf);
+            if self.has_render_scale() {
+                items.push(StartQuickItem::PlatformRenderScale);
+            }
+        } else {
+            items.push(StartQuickItem::Core);
+            items.push(StartQuickItem::PlatformPerf);
+            if self.has_render_scale() {
+                items.push(StartQuickItem::PlatformRenderScale);
+            }
         }
         items.push(StartQuickItem::PlatformFan);
         items.push(StartQuickItem::PlatformBezel);
@@ -860,9 +889,9 @@ impl StartQuickModalState {
             items.push(StartQuickItem::PlatformBios);
         }
         items.push(StartQuickItem::ListSortFilter);
+        items.push(StartQuickItem::ManualCloudSync);
         items.push(StartQuickItem::RandomGame);
         items.push(StartQuickItem::PlayStats);
-        items.push(StartQuickItem::ManualCloudSync);
         items
     }
 
@@ -1916,7 +1945,37 @@ impl AppState {
         self.cloud_config = cfg;
     }
 
+    pub fn has_configured_cloud_profile(&self) -> bool {
+        self.cloud_config
+            .profiles
+            .iter()
+            .any(|p| !p.endpoint.trim().is_empty())
+            || !self.cloud_config.endpoint.trim().is_empty()
+    }
+
+    pub fn build_cloud_unconfigured_modal(&self) -> (String, Vec<String>) {
+        let web_hint = self
+            .web_listen_addr
+            .as_deref()
+            .map(|a| format!("1. 浏览器打开：http://{a} →「云存档」"))
+            .unwrap_or_else(|| {
+                "1. 先在「网络与互联 → Wi-Fi」联网，再用浏览器打开 Web 管理台".to_string()
+            });
+        (
+            "云存档尚未配置".to_string(),
+            vec![
+                "云存档需先在 Web 管理台填写 WebDAV 或 LinkSave 配置：".to_string(),
+                web_hint,
+                "2. 选择 WebDAV / LinkSave 并填写服务器地址与账号密码后保存".to_string(),
+                "3. 保存后即可在此按 A / ◀▶ 开启，或在主界面按 START / 长按 Y 手动同步".to_string(),
+            ],
+        )
+    }
+
     pub fn cloud_profile_label(&self) -> String {
+        if !self.has_configured_cloud_profile() {
+            return "未配置 (按 A 查看)".to_string();
+        }
         if !self.cloud_config.enabled {
             return "已关闭".to_string();
         }
@@ -5517,6 +5576,9 @@ mod tests {
     #[test]
     fn start_quick_modal_wraps_four_items_and_cycles_cloud_profiles() {
         let mut state = AppState::new_for_snapshot(test_catalog());
+        assert!(!state.has_configured_cloud_profile());
+        assert_eq!(state.cloud_profile_label(), "未配置 (按 A 查看)");
+
         state.cloud_config.profiles = vec![
             flux_cloud::CloudProfile {
                 id: "dav".into(),
@@ -5533,6 +5595,7 @@ mod tests {
                 ..flux_cloud::CloudProfile::default()
             },
         ];
+        assert!(state.has_configured_cloud_profile());
         state.cloud_config.enabled = false;
         assert_eq!(state.cloud_profile_label(), "已关闭");
         assert_eq!(state.cloud_sync_content_label(), "仅电池存档");
@@ -5549,27 +5612,42 @@ mod tests {
         let gba = state.catalog.platforms[0].clone();
         let mut m = StartQuickModalState::new(gba, None);
         assert_eq!(m.selected_idx, 0);
-        assert_eq!(m.item_count(), 9);
+        assert_eq!(m.item_count(), 8);
         assert_eq!(m.selected_item(), StartQuickItem::Core);
         m.move_up();
-        assert_eq!(m.selected_idx, 8);
-        assert_eq!(m.selected_item(), StartQuickItem::ManualCloudSync);
+        assert_eq!(m.selected_idx, 7);
+        assert_eq!(m.selected_item(), StartQuickItem::PlayStats);
         m.move_down();
         assert_eq!(m.selected_idx, 0);
 
         let mut dc = state.catalog.platforms[0].clone();
         dc.id = "dc".to_string();
-        let mut mdc = StartQuickModalState::new_with_bios(dc, None, true);
+        let mut mdc = StartQuickModalState::new_with_bios(dc.clone(), None, true);
         assert!(mdc.has_render_scale());
-        assert_eq!(mdc.item_count(), 12);
+        assert_eq!(mdc.item_count(), 10);
         assert_eq!(mdc.scroll, 0);
         mdc.move_up();
-        assert_eq!(mdc.selected_idx, 11);
-        assert_eq!(mdc.selected_item(), StartQuickItem::ManualCloudSync);
-        assert_eq!(mdc.scroll, 5);
+        assert_eq!(mdc.selected_idx, 9);
+        assert_eq!(mdc.selected_item(), StartQuickItem::PlayStats);
+        assert_eq!(mdc.scroll, 4);
         mdc.move_down();
         assert_eq!(mdc.selected_idx, 0);
         assert_eq!(mdc.scroll, 0);
+
+        let sample_game = GameEntry {
+            id: "dc-sa".into(),
+            title: "Sonic Adventure".into(),
+            rom_path: PathBuf::from("/mnt/sdcard/Games/DC/Sonic.chd"),
+            cover_path: None,
+            disc_paths: vec![],
+        };
+        let mdc_game = StartQuickModalState::new_with_bios(dc, Some(sample_game), true);
+        let items = mdc_game.items();
+        assert_eq!(items.len(), 12);
+        assert_eq!(items[0], StartQuickItem::Core);
+        assert_eq!(items[1], StartQuickItem::GamePerf);
+        assert_eq!(items[2], StartQuickItem::GameRenderScale);
+        assert_eq!(items[3], StartQuickItem::PlatformPerf);
     }
 
     #[test]
