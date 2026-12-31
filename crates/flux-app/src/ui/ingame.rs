@@ -442,6 +442,13 @@ pub fn saves_root_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Saves"))
 }
 
+pub fn screenshots_root_dir() -> PathBuf {
+    std::env::var_os("FLUXUI_SCREENSHOTS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Screenshots"))
+}
+
 pub fn platform_save_dir(saves_root: &Path, platform_id: &str) -> PathBuf {
     saves_root.join(platform_id)
 }
@@ -555,6 +562,54 @@ pub fn save_frame_thumbnail_png(
     fs::rename(&tmp_path, png_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("failed to rename thumbnail {}: {e}", png_path.display())
+    })
+}
+
+/// Encode a full-resolution `ARGB8888` frame buffer as a lossless PNG screenshot using atomic `.tmp` + rename.
+pub fn save_frame_full_png(
+    pixels: &[u32],
+    src_w: usize,
+    src_h: usize,
+    png_path: &Path,
+) -> Result<(), String> {
+    if src_w == 0 || src_h == 0 || pixels.len() < src_w * src_h {
+        return Err("empty or invalid frame buffer for screenshot".to_string());
+    }
+    if let Some(parent) = png_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create screenshot dir {}: {e}", parent.display()))?;
+        }
+    }
+    let mut tmp_os = png_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    {
+        let file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+        let w = std::io::BufWriter::new(file);
+        let mut encoder = png::Encoder::new(w, src_w as u32, src_h as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("png header failed: {e}"))?;
+        let mut rgba = Vec::with_capacity(src_w * src_h * 4);
+        for &px in &pixels[..src_w * src_h] {
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            rgba.extend_from_slice(&[r, g, b, 0xFF]);
+        }
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| format!("png write failed: {e}"))?;
+    }
+
+    fs::rename(&tmp_path, png_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to rename screenshot {}: {e}", png_path.display())
     })
 }
 
@@ -3461,6 +3516,43 @@ pub fn run_ingame_loop_with_prewarm(
                                 SfxKind::Back
                             },
                         );
+                    }
+                    HotkeyCommand::Screenshot => {
+                        if core.is_hw_render() {
+                            ingame_toast = Some((
+                                "硬件渲染核心暂不支持直接截帧".to_string(),
+                                Instant::now() + Duration::from_millis(1600),
+                            ));
+                        } else {
+                            let (fw, fh) = core.frame_size();
+                            let stem = game
+                                .rom_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("game");
+                            let ts = flux_core::now_unix_secs();
+                            let filename = format!("{stem}_{ts}.png");
+                            let shot_path = screenshots_root_dir()
+                                .join(&platform.id)
+                                .join(&filename);
+                            match save_frame_full_png(core.frame_pixels(), fw, fh, &shot_path) {
+                                Ok(()) => {
+                                    trigger_sfx(state, audio, SfxKind::Confirm);
+                                    ingame_toast = Some((
+                                        format!("已保存截图: {filename}"),
+                                        Instant::now() + Duration::from_millis(1600),
+                                    ));
+                                }
+                                Err(err) => {
+                                    eprintln!("FluxUI screenshot failed: {err}");
+                                    ingame_toast = Some((
+                                        "截图保存失败".to_string(),
+                                        Instant::now() + Duration::from_millis(1500),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     HotkeyCommand::Rewind => {}
                 }
