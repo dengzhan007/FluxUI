@@ -9,6 +9,7 @@ mod gles2;
 mod hw_present;
 
 pub use dynamic_bg::DynamicBgUniforms;
+pub use evdev::StickCalibration;
 pub use gles2::DisplayColorUniforms;
 pub use hw_present::HwAsyncPresenter;
 
@@ -1646,6 +1647,12 @@ impl SdlVideo {
         }
     }
 
+    pub fn set_stick_calibration(&mut self, cal: evdev::StickCalibration) {
+        for dev in &mut self.evdevs {
+            dev.set_stick_calibration(cal);
+        }
+    }
+
     pub fn set_hotkey_modifiers(&mut self, modifiers: &[flux_mod::HotkeyButton]) {
         self.hotkey_modifiers = if modifiers.is_empty() {
             vec![flux_mod::HotkeyButton::Home]
@@ -2085,6 +2092,8 @@ impl SdlVideo {
     pub fn set_dpad_debounce(&mut self, _tier: flux_mod::DpadDebounceTier) {}
 
     pub fn set_trigger_digital(&mut self, _digital: bool) {}
+
+    pub fn set_stick_calibration(&mut self, _cal: evdev::StickCalibration) {}
 
     pub fn set_hotkey_modifiers(&mut self, _modifiers: &[flux_mod::HotkeyButton]) {}
 
