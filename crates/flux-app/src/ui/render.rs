@@ -1342,20 +1342,36 @@ fn render_frame_with_net_inner(
     // 6.2. Info Modal (Hotkeys / Controls Help / Network Services / Mods / DateTime / About)
     if let Some((title, lines)) = state.info_modal.as_ref() {
         apply_top_popup(canvas, 4);
-        render_info_modal(
-            canvas,
-            &theme,
-            title,
-            lines,
-            card_bg,
-            surface,
-            txt_main,
-            txt_subtle,
-            system_accent,
-            divider,
-            hairline,
-            is_light,
-        );
+        if title == "关于 FluxOS" {
+            render_about_modal(
+                canvas,
+                state,
+                &theme,
+                card_bg,
+                surface,
+                txt_main,
+                txt_subtle,
+                system_accent,
+                divider,
+                hairline,
+                is_light,
+            );
+        } else {
+            render_info_modal(
+                canvas,
+                &theme,
+                title,
+                lines,
+                card_bg,
+                surface,
+                txt_main,
+                txt_subtle,
+                system_accent,
+                divider,
+                hairline,
+                is_light,
+            );
+        }
         canvas.reset_draw_transform();
     }
 
@@ -5614,6 +5630,251 @@ fn render_info_modal(
         mx + mw / 2,
         my + mh - 38,
         hint_sz,
+        accent,
+        mw - 56,
+        "[A / B / BACK] 关闭",
+    );
+}
+
+struct AboutSysInfo {
+    os_version: String,
+    kernel: String,
+    slot: String,
+}
+
+fn read_about_sys_info() -> &'static AboutSysInfo {
+    static CACHE: std::sync::OnceLock<AboutSysInfo> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut ver = String::new();
+        let mut build = String::new();
+        let rel = std::fs::read_to_string("/etc/fluxos-release")
+            .or_else(|_| std::fs::read_to_string("/etc/baseos-release"))
+            .unwrap_or_default();
+        for line in rel.lines() {
+            let line = line.trim();
+            if let Some(v) = line
+                .strip_prefix("FLUXOS_VERSION=")
+                .or_else(|| line.strip_prefix("BASEOS_VERSION="))
+            {
+                if ver.is_empty() {
+                    ver = v.trim_matches('"').to_string();
+                }
+            } else if let Some(b) = line
+                .strip_prefix("FLUXOS_BUILD=")
+                .or_else(|| line.strip_prefix("BASEOS_BUILD="))
+            {
+                if build.is_empty() {
+                    build = b.trim_matches('"').to_string();
+                }
+            }
+        }
+        let os_version = match (ver.is_empty(), build.is_empty()) {
+            (false, false) => format!("v{ver} ({build})"),
+            (false, true) => format!("v{ver}"),
+            _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+        };
+
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|_| "Linux 5.10".to_string());
+
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let slot = if cmdline.contains("mmcblk1p2") || cmdline.contains("rootfs_a") {
+            "Slot A (mmcblk1p2)".to_string()
+        } else if cmdline.contains("mmcblk1p5") || cmdline.contains("rootfs_b") {
+            "Slot B (mmcblk1p5)".to_string()
+        } else {
+            "A/B 双槽 · aarch64".to_string()
+        };
+
+        AboutSysInfo {
+            os_version,
+            kernel,
+            slot,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_about_modal(
+    canvas: &mut Canvas,
+    state: &AppState,
+    theme: &ThemeScheme,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD807_090E, is_light);
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(
+        theme,
+        card_bg,
+        surface,
+        txt_main,
+        accent,
+        divider,
+        hairline,
+        theme.card_radius,
+    );
+
+    let mw = 840;
+    let mh = 600;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
+
+    // Brand signature color matching FluxOS bootlogo & Web UI accent.
+    let logo_blue: u32 = if is_light { 0xFF02_84C7 } else { 0xFF38_BDF8 };
+
+    // Top Hero: Centered FluxOS two-tone wordmark logo + subtitle + version pill.
+    let logo_sz = theme.scaled_font(44);
+    let w_flux = canvas.measure_text(logo_sz, "Flux");
+    let w_os = canvas.measure_text(logo_sz, "OS");
+    let logo_total_w = w_flux + w_os + 2;
+    let logo_x = mx + (mw - logo_total_w) / 2;
+    let logo_y = my + 22;
+    canvas.draw_text(logo_x, logo_y, logo_sz, txt_main, w_flux + 12, "Flux");
+    canvas.draw_text(logo_x + w_flux + 2, logo_y, logo_sz, logo_blue, w_os + 12, "OS");
+
+    // Subtle brand accent bar under logo.
+    canvas.fill_round_rect(mx + mw / 2 - 28, my + 74, 56, 3, 2, with_alpha(logo_blue, 210));
+
+    let sub_sz = theme.scaled_font(17);
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + 84,
+        sub_sz,
+        txt_subtle,
+        mw - 80,
+        "AISLPC Pocket AIS 轻量级复古掌机操作系统",
+    );
+
+    let info = read_about_sys_info();
+    let badge_text = format!(
+        "FluxOS {}  ·  FluxUI v{}  ·  {}",
+        info.os_version,
+        env!("CARGO_PKG_VERSION"),
+        info.slot
+    );
+    let badge_sz = theme.scaled_font(15);
+    let badge_w = (canvas.measure_text(badge_sz, &badge_text) + 32).min(mw - 64);
+    let badge_x = mx + (mw - badge_w) / 2;
+    let badge_y = my + 114;
+    canvas.fill_round_rect(
+        badge_x,
+        badge_y,
+        badge_w,
+        28,
+        14,
+        with_alpha(logo_blue, if is_light { 24 } else { 34 }),
+    );
+    canvas.stroke_round_rect(badge_x, badge_y, badge_w, 28, 14, with_alpha(logo_blue, 110));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        badge_y + 5,
+        badge_sz,
+        logo_blue,
+        badge_w - 16,
+        &badge_text,
+    );
+
+    canvas.fill_rect(mx + 28, my + 154, mw - 56, 1, with_alpha(divider, 160));
+
+    // 2x2 Editorial info cards.
+    let total_games: usize = state.libraries.iter().map(|l| l.games.len()).sum();
+    let plat_str = format!("{} 个（支持 46 平台）", state.libraries.len());
+    let games_str = format!("{total_games} 款");
+    let ui_ver_str = format!("FluxUI v{}", env!("CARGO_PKG_VERSION"));
+    let web_str = state
+        .web_listen_addr
+        .as_deref()
+        .map(|a| format!("http://{a}"))
+        .unwrap_or_else(|| "未联网（连 Wi-Fi 后可用）".to_string());
+
+    let cards: [(&str, [(&str, &str); 4]); 4] = [
+        (
+            "系统与内核",
+            [
+                ("系统版本", info.os_version.as_str()),
+                ("前端版本", ui_ver_str.as_str()),
+                ("Linux 内核", info.kernel.as_str()),
+                ("启动槽位", info.slot.as_str()),
+            ],
+        ),
+        (
+            "硬件平台",
+            [
+                ("设备型号", "AISLPC Pocket AIS"),
+                ("处理器", "Rockchip RK3562 · 4×A53"),
+                ("图形核心", "Mali-G52 Bifrost · GLES2"),
+                ("显示屏幕", "1024×768 4:3 · 自动刷新率"),
+            ],
+        ),
+        (
+            "游戏库与服务",
+            [
+                ("已识别平台", plat_str.as_str()),
+                ("游戏总数", games_str.as_str()),
+                ("当前主题", theme.name.as_str()),
+                ("Web 管理台", web_str.as_str()),
+            ],
+        ),
+        (
+            "开源仓库与技术栈",
+            [
+                ("系统仓库", "github.com/dengzhan007/FluxOS"),
+                ("前端仓库", "github.com/dengzhan007/FluxUI"),
+                ("核心技术", "Rust · SDL2/GLES2 · BusyBox"),
+                ("运行生态", "Libretro · PortMaster · Ruffle"),
+            ],
+        ),
+    ];
+
+    let pad = 28;
+    let gap = 16;
+    let cw = (mw - pad * 2 - gap) / 2;
+    let ch = 172;
+    let grid_y = my + 168;
+    let sec_sz = theme.scaled_font(17);
+    let kv_sz = theme.scaled_font(15);
+    let card_fill = with_alpha(surface, if is_light { 215 } else { 175 });
+    let card_border = with_alpha(hairline, 180);
+
+    for (idx, (sec_title, rows)) in cards.iter().enumerate() {
+        let col = (idx % 2) as i32;
+        let row = (idx / 2) as i32;
+        let cx = mx + pad + col * (cw + gap);
+        let cy = grid_y + row * (ch + gap);
+
+        canvas.fill_round_rect(cx, cy, cw, ch, 12, card_fill);
+        canvas.stroke_round_rect(cx, cy, cw, ch, 12, card_border);
+
+        // Left accent pip + card title.
+        canvas.fill_round_rect(cx + 14, cy + 14, 4, 18, 2, logo_blue);
+        canvas.draw_text_ellipsis(cx + 26, cy + 12, sec_sz, logo_blue, cw - 40, sec_title);
+        canvas.fill_rect(cx + 14, cy + 40, cw - 28, 1, with_alpha(divider, 130));
+
+        let mut ry = cy + 50;
+        for (k, v) in rows {
+            canvas.draw_text_ellipsis(cx + 16, ry, kv_sz, txt_subtle, 96, k);
+            canvas.draw_text_ellipsis(cx + 114, ry, kv_sz, txt_main, cw - 128, v);
+            ry += 29;
+        }
+    }
+
+    canvas.fill_rect(mx + 28, my + mh - 52, mw - 56, 1, with_alpha(divider, 150));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 36,
+        theme.scaled_font(18),
         accent,
         mw - 56,
         "[A / B / BACK] 关闭",
