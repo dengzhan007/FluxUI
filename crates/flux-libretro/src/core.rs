@@ -2595,7 +2595,8 @@ impl LibretroCore {
         let Some(get_num) = dc.get_num_images else {
             return 0;
         };
-        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        let ctx_ptr = self.ctx.as_ref() as *const CallbackContext as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         unsafe { get_num() as usize }
     }
 
@@ -2607,7 +2608,8 @@ impl LibretroCore {
         if count == 0 {
             return None;
         }
-        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        let ctx_ptr = self.ctx.as_ref() as *const CallbackContext as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         let idx = unsafe { get_idx() as usize };
         (idx < count).then_some(idx)
     }
@@ -2620,7 +2622,8 @@ impl LibretroCore {
         let Some(get_eject) = dc.get_eject_state else {
             return false;
         };
-        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        let ctx_ptr = self.ctx.as_ref() as *const CallbackContext as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         unsafe { get_eject() }
     }
 
@@ -2631,7 +2634,8 @@ impl LibretroCore {
         if index >= count {
             return None;
         }
-        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        let ctx_ptr = self.ctx.as_ref() as *const CallbackContext as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         if let Some(get_label) = dc.get_image_label {
             let mut buf = [0u8; 256];
             if unsafe { get_label(index as c_uint, buf.as_mut_ptr() as *mut c_char, buf.len()) } {
@@ -2673,7 +2677,8 @@ impl LibretroCore {
         let set_idx = dc
             .set_image_index
             .ok_or_else(|| "核心未提供切盘接口".to_string())?;
-        let _guard = ActiveContextGuard::enter(self.ctx.as_mut());
+        let ctx_ptr = self.ctx.as_mut() as *mut CallbackContext;
+        ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         unsafe {
             let already_ejected = dc.get_eject_state.map(|f| f()).unwrap_or(false);
             if !already_ejected && !set_eject(true) {
