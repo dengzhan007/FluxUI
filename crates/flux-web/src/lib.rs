@@ -56,19 +56,30 @@ const ACCENT_PANEL_HTML: &str = include_str!("assets/accent_panel.html");
 const CHARGE_ANIM_PANEL_HTML: &str = include_str!("assets/charge_anim_panel.html");
 const BIOS_BOOT_ANIM_PANEL_HTML: &str = include_str!("assets/bios_boot_anim_panel.html");
 const HOTKEY_STUDIO_HTML: &str = include_str!("assets/hotkey_studio.html");
+const POCKET_AIS_DUAL_B64: &str = include_str!("assets/pocket_ais_dual.b64");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROM_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB streaming limit
 const MAX_CORE_UPLOAD_BYTES: usize = 256 * 1024 * 1024; // 256 MiB per-core / zip upload limit
 
+fn hotkey_studio_html_rendered() -> String {
+    let b64: String = POCKET_AIS_DUAL_B64
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|b| b as char)
+        .collect();
+    HOTKEY_STUDIO_HTML.replace("__POCKET_AIS_DUAL_B64__", &b64)
+}
+
 fn serve_index_html() -> String {
+    let hotkey_html = hotkey_studio_html_rendered();
     if let Some(pos) = INDEX_HTML.rfind("</body>") {
         let mut out = String::with_capacity(
             INDEX_HTML.len()
                 + ACCENT_PANEL_HTML.len()
                 + CHARGE_ANIM_PANEL_HTML.len()
                 + BIOS_BOOT_ANIM_PANEL_HTML.len()
-                + HOTKEY_STUDIO_HTML.len()
+                + hotkey_html.len()
                 + 8,
         );
         out.push_str(&INDEX_HTML[..pos]);
@@ -79,13 +90,13 @@ fn serve_index_html() -> String {
         out.push('\n');
         out.push_str(BIOS_BOOT_ANIM_PANEL_HTML);
         out.push('\n');
-        out.push_str(HOTKEY_STUDIO_HTML);
+        out.push_str(&hotkey_html);
         out.push('\n');
         out.push_str(&INDEX_HTML[pos..]);
         out
     } else {
         format!(
-            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{HOTKEY_STUDIO_HTML}"
+            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{hotkey_html}"
         )
     }
 }
@@ -204,6 +215,59 @@ pub fn spawn_server(ctx: WebServerContext, default_port: u16) -> Option<WebServe
     spawn_server_bind(ctx, &format!("0.0.0.0:{port}"))
 }
 
+static HOTKEY_CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct HotkeyCaptureGuard;
+impl Drop for HotkeyCaptureGuard {
+    fn drop(&mut self) {
+        HOTKEY_CAPTURE_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn handle_hotkey_capture_async(mut req: Request, user_prefs_path: PathBuf) {
+    if HOTKEY_CAPTURE_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        let resp = json_response(
+            200,
+            json!({
+                "ok": false,
+                "status": "busy",
+                "message": "已有按键录入正在进行中，请稍候完成或等待超时后再试",
+            }),
+        );
+        let _ = req.respond(resp);
+        return;
+    }
+
+    let spawned = thread::Builder::new()
+        .name("fluxui-hk-capture".into())
+        .spawn(move || {
+            let _guard = HotkeyCaptureGuard;
+            #[derive(Deserialize, Default)]
+            struct CaptureReq {
+                timeout_ms: Option<u64>,
+            }
+            let timeout_ms = read_body_limited(&mut req, 4096)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<CaptureReq>(&b).ok())
+                .and_then(|r| r.timeout_ms);
+            let prefs = UserPrefs::load(&user_prefs_path);
+            let outcome = hotkey_capture::capture_handheld_button(
+                &prefs.hotkeys.modifiers,
+                hotkey_capture::clamp_timeout(timeout_ms),
+            );
+            let resp = json_response(200, serde_json::to_value(outcome).unwrap_or_default());
+            let _ = req.respond(resp);
+        });
+
+    if let Err(err) = spawned {
+        HOTKEY_CAPTURE_BUSY.store(false, Ordering::Release);
+        eprintln!("FluxUI hotkey capture worker spawn failed: {err}");
+    }
+}
+
 pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebServerHandle> {
     let server = match Server::http(bind_addr) {
         Ok(s) => s,
@@ -277,7 +341,16 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
         .spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
                 match server.recv_timeout(Duration::from_millis(120)) {
-                    Ok(Some(req)) => handle_request(req, &ctx, &lan_ip_bg, port, &lan_url_bg),
+                    Ok(Some(req)) => {
+                        let req_path = req.url().split('?').next().unwrap_or("");
+                        if *req.method() == Method::Post
+                            && req_path == "/api/prefs/hotkeys/capture"
+                        {
+                            handle_hotkey_capture_async(req, ctx.user_prefs_path.clone());
+                        } else {
+                            handle_request(req, &ctx, &lan_ip_bg, port, &lan_url_bg);
+                        }
+                    }
                     Ok(None) => {}
                     Err(_) => break,
                 }
@@ -6257,6 +6330,14 @@ core = "mgba_libretro.so"
         let html = serve_index_html();
         assert!(html.contains("id=\"hotkey-studio\""), "missing hotkey-studio mount");
         assert!(html.contains("/api/prefs/hotkeys/capture"), "missing capture endpoint call");
+        assert!(
+            !html.contains("__POCKET_AIS_DUAL_B64__"),
+            "pocket_ais_dual.b64 placeholder was not substituted"
+        );
+        assert!(
+            html.contains("data:image/webp;base64,UklGRt4bAABXRUJQVlA4INIb"),
+            "missing verified Pocket AIS dual-view WebP data URI"
+        );
 
         let root = std::env::temp_dir().join(format!(
             "fluxui_web_hk_cap_{}",
@@ -6292,18 +6373,32 @@ core = "mgba_libretro.so"
         };
 
         let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
-        let (code, body) = http_call(
-            handle.port,
-            "POST",
-            "/api/prefs/hotkeys/capture",
-            &[("Content-Type", "application/json")],
-            br#"{"timeout_ms":500}"#,
+        let cap_port = handle.port;
+        let cap_thread = thread::spawn(move || {
+            http_call(
+                cap_port,
+                "POST",
+                "/api/prefs/hotkeys/capture",
+                &[("Content-Type", "application/json")],
+                br#"{"timeout_ms":600}"#,
+            )
+        });
+        thread::sleep(Duration::from_millis(60));
+        let t0 = std::time::Instant::now();
+        let (st_code, st_body) = http_call(handle.port, "GET", "/api/status", &[], &[]);
+        let st_elapsed = t0.elapsed();
+        assert_eq!(st_code, 200, "concurrent /api/status failed: {st_body}");
+        assert!(
+            st_elapsed < Duration::from_millis(300),
+            "/api/status blocked by capture worker: {st_elapsed:?}"
         );
+
+        let (code, body) = cap_thread.join().expect("capture thread panicked");
         assert_eq!(code, 200, "capture endpoint failed: {body}");
         let val: serde_json::Value = serde_json::from_str(&body).expect("valid json");
         let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
         assert!(
-            matches!(status, "captured" | "timeout" | "unavailable"),
+            matches!(status, "captured" | "timeout" | "unavailable" | "busy"),
             "unexpected capture status: {body}"
         );
 
