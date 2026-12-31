@@ -1650,7 +1650,7 @@ fn render_frame_with_net_inner(
         render_osd_bar_with_frame(
             canvas,
             &theme,
-            "音量",
+            state.active_audio_output.osd_label(),
             bar_val,
             state.volume_osd_anim.target_val,
             card_bg,
@@ -1666,7 +1666,7 @@ fn render_frame_with_net_inner(
         render_osd_bar_with_frame(
             canvas,
             &theme,
-            "音量",
+            state.active_audio_output.osd_label(),
             vol as f32,
             vol,
             card_bg,
@@ -5754,6 +5754,11 @@ fn read_about_sys_info() -> &'static AboutSysInfo {
     })
 }
 
+pub(crate) const ABOUT_MODAL_TOTAL_ROWS: usize = 20;
+pub(crate) const ABOUT_MODAL_VISIBLE_ROWS: usize = 10;
+pub(crate) const ABOUT_MODAL_MAX_SCROLL: usize =
+    ABOUT_MODAL_TOTAL_ROWS.saturating_sub(ABOUT_MODAL_VISIBLE_ROWS);
+
 #[allow(clippy::too_many_arguments)]
 fn render_about_modal(
     canvas: &mut Canvas,
@@ -5768,6 +5773,11 @@ fn render_about_modal(
     hairline: u32,
     is_light: bool,
 ) {
+    enum AboutRow<'a> {
+        Section(&'a str),
+        Kv(&'a str, &'a str),
+    }
+
     let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD807_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
     let dlg = resolve_dialog_style(
@@ -5792,8 +5802,8 @@ fn render_about_modal(
     // Brand signature color matching FluxOS bootlogo & Web UI accent.
     let logo_blue: u32 = if is_light { 0xFF02_84C7 } else { 0xFF38_BDF8 };
 
-    // Top Hero: Centered FluxOS two-tone wordmark logo + subtitle + version pill.
-    let logo_sz = theme.scaled_font(44);
+    // Top Hero: Clean centered FluxOS two-tone wordmark + accent bar + subtitle (no pill capsule).
+    let logo_sz = theme.scaled_font(46);
     let w_flux = canvas.measure_text(logo_sz, "Flux");
     let w_os = canvas.measure_text(logo_sz, "OS");
     let logo_total_w = w_flux + w_os + 2;
@@ -5802,51 +5812,21 @@ fn render_about_modal(
     canvas.draw_text(logo_x, logo_y, logo_sz, txt_main, w_flux + 12, "Flux");
     canvas.draw_text(logo_x + w_flux + 2, logo_y, logo_sz, logo_blue, w_os + 12, "OS");
 
-    // Subtle brand accent bar under logo.
-    canvas.fill_round_rect(mx + mw / 2 - 28, my + 74, 56, 3, 2, with_alpha(logo_blue, 210));
+    canvas.fill_round_rect(mx + mw / 2 - 28, my + 76, 56, 3, 2, with_alpha(logo_blue, 210));
 
-    let sub_sz = theme.scaled_font(17);
+    let sub_sz = theme.scaled_font(18);
     canvas.draw_text_centered(
         mx + mw / 2,
-        my + 84,
+        my + 88,
         sub_sz,
         txt_subtle,
         mw - 80,
         "AISLPC Pocket AIS 轻量级复古掌机操作系统",
     );
 
+    canvas.fill_rect(mx + 32, my + 122, mw - 64, 1, with_alpha(divider, 160));
+
     let info = read_about_sys_info();
-    let badge_text = format!(
-        "FluxOS {}  ·  FluxUI v{}  ·  {}",
-        info.os_version,
-        env!("CARGO_PKG_VERSION"),
-        info.slot
-    );
-    let badge_sz = theme.scaled_font(15);
-    let badge_w = (canvas.measure_text(badge_sz, &badge_text) + 32).min(mw - 64);
-    let badge_x = mx + (mw - badge_w) / 2;
-    let badge_y = my + 114;
-    canvas.fill_round_rect(
-        badge_x,
-        badge_y,
-        badge_w,
-        28,
-        14,
-        with_alpha(logo_blue, if is_light { 24 } else { 34 }),
-    );
-    canvas.stroke_round_rect(badge_x, badge_y, badge_w, 28, 14, with_alpha(logo_blue, 110));
-    canvas.draw_text_centered(
-        mx + mw / 2,
-        badge_y + 5,
-        badge_sz,
-        logo_blue,
-        badge_w - 16,
-        &badge_text,
-    );
-
-    canvas.fill_rect(mx + 28, my + 154, mw - 56, 1, with_alpha(divider, 160));
-
-    // 2x2 Editorial info cards.
     let total_games: usize = state.libraries.iter().map(|l| l.games.len()).sum();
     let plat_str = format!("{} 个（支持 46 平台）", state.libraries.len());
     let games_str = format!("{total_games} 款");
@@ -5857,85 +5837,103 @@ fn render_about_modal(
         .map(|a| format!("http://{a}"))
         .unwrap_or_else(|| "未联网（连 Wi-Fi 后可用）".to_string());
 
-    let cards: [(&str, [(&str, &str); 4]); 4] = [
-        (
-            "系统与内核",
-            [
-                ("系统版本", info.os_version.as_str()),
-                ("前端版本", ui_ver_str.as_str()),
-                ("Linux 内核", info.kernel.as_str()),
-                ("启动槽位", info.slot.as_str()),
-            ],
-        ),
-        (
-            "硬件平台",
-            [
-                ("设备型号", "AISLPC Pocket AIS"),
-                ("处理器", "Rockchip RK3562 · 4×A53"),
-                ("图形核心", "Mali-G52 Bifrost · GLES2"),
-                ("显示屏幕", "1024×768 4:3 · 自动刷新率"),
-            ],
-        ),
-        (
-            "游戏库与服务",
-            [
-                ("已识别平台", plat_str.as_str()),
-                ("游戏总数", games_str.as_str()),
-                ("当前主题", theme.name.as_str()),
-                ("Web 管理台", web_str.as_str()),
-            ],
-        ),
-        (
-            "开源仓库与技术栈",
-            [
-                ("系统仓库", "github.com/dengzhan007/FluxOS"),
-                ("前端仓库", "github.com/dengzhan007/FluxUI"),
-                ("核心技术", "Rust · SDL2/GLES2 · BusyBox"),
-                ("运行生态", "Libretro · PortMaster · Ruffle"),
-            ],
-        ),
+    let rows: [AboutRow<'_>; ABOUT_MODAL_TOTAL_ROWS] = [
+        AboutRow::Section("系统与内核"),
+        AboutRow::Kv("系统版本", info.os_version.as_str()),
+        AboutRow::Kv("前端版本", ui_ver_str.as_str()),
+        AboutRow::Kv("Linux 内核", info.kernel.as_str()),
+        AboutRow::Kv("启动槽位", info.slot.as_str()),
+        AboutRow::Section("硬件平台"),
+        AboutRow::Kv("设备型号", "AISLPC Pocket AIS"),
+        AboutRow::Kv("处理器", "Rockchip RK3562 · 4×A53"),
+        AboutRow::Kv("图形核心", "Mali-G52 Bifrost · GLES2"),
+        AboutRow::Kv("显示屏幕", "1024×768 4:3 · 自动刷新率"),
+        AboutRow::Section("游戏库与服务"),
+        AboutRow::Kv("已识别平台", plat_str.as_str()),
+        AboutRow::Kv("游戏总数", games_str.as_str()),
+        AboutRow::Kv("当前主题", theme.name.as_str()),
+        AboutRow::Kv("Web 管理台", web_str.as_str()),
+        AboutRow::Section("开源仓库与技术栈"),
+        AboutRow::Kv("系统仓库", "github.com/dengzhan007/FluxOS"),
+        AboutRow::Kv("前端仓库", "github.com/dengzhan007/FluxUI"),
+        AboutRow::Kv("核心技术", "Rust · SDL2/GLES2 · BusyBox"),
+        AboutRow::Kv("运行生态", "Libretro · PortMaster · Ruffle"),
     ];
 
-    let pad = 28;
-    let gap = 16;
-    let cw = (mw - pad * 2 - gap) / 2;
-    let ch = 172;
-    let grid_y = my + 168;
-    let sec_sz = theme.scaled_font(17);
-    let kv_sz = theme.scaled_font(15);
-    let card_fill = with_alpha(surface, if is_light { 215 } else { 175 });
-    let card_border = with_alpha(hairline, 180);
+    let scroll = state.about_scroll.min(ABOUT_MODAL_MAX_SCROLL);
+    let body_top = my + 134;
+    let row_h = 40;
+    let content_x = mx + 36;
+    let content_w = mw - 86;
+    let sec_sz = theme.scaled_font(22);
+    let kv_sz = theme.scaled_font(20);
+    let row_fill = with_alpha(surface, if is_light { 195 } else { 155 });
+    let row_border = with_alpha(hairline, 120);
 
-    for (idx, (sec_title, rows)) in cards.iter().enumerate() {
-        let col = (idx % 2) as i32;
-        let row = (idx / 2) as i32;
-        let cx = mx + pad + col * (cw + gap);
-        let cy = grid_y + row * (ch + gap);
-
-        canvas.fill_round_rect(cx, cy, cw, ch, 12, card_fill);
-        canvas.stroke_round_rect(cx, cy, cw, ch, 12, card_border);
-
-        // Left accent pip + card title.
-        canvas.fill_round_rect(cx + 14, cy + 14, 4, 18, 2, logo_blue);
-        canvas.draw_text_ellipsis(cx + 26, cy + 12, sec_sz, logo_blue, cw - 40, sec_title);
-        canvas.fill_rect(cx + 14, cy + 40, cw - 28, 1, with_alpha(divider, 130));
-
-        let mut ry = cy + 50;
-        for (k, v) in rows {
-            canvas.draw_text_ellipsis(cx + 16, ry, kv_sz, txt_subtle, 96, k);
-            canvas.draw_text_ellipsis(cx + 114, ry, kv_sz, txt_main, cw - 128, v);
-            ry += 29;
+    for (vis_idx, row) in rows
+        .iter()
+        .skip(scroll)
+        .take(ABOUT_MODAL_VISIBLE_ROWS)
+        .enumerate()
+    {
+        let ry = body_top + vis_idx as i32 * row_h;
+        match row {
+            AboutRow::Section(title) => {
+                canvas.fill_round_rect(content_x, ry + 11, 4, 20, 2, logo_blue);
+                canvas.draw_text_ellipsis(
+                    content_x + 14,
+                    ry + 8,
+                    sec_sz,
+                    logo_blue,
+                    content_w - 20,
+                    title,
+                );
+                canvas.fill_rect(
+                    content_x,
+                    ry + row_h - 3,
+                    content_w,
+                    1,
+                    with_alpha(divider, 130),
+                );
+            }
+            AboutRow::Kv(k, v) => {
+                canvas.fill_round_rect(content_x, ry + 3, content_w, row_h - 6, 8, row_fill);
+                canvas.stroke_round_rect(content_x, ry + 3, content_w, row_h - 6, 8, row_border);
+                let ty = ry + (row_h - kv_sz as i32) / 2;
+                canvas.draw_text_ellipsis(content_x + 16, ty, kv_sz, txt_subtle, 150, k);
+                canvas.draw_text_ellipsis(
+                    content_x + 178,
+                    ty,
+                    kv_sz,
+                    txt_main,
+                    content_w - 194,
+                    v,
+                );
+            }
         }
     }
 
-    canvas.fill_rect(mx + 28, my + mh - 52, mw - 56, 1, with_alpha(divider, 150));
+    // Vertical scrollbar on the right edge of the scrollable viewport.
+    let sb_x = mx + mw - 30;
+    let sb_y = body_top + 4;
+    let sb_h = ABOUT_MODAL_VISIBLE_ROWS as i32 * row_h - 8;
+    canvas.fill_round_rect(sb_x, sb_y, 6, sb_h, 3, with_alpha(divider, 95));
+    if ABOUT_MODAL_MAX_SCROLL > 0 {
+        let thumb_h = ((sb_h * ABOUT_MODAL_VISIBLE_ROWS as i32) / ABOUT_MODAL_TOTAL_ROWS as i32)
+            .max(36);
+        let thumb_y = sb_y
+            + ((sb_h - thumb_h) * scroll as i32) / ABOUT_MODAL_MAX_SCROLL as i32;
+        canvas.fill_round_rect(sb_x, thumb_y, 6, thumb_h, 3, with_alpha(logo_blue, 200));
+    }
+
+    canvas.fill_rect(mx + 32, my + mh - 52, mw - 64, 1, with_alpha(divider, 150));
     canvas.draw_text_centered(
         mx + mw / 2,
         my + mh - 36,
         theme.scaled_font(18),
         accent,
-        mw - 56,
-        "[A / B / BACK] 关闭",
+        mw - 64,
+        "[▲/▼] 滚动  ·  [A / B / BACK] 关闭",
     );
 }
 
@@ -7004,10 +7002,15 @@ fn render_osd_bar_with_frame(
 
     let lbl_sz = theme.scaled_font(19);
     let ty = by + (bh - lbl_sz as i32) / 2;
-    canvas.draw_text(bx + 20, ty, lbl_sz, txt_subtle, 60, label);
+    let lbl_w = canvas.measure_text(lbl_sz, label).clamp(44, 130);
+    canvas.draw_text_ellipsis(bx + 20, ty, lbl_sz, txt_subtle, lbl_w + 4, label);
 
-    let bar_x = bx + 76;
-    let bar_w = (bw - 154).max(80);
+    let pct_s = format!("{target_val}%");
+    let pw = canvas.measure_text(lbl_sz, &pct_s);
+    canvas.draw_text(bx + bw - 20 - pw, ty, lbl_sz, o_text, pw + 6, &pct_s);
+
+    let bar_x = bx + 20 + lbl_w + 12;
+    let bar_w = (bx + bw - 20 - pw - 12 - bar_x).max(80);
     let bar_h = 8;
     let bar_y = by + (bh - bar_h) / 2;
     canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, 4, o_track);
@@ -7017,16 +7020,22 @@ fn render_osd_bar_with_frame(
     if fill_w > 0 {
         canvas.fill_round_rect(bar_x, bar_y, fill_w, bar_h, 4, o_fill);
     }
+}
 
-    let pct_s = format!("{target_val}%");
-    let pw = canvas.measure_text(lbl_sz, &pct_s);
-    canvas.draw_text(bx + bw - 20 - pw, ty, lbl_sz, o_text, pw + 6, &pct_s);
+impl super::sysinfo::AudioOutputRoute {
+    pub fn osd_label(self) -> &'static str {
+        match self {
+            Self::Speaker => "扬声器音量",
+            Self::Headphone => "耳机音量",
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_volume_osd(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
+    label: &str,
     vol: u8,
     card_bg: u32,
     surface: u32,
@@ -7037,7 +7046,7 @@ pub(crate) fn render_volume_osd(
     render_osd_bar(
         canvas,
         theme,
-        "音量",
+        label,
         vol as f32,
         vol,
         card_bg,
