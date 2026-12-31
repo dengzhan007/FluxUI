@@ -70,7 +70,7 @@ Pocket AIS 实机不能单纯依赖 SDL Joystick 默认映射（曾实测导致*
 
 ## 4. BaseOS 运行时、启动器与系统环境
 
-- **环境变量契约（见 `packaging/baseos/launch.sh`）**：
+- **环境变量契约（由 FluxOS 原生启动器注入；旧 `packaging/baseos/launch.sh` 已退役）**：
   - `BASEOS_PACKAGE_DIR`：前端包根目录
   - `BASEOS_GAMES_DIR` → `FLUXUI_GAMES_DIR`（默认 `/mnt/sdcard/Games`）
   - `BASEOS_SAVES_DIR` → `FLUXUI_SAVES_DIR`（默认 `/mnt/sdcard/Saves`）
