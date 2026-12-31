@@ -5967,6 +5967,7 @@ mod tests {
             "跟随平台 (省电)",
             None,
             false,
+            None,
             3,
             1,
             &np,
@@ -5981,6 +5982,7 @@ mod tests {
             "性能",
             Some("2x 高清"),
             true,
+            Some((1, 2, "Disc 1")),
             0,
             0,
             &np,
@@ -6000,6 +6002,7 @@ mod tests {
             2,
             &slot_exists,
             &preview,
+            false,
             0xFF4B_5EAA,
         );
         render_netplay_submenu(&mut canvas, &theme, "釉色最终完美汉化版", &np, &[], 0, 0xFF4B_5EAA);
