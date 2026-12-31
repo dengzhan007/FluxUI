@@ -1269,6 +1269,9 @@ pub fn run_ui(
 
         if sys_poller.apply_pending(&mut sys) {
             dirty_frames = dirty_frames.max(2);
+            if let Some(msg) = state.poll_audio_output_switch() {
+                state.set_toast(msg);
+            }
             match low_battery_guard.update(sys.battery_pct, sys.charging) {
                 LowBatteryAction::None => {}
                 LowBatteryAction::Warn(pct) => {
@@ -3353,6 +3356,16 @@ pub fn run_ui(
                                     state.cycle_sleep_to_poweroff(dir);
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::UsbOtgMode => match state.cycle_usb_otg_mode(dir) {
+                                    Ok(msg) => {
+                                        state.set_toast(msg);
+                                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                    }
+                                    Err(err) => {
+                                        state.set_toast(err);
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                    }
+                                },
                                 SysMenuItem::LedSubmenu
                                     if matches!(action, InputAction::Confirm | InputAction::Right) =>
                                 {

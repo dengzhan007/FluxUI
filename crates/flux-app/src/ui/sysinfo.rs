@@ -461,6 +461,115 @@ pub fn apply_rk817_volume_async(ui_pct: u8) {
     });
 }
 
+/// Active hardware audio output route (P1-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioOutputRoute {
+    #[default]
+    Speaker,
+    Headphone,
+    Bluetooth,
+}
+
+impl AudioOutputRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Speaker => "扬声器",
+            Self::Headphone => "有线耳机",
+            Self::Bluetooth => "蓝牙音频",
+        }
+    }
+
+    pub fn cli_arg(self) -> &'static str {
+        match self {
+            Self::Speaker => "spk",
+            Self::Headphone => "hp",
+            Self::Bluetooth => "bt",
+        }
+    }
+}
+
+/// First-time headphone volume cap for ear protection (P1-5).
+pub const HEADPHONE_FIRST_INSERT_MAX_VOL: u8 = 40;
+/// First-time Bluetooth audio volume cap.
+pub const BLUETOOTH_FIRST_CONNECT_MAX_VOL: u8 = 60;
+
+/// Resolve target volume when switching to `route`, applying per-output memory or safe first-time caps.
+pub fn resolve_output_volume_on_switch(
+    route: AudioOutputRoute,
+    current_vol: u8,
+    vol_speaker: Option<u8>,
+    vol_headphone: Option<u8>,
+    vol_bt: Option<u8>,
+) -> u8 {
+    match route {
+        AudioOutputRoute::Speaker => vol_speaker.unwrap_or(current_vol).min(100),
+        AudioOutputRoute::Headphone => vol_headphone
+            .unwrap_or_else(|| current_vol.min(HEADPHONE_FIRST_INSERT_MAX_VOL))
+            .min(100),
+        AudioOutputRoute::Bluetooth => vol_bt
+            .unwrap_or_else(|| current_vol.min(BLUETOOTH_FIRST_CONNECT_MAX_VOL))
+            .min(100),
+    }
+}
+
+/// Detect active audio route from sysfs/run markers without spawning external processes.
+pub fn detect_audio_output_route_in(
+    bt_marker: &Path,
+    asound_cards: &Path,
+    extcon_dir: &Path,
+    h2w_state: &Path,
+) -> AudioOutputRoute {
+    if bt_marker.is_file() {
+        return AudioOutputRoute::Bluetooth;
+    }
+    if let Ok(cards) = fs::read_to_string(asound_cards) {
+        let lower = cards.to_ascii_lowercase();
+        if lower.contains("bluealsa") || lower.contains("bluetooth") {
+            return AudioOutputRoute::Bluetooth;
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(h2w_state) {
+        let v = raw.trim();
+        if v == "1" || v == "2" {
+            return AudioOutputRoute::Headphone;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(extcon_dir) {
+        for entry in entries.flatten() {
+            let state_path = entry.path().join("state");
+            if let Ok(state) = fs::read_to_string(&state_path) {
+                for line in state.lines() {
+                    let t = line.trim();
+                    if t == "HEADPHONE=1" || t == "MICROPHONE=1" || t == "LINE-OUT=1" {
+                        return AudioOutputRoute::Headphone;
+                    }
+                }
+            }
+        }
+    }
+    AudioOutputRoute::Speaker
+}
+
+pub fn detect_audio_output_route() -> AudioOutputRoute {
+    detect_audio_output_route_in(
+        Path::new("/run/baseos-bt-audio-active"),
+        Path::new("/proc/asound/cards"),
+        Path::new("/sys/class/extcon"),
+        Path::new("/sys/class/switch/h2w/state"),
+    )
+}
+
+/// Non-blocking call to `/usr/sbin/baseos-rk817-audio route <spk|hp|bt>`.
+pub fn apply_audio_output_route_async(route: AudioOutputRoute) {
+    if !Path::new(RK817_AUDIO_BIN).exists() {
+        return;
+    }
+    let arg = route.cli_arg();
+    std::thread::spawn(move || {
+        let _ = Command::new(RK817_AUDIO_BIN).args(["route", arg]).status();
+    });
+}
+
 /// Execute BaseOS poweroff/reboot helper, falling back to standard binary name.
 pub fn exec_power_command(primary: &str, fallback: &str) -> Result<(), String> {
     let bin = if Path::new(primary).exists() {

@@ -4687,7 +4687,8 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
         SysMenuItem::PowerProfile
         | SysMenuItem::FanMode
         | SysMenuItem::AutoSleep
-        | SysMenuItem::SleepToPoweroff => {
+        | SysMenuItem::SleepToPoweroff
+        | SysMenuItem::UsbOtgMode => {
             canvas.stroke_circle(cx, cy, 6, color);
             canvas.fill_rect(cx - 1, cy - 8, 2, 6, color);
         }
@@ -5121,7 +5122,11 @@ fn sys_item_value_label(
             }
         }
         SysMenuItem::AnimationSpeed => format!("◀  {}  ▶", state.effective_anim_speed().label()),
-        SysMenuItem::SystemVolume => format!("◀  {}%  ▶", state.system_volume),
+        SysMenuItem::SystemVolume => format!(
+            "◀  {} · {}%  ▶",
+            state.active_audio_output.label(),
+            state.system_volume
+        ),
         SysMenuItem::UiSfx => {
             if state.effective_ui_sfx() {
                 "◀  开启  ▶".into()
@@ -5200,6 +5205,7 @@ fn sys_item_value_label(
         SysMenuItem::FanMode => format!("◀  {}  ▶", state.global_fan_mode_label()),
         SysMenuItem::AutoSleep => format!("◀  {}  ▶", state.sleep_timeout_label()),
         SysMenuItem::SleepToPoweroff => format!("◀  {}  ▶", state.sleep_to_poweroff_label()),
+        SysMenuItem::UsbOtgMode => format!("◀  {}  ▶", state.usb_otg_mode.label()),
         SysMenuItem::LedSubmenu => {
             if state.user_prefs.led_enabled {
                 format!(
