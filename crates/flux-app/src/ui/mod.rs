@@ -2708,16 +2708,21 @@ pub fn run_ui(
                                     if action == InputAction::Confirm =>
                                 {
                                     state.start_modal = None;
-                                    let title = sm.game.as_ref().map(|g| g.title.clone());
-                                    match state.start_manual_cloud_sync(
-                                        &sm.platform,
-                                        title,
-                                        ingame::saves_root_dir(),
-                                    ) {
-                                        Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
-                                        Err(err) => {
-                                            trigger_sfx(&state, &mut audio, SfxKind::Back);
-                                            state.set_toast(err);
+                                    if !state.has_configured_cloud_profile() {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                        state.info_modal = Some(state.build_cloud_unconfigured_modal());
+                                    } else {
+                                        let title = sm.game.as_ref().map(|g| g.title.clone());
+                                        match state.start_manual_cloud_sync(
+                                            &sm.platform,
+                                            title,
+                                            ingame::saves_root_dir(),
+                                        ) {
+                                            Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                                            Err(err) => {
+                                                trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                                state.set_toast(err);
+                                            }
                                         }
                                     }
                                 }
@@ -2727,16 +2732,21 @@ pub fn run_ui(
                     }
                     InputAction::PlatformMenu | InputAction::CloudSync => {
                         if let Some(sm) = state.start_modal.take() {
-                            let title = sm.game.as_ref().map(|g| g.title.clone());
-                            match state.start_manual_cloud_sync(
-                                &sm.platform,
-                                title,
-                                ingame::saves_root_dir(),
-                            ) {
-                                Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
-                                Err(err) => {
-                                    trigger_sfx(&state, &mut audio, SfxKind::Back);
-                                    state.set_toast(err);
+                            if !state.has_configured_cloud_profile() {
+                                trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                state.info_modal = Some(state.build_cloud_unconfigured_modal());
+                            } else {
+                                let title = sm.game.as_ref().map(|g| g.title.clone());
+                                match state.start_manual_cloud_sync(
+                                    &sm.platform,
+                                    title,
+                                    ingame::saves_root_dir(),
+                                ) {
+                                    Ok(()) => trigger_sfx(&state, &mut audio, SfxKind::Confirm),
+                                    Err(err) => {
+                                        trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                        state.set_toast(err);
+                                    }
                                 }
                             }
                         }
@@ -3454,8 +3464,18 @@ pub fn run_ui(
                                     ));
                                 }
                                 SysMenuItem::CloudSyncProfile => {
-                                    state.cycle_cloud_profile(dir);
-                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    if !state.has_configured_cloud_profile() {
+                                        if action == InputAction::Confirm {
+                                            trigger_sfx(&state, &mut audio, SfxKind::Confirm);
+                                            state.info_modal = Some(state.build_cloud_unconfigured_modal());
+                                        } else {
+                                            trigger_sfx(&state, &mut audio, SfxKind::Back);
+                                            state.set_toast("云存档尚未配置，请按 A 查看 Web 配置说明".to_string());
+                                        }
+                                    } else {
+                                        state.cycle_cloud_profile(dir);
+                                        trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    }
                                 }
                                 SysMenuItem::CloudSyncContent => {
                                     state.toggle_cloud_sync_states();
