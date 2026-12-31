@@ -3879,13 +3879,17 @@ fn render_start_quick_modal(
 
     let items = sm.items();
     let total_count = items.len();
+    let has_game = sm.game.is_some();
     let vis_rows = StartQuickModalState::VISIBLE_ROWS.min(total_count);
     let scroll = sm.scroll.min(total_count.saturating_sub(vis_rows));
     let end = (scroll + vis_rows).min(total_count);
 
-    let mw = 700;
-    let row_h = if vis_rows >= 7 { 58 } else { 64 };
-    let mh = 80 + vis_rows as i32 * row_h + 72;
+    let mw = 720;
+    let mh = if total_count >= StartQuickModalState::VISIBLE_ROWS {
+        572
+    } else {
+        (80 + vis_rows as i32 * 56 + 110).clamp(380, 572)
+    };
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
@@ -3929,15 +3933,20 @@ fn render_start_quick_modal(
     let row_label_val = |kind: StartQuickItem| -> (&'static str, String) {
         match kind {
             StartQuickItem::Core => {
-                let v = if let Some(g) = sm.game.as_ref() {
-                    format!(
-                        "◀  {}  ▶",
-                        state.game_core_override_label(&sm.platform, &g.rom_path)
+                if let Some(g) = sm.game.as_ref() {
+                    (
+                        "游戏运行核心",
+                        format!(
+                            "◀  {}  ▶",
+                            state.game_core_override_label(&sm.platform, &g.rom_path)
+                        ),
                     )
                 } else {
-                    format!("◀  {}  ▶", state.active_core_label(&sm.platform))
-                };
-                ("当前核心", v)
+                    (
+                        "平台默认核心",
+                        format!("◀  {}  ▶", state.active_core_label(&sm.platform)),
+                    )
+                }
             }
             StartQuickItem::PlatformPerf => (
                 "平台性能模式",
@@ -3952,7 +3961,7 @@ fn render_start_quick_modal(
                 } else {
                     "未选中游戏".to_string()
                 };
-                ("当前游戏性能", v)
+                ("游戏性能模式", v)
             }
             StartQuickItem::PlatformRenderScale => (
                 "平台渲染分辨率",
@@ -3980,7 +3989,7 @@ fn render_start_quick_modal(
                 format!("◀  {}  ▶", state.platform_fan_mode_label(&sm.platform.id)),
             ),
             StartQuickItem::PlatformBezel => (
-                "平台遮罩",
+                "平台边框遮罩",
                 format!("◀  {}  ▶", state.platform_bezel_label_for(&sm.platform.id)),
             ),
             StartQuickItem::PlatformBios => (
@@ -3994,26 +4003,62 @@ fn render_start_quick_modal(
                 "列表排序与筛选",
                 format!("◀  {}  ▶", state.game_list_sort.label()),
             ),
+            StartQuickItem::ManualCloudSync => {
+                let v = if state.has_configured_cloud_profile() {
+                    "A / Y 立即同步 ›".to_string()
+                } else {
+                    "未配置 · 按 A 查看 ›".to_string()
+                };
+                ("立即同步云存档", v)
+            }
             StartQuickItem::RandomGame => ("随机游玩一款", "A 立即随机启动 ›".to_string()),
             StartQuickItem::PlayStats => ("游玩统计总览", "A 查看总时长与排行 ›".to_string()),
-            StartQuickItem::ManualCloudSync => ("立即手动云同步", "A / Y 立即同步 ›".to_string()),
         }
     };
 
-    let start_y = my + 80;
-    let lbl_sz = theme.scaled_font(23);
-    let val_sz = theme.scaled_font(20);
+    let start_y = my + 78;
+    let lbl_sz = theme.scaled_font(22);
+    let val_sz = theme.scaled_font(19);
+    let grp_sz = theme.scaled_font(18);
+    let box_h = 46;
+    let item_gap = 6;
+    let mut cur_y = start_y;
+    let mut last_section: Option<&'static str> = None;
+
     for (slot, idx) in (scroll..end).enumerate() {
-        let (label, val) = row_label_val(items[idx]);
-        let ry = start_y + slot as i32 * row_h;
+        let item = items[idx];
+        let sec = item.section_title(has_game);
+        if last_section != Some(sec) {
+            if slot > 0 {
+                cur_y += 10;
+            }
+            canvas.fill_round_rect(mx + 34, cur_y + 2, 4, 16, 2, accent);
+            canvas.draw_text(mx + 46, cur_y, grp_sz, with_alpha(accent, 235), 260, sec);
+            let gw = canvas.measure_text(grp_sz, sec);
+            let line_x = mx + 56 + gw;
+            let line_w = (mx + mw - 36 - line_x).max(0);
+            if line_w > 12 {
+                canvas.fill_rect(
+                    line_x,
+                    cur_y + grp_sz as i32 / 2 + 1,
+                    line_w,
+                    1,
+                    with_alpha(divider, 120),
+                );
+            }
+            cur_y += grp_sz as i32 + 10;
+            last_section = Some(sec);
+        }
+
+        let (label, val) = row_label_val(item);
         let sel = idx == sm.selected_idx;
         if sel {
             draw_borderless_selection_row(
                 canvas,
                 mx + 22,
-                ry,
+                cur_y,
                 mw - 44,
-                row_h - 8,
+                box_h,
                 accent,
                 is_light,
                 false,
@@ -4025,17 +4070,18 @@ fn render_start_quick_modal(
         }
         let lcol = if sel { txt_main } else { txt_subtle };
         let vcol = if sel { accent } else { txt_subtle };
-        let ly = ry + (row_h - 8 - lbl_sz as i32) / 2;
-        let vy = ry + (row_h - 8 - val_sz as i32) / 2;
+        let ly = cur_y + (box_h - lbl_sz as i32) / 2;
+        let vy = cur_y + (box_h - val_sz as i32) / 2;
         canvas.draw_text(mx + 44, ly, lbl_sz, lcol, 240, label);
-        let vw = canvas.measure_text(val_sz, &val).min(360);
-        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 360, &val);
+        let vw = canvas.measure_text(val_sz, &val).min(380);
+        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 380, &val);
+        cur_y += box_h + item_gap;
     }
 
     if total_count > vis_rows {
         let track_x = mx + mw - 14;
         let track_y = start_y + 4;
-        let track_h = vis_rows as i32 * row_h - 12;
+        let track_h = (my + mh - 64 - track_y).max(80);
         canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 55));
         let thumb_h = ((track_h * vis_rows as i32) / total_count as i32).max(40);
         let max_scroll = total_count.saturating_sub(vis_rows).max(1);
@@ -5249,7 +5295,13 @@ fn sys_item_value_label(
                 "A 进入管理 ›".into()
             }
         }
-        SysMenuItem::CloudSyncProfile => format!("◀  {}  ▶", state.cloud_profile_label()),
+        SysMenuItem::CloudSyncProfile => {
+            if state.has_configured_cloud_profile() {
+                format!("◀  {}  ▶", state.cloud_profile_label())
+            } else {
+                "未配置 · 按 A 查看 ›".to_string()
+            }
+        }
         SysMenuItem::CloudSyncContent => format!("◀  {}  ▶", state.cloud_sync_content_label()),
         SysMenuItem::NetworkServices => {
             if let Some(addr) = state.web_listen_addr.as_deref() {
@@ -5429,44 +5481,48 @@ fn render_system_menu(
     let vis = state.sys_menu_visibility();
 
     if state.sys_menu.active_category.is_some() || state.sys_menu.sub_page.is_some() {
-        // Level 2 / Level 3: Item list with uniform label baseline and compact section strips
+        // Level 2 / Level 3: Item list with harmonized section headers and dynamic vertical spacing
         let items = state.sys_menu.visible_items(vis);
         let vis_rows = 7usize;
-        let row_h = 81;
-        let start_y = my + 36;
+        let start_y = my + 24;
+        let box_h = 52;
+        let item_gap = 8;
         let lbl_sz = theme.scaled_font(25);
         let val_sz = theme.scaled_font(21);
-        let grp_sz = theme.scaled_font(18);
+        let grp_sz = theme.scaled_font(22);
         let scroll = state
             .sys_menu
             .item_scroll
             .min(items.len().saturating_sub(vis_rows));
         let end = (scroll + vis_rows).min(items.len());
 
+        let mut cur_y = start_y;
         for (slot, idx) in (scroll..end).enumerate() {
             let item = items[idx];
-            let ry = start_y + slot as i32 * row_h;
             if state.sys_menu.sub_page.is_none() {
                 if let Some(grp) = item.group_header() {
-                    let sy = ry - (grp_sz as i32 + 2);
-                    canvas.draw_text(mx + 44, sy, grp_sz, with_alpha(accent, 230), 360, grp);
+                    if slot > 0 {
+                        cur_y += 16;
+                    }
+                    canvas.fill_round_rect(mx + 44, cur_y + 2, 4, 20, 2, accent);
+                    canvas.draw_text(mx + 56, cur_y, grp_sz, with_alpha(accent, 235), 360, grp);
                     let gw = canvas.measure_text(grp_sz, grp);
-                    let line_x = mx + 54 + gw;
+                    let line_x = mx + 68 + gw;
                     let line_w = (mx + mw - 44 - line_x).max(0);
                     if line_w > 12 {
                         canvas.fill_rect(
                             line_x,
-                            sy + grp_sz as i32 / 2 + 1,
+                            cur_y + grp_sz as i32 / 2 + 1,
                             line_w,
                             1,
-                            with_alpha(divider, 110),
+                            with_alpha(divider, 130),
                         );
                     }
+                    cur_y += grp_sz as i32 + 14;
                 }
             }
             let selected = idx == state.sys_menu.item_idx;
-            let box_y = ry + 4;
-            let box_h = row_h - 27;
+            let box_y = cur_y;
             if selected {
                 draw_borderless_selection_row(
                     canvas,
@@ -5494,12 +5550,13 @@ fn render_system_menu(
             let vw = canvas.measure_text(val_sz, &val).min(380);
             let vy = box_y + (box_h - val_sz as i32) / 2;
             canvas.draw_text_ellipsis(mx + mw - 44 - vw, vy, val_sz, vcol, 380, &val);
+            cur_y += box_h + item_gap;
         }
 
         if items.len() > vis_rows {
             let track_x = mx + mw - 16;
             let track_y = start_y + 4;
-            let track_h = vis_rows as i32 * row_h - 16;
+            let track_h = (my + mh - 72 - track_y).max(120);
             canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 55));
             let thumb_h = ((track_h * vis_rows as i32) / items.len() as i32).max(48);
             let max_scroll = items.len().saturating_sub(vis_rows).max(1);
