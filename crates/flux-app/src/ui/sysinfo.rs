@@ -229,6 +229,9 @@ pub struct LowBatteryGuard {
 }
 
 impl LowBatteryGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn update(&mut self, battery_pct: Option<u8>, charging: bool) -> LowBatteryAction {
         if charging {
             self.warned = false;
