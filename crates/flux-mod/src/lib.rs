@@ -2755,13 +2755,11 @@ pub struct UserPrefs {
     pub stick_cal_rx: i16,
     #[serde(default)]
     pub stick_cal_ry: i16,
-    /// Per-output memory volume (0..=100) for speaker, wired headphone, and Bluetooth (P1-5).
+    /// Per-output memory volume (0..=100) for speaker and wired headphone (P1-5).
     #[serde(default)]
     pub volume_speaker: Option<u8>,
     #[serde(default)]
     pub volume_headphone: Option<u8>,
-    #[serde(default)]
-    pub volume_bt: Option<u8>,
     #[serde(default = "default_enabled")]
     pub led_enabled: bool,
     #[serde(default)]
@@ -2894,7 +2892,6 @@ impl Default for UserPrefs {
             stick_cal_ry: 0,
             volume_speaker: None,
             volume_headphone: None,
-            volume_bt: None,
             led_enabled: true,
             led_off_in_game: false,
             led_brightness: 3,

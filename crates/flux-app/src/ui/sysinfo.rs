@@ -467,7 +467,6 @@ pub enum AudioOutputRoute {
     #[default]
     Speaker,
     Headphone,
-    Bluetooth,
 }
 
 impl AudioOutputRoute {
@@ -475,7 +474,6 @@ impl AudioOutputRoute {
         match self {
             Self::Speaker => "扬声器",
             Self::Headphone => "有线耳机",
-            Self::Bluetooth => "蓝牙音频",
         }
     }
 
@@ -483,15 +481,12 @@ impl AudioOutputRoute {
         match self {
             Self::Speaker => "spk",
             Self::Headphone => "hp",
-            Self::Bluetooth => "bt",
         }
     }
 }
 
 /// First-time headphone volume cap for ear protection (P1-5).
 pub const HEADPHONE_FIRST_INSERT_MAX_VOL: u8 = 40;
-/// First-time Bluetooth audio volume cap.
-pub const BLUETOOTH_FIRST_CONNECT_MAX_VOL: u8 = 60;
 
 /// Resolve target volume when switching to `route`, applying per-output memory or safe first-time caps.
 pub fn resolve_output_volume_on_switch(
@@ -499,35 +494,20 @@ pub fn resolve_output_volume_on_switch(
     current_vol: u8,
     vol_speaker: Option<u8>,
     vol_headphone: Option<u8>,
-    vol_bt: Option<u8>,
 ) -> u8 {
     match route {
         AudioOutputRoute::Speaker => vol_speaker.unwrap_or(current_vol).min(100),
         AudioOutputRoute::Headphone => vol_headphone
             .unwrap_or_else(|| current_vol.min(HEADPHONE_FIRST_INSERT_MAX_VOL))
             .min(100),
-        AudioOutputRoute::Bluetooth => vol_bt
-            .unwrap_or_else(|| current_vol.min(BLUETOOTH_FIRST_CONNECT_MAX_VOL))
-            .min(100),
     }
 }
 
-/// Detect active audio route from sysfs/run markers without spawning external processes.
+/// Detect active audio route from sysfs markers without spawning external processes.
 pub fn detect_audio_output_route_in(
-    bt_marker: &Path,
-    asound_cards: &Path,
     extcon_dir: &Path,
     h2w_state: &Path,
 ) -> AudioOutputRoute {
-    if bt_marker.is_file() {
-        return AudioOutputRoute::Bluetooth;
-    }
-    if let Ok(cards) = fs::read_to_string(asound_cards) {
-        let lower = cards.to_ascii_lowercase();
-        if lower.contains("bluealsa") || lower.contains("bluetooth") {
-            return AudioOutputRoute::Bluetooth;
-        }
-    }
     if let Ok(raw) = fs::read_to_string(h2w_state) {
         let v = raw.trim();
         if v == "1" || v == "2" {
@@ -552,14 +532,12 @@ pub fn detect_audio_output_route_in(
 
 pub fn detect_audio_output_route() -> AudioOutputRoute {
     detect_audio_output_route_in(
-        Path::new("/run/baseos-bt-audio-active"),
-        Path::new("/proc/asound/cards"),
         Path::new("/sys/class/extcon"),
         Path::new("/sys/class/switch/h2w/state"),
     )
 }
 
-/// Non-blocking call to `/usr/sbin/baseos-rk817-audio route <spk|hp|bt>` with legacy fallback.
+/// Non-blocking call to `/usr/sbin/baseos-rk817-audio route <spk|hp>` with legacy fallback.
 #[allow(dead_code)]
 pub fn apply_audio_output_route_async(route: AudioOutputRoute) {
     if !Path::new(RK817_AUDIO_BIN).exists() {
@@ -575,7 +553,6 @@ pub fn apply_audio_output_route_async(route: AudioOutputRoute) {
             let legacy = match route {
                 AudioOutputRoute::Speaker => "spk",
                 AudioOutputRoute::Headphone => "hp",
-                AudioOutputRoute::Bluetooth => "off",
             };
             let _ = Command::new(RK817_AUDIO_BIN).arg(legacy).status();
         }
@@ -599,7 +576,6 @@ pub fn apply_audio_route_and_volume_async(route: AudioOutputRoute, ui_pct: u8) {
             let legacy = match route {
                 AudioOutputRoute::Speaker => "spk",
                 AudioOutputRoute::Headphone => "hp",
-                AudioOutputRoute::Bluetooth => "off",
             };
             let _ = Command::new(RK817_AUDIO_BIN).arg(legacy).status();
             let _ = Command::new(RK817_AUDIO_BIN).args(["vol", &raw]).status();
@@ -797,24 +773,24 @@ mod tests {
         let mut vol_hp: Option<u8> = None;
 
         // 1st headphone insert -> capped at 40%
-        let hp1 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, 70, vol_spk, vol_hp, None);
+        let hp1 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, 70, vol_spk, vol_hp);
         assert_eq!(hp1, HEADPHONE_FIRST_INSERT_MAX_VOL);
         vol_hp = Some(hp1);
 
         // 1st headphone unplug -> restores speaker 70%
-        let spk1 = resolve_output_volume_on_switch(AudioOutputRoute::Speaker, hp1, vol_spk, vol_hp, None);
+        let spk1 = resolve_output_volume_on_switch(AudioOutputRoute::Speaker, hp1, vol_spk, vol_hp);
         assert_eq!(spk1, 70);
         vol_spk = Some(spk1);
 
         // 2nd headphone insert -> restores remembered headphone 40%
-        let hp2 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, spk1, vol_spk, vol_hp, None);
+        let hp2 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, spk1, vol_spk, vol_hp);
         assert_eq!(hp2, 40);
 
         // User raises headphone to 55%, unplugs -> 70%, re-inserts -> 55%
         vol_hp = Some(55);
-        let spk2 = resolve_output_volume_on_switch(AudioOutputRoute::Speaker, 55, vol_spk, vol_hp, None);
+        let spk2 = resolve_output_volume_on_switch(AudioOutputRoute::Speaker, 55, vol_spk, vol_hp);
         assert_eq!(spk2, 70);
-        let hp3 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, spk2, vol_spk, vol_hp, None);
+        let hp3 = resolve_output_volume_on_switch(AudioOutputRoute::Headphone, spk2, vol_spk, vol_hp);
         assert_eq!(hp3, 55);
     }
 }

@@ -1342,20 +1342,36 @@ fn render_frame_with_net_inner(
     // 6.2. Info Modal (Hotkeys / Controls Help / Network Services / Mods / DateTime / About)
     if let Some((title, lines)) = state.info_modal.as_ref() {
         apply_top_popup(canvas, 4);
-        render_info_modal(
-            canvas,
-            &theme,
-            title,
-            lines,
-            card_bg,
-            surface,
-            txt_main,
-            txt_subtle,
-            system_accent,
-            divider,
-            hairline,
-            is_light,
-        );
+        if title == "关于 FluxOS" {
+            render_about_modal(
+                canvas,
+                state,
+                &theme,
+                card_bg,
+                surface,
+                txt_main,
+                txt_subtle,
+                system_accent,
+                divider,
+                hairline,
+                is_light,
+            );
+        } else {
+            render_info_modal(
+                canvas,
+                &theme,
+                title,
+                lines,
+                card_bg,
+                surface,
+                txt_main,
+                txt_subtle,
+                system_accent,
+                divider,
+                hairline,
+                is_light,
+            );
+        }
         canvas.reset_draw_transform();
     }
 
@@ -3863,13 +3879,17 @@ fn render_start_quick_modal(
 
     let items = sm.items();
     let total_count = items.len();
+    let has_game = sm.game.is_some();
     let vis_rows = StartQuickModalState::VISIBLE_ROWS.min(total_count);
     let scroll = sm.scroll.min(total_count.saturating_sub(vis_rows));
     let end = (scroll + vis_rows).min(total_count);
 
-    let mw = 700;
-    let row_h = if vis_rows >= 7 { 58 } else { 64 };
-    let mh = 80 + vis_rows as i32 * row_h + 72;
+    let mw = 720;
+    let mh = if total_count >= StartQuickModalState::VISIBLE_ROWS {
+        572
+    } else {
+        (80 + vis_rows as i32 * 56 + 110).clamp(380, 572)
+    };
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     let dlg_frame = theme.dialog.frame.as_ref().or(theme.frames.panel.as_ref());
@@ -3913,15 +3933,20 @@ fn render_start_quick_modal(
     let row_label_val = |kind: StartQuickItem| -> (&'static str, String) {
         match kind {
             StartQuickItem::Core => {
-                let v = if let Some(g) = sm.game.as_ref() {
-                    format!(
-                        "◀  {}  ▶",
-                        state.game_core_override_label(&sm.platform, &g.rom_path)
+                if let Some(g) = sm.game.as_ref() {
+                    (
+                        "游戏运行核心",
+                        format!(
+                            "◀  {}  ▶",
+                            state.game_core_override_label(&sm.platform, &g.rom_path)
+                        ),
                     )
                 } else {
-                    format!("◀  {}  ▶", state.active_core_label(&sm.platform))
-                };
-                ("当前核心", v)
+                    (
+                        "平台默认核心",
+                        format!("◀  {}  ▶", state.active_core_label(&sm.platform)),
+                    )
+                }
             }
             StartQuickItem::PlatformPerf => (
                 "平台性能模式",
@@ -3936,7 +3961,7 @@ fn render_start_quick_modal(
                 } else {
                     "未选中游戏".to_string()
                 };
-                ("当前游戏性能", v)
+                ("游戏性能模式", v)
             }
             StartQuickItem::PlatformRenderScale => (
                 "平台渲染分辨率",
@@ -3964,7 +3989,7 @@ fn render_start_quick_modal(
                 format!("◀  {}  ▶", state.platform_fan_mode_label(&sm.platform.id)),
             ),
             StartQuickItem::PlatformBezel => (
-                "平台遮罩",
+                "平台边框遮罩",
                 format!("◀  {}  ▶", state.platform_bezel_label_for(&sm.platform.id)),
             ),
             StartQuickItem::PlatformBios => (
@@ -3978,26 +4003,62 @@ fn render_start_quick_modal(
                 "列表排序与筛选",
                 format!("◀  {}  ▶", state.game_list_sort.label()),
             ),
+            StartQuickItem::ManualCloudSync => {
+                let v = if state.has_configured_cloud_profile() {
+                    "A / Y 立即同步 ›".to_string()
+                } else {
+                    "未配置 · 按 A 查看 ›".to_string()
+                };
+                ("立即同步云存档", v)
+            }
             StartQuickItem::RandomGame => ("随机游玩一款", "A 立即随机启动 ›".to_string()),
             StartQuickItem::PlayStats => ("游玩统计总览", "A 查看总时长与排行 ›".to_string()),
-            StartQuickItem::ManualCloudSync => ("立即手动云同步", "A / Y 立即同步 ›".to_string()),
         }
     };
 
-    let start_y = my + 80;
-    let lbl_sz = theme.scaled_font(23);
-    let val_sz = theme.scaled_font(20);
+    let start_y = my + 78;
+    let lbl_sz = theme.scaled_font(22);
+    let val_sz = theme.scaled_font(19);
+    let grp_sz = theme.scaled_font(18);
+    let box_h = 46;
+    let item_gap = 6;
+    let mut cur_y = start_y;
+    let mut last_section: Option<&'static str> = None;
+
     for (slot, idx) in (scroll..end).enumerate() {
-        let (label, val) = row_label_val(items[idx]);
-        let ry = start_y + slot as i32 * row_h;
+        let item = items[idx];
+        let sec = item.section_title(has_game);
+        if last_section != Some(sec) {
+            if slot > 0 {
+                cur_y += 10;
+            }
+            canvas.fill_round_rect(mx + 34, cur_y + 2, 4, 16, 2, accent);
+            canvas.draw_text(mx + 46, cur_y, grp_sz, with_alpha(accent, 235), 260, sec);
+            let gw = canvas.measure_text(grp_sz, sec);
+            let line_x = mx + 56 + gw;
+            let line_w = (mx + mw - 36 - line_x).max(0);
+            if line_w > 12 {
+                canvas.fill_rect(
+                    line_x,
+                    cur_y + grp_sz as i32 / 2 + 1,
+                    line_w,
+                    1,
+                    with_alpha(divider, 120),
+                );
+            }
+            cur_y += grp_sz as i32 + 10;
+            last_section = Some(sec);
+        }
+
+        let (label, val) = row_label_val(item);
         let sel = idx == sm.selected_idx;
         if sel {
             draw_borderless_selection_row(
                 canvas,
                 mx + 22,
-                ry,
+                cur_y,
                 mw - 44,
-                row_h - 8,
+                box_h,
                 accent,
                 is_light,
                 false,
@@ -4009,17 +4070,18 @@ fn render_start_quick_modal(
         }
         let lcol = if sel { txt_main } else { txt_subtle };
         let vcol = if sel { accent } else { txt_subtle };
-        let ly = ry + (row_h - 8 - lbl_sz as i32) / 2;
-        let vy = ry + (row_h - 8 - val_sz as i32) / 2;
+        let ly = cur_y + (box_h - lbl_sz as i32) / 2;
+        let vy = cur_y + (box_h - val_sz as i32) / 2;
         canvas.draw_text(mx + 44, ly, lbl_sz, lcol, 240, label);
-        let vw = canvas.measure_text(val_sz, &val).min(360);
-        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 360, &val);
+        let vw = canvas.measure_text(val_sz, &val).min(380);
+        canvas.draw_text_ellipsis(mx + mw - 42 - vw, vy, val_sz, vcol, 380, &val);
+        cur_y += box_h + item_gap;
     }
 
     if total_count > vis_rows {
         let track_x = mx + mw - 14;
         let track_y = start_y + 4;
-        let track_h = vis_rows as i32 * row_h - 12;
+        let track_h = (my + mh - 64 - track_y).max(80);
         canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 55));
         let thumb_h = ((track_h * vis_rows as i32) / total_count as i32).max(40);
         let max_scroll = total_count.saturating_sub(vis_rows).max(1);
@@ -4727,12 +4789,6 @@ fn draw_item_icon(canvas: &mut Canvas, item: SysMenuItem, x: i32, y: i32, size: 
             canvas.fill_circle(cx + 2, cy - 2, 5, color);
             canvas.fill_round_rect(cx - 7, cy, 14, 5, 2, color);
         }
-        SysMenuItem::BluetoothManager => {
-            canvas.fill_rect(cx - 1, cy - 7, 2, 14, color);
-            canvas.fill_rect(cx + 1, cy - 5, 4, 2, color);
-            canvas.fill_rect(cx + 1, cy + 3, 4, 2, color);
-            canvas.fill_rect(cx + 3, cy - 3, 2, 6, with_alpha(color, 180));
-        }
         SysMenuItem::PowerProfile
         | SysMenuItem::FanMode
         | SysMenuItem::AutoSleep
@@ -5239,20 +5295,19 @@ fn sys_item_value_label(
                 "A 进入管理 ›".into()
             }
         }
-        SysMenuItem::CloudSyncProfile => format!("◀  {}  ▶", state.cloud_profile_label()),
+        SysMenuItem::CloudSyncProfile => {
+            if state.has_configured_cloud_profile() {
+                format!("◀  {}  ▶", state.cloud_profile_label())
+            } else {
+                "未配置 · 按 A 查看 ›".to_string()
+            }
+        }
         SysMenuItem::CloudSyncContent => format!("◀  {}  ▶", state.cloud_sync_content_label()),
         SysMenuItem::NetworkServices => {
             if let Some(addr) = state.web_listen_addr.as_deref() {
                 format!("http://{addr} ›")
             } else {
                 "未联网 ›".into()
-            }
-        }
-        SysMenuItem::BluetoothManager => {
-            if net.is_some_and(|n| n.bt_powered) {
-                "已开启 ›".into()
-            } else {
-                "A 进入管理 ›".into()
             }
         }
         SysMenuItem::PowerProfile => format!("◀  {}  ▶", state.global_perf_display_label()),
@@ -5423,48 +5478,51 @@ fn render_system_menu(
     let mh = 676;
 
     let hint_sz = theme.scaled_font(19);
-    let bt_available = net.map(|n| n.bt_available).unwrap_or(true);
-    let vis = state.sys_menu_visibility(bt_available);
+    let vis = state.sys_menu_visibility();
 
     if state.sys_menu.active_category.is_some() || state.sys_menu.sub_page.is_some() {
-        // Level 2 / Level 3: Item list with uniform label baseline and compact section strips
+        // Level 2 / Level 3: Item list with harmonized section headers and dynamic vertical spacing
         let items = state.sys_menu.visible_items(vis);
         let vis_rows = 7usize;
-        let row_h = 81;
-        let start_y = my + 36;
+        let start_y = my + 24;
+        let box_h = 52;
+        let item_gap = 8;
         let lbl_sz = theme.scaled_font(25);
         let val_sz = theme.scaled_font(21);
-        let grp_sz = theme.scaled_font(18);
+        let grp_sz = theme.scaled_font(22);
         let scroll = state
             .sys_menu
             .item_scroll
             .min(items.len().saturating_sub(vis_rows));
         let end = (scroll + vis_rows).min(items.len());
 
+        let mut cur_y = start_y;
         for (slot, idx) in (scroll..end).enumerate() {
             let item = items[idx];
-            let ry = start_y + slot as i32 * row_h;
             if state.sys_menu.sub_page.is_none() {
                 if let Some(grp) = item.group_header() {
-                    let sy = ry - (grp_sz as i32 + 2);
-                    canvas.draw_text(mx + 44, sy, grp_sz, with_alpha(accent, 230), 360, grp);
+                    if slot > 0 {
+                        cur_y += 16;
+                    }
+                    canvas.fill_round_rect(mx + 44, cur_y + 2, 4, 20, 2, accent);
+                    canvas.draw_text(mx + 56, cur_y, grp_sz, with_alpha(accent, 235), 360, grp);
                     let gw = canvas.measure_text(grp_sz, grp);
-                    let line_x = mx + 54 + gw;
+                    let line_x = mx + 68 + gw;
                     let line_w = (mx + mw - 44 - line_x).max(0);
                     if line_w > 12 {
                         canvas.fill_rect(
                             line_x,
-                            sy + grp_sz as i32 / 2 + 1,
+                            cur_y + grp_sz as i32 / 2 + 1,
                             line_w,
                             1,
-                            with_alpha(divider, 110),
+                            with_alpha(divider, 130),
                         );
                     }
+                    cur_y += grp_sz as i32 + 14;
                 }
             }
             let selected = idx == state.sys_menu.item_idx;
-            let box_y = ry + 4;
-            let box_h = row_h - 27;
+            let box_y = cur_y;
             if selected {
                 draw_borderless_selection_row(
                     canvas,
@@ -5492,12 +5550,13 @@ fn render_system_menu(
             let vw = canvas.measure_text(val_sz, &val).min(380);
             let vy = box_y + (box_h - val_sz as i32) / 2;
             canvas.draw_text_ellipsis(mx + mw - 44 - vw, vy, val_sz, vcol, 380, &val);
+            cur_y += box_h + item_gap;
         }
 
         if items.len() > vis_rows {
             let track_x = mx + mw - 16;
             let track_y = start_y + 4;
-            let track_h = vis_rows as i32 * row_h - 16;
+            let track_h = (my + mh - 72 - track_y).max(120);
             canvas.fill_round_rect(track_x, track_y, 4, track_h, 2, with_alpha(txt_subtle, 55));
             let thumb_h = ((track_h * vis_rows as i32) / items.len() as i32).max(48);
             let max_scroll = items.len().saturating_sub(vis_rows).max(1);
@@ -5628,6 +5687,252 @@ fn render_info_modal(
         mx + mw / 2,
         my + mh - 38,
         hint_sz,
+        accent,
+        mw - 56,
+        "[A / B / BACK] 关闭",
+    );
+}
+
+struct AboutSysInfo {
+    os_version: String,
+    kernel: String,
+    slot: String,
+}
+
+fn read_about_sys_info() -> &'static AboutSysInfo {
+    static CACHE: std::sync::OnceLock<AboutSysInfo> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut ver = String::new();
+        let mut build = String::new();
+        let rel = std::fs::read_to_string("/etc/fluxos-release")
+            .or_else(|_| std::fs::read_to_string("/etc/baseos-release"))
+            .unwrap_or_default();
+        for line in rel.lines() {
+            let line = line.trim();
+            if let Some(v) = line
+                .strip_prefix("FLUXOS_VERSION=")
+                .or_else(|| line.strip_prefix("BASEOS_VERSION="))
+            {
+                if ver.is_empty() {
+                    ver = v.trim_matches('"').to_string();
+                }
+            } else if let Some(b) = line
+                .strip_prefix("FLUXOS_BUILD=")
+                .or_else(|| line.strip_prefix("BASEOS_BUILD="))
+            {
+                if build.is_empty() {
+                    build = b.trim_matches('"').to_string();
+                }
+            }
+        }
+        let os_version = match (ver.is_empty(), build.is_empty()) {
+            (false, false) => format!("v{ver} ({build})"),
+            (false, true) => format!("v{ver}"),
+            _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+        };
+
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Linux 5.10".to_string());
+
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let slot = if cmdline.contains("mmcblk1p2") || cmdline.contains("rootfs_a") {
+            "Slot A (mmcblk1p2)".to_string()
+        } else if cmdline.contains("mmcblk1p5") || cmdline.contains("rootfs_b") {
+            "Slot B (mmcblk1p5)".to_string()
+        } else {
+            "A/B 双槽 · aarch64".to_string()
+        };
+
+        AboutSysInfo {
+            os_version,
+            kernel,
+            slot,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_about_modal(
+    canvas: &mut Canvas,
+    state: &AppState,
+    theme: &ThemeScheme,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD807_090E, is_light);
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
+    let dlg = resolve_dialog_style(
+        theme,
+        card_bg,
+        surface,
+        txt_main,
+        accent,
+        divider,
+        hairline,
+        theme.card_radius,
+    );
+
+    let mw = 840;
+    let mh = 600;
+    let mx = (SCREEN_W as i32 - mw) / 2;
+    let my = (SCREEN_H as i32 - mh) / 2;
+    canvas.draw_drop_shadow(mx, my, mw, mh, dlg.radius, dlg.shadow);
+    canvas.fill_round_rect(mx, my, mw, mh, dlg.radius, dlg.bg);
+    canvas.stroke_round_rect(mx, my, mw, mh, dlg.radius, dlg.border);
+
+    // Brand signature color matching FluxOS bootlogo & Web UI accent.
+    let logo_blue: u32 = if is_light { 0xFF02_84C7 } else { 0xFF38_BDF8 };
+
+    // Top Hero: Centered FluxOS two-tone wordmark logo + subtitle + version pill.
+    let logo_sz = theme.scaled_font(44);
+    let w_flux = canvas.measure_text(logo_sz, "Flux");
+    let w_os = canvas.measure_text(logo_sz, "OS");
+    let logo_total_w = w_flux + w_os + 2;
+    let logo_x = mx + (mw - logo_total_w) / 2;
+    let logo_y = my + 22;
+    canvas.draw_text(logo_x, logo_y, logo_sz, txt_main, w_flux + 12, "Flux");
+    canvas.draw_text(logo_x + w_flux + 2, logo_y, logo_sz, logo_blue, w_os + 12, "OS");
+
+    // Subtle brand accent bar under logo.
+    canvas.fill_round_rect(mx + mw / 2 - 28, my + 74, 56, 3, 2, with_alpha(logo_blue, 210));
+
+    let sub_sz = theme.scaled_font(17);
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + 84,
+        sub_sz,
+        txt_subtle,
+        mw - 80,
+        "AISLPC Pocket AIS 轻量级复古掌机操作系统",
+    );
+
+    let info = read_about_sys_info();
+    let badge_text = format!(
+        "FluxOS {}  ·  FluxUI v{}  ·  {}",
+        info.os_version,
+        env!("CARGO_PKG_VERSION"),
+        info.slot
+    );
+    let badge_sz = theme.scaled_font(15);
+    let badge_w = (canvas.measure_text(badge_sz, &badge_text) + 32).min(mw - 64);
+    let badge_x = mx + (mw - badge_w) / 2;
+    let badge_y = my + 114;
+    canvas.fill_round_rect(
+        badge_x,
+        badge_y,
+        badge_w,
+        28,
+        14,
+        with_alpha(logo_blue, if is_light { 24 } else { 34 }),
+    );
+    canvas.stroke_round_rect(badge_x, badge_y, badge_w, 28, 14, with_alpha(logo_blue, 110));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        badge_y + 5,
+        badge_sz,
+        logo_blue,
+        badge_w - 16,
+        &badge_text,
+    );
+
+    canvas.fill_rect(mx + 28, my + 154, mw - 56, 1, with_alpha(divider, 160));
+
+    // 2x2 Editorial info cards.
+    let total_games: usize = state.libraries.iter().map(|l| l.games.len()).sum();
+    let plat_str = format!("{} 个（支持 46 平台）", state.libraries.len());
+    let games_str = format!("{total_games} 款");
+    let ui_ver_str = format!("FluxUI v{}", env!("CARGO_PKG_VERSION"));
+    let web_str = state
+        .web_listen_addr
+        .as_deref()
+        .map(|a| format!("http://{a}"))
+        .unwrap_or_else(|| "未联网（连 Wi-Fi 后可用）".to_string());
+
+    let cards: [(&str, [(&str, &str); 4]); 4] = [
+        (
+            "系统与内核",
+            [
+                ("系统版本", info.os_version.as_str()),
+                ("前端版本", ui_ver_str.as_str()),
+                ("Linux 内核", info.kernel.as_str()),
+                ("启动槽位", info.slot.as_str()),
+            ],
+        ),
+        (
+            "硬件平台",
+            [
+                ("设备型号", "AISLPC Pocket AIS"),
+                ("处理器", "Rockchip RK3562 · 4×A53"),
+                ("图形核心", "Mali-G52 Bifrost · GLES2"),
+                ("显示屏幕", "1024×768 4:3 · 自动刷新率"),
+            ],
+        ),
+        (
+            "游戏库与服务",
+            [
+                ("已识别平台", plat_str.as_str()),
+                ("游戏总数", games_str.as_str()),
+                ("当前主题", theme.name.as_str()),
+                ("Web 管理台", web_str.as_str()),
+            ],
+        ),
+        (
+            "开源仓库与技术栈",
+            [
+                ("系统仓库", "github.com/dengzhan007/FluxOS"),
+                ("前端仓库", "github.com/dengzhan007/FluxUI"),
+                ("核心技术", "Rust · SDL2/GLES2 · BusyBox"),
+                ("运行生态", "Libretro · PortMaster · Ruffle"),
+            ],
+        ),
+    ];
+
+    let pad = 28;
+    let gap = 16;
+    let cw = (mw - pad * 2 - gap) / 2;
+    let ch = 172;
+    let grid_y = my + 168;
+    let sec_sz = theme.scaled_font(17);
+    let kv_sz = theme.scaled_font(15);
+    let card_fill = with_alpha(surface, if is_light { 215 } else { 175 });
+    let card_border = with_alpha(hairline, 180);
+
+    for (idx, (sec_title, rows)) in cards.iter().enumerate() {
+        let col = (idx % 2) as i32;
+        let row = (idx / 2) as i32;
+        let cx = mx + pad + col * (cw + gap);
+        let cy = grid_y + row * (ch + gap);
+
+        canvas.fill_round_rect(cx, cy, cw, ch, 12, card_fill);
+        canvas.stroke_round_rect(cx, cy, cw, ch, 12, card_border);
+
+        // Left accent pip + card title.
+        canvas.fill_round_rect(cx + 14, cy + 14, 4, 18, 2, logo_blue);
+        canvas.draw_text_ellipsis(cx + 26, cy + 12, sec_sz, logo_blue, cw - 40, sec_title);
+        canvas.fill_rect(cx + 14, cy + 40, cw - 28, 1, with_alpha(divider, 130));
+
+        let mut ry = cy + 50;
+        for (k, v) in rows {
+            canvas.draw_text_ellipsis(cx + 16, ry, kv_sz, txt_subtle, 96, k);
+            canvas.draw_text_ellipsis(cx + 114, ry, kv_sz, txt_main, cw - 128, v);
+            ry += 29;
+        }
+    }
+
+    canvas.fill_rect(mx + 28, my + mh - 52, mw - 56, 1, with_alpha(divider, 150));
+    canvas.draw_text_centered(
+        mx + mw / 2,
+        my + mh - 36,
+        theme.scaled_font(18),
         accent,
         mw - 56,
         "[A / B / BACK] 关闭",
@@ -6488,80 +6793,6 @@ fn render_network_modal(
             .last_result
             .as_deref()
             .unwrap_or("A 连接/断开 · X 忘记网络 · Y 断开 · B 返回");
-        canvas.draw_text_ellipsis(mx + 28, my + mh - 38, hint_sz, txt_subtle, mw - 56, foot);
-    } else if state.network_page == NetworkPage::Bluetooth {
-        canvas.draw_text(mx + 28, my + 20, title_sz, txt_main, 240, "蓝牙设备");
-        let status_txt = if let Some(busy) = &snap.busy_msg {
-            busy.clone()
-        } else if !snap.bt_available {
-            "当前固件未启用蓝牙".to_string()
-        } else if snap.bt_powered {
-            "蓝牙已开启".to_string()
-        } else {
-            "蓝牙已关闭".to_string()
-        };
-        let sw = canvas.measure_text(hint_sz, &status_txt).min(380);
-        canvas.draw_text_ellipsis(mx + mw - 28 - sw, my + 24, hint_sz, accent, 380, &status_txt);
-        canvas.fill_rect(mx + 28, my + 62, mw - 56, 1, with_alpha(divider, 160));
-
-        let total = 2 + snap.bt_devices.len();
-        let (ws, we) = visible_window(total, state.bt_idx, 9);
-        let row_h = 52;
-        let start_y = my + 74;
-        for (vis_i, idx) in (ws..we).enumerate() {
-            let ry = start_y + vis_i as i32 * row_h;
-            let sel = idx == state.bt_idx;
-            if sel {
-                draw_borderless_selection_row(
-                    canvas,
-                    mx + 24,
-                    ry,
-                    mw - 48,
-                    row_h - 6,
-                    accent,
-                    is_light,
-                    false,
-                    false,
-                    None,
-                    0,
-                    false,
-                );
-            }
-            let (left, right) = match idx {
-                0 => (
-                    "蓝牙电源".to_string(),
-                    if !snap.bt_available {
-                        "当前固件不支持"
-                    } else if snap.bt_powered {
-                        "开启 (A 切换)"
-                    } else {
-                        "关闭 (A 切换)"
-                    }
-                    .to_string(),
-                ),
-                1 => ("扫描附近蓝牙设备".to_string(), "A 扫描".to_string()),
-                _ => {
-                    let dev = &snap.bt_devices[idx - 2];
-                    let state_str = if dev.connected {
-                        "✓ 已连接 (A 断开)"
-                    } else if dev.paired {
-                        "已配对 (A 连接 / X 移除)"
-                    } else {
-                        "未配对 (A 配对连接)"
-                    };
-                    (dev.name.clone(), state_str.to_string())
-                }
-            };
-            let lcol = if sel { txt_main } else { txt_subtle };
-            let rcol = if sel { accent } else { txt_subtle };
-            canvas.draw_text_ellipsis(mx + 42, ry + 11, lbl_sz, lcol, 370, &left);
-            let rw = canvas.measure_text(val_sz, &right).min(300);
-            canvas.draw_text_ellipsis(mx + mw - 42 - rw, ry + 13, val_sz, rcol, 300, &right);
-        }
-        let foot = snap
-            .last_result
-            .as_deref()
-            .unwrap_or("A 配对/连接/断开 · X 移除设备 · B 返回");
         canvas.draw_text_ellipsis(mx + 28, my + mh - 38, hint_sz, txt_subtle, mw - 56, foot);
     }
 }
