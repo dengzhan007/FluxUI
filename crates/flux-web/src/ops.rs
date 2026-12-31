@@ -1811,10 +1811,35 @@ pub(crate) fn handle_ops_request(
         (Method::Get, "/api/ops/fs/list") => {
             let root_key = query_val(raw_url, "root").unwrap_or_else(|| "sdcard".to_string());
             let rel = query_val(raw_url, "path").unwrap_or_default();
+            let optional = matches!(
+                query_val(raw_url, "optional").as_deref(),
+                Some("1" | "true")
+            );
             let Some((canonical_key, root_dir)) = resolve_named_fs_root(ctx, &root_key) else {
                 let _ = req.respond(err_resp(400, "unknown fs root"));
                 return;
             };
+            if optional {
+                match resolve_fs_target(&root_dir, &rel) {
+                    Ok((target, clean_rel)) if !target.exists() => {
+                        let _ = req.respond(json_resp(
+                            200,
+                            json!({
+                                "root": canonical_key,
+                                "path": clean_rel.to_string_lossy().replace('\\', "/"),
+                                "entries": [],
+                                "exists": false,
+                            }),
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = req.respond(err_resp(403, &e));
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
             match list_fs_dir(&root_dir, &rel) {
                 Ok((clean_path, entries)) => json_resp(
                     200,
@@ -1822,12 +1847,17 @@ pub(crate) fn handle_ops_request(
                         "root": canonical_key,
                         "path": clean_path,
                         "entries": entries,
+                        "exists": true,
                     }),
                 ),
                 Err(e) => err_resp(400, &e),
             }
         }
         (Method::Get, "/api/ops/fs/download") => {
+            let optional = matches!(
+                query_val(raw_url, "optional").as_deref(),
+                Some("1" | "true")
+            );
             let root_key = query_val(raw_url, "root").unwrap_or_else(|| "sdcard".to_string());
             let rel = query_val(raw_url, "path").unwrap_or_default();
             let Some((_, root_dir)) = resolve_named_fs_root(ctx, &root_key) else {
@@ -1861,6 +1891,9 @@ pub(crate) fn handle_ops_request(
                         }
                         Err(e) => err_resp(500, &format!("open file failed: {e}")),
                     }
+                }
+                Ok((target, _)) if optional && !target.exists() => {
+                    Response::from_data(Vec::new()).with_status_code(StatusCode(204))
                 }
                 Ok(_) => err_resp(404, "file not found"),
                 Err(e) => err_resp(403, &e),
@@ -2444,6 +2477,52 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert!(!root.join("Saves/gba").exists());
+
+        // Optional probes for missing paths avoid 400/404 browser console noise,
+        // while path traversal still returns 403 even with optional=1.
+        let (code, body) = http_call_raw(
+            port,
+            "GET",
+            "/api/ops/fs/list?root=sdcard&path=Sounds&optional=1",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["exists"], serde_json::Value::Bool(false));
+        assert_eq!(v["entries"].as_array().unwrap().len(), 0);
+
+        let (code, body) = http_call_raw(
+            port,
+            "GET",
+            "/api/ops/fs/download?root=sdcard&path=Sounds/preset.txt&optional=1",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 204);
+        assert!(body.is_empty());
+
+        let (code, _) = http_call_raw(
+            port,
+            "GET",
+            "/api/ops/fs/list?root=sdcard&path=../../etc&optional=1",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 403);
+
+        let (code, _) = http_call_raw(
+            port,
+            "GET",
+            "/api/ops/fs/download?root=sdcard&path=../../etc/passwd&optional=1",
+            &[],
+            &[],
+        );
+        assert_eq!(code, 403);
+
+        let (code, fav) = http_call_raw(port, "GET", "/favicon.ico", &[], &[]);
+        assert_eq!(code, 200);
+        assert!(std::str::from_utf8(&fav).unwrap_or("").contains("<svg"));
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);
