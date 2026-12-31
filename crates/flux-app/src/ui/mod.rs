@@ -1758,6 +1758,13 @@ pub fn run_ui(
                 }
             }
             let input_now = Instant::now();
+            let prev_idle = state.last_activity.elapsed();
+            if prev_idle >= std::time::Duration::from_secs(5) {
+                eprintln!(
+                    "FluxUI idle: timer reset after {:.1}s by actions={actions:?}",
+                    prev_idle.as_secs_f32()
+                );
+            }
             state.last_activity = input_now;
             menu_anim_hold_until =
                 Some(input_now + std::time::Duration::from_millis(MENU_ANIM_BOOST_HOLD_MS));
