@@ -3639,6 +3639,9 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
 
                 (self.gl.active_texture)(GL_TEXTURE0);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, game_tex_id);
+                if let Some(f) = self.gl.pixel_storei {
+                    f(GL_UNPACK_ALIGNMENT, 4);
+                }
 
                 if self.game_tex_dims[gidx] != (sw, sh) {
                     (self.gl.tex_image_2d)(
