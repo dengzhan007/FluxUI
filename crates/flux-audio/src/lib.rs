@@ -1214,6 +1214,22 @@ mod tests {
         assert!(out2[out2.len() - 2] > 10_000);
         assert!(out2[out2.len() - 1] > 10_000);
     }
+    #[test]
+    fn async_backend_worker_handles_idle_suspend_and_sync_release() {
+        let mut engine = AudioEngine::open_best_effort(true);
+        engine.play_sfx(SfxKind::Tick);
+        engine.last_activity =
+            Some(Instant::now() - IDLE_SUSPEND_DELAY - Duration::from_millis(50));
+        if let Ok(mut g) = engine.mixer.lock() {
+            g.voices = [None; MAX_VOICES];
+        }
+        let start = Instant::now();
+        engine.tick_idle();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(engine.last_activity.is_none());
+        engine.pause_and_release();
+        assert!(!engine.is_active());
+    }
 }
 
 impl AudioEngine {
@@ -1225,11 +1241,8 @@ impl AudioEngine {
             return;
         }
         samples.truncate(valid);
-        let just_opened = self.ensure_backend();
+        self.ensure_backend();
         if let Ok(mut guard) = self.mixer.lock() {
-            if just_opened {
-                guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
-            }
             guard.clear_pcm();
             guard.pcm_active = true;
             guard.pcm_clip_auto_release = true;
