@@ -129,6 +129,7 @@ fn render_frame_with_net_inner(
         || state.emmc_hook_modal.is_some()
         || state.bios_alert_modal.is_some()
         || state.trigger_test_modal.is_some()
+        || state.game_switcher.is_some()
         || state.closing_overlay_key != 0;
     let can_cache_modal_backdrop = modal_active
         && state.animated_bg.is_none()
@@ -1205,6 +1206,8 @@ fn render_frame_with_net_inner(
     // Determine active overlay key for popup animation transform (applied to topmost overlay only).
     let top_overlay_key: u16 = if state.power_menu.open {
         12
+    } else if state.game_switcher.is_some() {
+        15
     } else if state.trigger_test_modal.is_some() {
         14
     } else if state.bios_alert_modal.is_some() {
@@ -1485,6 +1488,25 @@ fn render_frame_with_net_inner(
             system_accent,
             divider,
             hairline,
+        );
+        canvas.reset_draw_transform();
+    }
+
+    // 7.79. R2 Game Switcher Carousel Modal (P1-1)
+    if state.game_switcher.is_some() {
+        apply_top_popup(canvas, 15);
+        render_game_switcher_modal(
+            canvas,
+            state,
+            &theme,
+            card_bg,
+            surface,
+            txt_main,
+            txt_subtle,
+            system_accent,
+            divider,
+            hairline,
+            is_light,
         );
         canvas.reset_draw_transform();
     }
@@ -3931,6 +3953,12 @@ fn render_start_quick_modal(
                     state.platform_bios_file_label_for(&sm.platform.id)
                 ),
             ),
+            StartQuickItem::ListSortFilter => (
+                "列表排序与筛选",
+                format!("◀  {}  ▶", state.game_list_sort.label()),
+            ),
+            StartQuickItem::RandomGame => ("随机游玩一款", "A 立即随机启动 ›".to_string()),
+            StartQuickItem::PlayStats => ("游玩统计总览", "A 查看总时长与排行 ›".to_string()),
             StartQuickItem::ManualCloudSync => ("立即手动云同步", "A / Y 立即同步 ›".to_string()),
         }
     };
@@ -6986,6 +7014,187 @@ fn draw_borderless_selection_row(
             fill_horizontal_fade_rect(canvas, ux, y + h - 4, underline_w, 2, accent, line_alpha, 0);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_game_switcher_modal(
+    canvas: &mut Canvas,
+    state: &mut AppState,
+    theme: &ThemeScheme,
+    card_bg: u32,
+    surface: u32,
+    txt_main: u32,
+    txt_subtle: u32,
+    accent: u32,
+    divider: u32,
+    hairline: u32,
+    is_light: bool,
+) {
+    let Some(sw) = state.game_switcher.clone() else {
+        return;
+    };
+    if sw.cards.is_empty() {
+        return;
+    }
+    let total = sw.cards.len();
+    let sel = sw.selected_idx.min(total - 1);
+
+    let veil = if is_light { 0xD4F1_F5F9 } else { 0xDC06_0911 };
+    canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, veil);
+
+    // Header
+    let title_sz = theme.scaled_font(30);
+    let sub_sz = theme.scaled_font(18);
+    canvas.draw_text(52, 34, title_sz, txt_main, 460, "游戏快切器");
+    let badge_txt = format!("{} / {}", sel + 1, total);
+    let bw = 96;
+    canvas.fill_round_rect(SCREEN_W as i32 - 52 - bw, 36, bw, 34, 17, with_alpha(surface, 235));
+    canvas.stroke_round_rect(SCREEN_W as i32 - 52 - bw, 36, bw, 34, 17, hairline);
+    canvas.draw_text_centered(
+        SCREEN_W as i32 - 52 - bw / 2,
+        43,
+        sub_sz,
+        accent,
+        bw - 12,
+        &badge_txt,
+    );
+
+    // Draw up to 3 cards: prev (-1), center (0), next (+1)
+    let center_x = SCREEN_W as i32 / 2;
+    let offsets: [isize; 3] = [-1, 1, 0]; // draw neighbors first, focused center last
+    for offset in offsets {
+        let idx_i = sel as isize + offset;
+        if idx_i < 0 || idx_i >= total as isize {
+            continue;
+        }
+        let card = &sw.cards[idx_i as usize];
+        let is_focus = offset == 0;
+        let cw = if is_focus { 540 } else { 320 };
+        let ch = if is_focus { 460 } else { 330 };
+        let cx = if is_focus {
+            center_x - cw / 2
+        } else if offset < 0 {
+            center_x - 270 - 34 - cw
+        } else {
+            center_x + 270 + 34
+        };
+        let cy = if is_focus { 114 } else { 184 };
+        let radius = if is_focus { 22 } else { 16 };
+
+        if is_focus {
+            canvas.draw_drop_shadow(cx, cy, cw, ch, radius, theme.shadow_strength);
+        }
+        let bg = with_alpha(card_bg, if is_focus { 248 } else { 196 });
+        canvas.fill_round_rect(cx, cy, cw, ch, radius, bg);
+
+        let art_pad = if is_focus { 14 } else { 10 };
+        let art_x = cx + art_pad;
+        let art_y = cy + art_pad;
+        let art_w = cw - art_pad * 2;
+        let art_h = if is_focus { 324 } else { 220 };
+        canvas.fill_round_rect(art_x, art_y, art_w, art_h, (radius - 6).max(8), with_alpha(surface, 235));
+
+        let img_ptr = card
+            .thumb_path
+            .as_deref()
+            .and_then(|p| state.get_cover(p).map(|img| img as *const DecodedImage));
+        if let Some(ptr) = img_ptr {
+            let img = unsafe { &*ptr };
+            canvas.draw_image_round_cover(img, art_x, art_y, art_w, art_h, (radius - 6).max(8));
+        } else {
+            let ph_sz = theme.scaled_font(if is_focus { 32 } else { 22 });
+            canvas.draw_text_centered(
+                art_x + art_w / 2,
+                art_y + (art_h - ph_sz as i32) / 2,
+                ph_sz,
+                txt_subtle,
+                art_w - 24,
+                &card.row.platform.name,
+            );
+        }
+
+        // Top-left platform pill
+        let pcol = parse_hex_color(&card.row.platform.theme_color, accent);
+        let plat_pill_w = 104;
+        canvas.fill_round_rect(art_x + 12, art_y + 12, plat_pill_w, 28, 14, with_alpha(pcol, 225));
+        canvas.draw_text_centered(
+            art_x + 12 + plat_pill_w / 2,
+            art_y + 17,
+            theme.scaled_font(15),
+            0xFFFF_FFFF,
+            plat_pill_w - 10,
+            &card.row.platform.name,
+        );
+
+        // Top-right instant-resume badge
+        if card.has_resume_state {
+            let rw = 102;
+            canvas.fill_round_rect(
+                art_x + art_w - rw - 12,
+                art_y + 12,
+                rw,
+                28,
+                14,
+                with_alpha(0xFF16_A34A, 232),
+            );
+            canvas.draw_text_centered(
+                art_x + art_w - rw / 2 - 12,
+                art_y + 17,
+                theme.scaled_font(15),
+                0xFFFF_FFFF,
+                rw - 10,
+                "● 可秒续",
+            );
+        }
+
+        // Footer metadata
+        let name_y = art_y + art_h + if is_focus { 18 } else { 14 };
+        let name_sz = theme.scaled_font(if is_focus { 26 } else { 18 });
+        canvas.draw_text_centered(
+            cx + cw / 2,
+            name_y,
+            name_sz,
+            if is_focus { txt_main } else { txt_subtle },
+            cw - 32,
+            &card.row.game.title,
+        );
+
+        if is_focus {
+            let dur = flux_core::format_play_duration(card.play_seconds);
+            let meta_line = if dur.is_empty() {
+                format!("启动 {} 次  ·  {}", card.play_count.max(1), if card.has_resume_state { "按 A 立即秒续" } else { "按 A 启动游戏" })
+            } else {
+                format!("{dur}  ·  启动 {} 次  ·  {}", card.play_count.max(1), if card.has_resume_state { "按 A 立即秒续" } else { "按 A 启动游戏" })
+            };
+            canvas.draw_text_centered(
+                cx + cw / 2,
+                name_y + 42,
+                theme.scaled_font(17),
+                txt_subtle,
+                cw - 32,
+                &meta_line,
+            );
+        }
+
+        let border_col = if is_focus { with_alpha(accent, 235) } else { divider };
+        canvas.stroke_round_rect(cx, cy, cw, ch, radius, border_col);
+        if is_focus {
+            canvas.stroke_round_rect(cx + 1, cy + 1, cw - 2, ch - 2, (radius - 1).max(4), with_alpha(accent, 140));
+        }
+    }
+
+    // Bottom hint bar
+    let foot_y = SCREEN_H as i32 - 58;
+    canvas.fill_round_rect(220, foot_y, SCREEN_W as i32 - 440, 38, 19, with_alpha(surface, 228));
+    canvas.stroke_round_rect(220, foot_y, SCREEN_W as i32 - 440, 38, 19, hairline);
+    canvas.draw_text_centered(
+        center_x,
+        foot_y + 10,
+        theme.scaled_font(17),
+        txt_subtle,
+        SCREEN_W as i32 - 460,
+        "◀/▶ 切换卡片   ·   A 秒续/启动   ·   Y 移出快切   ·   B / R2 关闭",
+    );
 }
 
 fn render_jump_osd(

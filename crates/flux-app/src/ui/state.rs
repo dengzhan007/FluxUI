@@ -719,6 +719,66 @@ impl OsdAnim {
 }
 
 /// Dynamic row kind inside the `START` quick modal (current platform / current game overrides).
+/// Sort and filter mode for the main game list (P1-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GameListSort {
+    #[default]
+    NameAsc,
+    RecentPlayed,
+    MostPlayed,
+    UnplayedOnly,
+    FavoritesOnly,
+}
+
+impl GameListSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "A-Z 名称",
+            Self::RecentPlayed => "最近游玩",
+            Self::MostPlayed => "游玩最久",
+            Self::UnplayedOnly => "仅未玩",
+            Self::FavoritesOnly => "仅收藏",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::NameAsc => Self::RecentPlayed,
+            Self::RecentPlayed => Self::MostPlayed,
+            Self::MostPlayed => Self::UnplayedOnly,
+            Self::UnplayedOnly => Self::FavoritesOnly,
+            Self::FavoritesOnly => Self::NameAsc,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::NameAsc => Self::FavoritesOnly,
+            Self::RecentPlayed => Self::NameAsc,
+            Self::MostPlayed => Self::RecentPlayed,
+            Self::UnplayedOnly => Self::MostPlayed,
+            Self::FavoritesOnly => Self::UnplayedOnly,
+        }
+    }
+}
+
+/// One card inside the R2 Game Switcher carousel (P1-1).
+#[derive(Debug, Clone)]
+pub struct GameSwitcherCard {
+    pub row: ActiveGameRow,
+    pub thumb_path: Option<PathBuf>,
+    pub has_resume_state: bool,
+    pub play_seconds: u64,
+    pub play_count: u32,
+}
+
+/// Full-screen Game Switcher carousel overlay state (P1-1).
+#[derive(Debug, Clone)]
+pub struct GameSwitcherState {
+    pub cards: Vec<GameSwitcherCard>,
+    pub selected_idx: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartQuickItem {
     Core,
@@ -729,6 +789,9 @@ pub enum StartQuickItem {
     PlatformFan,
     PlatformBezel,
     PlatformBios,
+    ListSortFilter,
+    RandomGame,
+    PlayStats,
     ManualCloudSync,
 }
 
@@ -780,6 +843,9 @@ impl StartQuickModalState {
         if self.show_bios {
             items.push(StartQuickItem::PlatformBios);
         }
+        items.push(StartQuickItem::ListSortFilter);
+        items.push(StartQuickItem::RandomGame);
+        items.push(StartQuickItem::PlayStats);
         items.push(StartQuickItem::ManualCloudSync);
         items
     }
@@ -1022,6 +1088,8 @@ pub struct AppState {
     pub emmc_hook_modal: Option<EmmcHookModalState>,
     pub trigger_test_modal: Option<crate::sdl2::evdev::TriggerTelemetry>,
     pub bios_alert_modal: Option<BiosAlertModalState>,
+    pub game_switcher: Option<GameSwitcherState>,
+    pub game_list_sort: GameListSort,
     pub emmc_hook_status: EmmcHookStatus,
     pub system_volume: u8,
     pub active_audio_output: AudioOutputRoute,
@@ -1338,6 +1406,8 @@ impl AppState {
             emmc_hook_modal: None,
             trigger_test_modal: None,
             bios_alert_modal: None,
+            game_switcher: None,
+            game_list_sort: GameListSort::NameAsc,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
             active_audio_output: AudioOutputRoute::Speaker,
@@ -1573,6 +1643,8 @@ impl AppState {
             emmc_hook_modal: None,
             trigger_test_modal: None,
             bios_alert_modal: None,
+            game_switcher: None,
+            game_list_sort: GameListSort::NameAsc,
             emmc_hook_status: EmmcHookStatus::Unavailable,
             system_volume: 85,
             active_audio_output: AudioOutputRoute::Speaker,
@@ -3411,6 +3483,270 @@ impl AppState {
         }
     }
 
+    pub fn apply_game_list_sort(&self, mut rows: Vec<ActiveGameRow>) -> Vec<ActiveGameRow> {
+        match self.game_list_sort {
+            GameListSort::NameAsc => rows,
+            GameListSort::RecentPlayed => {
+                rows.sort_by(|a, b| {
+                    let ta = self
+                        .play_stats
+                        .get(&a.game.rom_path.to_string_lossy())
+                        .map(|m| m.last_played_unix)
+                        .unwrap_or(0);
+                    let tb = self
+                        .play_stats
+                        .get(&b.game.rom_path.to_string_lossy())
+                        .map(|m| m.last_played_unix)
+                        .unwrap_or(0);
+                    tb.cmp(&ta).then_with(|| a.game.title.cmp(&b.game.title))
+                });
+                rows
+            }
+            GameListSort::MostPlayed => {
+                rows.sort_by(|a, b| {
+                    let sa = self
+                        .play_stats
+                        .get(&a.game.rom_path.to_string_lossy())
+                        .map(|m| m.play_seconds)
+                        .unwrap_or(0);
+                    let sb = self
+                        .play_stats
+                        .get(&b.game.rom_path.to_string_lossy())
+                        .map(|m| m.play_seconds)
+                        .unwrap_or(0);
+                    sb.cmp(&sa).then_with(|| a.game.title.cmp(&b.game.title))
+                });
+                rows
+            }
+            GameListSort::UnplayedOnly => rows
+                .into_iter()
+                .filter(|r| {
+                    self.play_stats
+                        .get(&r.game.rom_path.to_string_lossy())
+                        .map(|m| m.play_count == 0)
+                        .unwrap_or(true)
+                })
+                .collect(),
+            GameListSort::FavoritesOnly => rows
+                .into_iter()
+                .filter(|r| self.play_stats.is_favorite(&r.game.rom_path.to_string_lossy()))
+                .collect(),
+        }
+    }
+
+    pub fn cycle_game_list_sort(&mut self, forward: bool) -> &'static str {
+        self.game_list_sort = if forward {
+            self.game_list_sort.next()
+        } else {
+            self.game_list_sort.prev()
+        };
+        self.game_idx = 0;
+        self.cursor_y_anim = 0.0;
+        self.carousel_offset = 0.0;
+        self.reset_marquee();
+        self.game_list_sort.label()
+    }
+
+    pub fn pick_random_game(&self) -> Option<ActiveGameRow> {
+        let mut pool = self.active_games();
+        if pool.is_empty() {
+            for lib in &self.libraries {
+                for g in &lib.games {
+                    pool.push(ActiveGameRow {
+                        platform: lib.platform.clone(),
+                        game: g.clone(),
+                    });
+                }
+            }
+        }
+        if pool.is_empty() {
+            return None;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize ^ (d.as_secs() as usize).wrapping_mul(2654435761))
+            .unwrap_or(self.game_idx);
+        let idx = (nanos ^ self.game_idx.wrapping_mul(31)) % pool.len();
+        Some(pool.swap_remove(idx))
+    }
+
+    pub fn open_game_switcher(&mut self) -> bool {
+        let saves_root = super::ingame::saves_root_dir();
+        let mut cards = Vec::new();
+        for meta in self.play_stats.recent_entries(24) {
+            let found = self.libraries.iter().find_map(|lib| {
+                lib.games
+                    .iter()
+                    .find(|g| g.rom_path.to_string_lossy() == meta.rom_path)
+                    .or_else(|| {
+                        if lib.platform.id == meta.platform_id {
+                            let target_name = Path::new(&meta.rom_path).file_name();
+                            lib.games.iter().find(|g| g.rom_path.file_name() == target_name)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|g| ActiveGameRow {
+                        platform: lib.platform.clone(),
+                        game: g.clone(),
+                    })
+            });
+            let Some(row) = found else {
+                continue;
+            };
+            let resume_path = super::ingame::rom_resume_state_path(
+                &saves_root,
+                &row.platform.id,
+                &row.game.rom_path,
+            );
+            let thumb_candidate = super::ingame::rom_save_state_thumb_path(&resume_path);
+            let has_resume_state = resume_path.is_file();
+            let thumb_path = if thumb_candidate.is_file() {
+                Some(thumb_candidate)
+            } else {
+                row.game.cover_path.clone()
+            };
+            cards.push(GameSwitcherCard {
+                row,
+                thumb_path,
+                has_resume_state,
+                play_seconds: meta.play_seconds,
+                play_count: meta.play_count,
+            });
+        }
+        if cards.is_empty() {
+            self.set_toast("暂无最近游玩记录".to_string());
+            return false;
+        }
+        self.game_switcher = Some(GameSwitcherState {
+            cards,
+            selected_idx: 0,
+        });
+        true
+    }
+
+    pub fn remove_selected_switcher_card(&mut self) -> Option<String> {
+        let sw = self.game_switcher.as_mut()?;
+        if sw.cards.is_empty() {
+            self.game_switcher = None;
+            return None;
+        }
+        let idx = sw.selected_idx.min(sw.cards.len() - 1);
+        let removed = sw.cards.remove(idx);
+        let title = removed.row.game.title.clone();
+        let rom_key = removed.row.game.rom_path.to_string_lossy().to_string();
+        if let Some(entry) = self.play_stats.entries.get_mut(&rom_key) {
+            entry.last_played_unix = 0;
+        }
+        if let Some(ref p) = self.play_stats_path {
+            let _ = self.play_stats.save(p);
+        }
+        let saves_root = super::ingame::saves_root_dir();
+        let resume_path = super::ingame::rom_resume_state_path(
+            &saves_root,
+            &removed.row.platform.id,
+            &removed.row.game.rom_path,
+        );
+        let thumb_path = super::ingame::rom_save_state_thumb_path(&resume_path);
+        let _ = std::fs::remove_file(&resume_path);
+        let _ = std::fs::remove_file(&thumb_path);
+        if sw.cards.is_empty() {
+            self.game_switcher = None;
+        } else {
+            sw.selected_idx = idx.min(sw.cards.len() - 1);
+        }
+        Some(title)
+    }
+
+    pub fn build_play_stats_modal(&self) -> (String, Vec<String>) {
+        let mut total_secs: u64 = 0;
+        let mut total_launches: u64 = 0;
+        let mut played_games: usize = 0;
+        let mut fav_games: usize = 0;
+        let mut plat_secs: BTreeMap<String, u64> = BTreeMap::new();
+        let mut ranked: Vec<&flux_core::GamePlayMeta> = Vec::new();
+
+        for meta in self.play_stats.entries.values() {
+            if meta.favorite {
+                fav_games += 1;
+            }
+            if meta.play_count > 0 || meta.play_seconds > 0 {
+                played_games += 1;
+                total_secs = total_secs.saturating_add(meta.play_seconds);
+                total_launches = total_launches.saturating_add(meta.play_count as u64);
+                *plat_secs.entry(meta.platform_id.clone()).or_insert(0) += meta.play_seconds;
+                ranked.push(meta);
+            }
+        }
+
+        let total_dur = if total_secs == 0 {
+            "0m".to_string()
+        } else {
+            flux_core::format_play_duration(total_secs)
+                .trim_start_matches("已玩 ")
+                .to_string()
+        };
+
+        let mut lines = vec![
+            format!("累计总时长: {total_dur}  ·  启动次数: {total_launches} 次"),
+            format!("已游玩游戏: {played_games} 款  ·  已收藏: {fav_games} 款"),
+            String::new(),
+        ];
+
+        let mut top_plats: Vec<(String, u64)> = plat_secs.into_iter().collect();
+        top_plats.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if !top_plats.is_empty() {
+            let summary: Vec<String> = top_plats
+                .into_iter()
+                .take(3)
+                .map(|(pid, secs)| {
+                    let dur = if secs == 0 {
+                        "0m".to_string()
+                    } else {
+                        flux_core::format_play_duration(secs)
+                            .trim_start_matches("已玩 ")
+                            .to_string()
+                    };
+                    format!("{} {}", pid.to_uppercase(), dur)
+                })
+                .collect();
+            lines.push(format!("常玩平台: {}", summary.join("  |  ")));
+            lines.push(String::new());
+        }
+
+        ranked.sort_by(|a, b| {
+            b.play_seconds
+                .cmp(&a.play_seconds)
+                .then_with(|| b.play_count.cmp(&a.play_count))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        if ranked.is_empty() {
+            lines.push("还没有游戏游玩时长记录，启动任意游戏后自动统计。".to_string());
+        } else {
+            lines.push("游玩时长排行 Top 5:".to_string());
+            for (i, m) in ranked.into_iter().take(5).enumerate() {
+                let dur = if m.play_seconds == 0 {
+                    "<1m".to_string()
+                } else {
+                    flux_core::format_play_duration(m.play_seconds)
+                        .trim_start_matches("已玩 ")
+                        .to_string()
+                };
+                lines.push(format!(
+                    "{}. {} [{}]  {} · {}次",
+                    i + 1,
+                    m.title,
+                    m.platform_id.to_uppercase(),
+                    dur,
+                    m.play_count
+                ));
+            }
+        }
+
+        ("游玩统计总览".to_string(), lines)
+    }
+
     pub fn active_games(&self) -> Vec<ActiveGameRow> {
         match self.current_category() {
             cat @ (CategoryTab::Recent | CategoryTab::Favorite) => {
@@ -3423,18 +3759,21 @@ impl AppState {
                     rows
                 }
             }
-            _ => self
-                .active_library()
-                .map(|lib| {
-                    lib.games
-                        .iter()
-                        .map(|g| ActiveGameRow {
-                            platform: lib.platform.clone(),
-                            game: g.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            _ => {
+                let rows = self
+                    .active_library()
+                    .map(|lib| {
+                        lib.games
+                            .iter()
+                            .map(|g| ActiveGameRow {
+                                platform: lib.platform.clone(),
+                                game: g.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.apply_game_list_sort(rows)
+            }
         }
     }
 
@@ -3504,13 +3843,29 @@ impl AppState {
                 game_count,
             })
             .collect();
-        out.extend(games);
+        let sorted_games: Vec<BrowseItem> = self
+            .apply_game_list_sort(
+                games
+                    .into_iter()
+                    .filter_map(|it| match it {
+                        BrowseItem::Game(row) => Some(row),
+                        BrowseItem::Folder { .. } => None,
+                    })
+                    .collect(),
+            )
+            .into_iter()
+            .map(BrowseItem::Game)
+            .collect();
+        out.extend(sorted_games);
         out
     }
 
     /// Fast count of visible browse items without cloning every `GameEntry` in `BrowseMode::Flat`.
     pub fn active_browse_len(&self) -> usize {
-        if !self.is_virtual_tab() && self.user_prefs.browse_mode == BrowseMode::Flat {
+        if !self.is_virtual_tab()
+            && self.user_prefs.browse_mode == BrowseMode::Flat
+            && self.game_list_sort == GameListSort::NameAsc
+        {
             return self.active_library().map(|lib| lib.games.len()).unwrap_or(0);
         }
         self.active_browse_items().len()
@@ -3519,7 +3874,10 @@ impl AppState {
     /// Clone only the visible `[start..end)` slice of browse items in `BrowseMode::Flat`
     /// (5–6 rows instead of hundreds/thousands per frame at 60 FPS).
     pub fn active_browse_window(&self, start: usize, end: usize) -> Vec<BrowseItem> {
-        if !self.is_virtual_tab() && self.user_prefs.browse_mode == BrowseMode::Flat {
+        if !self.is_virtual_tab()
+            && self.user_prefs.browse_mode == BrowseMode::Flat
+            && self.game_list_sort == GameListSort::NameAsc
+        {
             let Some(lib) = self.active_library() else {
                 return Vec::new();
             };
@@ -3546,7 +3904,10 @@ impl AppState {
 
     /// Fetch a single browse item at `idx` without cloning the entire platform library.
     pub fn active_browse_item_at(&self, idx: usize) -> Option<BrowseItem> {
-        if !self.is_virtual_tab() && self.user_prefs.browse_mode == BrowseMode::Flat {
+        if !self.is_virtual_tab()
+            && self.user_prefs.browse_mode == BrowseMode::Flat
+            && self.game_list_sort == GameListSort::NameAsc
+        {
             let lib = self.active_library()?;
             let g = lib.games.get(idx)?;
             return Some(BrowseItem::Game(ActiveGameRow {
@@ -5010,10 +5371,10 @@ mod tests {
         let gba = state.catalog.platforms[0].clone();
         let mut m = StartQuickModalState::new(gba, None);
         assert_eq!(m.selected_idx, 0);
-        assert_eq!(m.item_count(), 6);
+        assert_eq!(m.item_count(), 9);
         assert_eq!(m.selected_item(), StartQuickItem::Core);
         m.move_up();
-        assert_eq!(m.selected_idx, 5);
+        assert_eq!(m.selected_idx, 8);
         assert_eq!(m.selected_item(), StartQuickItem::ManualCloudSync);
         m.move_down();
         assert_eq!(m.selected_idx, 0);
@@ -5022,12 +5383,12 @@ mod tests {
         dc.id = "dc".to_string();
         let mut mdc = StartQuickModalState::new_with_bios(dc, None, true);
         assert!(mdc.has_render_scale());
-        assert_eq!(mdc.item_count(), 9);
+        assert_eq!(mdc.item_count(), 12);
         assert_eq!(mdc.scroll, 0);
         mdc.move_up();
-        assert_eq!(mdc.selected_idx, 8);
+        assert_eq!(mdc.selected_idx, 11);
         assert_eq!(mdc.selected_item(), StartQuickItem::ManualCloudSync);
-        assert_eq!(mdc.scroll, 2);
+        assert_eq!(mdc.scroll, 5);
         mdc.move_down();
         assert_eq!(mdc.selected_idx, 0);
         assert_eq!(mdc.scroll, 0);
