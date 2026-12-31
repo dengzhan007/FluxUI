@@ -5754,10 +5754,10 @@ fn read_about_sys_info() -> &'static AboutSysInfo {
     })
 }
 
-pub(crate) const ABOUT_MODAL_TOTAL_ROWS: usize = 20;
-pub(crate) const ABOUT_MODAL_VISIBLE_ROWS: usize = 10;
+pub(crate) const ABOUT_MODAL_TOTAL_SECTIONS: usize = 4;
+pub(crate) const ABOUT_MODAL_VISIBLE_SECTIONS: usize = 2;
 pub(crate) const ABOUT_MODAL_MAX_SCROLL: usize =
-    ABOUT_MODAL_TOTAL_ROWS.saturating_sub(ABOUT_MODAL_VISIBLE_ROWS);
+    ABOUT_MODAL_TOTAL_SECTIONS.saturating_sub(ABOUT_MODAL_VISIBLE_SECTIONS);
 
 #[allow(clippy::too_many_arguments)]
 fn render_about_modal(
@@ -5773,11 +5773,6 @@ fn render_about_modal(
     hairline: u32,
     is_light: bool,
 ) {
-    enum AboutRow<'a> {
-        Section(&'a str),
-        Kv(&'a str, &'a str),
-    }
-
     let scrim = resolve_overlay_scrim(theme, 0xC8F0_ECE4, 0xD807_090E, is_light);
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
     let dlg = resolve_dialog_style(
@@ -5837,78 +5832,94 @@ fn render_about_modal(
         .map(|a| format!("http://{a}"))
         .unwrap_or_else(|| "未联网（连 Wi-Fi 后可用）".to_string());
 
-    let rows: [AboutRow<'_>; ABOUT_MODAL_TOTAL_ROWS] = [
-        AboutRow::Section("系统与内核"),
-        AboutRow::Kv("系统版本", info.os_version.as_str()),
-        AboutRow::Kv("前端版本", ui_ver_str.as_str()),
-        AboutRow::Kv("Linux 内核", info.kernel.as_str()),
-        AboutRow::Kv("启动槽位", info.slot.as_str()),
-        AboutRow::Section("硬件平台"),
-        AboutRow::Kv("设备型号", "AISLPC Pocket AIS"),
-        AboutRow::Kv("处理器", "Rockchip RK3562 · 4×A53"),
-        AboutRow::Kv("图形核心", "Mali-G52 Bifrost · GLES2"),
-        AboutRow::Kv("显示屏幕", "1024×768 4:3 · 自动刷新率"),
-        AboutRow::Section("游戏库与服务"),
-        AboutRow::Kv("已识别平台", plat_str.as_str()),
-        AboutRow::Kv("游戏总数", games_str.as_str()),
-        AboutRow::Kv("当前主题", theme.name.as_str()),
-        AboutRow::Kv("Web 管理台", web_str.as_str()),
-        AboutRow::Section("开源仓库与技术栈"),
-        AboutRow::Kv("系统仓库", "github.com/dengzhan007/FluxOS"),
-        AboutRow::Kv("前端仓库", "github.com/dengzhan007/FluxUI"),
-        AboutRow::Kv("核心技术", "Rust · SDL2/GLES2 · BusyBox"),
-        AboutRow::Kv("运行生态", "Libretro · PortMaster · Ruffle"),
+    let sections: [(&str, [(&str, &str); 4]); ABOUT_MODAL_TOTAL_SECTIONS] = [
+        (
+            "系统与内核",
+            [
+                ("系统版本", info.os_version.as_str()),
+                ("前端版本", ui_ver_str.as_str()),
+                ("Linux 内核", info.kernel.as_str()),
+                ("启动槽位", info.slot.as_str()),
+            ],
+        ),
+        (
+            "硬件平台",
+            [
+                ("设备型号", "AISLPC Pocket AIS"),
+                ("处理器", "Rockchip RK3562 · 4×A53"),
+                ("图形核心", "Mali-G52 Bifrost · GLES2"),
+                ("显示屏幕", "1024×768 4:3 · 自动刷新率"),
+            ],
+        ),
+        (
+            "游戏库与服务",
+            [
+                ("已识别平台", plat_str.as_str()),
+                ("游戏总数", games_str.as_str()),
+                ("当前主题", theme.name.as_str()),
+                ("Web 管理台", web_str.as_str()),
+            ],
+        ),
+        (
+            "开源仓库与技术栈",
+            [
+                ("系统仓库", "github.com/dengzhan007/FluxOS"),
+                ("前端仓库", "github.com/dengzhan007/FluxUI"),
+                ("核心技术", "Rust · SDL2/GLES2 · BusyBox"),
+                ("运行生态", "Libretro · PortMaster · Ruffle"),
+            ],
+        ),
     ];
 
     let scroll = state.about_scroll.min(ABOUT_MODAL_MAX_SCROLL);
     let body_top = my + 134;
-    let row_h = 40;
-    let content_x = mx + 36;
-    let content_w = mw - 86;
+    let card_x = mx + 36;
+    let card_w = mw - 86;
+    let card_h = 196;
+    let card_gap = 14;
     let sec_sz = theme.scaled_font(22);
     let kv_sz = theme.scaled_font(20);
-    let row_fill = with_alpha(surface, if is_light { 195 } else { 155 });
-    let row_border = with_alpha(hairline, 120);
+    let card_fill = with_alpha(surface, if is_light { 215 } else { 170 });
+    let card_border = with_alpha(hairline, 165);
+    let row_sep = with_alpha(divider, 70);
 
-    for (vis_idx, row) in rows
+    for (vis_idx, (sec_title, kv_rows)) in sections
         .iter()
         .skip(scroll)
-        .take(ABOUT_MODAL_VISIBLE_ROWS)
+        .take(ABOUT_MODAL_VISIBLE_SECTIONS)
         .enumerate()
     {
-        let ry = body_top + vis_idx as i32 * row_h;
-        match row {
-            AboutRow::Section(title) => {
-                canvas.fill_round_rect(content_x, ry + 11, 4, 20, 2, logo_blue);
-                canvas.draw_text_ellipsis(
-                    content_x + 14,
-                    ry + 8,
-                    sec_sz,
-                    logo_blue,
-                    content_w - 20,
-                    title,
-                );
-                canvas.fill_rect(
-                    content_x,
-                    ry + row_h - 3,
-                    content_w,
-                    1,
-                    with_alpha(divider, 130),
-                );
-            }
-            AboutRow::Kv(k, v) => {
-                canvas.fill_round_rect(content_x, ry + 3, content_w, row_h - 6, 8, row_fill);
-                canvas.stroke_round_rect(content_x, ry + 3, content_w, row_h - 6, 8, row_border);
-                let ty = ry + (row_h - kv_sz as i32) / 2;
-                canvas.draw_text_ellipsis(content_x + 16, ty, kv_sz, txt_subtle, 150, k);
-                canvas.draw_text_ellipsis(
-                    content_x + 178,
-                    ty,
-                    kv_sz,
-                    txt_main,
-                    content_w - 194,
-                    v,
-                );
+        let cy = body_top + vis_idx as i32 * (card_h + card_gap);
+        canvas.fill_round_rect(card_x, cy, card_w, card_h, 14, card_fill);
+        canvas.stroke_round_rect(card_x, cy, card_w, card_h, 14, card_border);
+
+        // Card header: left accent bar + section title + divider.
+        canvas.fill_round_rect(card_x + 18, cy + 14, 4, 20, 2, logo_blue);
+        canvas.draw_text_ellipsis(
+            card_x + 32,
+            cy + 12,
+            sec_sz,
+            logo_blue,
+            card_w - 52,
+            sec_title,
+        );
+        canvas.fill_rect(
+            card_x + 18,
+            cy + 44,
+            card_w - 36,
+            1,
+            with_alpha(divider, 130),
+        );
+
+        let row_h = 36;
+        let rows_top = cy + 48;
+        for (r_idx, (k, v)) in kv_rows.iter().enumerate() {
+            let ry = rows_top + r_idx as i32 * row_h;
+            let ty = ry + (row_h - kv_sz as i32) / 2;
+            canvas.draw_text_ellipsis(card_x + 22, ty, kv_sz, txt_subtle, 152, k);
+            canvas.draw_text_ellipsis(card_x + 184, ty, kv_sz, txt_main, card_w - 206, v);
+            if r_idx + 1 < kv_rows.len() {
+                canvas.fill_rect(card_x + 22, ry + row_h - 1, card_w - 44, 1, row_sep);
             }
         }
     }
@@ -5916,11 +5927,14 @@ fn render_about_modal(
     // Vertical scrollbar on the right edge of the scrollable viewport.
     let sb_x = mx + mw - 30;
     let sb_y = body_top + 4;
-    let sb_h = ABOUT_MODAL_VISIBLE_ROWS as i32 * row_h - 8;
+    let sb_h = ABOUT_MODAL_VISIBLE_SECTIONS as i32 * card_h
+        + (ABOUT_MODAL_VISIBLE_SECTIONS as i32 - 1) * card_gap
+        - 8;
     canvas.fill_round_rect(sb_x, sb_y, 6, sb_h, 3, with_alpha(divider, 95));
     if ABOUT_MODAL_MAX_SCROLL > 0 {
-        let thumb_h = ((sb_h * ABOUT_MODAL_VISIBLE_ROWS as i32) / ABOUT_MODAL_TOTAL_ROWS as i32)
-            .max(36);
+        let thumb_h = ((sb_h * ABOUT_MODAL_VISIBLE_SECTIONS as i32)
+            / ABOUT_MODAL_TOTAL_SECTIONS as i32)
+            .max(48);
         let thumb_y = sb_y
             + ((sb_h - thumb_h) * scroll as i32) / ABOUT_MODAL_MAX_SCROLL as i32;
         canvas.fill_round_rect(sb_x, thumb_y, 6, thumb_h, 3, with_alpha(logo_blue, 200));
