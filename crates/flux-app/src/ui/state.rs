@@ -8,7 +8,7 @@ use super::menu::{PowerMenuState, SysMenuState};
 use super::page_fx::{PageTransitionFrame, PageTransitionState, TransitionAxis};
 use super::hwctrl::{UsbOtgMode, apply_usb_otg_mode, read_usb_otg_mode};
 use super::sysinfo::{
-    AudioOutputRoute, apply_audio_output_route_async, apply_rk817_volume_async,
+    AudioOutputRoute, apply_audio_route_and_volume_async, apply_rk817_volume_async,
     detect_audio_output_route, read_rk817_volume, resolve_output_volume_on_switch,
 };
 use crate::canvas::{
@@ -1639,7 +1639,6 @@ impl AppState {
             LoadedTheme::builtin(ThemeScheme::editorial_dark()),
             LoadedTheme::builtin(ThemeScheme::editorial_paper()),
             LoadedTheme::builtin(ThemeScheme::cover_gallery()),
-            LoadedTheme::builtin(ThemeScheme::unslop()),
         ];
 
         let pick = |id: &str| -> Option<PlatformDef> {
@@ -3314,8 +3313,7 @@ impl AppState {
             AudioOutputRoute::Bluetooth => self.user_prefs.volume_bt = Some(target_vol),
         }
         self.save_user_prefs();
-        apply_audio_output_route_async(detected);
-        apply_rk817_volume_async(target_vol);
+        apply_audio_route_and_volume_async(detected, target_vol);
         let now = Instant::now();
         let speed = self.effective_anim_speed();
         self.volume_osd = Some((
