@@ -1176,7 +1176,6 @@ pub struct AppState {
     pub network_page: NetworkPage,
     pub wifi_idx: usize,
     pub wifi_saved_idx: usize,
-    pub bt_idx: usize,
     pub wifi_osk: Option<WifiOskState>,
     pub sleeping: bool,
     pub last_activity: Instant,
@@ -1209,7 +1208,6 @@ pub enum NetworkPage {
     Wifi,
     WifiSaved,
     WifiOsk,
-    Bluetooth,
 }
 
 #[derive(Debug, Clone)]
@@ -1490,7 +1488,6 @@ impl AppState {
             network_page: NetworkPage::None,
             wifi_idx: 0,
             wifi_saved_idx: 0,
-            bt_idx: 0,
             wifi_osk: None,
             sleeping: false,
             last_activity: Instant::now(),
@@ -1548,7 +1545,6 @@ impl AppState {
             hw_vol,
             self.user_prefs.volume_speaker,
             self.user_prefs.volume_headphone,
-            self.user_prefs.volume_bt,
         );
         self.usb_otg_mode = read_usb_otg_mode();
         self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
@@ -1622,7 +1618,6 @@ impl AppState {
             res.hw_vol,
             self.user_prefs.volume_speaker,
             self.user_prefs.volume_headphone,
-            self.user_prefs.volume_bt,
         );
         self.usb_otg_mode = res.usb_otg_mode;
         self.wallpapers = res.wallpapers;
@@ -1803,7 +1798,6 @@ impl AppState {
             network_page: NetworkPage::None,
             wifi_idx: 0,
             wifi_saved_idx: 0,
-            bt_idx: 0,
             wifi_osk: None,
             sleeping: false,
             last_activity: Instant::now(),
@@ -2787,7 +2781,7 @@ impl AppState {
         self.platform_bios_file_label_for(&pid)
     }
 
-    pub fn sys_menu_visibility(&self, bt_available: bool) -> super::menu::SysMenuVisibility {
+    pub fn sys_menu_visibility(&self) -> super::menu::SysMenuVisibility {
         let has_custom_wallpaper = self.has_active_dynamic_bg_shader()
             || self.animated_bg.is_some()
             || self
@@ -2800,7 +2794,6 @@ impl AppState {
                 .and_then(|l| self.user_prefs.platform_wallpapers.get(&l.platform.id))
                 .is_some_and(|s| !s.trim().is_empty());
         super::menu::SysMenuVisibility {
-            bt_available,
             has_custom_wallpaper,
             bezel_enabled: self.user_prefs.bezel_enabled,
             cloud_enabled: self.cloud_config.enabled,
@@ -3275,7 +3268,6 @@ impl AppState {
         match self.active_audio_output {
             AudioOutputRoute::Speaker => self.user_prefs.volume_speaker = Some(next),
             AudioOutputRoute::Headphone => self.user_prefs.volume_headphone = Some(next),
-            AudioOutputRoute::Bluetooth => self.user_prefs.volume_bt = Some(next),
         }
         self.save_user_prefs();
         let now = Instant::now();
@@ -3285,7 +3277,7 @@ impl AppState {
         apply_rk817_volume_async(next);
     }
 
-    /// Poll 3.5mm headphone / Bluetooth audio state and switch output + memory volume (P1-5).
+    /// Poll 3.5mm headphone audio state and switch output + memory volume (P1-5).
     pub fn poll_audio_output_switch(&mut self) -> Option<String> {
         let detected = detect_audio_output_route();
         if detected == self.active_audio_output {
@@ -3296,7 +3288,6 @@ impl AppState {
             AudioOutputRoute::Headphone => {
                 self.user_prefs.volume_headphone = Some(self.system_volume);
             }
-            AudioOutputRoute::Bluetooth => self.user_prefs.volume_bt = Some(self.system_volume),
         }
         self.active_audio_output = detected;
         let target_vol = resolve_output_volume_on_switch(
@@ -3304,13 +3295,11 @@ impl AppState {
             self.system_volume,
             self.user_prefs.volume_speaker,
             self.user_prefs.volume_headphone,
-            self.user_prefs.volume_bt,
         );
         self.system_volume = target_vol;
         match detected {
             AudioOutputRoute::Speaker => self.user_prefs.volume_speaker = Some(target_vol),
             AudioOutputRoute::Headphone => self.user_prefs.volume_headphone = Some(target_vol),
-            AudioOutputRoute::Bluetooth => self.user_prefs.volume_bt = Some(target_vol),
         }
         self.save_user_prefs();
         apply_audio_route_and_volume_async(detected, target_vol);
