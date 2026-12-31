@@ -1356,6 +1356,7 @@ pub fn run_ingame_loop_with_prewarm(
     let mut ingame_toast: Option<(String, Instant)> = None;
     let mut low_battery_guard = super::sysinfo::LowBatteryGuard::new();
     let mut last_battery_poll = Instant::now();
+    let mut last_audio_poll = Instant::now();
     let mut shader_panel = ShaderPanelState::default();
     let mut shader_panel_wait_release = false;
     let mut prev_shader_panel_key: Option<DisplayPanelRenderKey> = None;
@@ -1678,6 +1679,20 @@ pub fn run_ingame_loop_with_prewarm(
                         power_dirty = power_dirty.max(2);
                     } else if paused {
                         pause_dirty = pause_dirty.max(2);
+                    }
+                }
+            }
+
+            if last_audio_poll.elapsed() >= Duration::from_millis(500) {
+                last_audio_poll = now;
+                if let Some(msg) = state.poll_audio_output_switch() {
+                    ingame_toast = Some((msg, now + Duration::from_millis(1800)));
+                    if power_menu.open {
+                        power_dirty = power_dirty.max(2);
+                    } else if paused {
+                        pause_dirty = pause_dirty.max(2);
+                    } else {
+                        overlay_dirty = true;
                     }
                 }
             }
@@ -5007,13 +5022,19 @@ fn fill_round_rect_raw(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: i
     }
 }
 
-fn render_ingame_volume_osd(canvas: &mut Canvas, theme: &ThemeScheme, vol: u8, accent: u32) {
+fn render_ingame_volume_osd(
+    canvas: &mut Canvas,
+    theme: &ThemeScheme,
+    label: &str,
+    vol: u8,
+    accent: u32,
+) {
     let is_light = theme.variant == ThemeVariant::Light;
     let card_bg = parse_hex_color(&theme.card_color, 0xFF13_1720);
     let surface = parse_hex_color(&theme.surface_color, 0xFF1B_212E);
     let txt_main = parse_hex_color(&theme.text_primary, 0xFFF4_F6FA);
     let txt_subtle = if is_light { 0xFF4B_5563 } else { 0xFF9B_A5B7 };
-    render_volume_osd(canvas, theme, vol, card_bg, surface, txt_main, txt_subtle, accent);
+    render_volume_osd(canvas, theme, label, vol, card_bg, surface, txt_main, txt_subtle, accent);
 }
 
 fn render_ingame_osd_pills(
@@ -5035,7 +5056,7 @@ fn render_ingame_osd_pills(
         render_osd_bar(
             canvas,
             theme,
-            "音量",
+            state.active_audio_output.osd_label(),
             bar_val,
             state.volume_osd_anim.target_val,
             card_bg,
@@ -5047,7 +5068,13 @@ fn render_ingame_osd_pills(
         canvas.reset_draw_transform();
         stack_y += 54;
     } else if let Some((vol, _)) = state.volume_osd {
-        render_ingame_volume_osd(canvas, theme, vol, accent);
+        render_ingame_volume_osd(
+            canvas,
+            theme,
+            state.active_audio_output.osd_label(),
+            vol,
+            accent,
+        );
         stack_y += 54;
     }
     if let Some((alpha, dy, bar_val)) = state.brightness_osd_anim.sample(now, osd_speed) {
