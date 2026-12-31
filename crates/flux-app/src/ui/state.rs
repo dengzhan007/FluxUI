@@ -5371,10 +5371,10 @@ mod tests {
         let gba = state.catalog.platforms[0].clone();
         let mut m = StartQuickModalState::new(gba, None);
         assert_eq!(m.selected_idx, 0);
-        assert_eq!(m.item_count(), 6);
+        assert_eq!(m.item_count(), 9);
         assert_eq!(m.selected_item(), StartQuickItem::Core);
         m.move_up();
-        assert_eq!(m.selected_idx, 5);
+        assert_eq!(m.selected_idx, 8);
         assert_eq!(m.selected_item(), StartQuickItem::ManualCloudSync);
         m.move_down();
         assert_eq!(m.selected_idx, 0);
@@ -5383,12 +5383,12 @@ mod tests {
         dc.id = "dc".to_string();
         let mut mdc = StartQuickModalState::new_with_bios(dc, None, true);
         assert!(mdc.has_render_scale());
-        assert_eq!(mdc.item_count(), 9);
+        assert_eq!(mdc.item_count(), 12);
         assert_eq!(mdc.scroll, 0);
         mdc.move_up();
-        assert_eq!(mdc.selected_idx, 8);
+        assert_eq!(mdc.selected_idx, 11);
         assert_eq!(mdc.selected_item(), StartQuickItem::ManualCloudSync);
-        assert_eq!(mdc.scroll, 2);
+        assert_eq!(mdc.scroll, 5);
         mdc.move_down();
         assert_eq!(mdc.selected_idx, 0);
         assert_eq!(mdc.scroll, 0);
