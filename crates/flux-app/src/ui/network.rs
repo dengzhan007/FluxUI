@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BASEOS_WIFI_LOAD_BIN: &str = "/usr/sbin/baseos-wifi-load";
+const BASEOS_WIFI_LOAD_BIN: &str = "/usr/sbin/fluxos-wifi-load";
 const BASEOS_WIFI_DISABLED_FLAG_PATH: &str = "/data/wifi-disabled";
 const BASEOS_WPA_DATA_CONF_PATH: &str = "/data/wpa_supplicant.conf";
 const BASEOS_WPA_RUN_CONF_PATH: &str = "/run/wpa_supplicant.conf";
@@ -1857,16 +1857,26 @@ fn forget_wifi(ssid: &str) -> String {
 }
 
 fn query_bt_state(scan: bool) -> BtStateUpdate {
-    let Some((ok, show_raw)) = run_cmd("bluetoothctl", &["show"]) else {
+    let has_fluxos_bt = Path::new("/usr/sbin/fluxos-bt-load").exists();
+    let mut show_res = run_cmd("bluetoothctl", &["show"]);
+    let needs_start = match &show_res {
+        Some((true, raw)) => !parse_bluetoothctl_show_powered(raw).0,
+        _ => true,
+    };
+    if needs_start && has_fluxos_bt {
+        let _ = run_cmd("/usr/sbin/fluxos-bt-load", &[]);
+        show_res = run_cmd("bluetoothctl", &["show"]);
+    }
+    let Some((ok, show_raw)) = show_res else {
         return BtStateUpdate {
-            available: false,
+            available: has_fluxos_bt,
             powered: false,
             devices: Vec::new(),
         };
     };
     if !ok {
         return BtStateUpdate {
-            available: false,
+            available: has_fluxos_bt,
             powered: false,
             devices: Vec::new(),
         };
@@ -1874,7 +1884,7 @@ fn query_bt_state(scan: bool) -> BtStateUpdate {
     let (has_ctrl, powered) = parse_bluetoothctl_show_powered(&show_raw);
     if !has_ctrl {
         return BtStateUpdate {
-            available: false,
+            available: has_fluxos_bt,
             powered: false,
             devices: Vec::new(),
         };
