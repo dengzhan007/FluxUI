@@ -1781,4 +1781,71 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn rk817_current_now_hysteresis_overrides_bogus_status_and_holds_deadband() {
+        let root = make_tmp_dir("power_hysteresis");
+        let bat = root.join("rk817-battery");
+        let usb = root.join("rk817-charger");
+        fs::create_dir_all(&bat).unwrap();
+        fs::create_dir_all(&usb).unwrap();
+
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("capacity"), "72\n").unwrap();
+        fs::write(bat.join("status"), "Charging\n").unwrap();
+        fs::write(usb.join("type"), "USB\n").unwrap();
+        fs::write(usb.join("online"), "1\n").unwrap();
+
+        // Bogus status=Charging + usb online=1, but current_now = -350mA => Discharging!
+        fs::write(bat.join("current_now"), "-350000\n").unwrap();
+        assert_eq!(read_battery_status_in(&root, Some(true)), (Some(72), false));
+        assert!(!is_external_power_or_charging_in(&root));
+
+        // Positive current_now > +50mA overrides Discharging status => Charging!
+        fs::write(bat.join("status"), "Discharging\n").unwrap();
+        fs::write(usb.join("online"), "0\n").unwrap();
+        fs::write(bat.join("current_now"), "620000\n").unwrap();
+        assert_eq!(read_battery_status_in(&root, Some(false)), (Some(72), true));
+        assert!(is_external_power_or_charging_in(&root));
+
+        // Deadband [-20mA, +50mA] holds previous state
+        fs::write(bat.join("current_now"), "12000\n").unwrap();
+        assert_eq!(read_battery_status_in(&root, Some(true)), (Some(72), true));
+        assert_eq!(read_battery_status_in(&root, Some(false)), (Some(72), false));
+
+        // Full in deadband stays true
+        fs::write(bat.join("status"), "Full\n").unwrap();
+        assert_eq!(read_battery_status_in(&root, Some(false)), (Some(72), true));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rtc_wakealarm_arms_clears_and_checks_expiration() {
+        let rtc = make_tmp_dir("rtc0");
+        fs::write(rtc.join("since_epoch"), "1700000000\n").unwrap();
+        fs::write(rtc.join("wakealarm"), "0\n").unwrap();
+
+        // delay=0 disables and clears wakealarm
+        assert_eq!(arm_rtc_wakealarm_in(&rtc, 0), None);
+        assert_eq!(fs::read_to_string(rtc.join("wakealarm")).unwrap().trim(), "0");
+
+        // Arm for 3600s
+        let target = arm_rtc_wakealarm_in(&rtc, 3600).expect("should arm rtc wakealarm");
+        assert_eq!(target, 1700003600);
+        assert_eq!(
+            fs::read_to_string(rtc.join("wakealarm")).unwrap().trim(),
+            "1700003600"
+        );
+        assert!(!did_rtc_wakealarm_expire_in(&rtc, target));
+
+        // Simulate wakeup at target - 1s (within 2s jitter tolerance)
+        fs::write(rtc.join("since_epoch"), "1700003599\n").unwrap();
+        assert!(did_rtc_wakealarm_expire_in(&rtc, target));
+
+        assert!(clear_rtc_wakealarm_in(&rtc));
+        assert_eq!(fs::read_to_string(rtc.join("wakealarm")).unwrap().trim(), "0");
+
+        let _ = fs::remove_dir_all(&rtc);
+    }
 }
