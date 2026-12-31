@@ -7022,6 +7022,15 @@ fn render_osd_bar_with_frame(
     }
 }
 
+impl super::sysinfo::AudioOutputRoute {
+    pub fn osd_label(self) -> &'static str {
+        match self {
+            Self::Speaker => "扬声器音量",
+            Self::Headphone => "耳机音量",
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_volume_osd(
     canvas: &mut Canvas,
