@@ -26,6 +26,7 @@ pub enum HotkeyCommand {
     OpenGuide,
     ToggleFps,
     ShaderPanel,
+    Screenshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,7 +233,7 @@ impl HotkeyStateMachine {
         }
     }
 
-    fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 13] {
+    fn triggers(&self) -> [(HotkeyCommand, HotkeyTrigger); 14] {
         [
             (HotkeyCommand::PauseMenu, self.config.pause_menu.clone()),
             (HotkeyCommand::ExitGame, self.config.exit_game.clone()),
@@ -247,6 +248,7 @@ impl HotkeyStateMachine {
             (HotkeyCommand::OpenGuide, self.config.open_guide.clone()),
             (HotkeyCommand::ToggleFps, self.config.toggle_fps.clone()),
             (HotkeyCommand::ShaderPanel, self.config.shader_panel.clone()),
+            (HotkeyCommand::Screenshot, self.config.screenshot.clone()),
         ]
     }
 
