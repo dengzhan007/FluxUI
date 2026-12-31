@@ -1394,7 +1394,7 @@ impl UsbOtgMode {
     }
 }
 
-pub const USB_ROLE_BIN: &str = "/usr/sbin/baseos-usb-role";
+pub const USB_ROLE_BIN: &str = "/usr/sbin/fluxos-usb-role";
 pub const USB_ROLE_STATE_FILE: &str = "/run/usb-role-mode";
 
 pub fn read_usb_otg_mode() -> UsbOtgMode {
@@ -1413,7 +1413,7 @@ pub fn read_usb_otg_mode() -> UsbOtgMode {
 
 pub fn apply_usb_otg_mode(mode: UsbOtgMode) -> Result<(), String> {
     if !Path::new(USB_ROLE_BIN).exists() {
-        return Err("未检测到 /usr/sbin/baseos-usb-role".to_string());
+        return Err("未检测到 /usr/sbin/fluxos-usb-role".to_string());
     }
     let out = std::process::Command::new(USB_ROLE_BIN)
         .args(["set", mode.as_str()])
