@@ -3,6 +3,7 @@
 pub mod bios_pack;
 pub mod charge_anim;
 pub mod collection;
+pub mod esde;
 pub mod fan;
 pub mod ftp;
 pub mod fxp;
@@ -3128,6 +3129,214 @@ fn handle_request(
             }
             Err(e) => err_response(400, e),
         },
+        (Method::Post, "/api/esde/preview") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(bytes) => {
+                #[derive(Deserialize)]
+                struct EsdePreviewReq {
+                    platform_id: String,
+                    source_dir: String,
+                    #[serde(default)]
+                    roms_dir: Option<String>,
+                    #[serde(default)]
+                    media_dir: Option<String>,
+                    #[serde(default = "default_esde_true")]
+                    include_videos: bool,
+                    #[serde(default = "default_esde_true")]
+                    include_screenshots: bool,
+                }
+                fn default_esde_true() -> bool {
+                    true
+                }
+                match serde_json::from_slice::<EsdePreviewReq>(&bytes) {
+                    Ok(body) => {
+                        let plat_id = body.platform_id.trim();
+                        let src_str = body.source_dir.trim();
+                        if plat_id.is_empty() || src_str.is_empty() {
+                            err_response(400, "platform_id and source_dir are required")
+                        } else {
+                            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+                            let Some(plat) = find_platform(&catalog, plat_id).cloned() else {
+                                let _ = req.respond(err_response(404, "unknown platform_id"));
+                                return;
+                            };
+                            let src_path = PathBuf::from(src_str);
+                            if !src_path.is_dir() {
+                                err_response(400, "source_dir does not exist or is not a directory")
+                            } else {
+                                let opts = crate::esde::EsdeImportOptions {
+                                    overwrite: false,
+                                    include_videos: body.include_videos,
+                                    include_screenshots: body.include_screenshots,
+                                    roms_dir: body.roms_dir,
+                                    media_dir: body.media_dir,
+                                };
+                                match crate::esde::plan_esde_import(
+                                    &src_path,
+                                    &plat.id,
+                                    &plat.rom_dir,
+                                    &ctx.games_dir,
+                                    &opts,
+                                ) {
+                                    Ok(plan) => {
+                                        let covers_found = plan
+                                            .items
+                                            .iter()
+                                            .filter(|i| i.src_cover.is_some())
+                                            .count();
+                                        let screenshots_found = plan
+                                            .items
+                                            .iter()
+                                            .filter(|i| i.src_screenshot.is_some())
+                                            .count();
+                                        let videos_found = plan
+                                            .items
+                                            .iter()
+                                            .filter(|i| i.src_video.is_some())
+                                            .count();
+                                        let items: Vec<serde_json::Value> = plan
+                                            .items
+                                            .iter()
+                                            .map(|i| {
+                                                json!({
+                                                    "title": i.title,
+                                                    "rom_stem": i.rom_stem,
+                                                    "src_rom": i.src_rom,
+                                                    "dst_rom": i.dst_rom,
+                                                    "rom_exists": i.rom_exists,
+                                                    "has_cover": i.src_cover.is_some(),
+                                                    "cover_source": i.cover_source,
+                                                    "dst_cover": i.dst_cover,
+                                                    "has_screenshot": i.src_screenshot.is_some(),
+                                                    "dst_screenshot": i.dst_screenshot,
+                                                    "has_video": i.src_video.is_some(),
+                                                    "dst_video": i.dst_video,
+                                                    "developer": i.developer,
+                                                    "genre": i.genre,
+                                                    "release": i.release,
+                                                })
+                                            })
+                                            .collect();
+                                        json_response(
+                                            200,
+                                            json!({
+                                                "ok": true,
+                                                "platform_id": plan.platform_id,
+                                                "rom_dir_name": plan.rom_dir_name,
+                                                "system_name": plan.system_name,
+                                                "gamelist_file": plan.gamelist_file,
+                                                "roms_base_dir": plan.roms_base_dir,
+                                                "media_roots": plan.media_roots,
+                                                "total_items": items.len(),
+                                                "covers_found": covers_found,
+                                                "screenshots_found": screenshots_found,
+                                                "videos_found": videos_found,
+                                                "hidden_skipped": plan.hidden_skipped,
+                                                "unsafe_paths_skipped": plan.unsafe_paths_skipped,
+                                                "missing_roms": plan.missing_roms,
+                                                "items": items,
+                                            }),
+                                        )
+                                    }
+                                    Err(e) => err_response(400, &e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
+        (Method::Post, "/api/esde/import") => match read_body_limited(&mut req, 64 * 1024) {
+            Ok(bytes) => {
+                #[derive(Deserialize)]
+                struct EsdeImportReq {
+                    platform_id: String,
+                    source_dir: String,
+                    #[serde(default)]
+                    roms_dir: Option<String>,
+                    #[serde(default)]
+                    media_dir: Option<String>,
+                    #[serde(default)]
+                    overwrite: bool,
+                    #[serde(default = "default_esde_true")]
+                    include_videos: bool,
+                    #[serde(default = "default_esde_true")]
+                    include_screenshots: bool,
+                }
+                fn default_esde_true() -> bool {
+                    true
+                }
+                match serde_json::from_slice::<EsdeImportReq>(&bytes) {
+                    Ok(body) => {
+                        let plat_id = body.platform_id.trim();
+                        let src_str = body.source_dir.trim();
+                        if plat_id.is_empty() || src_str.is_empty() {
+                            err_response(400, "platform_id and source_dir are required")
+                        } else {
+                            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+                            let Some(plat) = find_platform(&catalog, plat_id).cloned() else {
+                                let _ = req.respond(err_response(404, "unknown platform_id"));
+                                return;
+                            };
+                            let src_path = PathBuf::from(src_str);
+                            if !src_path.is_dir() {
+                                err_response(400, "source_dir does not exist or is not a directory")
+                            } else {
+                                let opts = crate::esde::EsdeImportOptions {
+                                    overwrite: body.overwrite,
+                                    include_videos: body.include_videos,
+                                    include_screenshots: body.include_screenshots,
+                                    roms_dir: body.roms_dir,
+                                    media_dir: body.media_dir,
+                                };
+                                match crate::esde::plan_esde_import(
+                                    &src_path,
+                                    &plat.id,
+                                    &plat.rom_dir,
+                                    &ctx.games_dir,
+                                    &opts,
+                                ) {
+                                    Ok(plan) => match crate::esde::execute_esde_import(
+                                        &plan,
+                                        &ctx.games_dir,
+                                        body.overwrite,
+                                    ) {
+                                        Ok(rep) => {
+                                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                            json_response(
+                                                200,
+                                                json!({
+                                                    "ok": true,
+                                                    "platform_id": rep.platform_id,
+                                                    "roms_copied": rep.roms_copied,
+                                                    "roms_skipped": rep.roms_skipped,
+                                                    "covers_copied": rep.covers_copied,
+                                                    "covers_skipped": rep.covers_skipped,
+                                                    "screenshots_copied": rep.screenshots_copied,
+                                                    "screenshots_skipped": rep.screenshots_skipped,
+                                                    "videos_copied": rep.videos_copied,
+                                                    "videos_skipped": rep.videos_skipped,
+                                                    "info_written": rep.info_written,
+                                                    "metadata_entries_written": rep.metadata_entries_written,
+                                                    "metadata_sidecar_path": rep.metadata_sidecar_path,
+                                                    "missing_roms": rep.missing_roms,
+                                                    "errors": rep.errors,
+                                                }),
+                                            )
+                                        }
+                                        Err(e) => err_response(500, &e),
+                                    },
+                                    Err(e) => err_response(400, &e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
         (Method::Post, "/api/covers/upload") => {
             let plat_id = header_val(&req, "X-Platform-Id").unwrap_or_default();
             let raw_stem = header_val(&req, "X-Rom-Stem").unwrap_or_default();
@@ -5550,6 +5759,188 @@ core = "mgba_libretro.so"
             &bad,
         );
         assert_eq!(code, 404);
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn esde_preview_and_import_endpoints_map_media_and_metadata() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_web_esde_test_{nanos}"));
+        let cfg = root.join("cfg");
+        let games = root.join("Roms");
+        let esde = root.join("ES-DE");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&games).unwrap();
+        fs::create_dir_all(esde.join("gamelists/gba")).unwrap();
+        fs::create_dir_all(esde.join("ROMs/gba")).unwrap();
+        fs::create_dir_all(esde.join("downloaded_media/gba/covers")).unwrap();
+        fs::create_dir_all(esde.join("downloaded_media/gba/screenshots")).unwrap();
+        fs::create_dir_all(esde.join("downloaded_media/gba/videos")).unwrap();
+
+        fs::write(esde.join("ROMs/gba/advance_wars.gba"), b"AW_ROM").unwrap();
+        fs::write(
+            esde.join("downloaded_media/gba/covers/advance_wars.png"),
+            b"COVER_PNG",
+        )
+        .unwrap();
+        fs::write(
+            esde.join("downloaded_media/gba/screenshots/advance_wars.jpg"),
+            b"SHOT_JPG",
+        )
+        .unwrap();
+        fs::write(
+            esde.join("downloaded_media/gba/videos/advance_wars.mp4"),
+            b"VID_MP4",
+        )
+        .unwrap();
+        fs::write(
+            esde.join("gamelists/gba/gamelist.xml"),
+            "<gameList>\n  <game>\n    <path>./advance_wars.gba</path>\n    <name>高级战争</name>\n    <desc>回合制策略神作。</desc>\n    <developer>Intelligent Systems</developer>\n    <releasedate>20010910T000000</releasedate>\n  </game>\n  <game>\n    <path>./missing.gba</path>\n    <name>缺失ROM</name>\n  </game>\n  <game>\n    <path>../../etc/passwd</path>\n    <name>越界路径</name>\n  </game>\n</gameList>",
+        )
+        .unwrap();
+
+        let base_plat = cfg.join("platforms.toml");
+        fs::write(
+            &base_plat,
+            r##"
+[[platforms]]
+id = "gba"
+name = "Game Boy Advance"
+category = "handheld"
+media_type = "cart"
+theme_color = "#6366F1"
+led_color = "blue"
+rom_dir = "GBA"
+extensions = ["gba", "zip"]
+runner = "retroarch"
+core = "mgba_libretro.so"
+"##,
+        )
+        .unwrap();
+
+        let reload_seq = Arc::new(AtomicU64::new(0));
+        let ctx = WebServerContext {
+            version: "test".into(),
+            reload_seq: Arc::clone(&reload_seq),
+            user_prefs_path: cfg.join("user.toml"),
+            play_stats_path: cfg.join("play_stats.json"),
+            wallpapers_dir: cfg.join("wallpapers"),
+            fonts_dir: cfg.join("fonts"),
+            platforms_overlay_dir: cfg.join("platforms"),
+            base_platforms_path: base_plat,
+            themes_root: cfg.join("themes"),
+            mods_roots: vec![],
+            games_dir: games.clone(),
+            cloud_config_path: cfg.join("cloud.toml"),
+            saves_dir: cfg.join("saves"),
+            bezels_dir: cfg.join("bezels"),
+            cheats_dir: cfg.join("cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+            netplay: NetplayManager::new(),
+        };
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let port = handle.port;
+
+        // 1. Dry-run preview
+        let payload = serde_json::to_vec(&json!({
+            "platform_id": "gba",
+            "source_dir": esde.to_string_lossy(),
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/esde/preview",
+            &[("Content-Type", "application/json")],
+            &payload,
+        );
+        assert_eq!(code, 200, "esde preview failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["system_name"], "gba");
+        assert_eq!(v["total_items"], 1);
+        assert_eq!(v["covers_found"], 1);
+        assert_eq!(v["screenshots_found"], 1);
+        assert_eq!(v["videos_found"], 1);
+        assert_eq!(v["unsafe_paths_skipped"], 1);
+        assert_eq!(v["missing_roms"], json!(["./missing.gba"]));
+        assert_eq!(v["items"][0]["title"], "高级战争");
+        assert_eq!(v["items"][0]["cover_source"], "covers");
+        // Dry-run must not write any files into games_dir
+        assert!(!games.join("GBA/advance_wars.gba").exists());
+
+        // 2. One-click import
+        let imp_payload = serde_json::to_vec(&json!({
+            "platform_id": "gba",
+            "source_dir": esde.to_string_lossy(),
+            "overwrite": false,
+            "include_screenshots": true,
+            "include_videos": true,
+        }))
+        .unwrap();
+        let (code, body) = http_call(
+            port,
+            "POST",
+            "/api/esde/import",
+            &[("Content-Type", "application/json")],
+            &imp_payload,
+        );
+        assert_eq!(code, 200, "esde import failed: {body}");
+        let r: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(r["roms_copied"], 1);
+        assert_eq!(r["covers_copied"], 1);
+        assert_eq!(r["screenshots_copied"], 1);
+        assert_eq!(r["videos_copied"], 1);
+        assert_eq!(r["info_written"], 1);
+        assert_eq!(r["metadata_entries_written"], 1);
+        assert!(games.join("GBA/advance_wars.gba").is_file());
+        assert!(games.join("GBA/Imgs/advance_wars.png").is_file());
+        assert!(games.join("GBA/Screenshots/advance_wars.jpg").is_file());
+        assert!(games.join("GBA/Videos/advance_wars.mp4").is_file());
+        assert!(games.join("GBA/Info/advance_wars.txt").is_file());
+        let sidecar = fs::read_to_string(games.join("GBA/pegasus_meta.json")).unwrap();
+        assert!(sidecar.contains("高级战争"));
+        assert!(sidecar.contains("2001-09-10"));
+        assert!(reload_seq.load(Ordering::Acquire) >= 1);
+
+        // 3. Unknown platform returns 404
+        let bad = serde_json::to_vec(&json!({
+            "platform_id": "nonexistent",
+            "source_dir": esde.to_string_lossy(),
+        }))
+        .unwrap();
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/esde/preview",
+            &[("Content-Type", "application/json")],
+            &bad,
+        );
+        assert_eq!(code, 404);
+
+        // 4. Empty source_dir returns 400
+        let empty = serde_json::to_vec(&json!({
+            "platform_id": "gba",
+            "source_dir": "",
+        }))
+        .unwrap();
+        let (code, _) = http_call(
+            port,
+            "POST",
+            "/api/esde/import",
+            &[("Content-Type", "application/json")],
+            &empty,
+        );
+        assert_eq!(code, 400);
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);

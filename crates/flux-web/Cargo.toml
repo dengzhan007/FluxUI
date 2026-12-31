@@ -12,6 +12,7 @@ flux-libretro = { path = "../flux-libretro" }
 flux-mod = { path = "../flux-mod" }
 libc.workspace = true
 png.workspace = true
+roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tiny_http.workspace = true
