@@ -1920,6 +1920,7 @@ pub fn run_ui(
                 state.screenshot_gallery = None;
                 state.bios_alert_modal = None;
                 state.info_modal = None;
+                state.about_scroll = 0;
                 state.guide_reader = None;
                 state.game_detail = None;
                 state.disc_select = None;
@@ -2378,13 +2379,32 @@ pub fn run_ui(
                 continue;
             }
 
-            if state.info_modal.is_some() {
+            if let Some((title, _)) = &state.info_modal {
+                let is_about = title == "关于 FluxOS";
+                if is_about && matches!(action, InputAction::Up | InputAction::Down) {
+                    let prev = state.about_scroll;
+                    match action {
+                        InputAction::Up => {
+                            state.about_scroll = state.about_scroll.saturating_sub(1);
+                        }
+                        InputAction::Down => {
+                            state.about_scroll =
+                                (state.about_scroll + 1).min(render::ABOUT_MODAL_MAX_SCROLL);
+                        }
+                        _ => {}
+                    }
+                    if state.about_scroll != prev {
+                        trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                    }
+                    continue;
+                }
                 if matches!(
                     action,
                     InputAction::Back | InputAction::Menu | InputAction::Confirm
                 ) {
                     trigger_sfx(&state, &mut audio, SfxKind::Back);
                     state.info_modal = None;
+                    state.about_scroll = 0;
                 }
                 continue;
             }
@@ -3651,6 +3671,7 @@ pub fn run_ui(
                                                 "未启动".to_string()
                                             }
                                         });
+                                    state.about_scroll = 0;
                                     state.info_modal = Some((
                                         "关于 FluxOS".to_string(),
                                         vec![
