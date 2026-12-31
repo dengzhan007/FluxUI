@@ -291,24 +291,42 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
         }
     };
     let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(8080);
-    let lan_ip = if bind_addr.starts_with("127.0.0.1") {
+    let bind_loopback = bind_addr.starts_with("127.0.0.1");
+    let lan_ip = if bind_loopback {
         "127.0.0.1".to_string()
     } else {
         detect_lan_ip()
     };
     let lan_url = format!("{lan_ip}:{port}");
+    let stop = Arc::new(AtomicBool::new(false));
     if let Some(ref mgr) = ctx.net_services {
         let mgr_bg = Arc::clone(mgr);
         let prefs_path_bg = ctx.user_prefs_path.clone();
         let ip_bg = lan_ip.clone();
+        let stop_init = Arc::clone(&stop);
         let _ = thread::Builder::new()
             .name("fluxui-net-svc-init".into())
             .spawn(move || {
                 let prefs = UserPrefs::load(&prefs_path_bg);
                 mgr_bg.apply_prefs(&prefs, &ip_bg);
+                if prefs.smb_enabled
+                    && !mgr_bg.is_smb_running()
+                    && services::NetServicesManager::has_emmc_bridge()
+                {
+                    for _ in 0..6 {
+                        for _ in 0..20 {
+                            if stop_init.load(Ordering::Acquire) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        if mgr_bg.retry_smb_if_needed() {
+                            break;
+                        }
+                    }
+                }
             });
     }
-    let stop = Arc::new(AtomicBool::new(false));
     let base_plat_bg = ctx.base_platforms_path.clone();
     let overlay_dir_bg = ctx.platforms_overlay_dir.clone();
     let mods_roots_bg = ctx.mods_roots.clone();
@@ -330,8 +348,9 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
         Arc::clone(&stop),
     );
     let stop_bg = Arc::clone(&stop);
-    let lan_ip_bg = lan_ip.clone();
-    let lan_url_bg = lan_url.clone();
+    let mut lan_ip_bg = lan_ip.clone();
+    let mut lan_url_bg = lan_url.clone();
+    let mut last_ip_check = std::time::Instant::now();
 
     // Non-blocking Lua script Mod `after_boot` lifecycle hook.
     {
@@ -362,6 +381,21 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
                         {
                             handle_hotkey_capture_async(req, ctx.user_prefs_path.clone());
                         } else {
+                            if !bind_loopback {
+                                let refresh_interval = if lan_ip_bg == "127.0.0.1" {
+                                    Duration::from_secs(1)
+                                } else {
+                                    Duration::from_secs(10)
+                                };
+                                if last_ip_check.elapsed() >= refresh_interval {
+                                    let fresh_ip = detect_lan_ip();
+                                    if fresh_ip != lan_ip_bg {
+                                        lan_ip_bg = fresh_ip;
+                                        lan_url_bg = format!("{lan_ip_bg}:{port}");
+                                    }
+                                    last_ip_check = std::time::Instant::now();
+                                }
+                            }
                             handle_request(req, &ctx, &lan_ip_bg, port, &lan_url_bg);
                         }
                     }
