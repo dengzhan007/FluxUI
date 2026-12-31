@@ -7,6 +7,7 @@ pub mod esde;
 pub mod fan;
 pub mod ftp;
 pub mod fxp;
+pub mod hotkey_capture;
 pub mod modzip;
 pub mod ops;
 pub mod services;
@@ -54,6 +55,7 @@ const INDEX_HTML: &str = include_str!("assets/index.html");
 const ACCENT_PANEL_HTML: &str = include_str!("assets/accent_panel.html");
 const CHARGE_ANIM_PANEL_HTML: &str = include_str!("assets/charge_anim_panel.html");
 const BIOS_BOOT_ANIM_PANEL_HTML: &str = include_str!("assets/bios_boot_anim_panel.html");
+const HOTKEY_STUDIO_HTML: &str = include_str!("assets/hotkey_studio.html");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROM_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB streaming limit
@@ -66,7 +68,8 @@ fn serve_index_html() -> String {
                 + ACCENT_PANEL_HTML.len()
                 + CHARGE_ANIM_PANEL_HTML.len()
                 + BIOS_BOOT_ANIM_PANEL_HTML.len()
-                + 6,
+                + HOTKEY_STUDIO_HTML.len()
+                + 8,
         );
         out.push_str(&INDEX_HTML[..pos]);
         out.push('\n');
@@ -76,11 +79,13 @@ fn serve_index_html() -> String {
         out.push('\n');
         out.push_str(BIOS_BOOT_ANIM_PANEL_HTML);
         out.push('\n');
+        out.push_str(HOTKEY_STUDIO_HTML);
+        out.push('\n');
         out.push_str(&INDEX_HTML[pos..]);
         out
     } else {
         format!(
-            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}"
+            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{HOTKEY_STUDIO_HTML}"
         )
     }
 }
@@ -2094,6 +2099,22 @@ fn handle_request(
                 ctx.reload_seq.fetch_add(1, Ordering::Release);
                 json_response(200, serde_json::to_value(prefs).unwrap_or_default())
             }
+        }
+        (Method::Post, "/api/prefs/hotkeys/capture") => {
+            #[derive(Deserialize, Default)]
+            struct CaptureReq {
+                timeout_ms: Option<u64>,
+            }
+            let timeout_ms = read_body_limited(&mut req, 4096)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<CaptureReq>(&b).ok())
+                .and_then(|r| r.timeout_ms);
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let outcome = hotkey_capture::capture_handheld_button(
+                &prefs.hotkeys.modifiers,
+                hotkey_capture::clamp_timeout(timeout_ms),
+            );
+            json_response(200, serde_json::to_value(outcome).unwrap_or_default())
         }
         (Method::Get, "/api/wallpapers") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
@@ -6228,6 +6249,65 @@ core = "mgba_libretro.so"
         }
         assert!(restore_backup_zip(&bad_buf.into_inner(), &dst_cfg, &dst_saves).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hotkey_studio_html_and_capture_endpoint_smoke() {
+        let html = serve_index_html();
+        assert!(html.contains("id=\"hotkey-studio\""), "missing hotkey-studio mount");
+        assert!(html.contains("/api/prefs/hotkeys/capture"), "missing capture endpoint call");
+
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_web_hk_cap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::new(AtomicU64::new(0)),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+            netplay: NetplayManager::new(),
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let (code, body) = http_call(
+            handle.port,
+            "POST",
+            "/api/prefs/hotkeys/capture",
+            &[("Content-Type", "application/json")],
+            br#"{"timeout_ms":500}"#,
+        );
+        assert_eq!(code, 200, "capture endpoint failed: {body}");
+        let val: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+        let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            matches!(status, "captured" | "timeout" | "unavailable"),
+            "unexpected capture status: {body}"
+        );
+
+        drop(handle);
         let _ = fs::remove_dir_all(&root);
     }
 }
