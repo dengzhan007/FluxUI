@@ -132,7 +132,9 @@ fn boot_mount_lock() -> &'static Mutex<()> {
 }
 
 pub(crate) fn is_pocket_ais_host() -> bool {
-    if let Ok(rel) = fs::read_to_string("/etc/baseos-release") {
+    if let Ok(rel) = fs::read_to_string("/etc/fluxos-release")
+        .or_else(|_| fs::read_to_string("/etc/baseos-release"))
+    {
         if rel.to_ascii_lowercase().contains("pocket-ais") {
             return true;
         }
