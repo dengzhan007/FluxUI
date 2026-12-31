@@ -2339,6 +2339,10 @@ fn default_sleep_timeout_secs() -> u32 {
     180
 }
 
+fn default_sleep_to_poweroff_mins() -> u32 {
+    60
+}
+
 /// Pocket AIS hardware joystick LED effect style (driven by MCU via `baseos-ledd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -2814,6 +2818,8 @@ pub struct UserPrefs {
     pub brightness_pct: Option<u8>,
     #[serde(default = "default_sleep_timeout_secs")]
     pub sleep_timeout_secs: u32,
+    #[serde(default = "default_sleep_to_poweroff_mins")]
+    pub sleep_to_poweroff_mins: u32,
     #[serde(default = "default_enabled")]
     pub led_enabled: bool,
     #[serde(default)]
@@ -2937,6 +2943,7 @@ impl Default for UserPrefs {
             rewind_buffer_mb: default_rewind_buffer_mb(),
             brightness_pct: None,
             sleep_timeout_secs: 180,
+            sleep_to_poweroff_mins: 60,
             led_enabled: true,
             led_off_in_game: false,
             led_brightness: 3,
@@ -2990,6 +2997,7 @@ pub fn default_platform_perf(platform_id: &str) -> PerfProfile {
 impl UserPrefs {
     pub const FONT_SCALE_PRESETS: [f32; 3] = [0.90, 1.00, 1.12];
     pub const SLEEP_TIMEOUT_PRESETS: [u32; 5] = [0, 60, 180, 300, 600];
+    pub const SLEEP_TO_POWEROFF_PRESETS: [u32; 5] = [0, 15, 30, 60, 120];
     pub const FAST_FORWARD_SPEED_PRESETS: [u8; 4] = [2, 3, 4, 6];
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
