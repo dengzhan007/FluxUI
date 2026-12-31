@@ -191,6 +191,7 @@ impl HotkeyStateMachine {
     /// so releasing those buttons never fires a spurious ShortPress or LongPress.
     pub fn reset_with_held(&mut self, joy: JoypadState, sys: SystemButtons) {
         self.reset();
+        let mut initially_held = Vec::new();
         for &btn in &ALL_HOTKEY_BUTTONS {
             if is_hotkey_button_pressed(btn, &joy, sys) {
                 let idx = hotkey_button_index(btn);
@@ -198,7 +199,14 @@ impl HotkeyStateMachine {
                 self.combo_consumed[idx] = true;
                 self.long_fired[idx] = true;
                 self.masked_until_release[idx] = true;
+                initially_held.push(btn);
             }
+        }
+        if !initially_held.is_empty() {
+            eprintln!(
+                "FluxUI hotkeys: reset_with_held held={initially_held:?} lx={} ly={}",
+                joy.lx, joy.ly
+            );
         }
     }
 
@@ -548,6 +556,33 @@ impl HotkeyStateMachine {
             if let Some(btn) = self.config.fast_forward_hold.primary_button() {
                 set_joy_button(btn, &mut masked_joy, false);
             }
+        }
+
+        let diag_mods: &[HotkeyButton] = if self.config.modifiers.is_empty() {
+            &[HotkeyButton::Home]
+        } else {
+            &self.config.modifiers
+        };
+        let mod_rising = diag_mods.iter().any(|&m| rising[hotkey_button_index(m)]);
+        let mod_held = diag_mods.iter().any(|&m| curr[hotkey_button_index(m)]);
+        let any_other_rising = ALL_HOTKEY_BUTTONS
+            .iter()
+            .any(|&b| !diag_mods.contains(&b) && rising[hotkey_button_index(b)]);
+        if mod_rising || (mod_held && (any_other_rising || !commands.is_empty())) {
+            let pressed_btns: Vec<HotkeyButton> = ALL_HOTKEY_BUTTONS
+                .iter()
+                .copied()
+                .filter(|&b| curr[hotkey_button_index(b)])
+                .collect();
+            let rising_btns: Vec<HotkeyButton> = ALL_HOTKEY_BUTTONS
+                .iter()
+                .copied()
+                .filter(|&b| rising[hotkey_button_index(b)])
+                .collect();
+            eprintln!(
+                "FluxUI hotkeys: pressed={pressed_btns:?} rising={rising_btns:?} lx={} ly={} cmds={commands:?}",
+                joy.lx, joy.ly
+            );
         }
 
         HotkeyUpdate {
