@@ -202,7 +202,7 @@ pub const GAME_BUTTON_ROWS: usize = 18;
 /// - `10`: 打开游戏攻略 (default Modifier + X)
 /// - `11`: 切换 FPS 显示 (default Modifier + Y)
 /// - `12`: 一键恢复默认快捷键
-pub const HOTKEY_ROWS: usize = 14;
+pub const HOTKEY_ROWS: usize = 15;
 
 fn hotkey_row_label(idx: usize) -> &'static str {
     match idx {
@@ -219,6 +219,7 @@ fn hotkey_row_label(idx: usize) -> &'static str {
         10 => "打开游戏攻略",
         11 => "切换 FPS 显示",
         12 => "实时画面预览",
+        13 => "游戏内截图",
         _ => "恢复默认快捷键",
     }
 }
@@ -236,6 +237,7 @@ fn hotkey_trigger_ref(cfg: &HotkeyConfig, idx: usize) -> Option<&HotkeyTrigger> 
         10 => Some(&cfg.open_guide),
         11 => Some(&cfg.toggle_fps),
         12 => Some(&cfg.shader_panel),
+        13 => Some(&cfg.screenshot),
         _ => None,
     }
 }
@@ -253,6 +255,7 @@ fn hotkey_trigger_mut(cfg: &mut HotkeyConfig, idx: usize) -> Option<&mut HotkeyT
         10 => Some(&mut cfg.open_guide),
         11 => Some(&mut cfg.toggle_fps),
         12 => Some(&mut cfg.shader_panel),
+        13 => Some(&mut cfg.screenshot),
         _ => None,
     }
 }

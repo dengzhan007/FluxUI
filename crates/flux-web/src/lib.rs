@@ -2037,6 +2037,54 @@ fn handle_request(
             },
             Err(e) => err_response(400, e),
         },
+        (Method::Get, "/api/backup/export") => {
+            let include_states = query_param(&raw_url, "include_states")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let cfg_dir = config_dir_of(ctx);
+            match build_backup_zip(&cfg_dir, &ctx.saves_dir, include_states) {
+                Ok(bytes) => {
+                    let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
+                    if let Ok(h) = Header::from_bytes("Content-Type", "application/zip") {
+                        resp.add_header(h);
+                    }
+                    let fname = if include_states {
+                        "fluxui-backup-full.zip"
+                    } else {
+                        "fluxui-backup.zip"
+                    };
+                    if let Ok(h) = Header::from_bytes(
+                        "Content-Disposition",
+                        format!("attachment; filename=\"{fname}\""),
+                    ) {
+                        resp.add_header(h);
+                    }
+                    resp
+                }
+                Err(e) => err_response(500, &format!("backup export failed: {e}")),
+            }
+        }
+        (Method::Post, "/api/backup/import") => match read_body_limited(&mut req, MAX_CORE_UPLOAD_BYTES) {
+            Ok(body) => {
+                let cfg_dir = config_dir_of(ctx);
+                match restore_backup_zip(&body, &cfg_dir, &ctx.saves_dir) {
+                    Ok((restored_config, restored_saves, skipped)) => {
+                        ctx.reload_seq.fetch_add(1, Ordering::Release);
+                        json_response(
+                            200,
+                            json!({
+                                "ok": true,
+                                "restored_config": restored_config,
+                                "restored_saves": restored_saves,
+                                "skipped": skipped,
+                            }),
+                        )
+                    }
+                    Err(e) => err_response(400, &format!("backup import failed: {e}")),
+                }
+            }
+            Err(e) => err_response(400, e),
+        },
         (Method::Post, "/api/prefs/hotkeys/reset") => {
             let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
             prefs.hotkeys = HotkeyConfig::default();
@@ -6120,4 +6168,202 @@ core = "mgba_libretro.so"
         drop(handle);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn backup_export_and_import_roundtrip_respects_include_states_and_traversal_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxweb-backup-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = root.join("Config");
+        let saves = root.join("Saves");
+        fs::create_dir_all(saves.join("gba")).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("user.toml"), "system_volume = 72\n").unwrap();
+        fs::write(saves.join("gba/zelda.srm"), b"BATTERY_SAVE").unwrap();
+        fs::write(saves.join("gba/zelda.state0"), b"SAVESTATE_BLOB").unwrap();
+        fs::write(saves.join("gba/zelda.resume.state"), b"RESUME_BLOB").unwrap();
+
+        // Default export excludes savestates
+        let zip_default = build_backup_zip(&cfg, &saves, false).unwrap();
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(&zip_default)).unwrap();
+        let names: Vec<String> = (0..ar.len())
+            .map(|i| ar.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.contains(&"Config/user.toml".to_string()));
+        assert!(names.contains(&"Saves/gba/zelda.srm".to_string()));
+        assert!(!names.iter().any(|n| n.contains(".state")));
+
+        // Full export includes savestates
+        let zip_full = build_backup_zip(&cfg, &saves, true).unwrap();
+        let mut ar_full = zip::ZipArchive::new(std::io::Cursor::new(&zip_full)).unwrap();
+        let full_names: Vec<String> = (0..ar_full.len())
+            .map(|i| ar_full.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(full_names.contains(&"Saves/gba/zelda.state0".to_string()));
+        assert!(full_names.contains(&"Saves/gba/zelda.resume.state".to_string()));
+
+        // Restore into clean target
+        let dst_cfg = root.join("RestoreConfig");
+        let dst_saves = root.join("RestoreSaves");
+        let (rc, rs, sk) = restore_backup_zip(&zip_full, &dst_cfg, &dst_saves).unwrap();
+        assert_eq!(rc, 1);
+        assert_eq!(rs, 3);
+        assert_eq!(sk, 0);
+        assert_eq!(fs::read_to_string(dst_cfg.join("user.toml")).unwrap(), "system_volume = 72\n");
+        assert_eq!(fs::read(dst_saves.join("gba/zelda.srm")).unwrap(), b"BATTERY_SAVE");
+
+        // Reject path traversal
+        let mut bad_buf = std::io::Cursor::new(Vec::new());
+        {
+            use std::io::Write;
+            let mut zw = zip::ZipWriter::new(&mut bad_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("Config/../../evil.txt", opts).unwrap();
+            zw.write_all(b"nope").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(restore_backup_zip(&bad_buf.into_inner(), &dst_cfg, &dst_saves).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+fn is_savestate_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".state") || lower.ends_with(".undo")
+}
+
+fn walk_add_to_zip<W: std::io::Write + std::io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    base_dir: &Path,
+    cur_dir: &Path,
+    zip_prefix: &str,
+    skip_states: bool,
+) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(cur_dir) else {
+        return Ok(());
+    };
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let fname = ent.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') || fname.ends_with(".tmp") || fname == "collections_tmp" {
+            continue;
+        }
+        if p.is_dir() {
+            walk_add_to_zip(zw, base_dir, &p, zip_prefix, skip_states)?;
+        } else if p.is_file() {
+            if skip_states && is_savestate_filename(&fname) {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(base_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let entry_name = format!("{zip_prefix}/{rel_str}");
+            if let Ok(data) = fs::read(&p) {
+                use std::io::Write;
+                zw.start_file(entry_name, opts)
+                    .map_err(|e| format!("zip start_file: {e}"))?;
+                zw.write_all(&data)
+                    .map_err(|e| format!("zip write: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_backup_zip(
+    config_dir: &Path,
+    saves_dir: &Path,
+    include_states: bool,
+) -> Result<Vec<u8>, String> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        walk_add_to_zip(&mut zw, config_dir, config_dir, "Config", false)?;
+        walk_add_to_zip(&mut zw, saves_dir, saves_dir, "Saves", !include_states)?;
+        zw.finish().map_err(|e| format!("zip finish: {e}"))?;
+    }
+    Ok(buf.into_inner())
+}
+
+fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+        return Err(format!("invalid archive path: {rel}"));
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            _ => return Err(format!("unsafe archive path: {rel}")),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(format!("empty archive path: {rel}"));
+    }
+    Ok(out)
+}
+
+fn restore_backup_zip(
+    zip_bytes: &[u8],
+    config_dir: &Path,
+    saves_dir: &Path,
+) -> Result<(usize, usize, usize), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|e| format!("invalid zip archive: {e}"))?;
+    let mut restored_config = 0usize;
+    let mut restored_saves = 0usize;
+    let mut skipped = 0usize;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry error: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().to_string();
+        if raw_name.contains("..") || raw_name.starts_with('/') || raw_name.contains('\\') {
+            return Err(format!("unsafe path in backup zip: {raw_name}"));
+        }
+        let (target_root, rel_str, is_cfg) = if let Some(rest) = raw_name.strip_prefix("Config/") {
+            (config_dir, rest, true)
+        } else if let Some(rest) = raw_name.strip_prefix("Saves/") {
+            (saves_dir, rest, false)
+        } else {
+            skipped += 1;
+            continue;
+        };
+        let safe_rel = validate_safe_rel_path(rel_str)?;
+        let dest = target_root.join(safe_rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        }
+        let mut data = Vec::new();
+        entry
+            .read_to_end(&mut data)
+            .map_err(|e| format!("read zip entry {raw_name}: {e}"))?;
+        let mut tmp_os = dest.as_os_str().to_os_string();
+        tmp_os.push(".bak_tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        fs::write(&tmp_path, &data)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("rename {}: {e}", dest.display())
+        })?;
+        if is_cfg {
+            restored_config += 1;
+        } else {
+            restored_saves += 1;
+        }
+    }
+    Ok((restored_config, restored_saves, skipped))
 }

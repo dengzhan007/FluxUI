@@ -188,6 +188,7 @@ pub enum SysMenuItem {
     GbPalette,
     BezelOverlay,
     DynamicBezel,
+    Screenshots,
 
     // 4. 按键与操控 (Controls)
     HotkeyRemap,
@@ -257,6 +258,7 @@ impl SysMenuItem {
             Self::GbPalette => "GB 调色板",
             Self::BezelOverlay => "遮罩总开关",
             Self::DynamicBezel => "动态反射遮罩",
+            Self::Screenshots => "游戏截图相册",
 
             Self::HotkeyRemap => "按键与快捷键映射",
             Self::ControlsGuide => "按键与快捷键说明",
@@ -353,6 +355,7 @@ impl SysMenuItem {
                 if vis.bezel_enabled {
                     v.push(Self::DynamicBezel);
                 }
+                v.push(Self::Screenshots);
                 v
             }
             SysCategory::Controls => vec![
