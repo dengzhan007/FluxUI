@@ -1593,13 +1593,12 @@ pub fn run_ingame_loop_with_prewarm(
     } else {
         Some(AsyncGamePresenter::start(sdl)?)
     };
-    let mut last_web_reload_seq: u64 = state
-        .web_reload_seq
-        .as_ref()
+    let mut last_web_reload_seq: u64 = super::WEB_RELOAD_SEQ
+        .get()
         .map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire));
     let res = (|| -> Result<InGameExit, String> {
         loop {
-            if let Some(seq) = state.web_reload_seq.as_ref() {
+            if let Some(seq) = super::WEB_RELOAD_SEQ.get() {
                 let cur_seq = seq.load(std::sync::atomic::Ordering::Acquire);
                 if cur_seq != last_web_reload_seq {
                     last_web_reload_seq = cur_seq;
