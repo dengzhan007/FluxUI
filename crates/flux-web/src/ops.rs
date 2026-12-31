@@ -639,9 +639,14 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
     let current_bin = pkg_dir.join("bin/fluxui");
     let backup_bin = pkg_dir.join("bin/fluxui.bak");
     let backed_up = if current_bin.is_file() {
-        fs::copy(&current_bin, &backup_bin)
+        let backup_tmp = pkg_dir.join("bin/.fluxui.bak.tmp");
+        fs::copy(&current_bin, &backup_tmp)
             .map_err(|e| format!("backup current bin/fluxui failed: {e}"))?;
-        set_executable(&backup_bin);
+        set_executable(&backup_tmp);
+        if let Err(e) = fs::rename(&backup_tmp, &backup_bin) {
+            let _ = fs::remove_file(&backup_tmp);
+            return Err(format!("commit bin/fluxui.bak failed: {e}"));
+        }
         true
     } else {
         false
