@@ -462,10 +462,15 @@ fn render_crt_transition_frame(
                 let px = (x0 as usize) + dx;
                 let sx = ((dx * SCREEN_W) / dst_w).min(SCREEN_W - 1);
                 let c = snapshot[src_row + sx];
-                let r = (((c >> 16) & 0xFF) + boost).min(255);
-                let g = (((c >> 8) & 0xFF) + boost).min(255);
-                let b = ((c & 0xFF) + boost).min(255);
-                canvas.pixels[dst_row + px] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                let a = c >> 24;
+                if a == 0 {
+                    canvas.pixels[dst_row + px] = 0x0000_0000;
+                } else {
+                    let r = (((c >> 16) & 0xFF) + boost).min(255);
+                    let g = (((c >> 8) & 0xFF) + boost).min(255);
+                    let b = ((c & 0xFF) + boost).min(255);
+                    canvas.pixels[dst_row + px] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
             }
         }
 
