@@ -687,7 +687,6 @@ mod tests {
     #[test]
     fn items_match_redesigned_ia_and_conditional_hiding() {
         let vis_min = SysMenuVisibility {
-            bt_available: false,
             has_custom_wallpaper: false,
             bezel_enabled: false,
             cloud_enabled: false,
@@ -697,7 +696,6 @@ mod tests {
             led_custom_color_disabled: true,
         };
         let vis_max = SysMenuVisibility {
-            bt_available: true,
             has_custom_wallpaper: true,
             bezel_enabled: true,
             cloud_enabled: true,
@@ -725,9 +723,7 @@ mod tests {
 
         let net_min = SysMenuItem::items_for_category(SysCategory::Network, vis_min);
         let net_max = SysMenuItem::items_for_category(SysCategory::Network, vis_max);
-        assert!(!net_min.contains(&SysMenuItem::BluetoothManager));
         assert!(!net_min.contains(&SysMenuItem::CloudSyncContent));
-        assert!(net_max.contains(&SysMenuItem::BluetoothManager));
         assert!(net_max.contains(&SysMenuItem::CloudSyncContent));
 
         let sys = SysMenuItem::items_for_category(SysCategory::System, vis_max);
