@@ -1217,7 +1217,7 @@ fn extra_log_dirs(ctx: &WebServerContext) -> Vec<PathBuf> {
 }
 
 fn emmc_hook_status_json() -> serde_json::Value {
-    const BIN: &str = "/usr/sbin/baseos-emmc-roms-hook";
+    const BIN: &str = "/usr/sbin/fluxos-emmc-roms-hook";
     const PROMPT_MARKER: &str = "/run/baseos-emmc-roms-prompt-pending";
     let pending_prompt = Path::new(PROMPT_MARKER).exists();
     if !Path::new(BIN).exists() {
@@ -1294,9 +1294,9 @@ pub(crate) fn handle_ops_request(
                             return;
                         }
                     };
-                    let bin = "/usr/sbin/baseos-emmc-roms-hook";
+                    let bin = "/usr/sbin/fluxos-emmc-roms-hook";
                     if !Path::new(bin).exists() {
-                        err_resp(400, "baseos-emmc-roms-hook not available on this host")
+                        err_resp(400, "fluxos-emmc-roms-hook not available on this host")
                     } else {
                         match Command::new(bin).args(args).output() {
                             Ok(out) => {

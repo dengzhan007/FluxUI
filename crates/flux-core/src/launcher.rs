@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
+pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/fluxos-emmc-bridge";
 pub const CHROOT_RETROARCH_BIN: &str = "/usr/bin/retroarch";
 pub const CHROOT_RETROARCH_APPEND_CFG: &str = "/tmp/fluxui-ra.cfg";
 pub const CHROOT_LIBRETRO_DIR: &str = "/usr/lib/libretro";

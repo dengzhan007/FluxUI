@@ -5159,7 +5159,7 @@ pub fn visible_selected_row(state: &AppState) -> usize {
     }
 }
 
-pub const EMMC_HOOK_BIN: &str = "/usr/sbin/baseos-emmc-roms-hook";
+pub const EMMC_HOOK_BIN: &str = "/usr/sbin/fluxos-emmc-roms-hook";
 pub const EMMC_HOOK_PROMPT_MARKER: &str = "/run/baseos-emmc-roms-prompt-pending";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5283,7 +5283,7 @@ pub fn probe_emmc_hook_status() -> EmmcHookStatus {
 
 pub fn run_emmc_hook_action(action: &str) -> Result<String, String> {
     if !Path::new(EMMC_HOOK_BIN).exists() {
-        return Err("未检测到 baseos-emmc-roms-hook 工具".into());
+        return Err("未检测到 fluxos-emmc-roms-hook 工具".into());
     }
     let mut cmd = std::process::Command::new(EMMC_HOOK_BIN);
     for arg in action.split_whitespace() {

@@ -34,7 +34,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const TF_CORES_DIR: &str = "/mnt/sdcard/Cores";
-pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
+pub const EMMC_BRIDGE_BIN: &str = "/usr/sbin/fluxos-emmc-bridge";
 pub const MAX_EXTRACTED_ROM_BYTES: usize = 128 * 1024 * 1024;
 pub const TEMP_ROM_CACHE_DIR: &str = "/tmp/fluxui_rom_cache";
 
