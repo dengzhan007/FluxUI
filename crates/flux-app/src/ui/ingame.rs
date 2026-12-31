@@ -1593,8 +1593,31 @@ pub fn run_ingame_loop_with_prewarm(
     } else {
         Some(AsyncGamePresenter::start(sdl)?)
     };
+    let mut last_web_reload_seq: u64 = super::WEB_RELOAD_SEQ
+        .get()
+        .map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire));
     let res = (|| -> Result<InGameExit, String> {
         loop {
+            if let Some(seq) = super::WEB_RELOAD_SEQ.get() {
+                let cur_seq = seq.load(std::sync::atomic::Ordering::Acquire);
+                if cur_seq != last_web_reload_seq {
+                    last_web_reload_seq = cur_seq;
+                    if let Some(path) = state.user_prefs_path.as_deref() {
+                        state.user_prefs = flux_mod::UserPrefs::load(path);
+                        hotkeys.set_config(state.user_prefs.hotkeys.clone());
+                        sdl.set_hotkey_modifiers(&state.user_prefs.hotkeys.modifiers);
+                        sdl.set_dpad_debounce(state.user_prefs.dpad_debounce);
+                        sdl.set_trigger_digital(state.user_prefs.trigger_digital);
+                        eprintln!(
+                            "FluxUI ingame: hot-reloaded user_prefs from Web (seq={cur_seq}, screenshot={:?})",
+                            state.user_prefs.hotkeys.screenshot
+                        );
+                        if paused {
+                            pause_dirty = pause_dirty.max(2);
+                        }
+                    }
+                }
+            }
             let now = Instant::now();
             let osd_speed = state.effective_anim_speed();
             if power_menu.open && !prev_power_open {
@@ -3519,6 +3542,7 @@ pub fn run_ingame_loop_with_prewarm(
                     }
                     HotkeyCommand::Screenshot => {
                         if core.is_hw_render() {
+                            eprintln!("FluxUI screenshot skipped: hw_render core");
                             ingame_toast = Some((
                                 "硬件渲染核心暂不支持直接截帧".to_string(),
                                 Instant::now() + Duration::from_millis(1600),
@@ -3538,6 +3562,10 @@ pub fn run_ingame_loop_with_prewarm(
                                 .join(&filename);
                             match save_frame_full_png(core.frame_pixels(), fw, fh, &shot_path) {
                                 Ok(()) => {
+                                    eprintln!(
+                                        "FluxUI screenshot saved: {} ({fw}x{fh})",
+                                        shot_path.display()
+                                    );
                                     trigger_sfx(state, audio, SfxKind::Confirm);
                                     ingame_toast = Some((
                                         format!("已保存截图: {filename}"),
@@ -5745,7 +5773,7 @@ fn render_hotkey_overview_submenu(
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
     let mw = 780;
-    let mh = 620;
+    let mh = 648;
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
     canvas.draw_drop_shadow(mx, my, mw, mh, theme.card_radius, theme.shadow_strength);
@@ -5766,7 +5794,7 @@ fn render_hotkey_overview_submenu(
     canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
 
     let mods = &cfg.modifiers;
-    let rows: [(&str, String); 13] = [
+    let rows: [(&str, String); 14] = [
         ("呼出/关闭游戏菜单", format_hotkey_trigger(&cfg.pause_menu, mods)),
         ("保存并退出游戏", format_hotkey_trigger(&cfg.exit_game, mods)),
         ("挂起回主界面 (0ms)", format_hotkey_trigger(&cfg.suspend_home, mods)),
@@ -5793,6 +5821,7 @@ fn render_hotkey_overview_submenu(
         ("快捷打开攻略", format_hotkey_trigger(&cfg.open_guide, mods)),
         ("切换 FPS 显示", format_hotkey_trigger(&cfg.toggle_fps, mods)),
         ("实时画面预览", format_hotkey_trigger(&cfg.shader_panel, mods)),
+        ("游戏内截图", format_hotkey_trigger(&cfg.screenshot, mods)),
         (
             "调节屏幕亮度",
             format!(
@@ -5809,7 +5838,7 @@ fn render_hotkey_overview_submenu(
         ),
     ];
 
-    let row_h = 35;
+    let row_h = 34;
     let start_y = my + 92;
     let lbl_sz = theme.scaled_font(19);
     let val_sz = theme.scaled_font(18);
