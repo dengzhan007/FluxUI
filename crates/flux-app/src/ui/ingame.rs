@@ -43,6 +43,37 @@ use std::time::{Duration, Instant};
 const PAUSE_MENU_COUNT: usize = 9;
 const MIN_KMSDRM_FRAME_US: u64 = 16_600;
 const FAST_FORWARD_GUARD_US: u64 = 15_500;
+const MAX_UNDO_LOAD_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct SaveUndoState {
+    last_saved_slot: Option<u8>,
+    last_saved_path: Option<PathBuf>,
+    pre_load_snapshot: Option<Vec<u8>>,
+    pre_load_slot: Option<u8>,
+}
+
+fn save_state_undo_path(state_path: &Path) -> PathBuf {
+    let mut os = state_path.as_os_str().to_os_string();
+    os.push(".undo");
+    PathBuf::from(os)
+}
+
+fn backup_before_overwrite(state_path: &Path) -> bool {
+    if !state_path.is_file() {
+        return false;
+    }
+    let undo_path = save_state_undo_path(state_path);
+    if fs::copy(state_path, &undo_path).is_ok() {
+        let thumb = rom_save_state_thumb_path(state_path);
+        if thumb.is_file() {
+            let _ = fs::copy(&thumb, save_state_undo_path(&thumb));
+        }
+        true
+    } else {
+        false
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InGameExit {
@@ -1180,14 +1211,14 @@ pub fn run_ingame_loop_with_prewarm(
     let mut paused = false;
     let mut pause_idx: usize = 0;
     let has_render_scale = flux_mod::platform_supports_render_scale(&platform.id);
-    let pause_menu_count = if has_render_scale {
-        PAUSE_MENU_COUNT + 1
-    } else {
-        PAUSE_MENU_COUNT
-    };
+    let has_multi_disc = core.disk_count() > 1;
+    let pause_menu_count = PAUSE_MENU_COUNT
+        + if has_render_scale { 1 } else { 0 }
+        + if has_multi_disc { 1 } else { 0 };
     let mut pause_subpage = PauseSubpage::None;
     let mut pause_dirty: u8 = 0;
     let mut thumb_cache: [Option<Option<DecodedImage>>; 10] = Default::default();
+    let mut save_undo = SaveUndoState::default();
 
     // Long-press Power menu (4 items: 重启 / 关机[default] / 休眠 / USB 存储模式)
     let mut power_menu = PowerMenuState::default();
@@ -2179,9 +2210,14 @@ pub fn run_ingame_loop_with_prewarm(
                                             &game.rom_path,
                                             session.save_slot,
                                         );
-                                        if rewind_active && !rewind_thread.is_disabled() {
-                                            if let Some(anchor) = core.serialize() {
-                                                rewind_thread.push(anchor);
+                                        let pre_snap = core.serialize();
+                                        if let Some(ref snap) = pre_snap {
+                                            if snap.len() <= MAX_UNDO_LOAD_BYTES {
+                                                save_undo.pre_load_snapshot = Some(snap.clone());
+                                                save_undo.pre_load_slot = Some(session.save_slot);
+                                            }
+                                            if rewind_active && !rewind_thread.is_disabled() {
+                                                rewind_thread.push(snap.clone());
                                             }
                                         }
                                         match load_state_file(core, &slot_path, session.save_slot) {
@@ -2222,21 +2258,32 @@ pub fn run_ingame_loop_with_prewarm(
                                             &game.rom_path,
                                             session.save_slot,
                                         );
+                                        let saved_slot = session.save_slot;
+                                        let had_backup = backup_before_overwrite(&slot_path);
                                         match save_state_file(core, &slot_path) {
                                             Ok(bytes) => {
-                                                thumb_cache[(session.save_slot as usize).min(9)] =
-                                                    None;
+                                                if had_backup {
+                                                    save_undo.last_saved_slot = Some(saved_slot);
+                                                    save_undo.last_saved_path = Some(slot_path.clone());
+                                                }
+                                                thumb_cache[(saved_slot as usize).min(9)] = None;
                                                 eprintln!(
                                                     "FluxUI libretro: saved state{} ({bytes} bytes) -> {}",
-                                                    session.save_slot,
+                                                    saved_slot,
                                                     slot_path.display()
                                                 );
+                                                let msg = if state.user_prefs.auto_increment_save_slot {
+                                                    session.save_slot = (saved_slot + 1) % 10;
+                                                    format!(
+                                                        "即时存档已保存 (槽位 {} → 下次槽位 {})",
+                                                        saved_slot, session.save_slot
+                                                    )
+                                                } else {
+                                                    format!("即时存档已保存 (槽位 {saved_slot})")
+                                                };
                                                 trigger_sfx(state, audio, SfxKind::Confirm);
                                                 ingame_toast = Some((
-                                                    format!(
-                                                        "即时存档已保存 (槽位 {})",
-                                                        session.save_slot
-                                                    ),
+                                                    msg,
                                                     Instant::now() + Duration::from_millis(1600),
                                                 ));
                                             }
@@ -2275,6 +2322,97 @@ pub fn run_ingame_loop_with_prewarm(
                                                 Instant::now() + Duration::from_millis(1200),
                                             ));
                                         }
+                                        pause_dirty = 2;
+                                    }
+                                    // L1: Undo last save overwrite (P1-3)
+                                    InputAction::PrevCat => {
+                                        if let (Some(u_slot), Some(u_path)) = (
+                                            save_undo.last_saved_slot,
+                                            save_undo.last_saved_path.clone(),
+                                        ) {
+                                            let undo_file = save_state_undo_path(&u_path);
+                                            if undo_file.is_file()
+                                                && fs::rename(&undo_file, &u_path).is_ok()
+                                            {
+                                                let thumb = rom_save_state_thumb_path(&u_path);
+                                                let undo_thumb = save_state_undo_path(&thumb);
+                                                if undo_thumb.is_file() {
+                                                    let _ = fs::rename(&undo_thumb, &thumb);
+                                                }
+                                                thumb_cache[(u_slot as usize).min(9)] = None;
+                                                save_undo.last_saved_slot = None;
+                                                save_undo.last_saved_path = None;
+                                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                                ingame_toast = Some((
+                                                    format!("已撤销槽位 {u_slot} 的上次覆盖存档"),
+                                                    Instant::now() + Duration::from_millis(1600),
+                                                ));
+                                            } else {
+                                                trigger_sfx(state, audio, SfxKind::Back);
+                                                ingame_toast = Some((
+                                                    "暂无可撤销的存档备份".to_string(),
+                                                    Instant::now() + Duration::from_millis(1400),
+                                                ));
+                                            }
+                                        } else {
+                                            trigger_sfx(state, audio, SfxKind::Back);
+                                            ingame_toast = Some((
+                                                "暂无可撤销的存档覆盖".to_string(),
+                                                Instant::now() + Duration::from_millis(1400),
+                                            ));
+                                        }
+                                        pause_dirty = 2;
+                                    }
+                                    // R1: Undo last load state (P1-3)
+                                    InputAction::NextCat => {
+                                        if let Some(snap) = save_undo.pre_load_snapshot.take() {
+                                            let prev_slot = save_undo.pre_load_slot.take();
+                                            if core.unserialize(&snap) {
+                                                audio.clear_game_stream();
+                                                trigger_sfx(state, audio, SfxKind::Confirm);
+                                                let label = prev_slot
+                                                    .map(|s| format!("已撤销槽位 {s} 读档，恢复之前画面"))
+                                                    .unwrap_or_else(|| "已撤销上次读档".to_string());
+                                                ingame_toast = Some((
+                                                    label,
+                                                    Instant::now() + Duration::from_millis(1600),
+                                                ));
+                                                pause_subpage = PauseSubpage::None;
+                                                close_pause_and_resume = true;
+                                                break;
+                                            } else {
+                                                trigger_sfx(state, audio, SfxKind::Back);
+                                                ingame_toast = Some((
+                                                    "撤销读档失败".to_string(),
+                                                    Instant::now() + Duration::from_millis(1500),
+                                                ));
+                                            }
+                                        } else {
+                                            trigger_sfx(state, audio, SfxKind::Back);
+                                            ingame_toast = Some((
+                                                "暂无可撤销的读档记录".to_string(),
+                                                Instant::now() + Duration::from_millis(1400),
+                                            ));
+                                        }
+                                        pause_dirty = 2;
+                                    }
+                                    // SELECT: Toggle auto-increment save slot (P1-3)
+                                    InputAction::ToggleFavorite => {
+                                        state.user_prefs.auto_increment_save_slot =
+                                            !state.user_prefs.auto_increment_save_slot;
+                                        state.save_user_prefs();
+                                        trigger_sfx(state, audio, SfxKind::Toggle);
+                                        ingame_toast = Some((
+                                            format!(
+                                                "存档后自动递增槽位: {}",
+                                                if state.user_prefs.auto_increment_save_slot {
+                                                    "开启"
+                                                } else {
+                                                    "关闭"
+                                                }
+                                            ),
+                                            Instant::now() + Duration::from_millis(1500),
+                                        ));
                                         pause_dirty = 2;
                                     }
                                     _ => {}
@@ -2575,10 +2713,44 @@ pub fn run_ingame_loop_with_prewarm(
                                             ));
                                             trigger_sfx(state, audio, SfxKind::Toggle);
                                             pause_dirty = 2;
+                                        } else if has_multi_disc
+                                            && pause_idx == 3 + if has_render_scale { 1 } else { 0 }
+                                        {
+                                            let count = core.disk_count();
+                                            if count > 1 {
+                                                let cur = core.disk_index().unwrap_or(0);
+                                                let next = if dir < 0 {
+                                                    if cur == 0 { count - 1 } else { cur - 1 }
+                                                } else {
+                                                    (cur + 1) % count
+                                                };
+                                                match core.swap_disk(next) {
+                                                    Ok(()) => {
+                                                        audio.clear_game_stream();
+                                                        let lbl = core
+                                                            .disk_label(next)
+                                                            .unwrap_or_else(|| format!("光盘 {}", next + 1));
+                                                        ingame_toast = Some((
+                                                            format!("已切换光盘: {}/{count} · {lbl}", next + 1),
+                                                            Instant::now() + Duration::from_millis(1800),
+                                                        ));
+                                                        trigger_sfx(state, audio, SfxKind::Confirm);
+                                                    }
+                                                    Err(err) => {
+                                                        ingame_toast = Some((
+                                                            err,
+                                                            Instant::now() + Duration::from_millis(1800),
+                                                        ));
+                                                        trigger_sfx(state, audio, SfxKind::Back);
+                                                    }
+                                                }
+                                                pause_dirty = 2;
+                                            }
                                         }
                                     }
                                     InputAction::Confirm => {
                                         let scale_off = if has_render_scale { 1 } else { 0 };
+                                        let disc_off = if has_multi_disc { 1 } else { 0 };
                                         match pause_idx {
                                         0 => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
@@ -2640,7 +2812,35 @@ pub fn run_ingame_loop_with_prewarm(
                                             trigger_sfx(state, audio, SfxKind::Toggle);
                                             pause_dirty = 2;
                                         }
-                                        x if x == 3 + scale_off => {
+                                        x if has_multi_disc && x == 3 + scale_off => {
+                                            let count = core.disk_count();
+                                            if count > 1 {
+                                                let cur = core.disk_index().unwrap_or(0);
+                                                let next = (cur + 1) % count;
+                                                match core.swap_disk(next) {
+                                                    Ok(()) => {
+                                                        audio.clear_game_stream();
+                                                        let lbl = core
+                                                            .disk_label(next)
+                                                            .unwrap_or_else(|| format!("光盘 {}", next + 1));
+                                                        ingame_toast = Some((
+                                                            format!("已切换光盘: {}/{count} · {lbl}", next + 1),
+                                                            Instant::now() + Duration::from_millis(1800),
+                                                        ));
+                                                        trigger_sfx(state, audio, SfxKind::Confirm);
+                                                    }
+                                                    Err(err) => {
+                                                        ingame_toast = Some((
+                                                            err,
+                                                            Instant::now() + Duration::from_millis(1800),
+                                                        ));
+                                                        trigger_sfx(state, audio, SfxKind::Back);
+                                                    }
+                                                }
+                                                pause_dirty = 2;
+                                            }
+                                        }
+                                        x if x == 3 + scale_off + disc_off => {
                                             if cheat_set.entries.is_empty() {
                                                 trigger_sfx(state, audio, SfxKind::Back);
                                                 ingame_toast = Some((
@@ -2655,7 +2855,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             }
                                             pause_dirty = 2;
                                         }
-                                        x if x == 4 + scale_off => {
+                                        x if x == 4 + scale_off + disc_off => {
                                             if let Some(first_guide) = guide_files.first() {
                                                 match GuideReaderState::open(first_guide) {
                                                     Ok(reader) => {
@@ -2683,19 +2883,19 @@ pub fn run_ingame_loop_with_prewarm(
                                             }
                                             pause_dirty = 2;
                                         }
-                                        x if x == 5 + scale_off => {
+                                        x if x == 5 + scale_off + disc_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             netplay_rooms = state.netplay.list_rooms(None);
                                             netplay_idx = 0;
                                             pause_subpage = PauseSubpage::Netplay;
                                             pause_dirty = 2;
                                         }
-                                        x if x == 6 + scale_off => {
+                                        x if x == 6 + scale_off + disc_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             pause_subpage = PauseSubpage::HotkeyOverview;
                                             pause_dirty = 2;
                                         }
-                                        x if x == 7 + scale_off => {
+                                        x if x == 7 + scale_off + disc_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             if !state.netplay.guardrails().guest_sram_write_blocked
                                             {
@@ -2710,7 +2910,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             close_pause_and_resume = true;
                                             break;
                                         }
-                                        x if x == 8 + scale_off => {
+                                        x if x == 8 + scale_off + disc_off => {
                                             trigger_sfx(state, audio, SfxKind::Confirm);
                                             if state
                                                 .user_prefs
@@ -2865,6 +3065,7 @@ pub fn run_ingame_loop_with_prewarm(
                                     session.save_slot,
                                     &slot_exists,
                                     &preview,
+                                    state.user_prefs.auto_increment_save_slot,
                                     accent,
                                 );
                             }
@@ -2911,6 +3112,16 @@ pub fn run_ingame_loop_with_prewarm(
                                 } else {
                                     None
                                 };
+                                let disc_info = if has_multi_disc {
+                                    let count = core.disk_count();
+                                    let cur = core.disk_index().unwrap_or(0);
+                                    let lbl = core
+                                        .disk_label(cur)
+                                        .unwrap_or_else(|| format!("光盘 {}", cur + 1));
+                                    Some((cur + 1, count, lbl))
+                                } else {
+                                    None
+                                };
                                 render_pause_menu(
                                     canvas,
                                     &theme,
@@ -2920,6 +3131,7 @@ pub fn run_ingame_loop_with_prewarm(
                                     &perf_label,
                                     scale_label.as_deref(),
                                     tate_mode,
+                                    disc_info.as_ref().map(|(c, n, l)| (*c, *n, l.as_str())),
                                     cheat_set.entries.len(),
                                     guide_files.len(),
                                     &np_status,
@@ -3033,22 +3245,37 @@ pub fn run_ingame_loop_with_prewarm(
                         return Ok(InGameExit::Suspended);
                     }
                     HotkeyCommand::QuickSave => {
+                        let saved_slot = session.save_slot;
                         let st_path = rom_save_state_path(
                             &saves_root,
                             &platform.id,
                             &game.rom_path,
-                            session.save_slot,
+                            saved_slot,
                         );
+                        let had_backup = backup_before_overwrite(&st_path);
                         match save_state_file(core, &st_path) {
                             Ok(bytes) => {
-                                thumb_cache[(session.save_slot as usize).min(9)] = None;
+                                if had_backup {
+                                    save_undo.last_saved_slot = Some(saved_slot);
+                                    save_undo.last_saved_path = Some(st_path.clone());
+                                }
+                                thumb_cache[(saved_slot as usize).min(9)] = None;
                                 eprintln!(
                                     "FluxUI libretro: quick-saved state{} ({bytes} bytes) -> {}",
-                                    session.save_slot,
+                                    saved_slot,
                                     st_path.display()
                                 );
+                                let msg = if state.user_prefs.auto_increment_save_slot {
+                                    session.save_slot = (saved_slot + 1) % 10;
+                                    format!(
+                                        "即时存档已保存 (槽位 {} → 下次槽位 {})",
+                                        saved_slot, session.save_slot
+                                    )
+                                } else {
+                                    format!("即时存档已保存 (槽位 {saved_slot})")
+                                };
                                 ingame_toast = Some((
-                                    format!("即时存档已保存 (槽位 {})", session.save_slot),
+                                    msg,
                                     Instant::now() + Duration::from_millis(1600),
                                 ));
                             }
@@ -3059,9 +3286,14 @@ pub fn run_ingame_loop_with_prewarm(
                         }
                     }
                     HotkeyCommand::QuickLoad => {
-                        if rewind_active && !rewind_thread.is_disabled() {
-                            if let Some(anchor) = core.serialize() {
-                                rewind_thread.push(anchor);
+                        let pre_snap = core.serialize();
+                        if let Some(ref snap) = pre_snap {
+                            if snap.len() <= MAX_UNDO_LOAD_BYTES {
+                                save_undo.pre_load_snapshot = Some(snap.clone());
+                                save_undo.pre_load_slot = Some(session.save_slot);
+                            }
+                            if rewind_active && !rewind_thread.is_disabled() {
+                                rewind_thread.push(snap.clone());
                             }
                         }
                         let st_path = rom_save_state_path(
@@ -4870,6 +5102,7 @@ fn render_pause_menu(
     perf_label: &str,
     render_scale_label: Option<&str>,
     tate_mode: bool,
+    disc_info: Option<(usize, usize, &str)>,
     cheat_count: usize,
     guide_count: usize,
     netplay: &NetplayStatus,
@@ -4890,10 +5123,14 @@ fn render_pause_menu(
     let scrim = if is_light { 0xA6F0_ECE4 } else { 0xA607_090E };
     canvas.fill_rect(0, 0, SCREEN_W as i32, SCREEN_H as i32, scrim);
 
-    let has_scale = render_scale_label.is_some();
+    let extra_rows = usize::from(render_scale_label.is_some()) + usize::from(disc_info.is_some());
     let mw = 680;
-    let row_h = if has_scale { 51 } else { 56 };
-    let mh = if has_scale { 700 } else { 694 };
+    let row_h = match extra_rows {
+        0 => 56,
+        1 => 51,
+        _ => 47,
+    };
+    let mh = if extra_rows >= 2 { 706 } else if extra_rows == 1 { 700 } else { 694 };
     let mx = (SCREEN_W as i32 - mw) / 2;
     let my = (SCREEN_H as i32 - mh) / 2;
 
@@ -4948,6 +5185,9 @@ fn render_pause_menu(
         "竖屏旋转 (TATE)",
         format!("◀  {}  ▶", if tate_mode { "逆时针 90°" } else { "关闭" }),
     ));
+    if let Some((cur, total, lbl)) = disc_info {
+        rows.push(("切换光盘", format!("◀  {cur}/{total} · {lbl}  ▶")));
+    }
     rows.push(("金手指", cheat_tag));
     rows.push(("查看攻略", guide_tag));
     rows.push(("联机", netplay_tag));
@@ -5019,6 +5259,7 @@ fn render_pause_menu(
 }
 
 /// Full-width Save-State Gallery subpage (`880×610px`, slots 0..=9 + thumbnail preview).
+#[allow(clippy::too_many_arguments)]
 fn render_save_gallery(
     canvas: &mut Canvas,
     theme: &ThemeScheme,
@@ -5026,6 +5267,7 @@ fn render_save_gallery(
     selected_slot: u8,
     slot_exists: &[bool; 10],
     preview: &SlotPreviewInfo,
+    auto_inc: bool,
     accent: u32,
 ) {
     let is_light = theme.variant == ThemeVariant::Light;
@@ -5060,7 +5302,10 @@ fn render_save_gallery(
         sub_sz,
         txt_subtle,
         mw - 60,
-        "[A] 读取并续玩   [X] 覆盖保存   [Y] 删除槽位   [B] 返回菜单",
+        &format!(
+            "[A] 读取  [X] 保存  [Y] 删除  [L1] 撤存档  [R1] 撤读档  [SEL] 自动递增:{}",
+            if auto_inc { "开" } else { "关" }
+        ),
     );
     canvas.fill_rect(mx + 28, my + 84, mw - 56, 1, with_alpha(divider, 160));
 
