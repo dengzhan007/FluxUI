@@ -3399,6 +3399,7 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
             let to_ms = t1.elapsed().as_millis() as u64;
             self.tex_idx.set(2);
             self.last_ui_idx.set(1);
+            self.ui_tex_valid.set(true);
             Ok((from_ms, to_ms))
         }
 
@@ -3440,6 +3441,137 @@ void main() {{ retro_main(); FragColor = vec4(flux_apply_bcsh(FragColor.rgb), 1.
                     (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 }
             }
+        }
+
+        /// Render one GPU crossfade step between `tex_ids[0]` (`from`, opaque bootlogo/bootanim)
+        /// and `tex_ids[1]` (`to`, UI canvas composited over the live procedural dynamic bg shader)
+        /// at blend factor `alpha` in `[0.0, 1.0]`. Delegates to `draw_crossfade_step` when the
+        /// dynamic bg is inactive or `alpha <= 0.001`.
+        pub unsafe fn draw_crossfade_step_with_dynamic_bg(
+            &mut self,
+            alpha: f32,
+            color: DisplayColorUniforms,
+            bg: crate::sdl2::dynamic_bg::DynamicBgUniforms,
+        ) -> Result<(), String> {
+            let a = alpha.clamp(0.0, 1.0);
+            if !bg.is_active() || a <= 0.001 {
+                self.draw_crossfade_step(a, color);
+                return Ok(());
+            }
+
+            self.ensure_dynamic_bg_shader()?;
+            let (fbo_w, fbo_h) = dynamic_bg_fbo_dimensions(bg.preset);
+            let use_fbo = self
+                .dynamic_bg_shader
+                .as_mut()
+                .expect("dynamic bg shader initialized")
+                .ensure_fbo_size(&self.gl, fbo_w, fbo_h);
+            if !use_fbo {
+                self.draw_crossfade_step(a, color);
+                return Ok(());
+            }
+
+            self.reset_gl_state();
+            let dbg = self
+                .dynamic_bg_shader
+                .as_ref()
+                .expect("dynamic bg shader initialized");
+
+            // Pass 1: Render live procedural dynamic background into its offscreen FBO.
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, dbg.fbo);
+            (self.gl.viewport)(0, 0, fbo_w, fbo_h);
+            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+            (self.gl.use_program)(dbg.program);
+            if dbg.loc_preset >= 0 {
+                (self.gl.uniform_1i)(dbg.loc_preset, bg.preset);
+            }
+            if dbg.loc_time >= 0 {
+                (self.gl.uniform_1f)(dbg.loc_time, bg.time_secs);
+            }
+            if dbg.loc_intensity >= 0 {
+                (self.gl.uniform_1f)(dbg.loc_intensity, bg.intensity);
+            }
+            if dbg.loc_color_a >= 0 {
+                let dim_keep = (1.0 - bg.dim).clamp(0.05, 1.0);
+                (self.gl.uniform_4f)(
+                    dbg.loc_color_a,
+                    bg.color_a[0],
+                    bg.color_a[1],
+                    bg.color_a[2],
+                    dim_keep,
+                );
+            }
+            if dbg.loc_color_b >= 0 {
+                (self.gl.uniform_4f)(
+                    dbg.loc_color_b,
+                    bg.color_b[0],
+                    bg.color_b[1],
+                    bg.color_b[2],
+                    1.0,
+                );
+            }
+            if dbg.loc_accent >= 0 {
+                (self.gl.uniform_4f)(
+                    dbg.loc_accent,
+                    bg.accent[0],
+                    bg.accent[1],
+                    bg.accent[2],
+                    1.0,
+                );
+            }
+            set_bcsh_tint_raw(&self.gl, dbg.loc_bcsh, dbg.loc_tint, color);
+            draw_quad_raw(&self.gl, dbg.loc_pos, dbg.loc_uv, &FULLSCREEN_VERTS);
+
+            // Pass 2: Composite onto FBO 0: draw `from` (bootlogo) opaque when `a < 0.999`,
+            // then blend the composited (dynamic bg + UI `tex_ids[1]`) quad on top via
+            // `GL_CONSTANT_ALPHA`.
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (self.gl.viewport)(0, 0, self.win_w, self.win_h);
+            (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            let blending = a < 0.999;
+            if blending {
+                (self.gl.disable)(GL_BLEND);
+                (self.gl.use_program)(self.program);
+                (self.gl.active_texture)(GL_TEXTURE0);
+                if self.loc_tex >= 0 {
+                    (self.gl.uniform_1i)(self.loc_tex, 0);
+                }
+                set_bcsh_tint_raw(&self.gl, self.loc_bcsh, self.loc_tint, color);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[0]);
+                draw_quad_raw(&self.gl, self.loc_pos, self.loc_uv, &FULLSCREEN_VERTS);
+
+                if let Some(blend_color) = self.gl.blend_color {
+                    (self.gl.enable)(GL_BLEND);
+                    blend_color(0.0, 0.0, 0.0, a);
+                    (self.gl.blend_func)(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+                }
+            } else {
+                (self.gl.disable)(GL_BLEND);
+            }
+
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, dbg.fbo_tex);
+            (self.gl.active_texture)(GL_TEXTURE1);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.tex_ids[1]);
+            (self.gl.use_program)(dbg.comp_program);
+            if dbg.comp_loc_bg_tex >= 0 {
+                (self.gl.uniform_1i)(dbg.comp_loc_bg_tex, 0);
+            }
+            if dbg.comp_loc_ui_tex >= 0 {
+                (self.gl.uniform_1i)(dbg.comp_loc_ui_tex, 1);
+            }
+            set_bcsh_tint_raw(&self.gl, dbg.comp_loc_bcsh, dbg.comp_loc_tint, color);
+            draw_quad_raw(&self.gl, dbg.comp_loc_pos, dbg.comp_loc_uv, &FULLSCREEN_VERTS);
+
+            if blending {
+                (self.gl.disable)(GL_BLEND);
+                (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            }
+            (self.gl.active_texture)(GL_TEXTURE0);
+            Ok(())
         }
 
         pub unsafe fn upload_bezel(
