@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,7 @@ pub const DEFAULT_FTP_PORT: u16 = 21;
 pub const FALLBACK_FTP_PORT: u16 = 2121;
 pub const DEFAULT_FTP_USER: &str = "root";
 pub const DEFAULT_FTP_PASS: &str = "root";
+const MAX_CONCURRENT_FTP_CLIENTS: usize = 8;
 
 pub struct FtpServerHandle {
     pub port: u16,
@@ -71,14 +72,31 @@ pub fn spawn_ftp_server(
     let _ = listener.set_nonblocking(true);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let root_canonical = fs::canonicalize(&root_dir).unwrap_or(root_dir);
+
+    struct ActiveClientGuard(Arc<AtomicUsize>);
+    impl Drop for ActiveClientGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     let join = thread::Builder::new()
         .name("fluxui-ftp".into())
         .spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, _peer)) => {
+                    Ok((mut stream, _peer)) => {
+                        let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_FTP_CLIENTS {
+                            active_clients.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = send_reply(&mut stream, 421, "Too many connections");
+                            continue;
+                        }
+                        let guard = ActiveClientGuard(Arc::clone(&active_clients));
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
@@ -90,6 +108,7 @@ pub fn spawn_ftp_server(
                         let _ = thread::Builder::new()
                             .name("fluxui-ftp-client".into())
                             .spawn(move || {
+                                let _client_guard = guard;
                                 handle_client(stream, &root_c, &user_c, &pass_c, &ip_c, &stop_c);
                             });
                     }
@@ -194,11 +213,11 @@ fn parse_ipv4_octets(stream: &TcpStream, fallback_ip: &str) -> [u8; 4] {
     [127, 0, 0, 1]
 }
 
-fn accept_pasv(listener: Option<TcpListener>) -> Option<TcpStream> {
+fn accept_pasv(listener: Option<TcpListener>, stop: &AtomicBool) -> Option<TcpStream> {
     let l = listener?;
     let _ = l.set_nonblocking(true);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while std::time::Instant::now() < deadline {
+    while std::time::Instant::now() < deadline && !stop.load(Ordering::Acquire) {
         match l.accept() {
             Ok((s, _)) => {
                 let _ = s.set_nonblocking(false);
@@ -420,7 +439,7 @@ fn handle_client(
                     continue;
                 };
                 let _ = send_reply(&mut ctrl, 150, "Opening data connection for listing");
-                let Some(mut data) = accept_pasv(pasv_listener.take()) else {
+                let Some(mut data) = accept_pasv(pasv_listener.take(), stop) else {
                     let _ = send_reply(&mut ctrl, 425, "Data connection failed");
                     continue;
                 };
@@ -484,7 +503,7 @@ fn handle_client(
                 Ok((_, real)) if real.is_file() => match File::open(&real) {
                     Ok(mut file) => {
                         let _ = send_reply(&mut ctrl, 150, "Opening binary mode data connection");
-                        let Some(mut data) = accept_pasv(pasv_listener.take()) else {
+                        let Some(mut data) = accept_pasv(pasv_listener.take(), stop) else {
                             let _ = send_reply(&mut ctrl, 425, "Data connection failed");
                             continue;
                         };
@@ -515,7 +534,7 @@ fn handle_client(
                         Ok(mut file) => {
                             let _ =
                                 send_reply(&mut ctrl, 150, "Ok to send data");
-                            let Some(mut data) = accept_pasv(pasv_listener.take()) else {
+                            let Some(mut data) = accept_pasv(pasv_listener.take(), stop) else {
                                 let _ = send_reply(&mut ctrl, 425, "Data connection failed");
                                 continue;
                             };

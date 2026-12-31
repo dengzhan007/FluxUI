@@ -107,6 +107,7 @@ pub fn find_game_preview_mp4(platform_id: &str, rom_path: &Path) -> Option<PathB
 
 pub struct Mp4PreviewPlayer {
     stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
     frame: Arc<Mutex<Option<DecodedImage>>>,
     frame_seq: Arc<AtomicU64>,
     join: Option<thread::JoinHandle<()>>,
@@ -149,6 +150,8 @@ impl Mp4PreviewPlayer {
             .ok()?;
 
         let mut stdout = child.stdout.take()?;
+        let child = Arc::new(Mutex::new(Some(child)));
+        let child_bg = Arc::clone(&child);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let frame = Arc::new(Mutex::new(None::<DecodedImage>));
@@ -184,13 +187,18 @@ impl Mp4PreviewPlayer {
                     }
                     seq_bg.fetch_add(1, Ordering::Release);
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                if let Ok(mut guard) = child_bg.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
             })
             .ok()?;
 
         Some(Self {
             stop,
+            child,
             frame,
             frame_seq,
             join: Some(join),
@@ -209,8 +217,14 @@ impl Mp4PreviewPlayer {
 impl Drop for Mp4PreviewPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Kill ffmpeg before joining so a stalled `stdout.read_exact` receives EOF immediately.
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
         if let Some(j) = self.join.take() {
-            // Detach cleanly if ffmpeg is mid-read; pipe drop / stop flag terminates it promptly.
             let _ = j.join();
         }
     }
