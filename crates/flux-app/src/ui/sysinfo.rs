@@ -8,9 +8,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const RK817_AUDIO_BIN: &str = "/usr/sbin/baseos-rk817-audio";
-pub const BASEOS_REBOOT_BIN: &str = "/usr/sbin/baseos-reboot";
-pub const BASEOS_POWEROFF_BIN: &str = "/usr/sbin/baseos-poweroff";
+pub const RK817_AUDIO_BIN: &str = "/usr/sbin/fluxos-rk817-audio";
+pub const BASEOS_REBOOT_BIN: &str = "/usr/sbin/fluxos-reboot";
+pub const BASEOS_POWEROFF_BIN: &str = "/usr/sbin/fluxos-poweroff";
 pub const BASEOS_USB_NEXT_BOOT_FLAG: &str = "/data/usb-storage-next-boot";
 
 /// Three-state Wi-Fi status for the status bar:
