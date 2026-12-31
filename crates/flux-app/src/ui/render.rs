@@ -5735,7 +5735,7 @@ fn read_about_sys_info() -> &'static AboutSysInfo {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|_| "Linux 5.10".to_string());
+            .unwrap_or_else(|| "Linux 5.10".to_string());
 
         let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let slot = if cmdline.contains("mmcblk1p2") || cmdline.contains("rootfs_a") {
