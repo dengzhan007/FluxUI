@@ -5732,6 +5732,7 @@ fn read_about_sys_info() -> &'static AboutSysInfo {
         };
 
         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|_| "Linux 5.10".to_string());
