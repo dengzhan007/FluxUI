@@ -1,0 +1,1136 @@
+<style>
+/* FluxOS Web Hotkey Studio (Pocket AIS Interactive Keymapper) */
+.hks-shell{display:flex;flex-direction:column;gap:16px}
+.hks-topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 16px;background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-lg);box-shadow:var(--shadow)}
+.hks-preset-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hks-preset-btn{padding:6px 12px;font-size:12.5px;border-radius:999px;border:1px solid var(--hairline-strong);background:var(--surface);color:var(--text-subtle);cursor:pointer;transition:var(--transition)}
+.hks-preset-btn:hover{border-color:var(--accent);color:var(--text)}
+.hks-preset-btn.active{background:rgba(var(--accent-rgb),0.16);border-color:var(--accent);color:var(--text)}
+.hks-actions-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hks-grid{display:grid;grid-template-columns:minmax(300px,390px) minmax(0,1fr);gap:16px;align-items:start}
+@media (max-width:1020px){.hks-grid{grid-template-columns:1fr}}
+.hks-pad-card{position:sticky;top:76px;background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-lg);padding:16px;box-shadow:var(--shadow)}
+@media (max-width:1020px){.hks-pad-card{position:static}}
+.hks-svg-wrap{background:#000;border:1px solid var(--hairline-strong);border-radius:var(--radius-md);padding:8px 6px 6px;margin-top:10px;overflow:hidden;box-shadow:inset 0 0 24px rgba(56,189,248,0.06)}
+.hks-svg{width:100%;height:auto;display:block;user-select:none}
+.hks-svg .pad-btn{cursor:pointer}
+.hks-svg .pad-btn .btn-shape{fill:rgba(56,189,248,0);stroke:rgba(56,189,248,0);stroke-width:2.4;transition:150ms ease}
+.hks-svg .pad-btn.is-bound .btn-shape{fill:rgba(var(--accent-rgb),0.09);stroke:rgba(var(--accent-rgb),0.42);stroke-width:2}
+.hks-svg .pad-btn.is-mod .btn-shape{fill:rgba(var(--accent-rgb),0.18);stroke:rgba(var(--accent-rgb),0.88);stroke-width:2.6}
+.hks-svg .pad-btn:hover .btn-shape,.hks-svg .pad-btn.is-hot .btn-shape{fill:rgba(var(--accent-rgb),0.36);stroke:var(--accent);stroke-width:3.2;filter:drop-shadow(0 0 8px rgba(var(--accent-rgb),0.9))}
+.hks-svg .pad-btn.is-conflict .btn-shape{fill:rgba(245,158,11,0.26);stroke:var(--warn);stroke-width:3.2;filter:drop-shadow(0 0 7px rgba(245,158,11,0.75))}
+@keyframes hksHudPulse{0%{transform:scale(0.86);opacity:0.9}70%{transform:scale(1.38);opacity:0}100%{transform:scale(1.38);opacity:0}}
+.hks-hud-pulse{transform-box:fill-box;transform-origin:center;animation:hksHudPulse 1.35s ease-out infinite}
+.hks-inspector{margin-top:10px;padding:10px 12px;background:var(--surface);border:1px solid var(--hairline);border-radius:var(--radius-sm);font-size:12px;min-height:54px}
+.hks-insp-title{font-weight:650;color:var(--text);display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px}
+.hks-insp-chips{display:flex;flex-wrap:wrap;gap:6px}
+.hks-insp-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:var(--card);border:1px solid var(--hairline-strong);color:var(--text);font-size:11.5px;cursor:pointer;transition:var(--transition)}
+.hks-insp-chip:hover{border-color:var(--accent);color:var(--accent)}
+.hks-mod-bar{margin-top:12px;padding-top:12px;border-top:1px solid var(--hairline)}
+.hks-mod-pills{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.hks-mod-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:7px;border:1px solid var(--hairline-strong);background:var(--surface);color:var(--text-subtle);font-family:var(--font-mono);font-size:11.5px;font-weight:650;cursor:pointer;transition:var(--transition)}
+.hks-mod-pill.active{background:rgba(var(--accent-rgb),0.18);border-color:var(--accent);color:var(--text)}
+.hks-adv{margin-top:12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--surface);overflow:hidden}
+.hks-adv summary{padding:9px 12px;font-size:12.5px;font-weight:600;color:var(--text-subtle);cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between}
+.hks-adv summary::-webkit-details-marker{display:none}
+.hks-adv[open] summary{border-bottom:1px solid var(--hairline);color:var(--text)}
+.hks-adv-body{padding:12px;display:flex;flex-direction:column;gap:12px}
+.hks-groups{display:flex;flex-direction:column;gap:14px}
+.hks-group-card{background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-lg);padding:14px 16px;box-shadow:var(--shadow)}
+.hks-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.hks-group-title{font-size:14px;font-weight:700;display:flex;align-items:center;gap:8px}
+.hks-group-count{font-family:var(--font-mono);font-size:11px;color:var(--text-muted)}
+.hks-rows{display:flex;flex-direction:column;gap:6px}
+.hks-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:var(--radius-md);background:var(--surface);border:1px solid var(--hairline);cursor:pointer;transition:var(--transition)}
+.hks-row:hover,.hks-row.is-hot{border-color:var(--accent);background:color-mix(in srgb,var(--surface) 84%,var(--accent) 16%)}
+.hks-row.is-conflict{border-color:rgba(245,158,11,0.55)}
+.hks-row-left{min-width:0;display:flex;flex-direction:column;gap:2px}
+.hks-row-name{font-size:13.5px;font-weight:650;color:var(--text);display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.hks-row-desc{font-size:11.5px;color:var(--text-muted)}
+.hks-dot-custom{width:6px;height:6px;border-radius:50%;background:var(--accent);display:inline-block}
+.hks-row-right{display:flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
+.hks-keycaps{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.hks-cap{display:inline-flex;align-items:center;justify-content:center;min-width:28px;padding:3px 8px;border-radius:6px;background:var(--card);border:1px solid var(--hairline-strong);border-bottom-width:2px;font-family:var(--font-mono);font-size:11.5px;font-weight:700;color:var(--text);letter-spacing:0.02em}
+.hks-cap.mod{background:rgba(var(--accent-rgb),0.15);border-color:rgba(var(--accent-rgb),0.5);color:var(--accent)}
+.hks-cap.tag{font-family:var(--font-sans);font-weight:600;font-size:11px;background:var(--badge-bg);border-bottom-width:1px;color:var(--text-subtle)}
+.hks-cap.off{opacity:0.55;font-family:var(--font-sans);font-weight:500}
+.hks-plus{font-family:var(--font-mono);font-size:11px;color:var(--text-muted);font-weight:700}
+/* Editor Modal */
+.hks-modal-backdrop{position:fixed;inset:0;z-index:120;background:rgba(4,7,12,0.68);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px}
+.hks-modal-backdrop.open{display:flex}
+.hks-modal{width:min(620px,100%);max-height:92vh;overflow-y:auto;background:var(--card);border:1px solid var(--hairline-strong);border-radius:var(--radius-lg);padding:20px;box-shadow:0 24px 60px rgba(0,0,0,0.55);animation:fadeIn 150ms ease}
+.hks-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+.hks-modal-title{font-size:17px;font-weight:700}
+.hks-modal-sub{font-size:12.5px;color:var(--text-muted);margin-top:2px}
+.hks-seg{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.hks-seg button{padding:6px 11px;font-size:12px;border-radius:8px;background:var(--surface);border:1px solid var(--hairline-strong);color:var(--text-subtle)}
+.hks-seg button.active{background:var(--accent);border-color:var(--accent);color:var(--btn-ink)}
+.hks-capture-box{margin-top:12px;padding:12px;border-radius:var(--radius-md);background:rgba(var(--accent-rgb),0.08);border:1px dashed rgba(var(--accent-rgb),0.45);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.hks-capture-box.capturing{background:rgba(var(--accent-rgb),0.16);border-style:solid;border-color:var(--accent)}
+.hks-btn-bank{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.hks-bank-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hks-bank-lbl{width:54px;font-size:11px;color:var(--text-muted);flex-shrink:0}
+.hks-pick-btn{min-width:44px;padding:5px 9px;border-radius:7px;font-family:var(--font-mono);font-size:11.5px;font-weight:700;background:var(--surface);border:1px solid var(--hairline-strong);color:var(--text-subtle);cursor:pointer}
+.hks-pick-btn:hover{border-color:var(--accent);color:var(--text)}
+.hks-pick-btn.active{background:var(--accent);border-color:var(--accent);color:var(--btn-ink)}
+.hks-conflict-banner{margin-top:12px;padding:12px;border-radius:var(--radius-md);background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.45);font-size:12.5px}
+.hks-modal-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:18px;padding-top:14px;border-top:1px solid var(--hairline)}
+</style>
+
+<div class="hks-modal-backdrop" id="hks-modal-backdrop" onclick="if(event.target===this)hksCloseModal()">
+  <div class="hks-modal" role="dialog" aria-modal="true" aria-labelledby="hks-m-title">
+    <div class="hks-modal-head">
+      <div>
+        <div class="hks-modal-title" id="hks-m-title">编辑热键</div>
+        <div class="hks-modal-sub" id="hks-m-sub"></div>
+      </div>
+      <div class="row" style="gap:6px">
+        <button type="button" class="btn-sm" onclick="hksResetSingleAction()">恢复此项默认</button>
+        <button type="button" class="btn-sm" onclick="hksCloseModal()">✕</button>
+      </div>
+    </div>
+
+    <div>
+      <label>触发方式</label>
+      <div class="hks-seg" id="hks-m-kinds"></div>
+    </div>
+
+    <div id="hks-m-capture-wrap" class="hks-capture-box">
+      <div style="min-width:180px;flex:1">
+        <div style="font-size:13px;font-weight:650" id="hks-m-cap-title">真机实测按键录入</div>
+        <div style="font-size:11.5px;color:var(--text-muted)" id="hks-m-cap-msg">点击后 5 秒内在 Pocket AIS 掌机上按下任意键或「修饰键 + 按键」组合</div>
+      </div>
+      <button type="button" class="btn-primary btn-sm" id="hks-m-cap-btn" onclick="hksStartCapture()">在掌机上按键录入 (5s)</button>
+    </div>
+
+    <div id="hks-m-combo-mod-wrap" style="margin-top:12px;display:none">
+      <label>指定修饰键 (Modifier)</label>
+      <div class="hks-bank-row" id="hks-m-combo-mods"></div>
+    </div>
+
+    <div id="hks-m-btn-wrap" style="margin-top:12px">
+      <label id="hks-m-btn-lbl">绑定物理按键（可直接点选，或点击页面左侧手柄图）</label>
+      <div class="hks-btn-bank" id="hks-m-btn-bank"></div>
+    </div>
+
+    <div id="hks-m-ms-wrap" style="margin-top:14px;display:none">
+      <label><span id="hks-m-ms-title">长按时长阈值</span>：<strong id="hks-m-ms-val">700 ms</strong></label>
+      <input type="range" id="hks-m-ms" min="150" max="2000" step="20" value="700" oninput="hksOnMsChange(this.value)">
+    </div>
+
+    <div id="hks-m-conflict-box" class="hks-conflict-banner" style="display:none"></div>
+
+    <div class="hks-modal-foot">
+      <div id="hks-m-preview" class="hks-keycaps"></div>
+      <div class="row" style="gap:8px">
+        <button type="button" onclick="hksCloseModal()">取消</button>
+        <button type="button" class="btn-primary" onclick="hksApplyModal()">应用到草稿</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function initHotkeyStudio() {
+  const POCKET_AIS_DUAL_WEBP = 'data:image/webp;base64,UklGRt4bAABXRUJQVlA4INIbAADwDAGdASqoAvoBPpFEnEwlo6wtIVJKwaASCWlu66lTJqbSufX6g5ZFE3S78HvYNO+Wtzzzu9vp5k/CAtYLygNUDnBxYiE7ie7roElHyZn/MBlqYCIkT2Tsl3qq46mAiJE9k7Jd6quOpPqHv/sjg0/96QvSU6Ued+YKs3O8cdTAREieydku9UI5F///cK2zHUPti4HvUNU0hsAgrxLtxU8ipQk4zIK2b3QrsXLqKjrr/OMH81mOkfm85pm1cs71VcdTAREieqSnyIUpicoR6j8f/+WWMvKKK0eE9sWKiMcuYOGc4J44zSw7Uk0y0h2t0EDSZLTea9jwzn4cZc+BugggggLX86LrDhNGSiiiiiiig92biJk0h35EBJxD7OvLdvx3CkeMY1yVaXEO0ezgD8ZBUc5Ig4vJdcQmC5fHqJRdsMJs6BxgQjwueJVmMcaAPskx6pRPkpaGzwDAVkYVnSl3I2qqu3URQOWJRsKPeZJU3QwFa8hVbUSH/zT36JBCranfnFUUWRlFsP2lgo7wCT44JuL5PHrNOMPm86U/rwI7qqrT3/VgjPXQ2RYBTz/CrNmQyrfrq7bg6FCrBlhAxgUFvAg+9LVnwfgxd+0mL8JVdSQ3Mo3BD0owpHw6W0oQx+JtzCsnV2KO/lFRMxgtLRlyilldpsmO+oHkrybTQ1G3LIOcFnfltMw3WUVrQ7tCuY5JYrA2K4DrKg2s6gGklaRcAeM2Hdxe+bv2/wMesQhzkx1E3caDj+TPKkl4l5HeryA/RXiSHsP1phxhsLzIUFj5ChdlvWFERpBepngYWYiXll5siBmWKStH815e38JBIdHQEeMMr0cYRPMz6+9Ymwmu1YeEu8Zadrr5Z6I9e6NQNnp/BOGWenOZ94JBIlicbHsRGTehDmw33eYf3DdcKfisW/JZYb1NjVt58ne5BK0PwsrIzbe4vl2tGeiXU+WfBjFXal4zcoMCGTiZMDjxoPX05LpU4htVs/EKCSyCuWPYiMm9IfQzF1H6BgCrBzlDX/Ry9r1uiEo5++MDK+qPJBcjyglyo7rp6uuOpgb0qHqCD4JmzzZan1Www7vdAIyePkQ6Vs/EZPHyHt4U/4Or2ijSbvT38FVx1ME/ENVx1MBESJ7J2S71VcdWSQRInsi2tdrvf/paZrS7smHTb/7IwZNeWe/eeaJZuKjj+leICCCCCCCCCCCCCCCCCAXo0LwxHJKxOW93Kxd0FpDHG6heE0NcVXGQCPVqr5FYt+Cf8Cj4f9OL4qIP7XlwQQQUkkgUkkkkkkkkkkkf3tbzGda/lMthHptAal4kOK9c6dWiTDCHT5S3FHiyqyU9qPz1cwnJp50YPZCuOgEZPHvKSq2Nsg3pMeONedeRIpZOuQeNqVpMt5u/OE96Nkr0cQG8WnzAIiRPZOyt5aeK3DKVhGWwDtj/mBVHsBelvYWjgNrQBL4cPvoa5P/pY/Fevafl8sQAKSjzsdiN71oeqrjqYCIkT2TuGg72bRk7qdT1Hld/UVgfei+KIc88zwaR001s4IruX98boa+tjcff/OgWJS2Xf9o5kMAYybRUu0tr4xq99p8wCIkT2UGSC813SWSax+pWDuUwiTCoQOnytjF/19i9Yzs14coEEhTN0P7GyENEhIAoCQqsXEzt5iMNmBIwaiUOaYPYI3jjqYCIkT2TsmKZTJ6U6qHCVzX6B5e4gD2NLUPvf+zQ7KFYmj0q2MCcNZ8cqYYT7d5V49AVDWp9FGQ9mYmeYqjU36p7tiTyzurlWcweS8Wydku9VXHUwERNDUsk6C05hTqi3N5t48jMqps1wdwj7Khy6L7J2eUyJ4p1vcHTphjP3naXHraR33H3/5GfmYs0l0KPZLvVVx1MBESKK6/g34GVxAY2expWiMYglolfJ58l/c764emxe4+Y5db0zmo5uF7qYCIkT2Tsl3q77hDVZifJU3kaucWaJ6C9kmh3hhITIxViN09lnWdNrUfRsAiJE9k7Jd6qvKa40ePbm2eQT/COr4Aj9a8qAK57SzVpgORCTxaRfwJX3ZjoJRioziUypyLUed9p8wCIkT2TsmNOOZMtC69sG82W2Fn7v7E+TCVaHpuoE+hI+EjPaiR1SLcri0OjV4LqkZORDzuBLjBEN4CgHlhfNZFBozSLJr/5QRUmD1GLm3OBESJ7J2S71VckUcCDSyvJFdzoLks5+2LowWXrolMbJmE4d/NdDGx90pHbvbFSXo36+9xGXkGEJCq6i8PduFAjc71g+wSTGz/KYCIkT2Tsl3qr4symcnEYNqV/oMhQeyMEb4J+xAYqJCBMVqTQrlZf/MbbSb5zgSWdeATB9xrUQMwNIujKOeqzypC6PpgxIdCI2wrMREieydku9VXJFNPqZUc86Xg/jh/3uiaaSbHc31pYSLPfv+bAGI2P74EQkplXvgjlTSA5X3aeDTxduNUtJ6zaJ7G8N5vjqYCIkT2Tsl3vNBi5Iy0EOKOiEbgQ4ZzXNU9CHE6RYokD45iO9q0fNkc+iZl/tdNUh3E0QNIMnyjE72XBkF8zY7UlkWe8s71VcdTAREie/XEme43+Ie4phnsf+toYRFgEQVPr+wKU1PvhinQxbMfp/fvTSKyrxCMqkADLTSOi2KJrLz1TJObJhjh86jmuVeIsy+2F8pkQVHHyIdK2fiMnj5ENl8QQnvLhA0Wy2mWbmxYZY/yYynyhALgxXsZ1SMY66sIJ7J3p+Vd680n2IcvBG875emNxiAULP0vnfSiZxxxaJ58LrXauY++++++++8MB7VenE2II2lwZyJp2XJFVx1IccvVf1RFD2D2222DD2DDD2D2D2222222DyxIrk0YfmZR+bT5gERInsnfYIR9ugKjdkvRc2LaYD+GTx5snZEgA/v8GwAA+I4cM6gxqjfvoBlVN0LFIK8Ik3C78prNisHr2MS4okjZ8MDu0HVXmZyDM8i/BgZDXsz0tIRG18DhjBlyC8V4605CCCSp11I6T86FFwIVCe+JA54D5/LhG4ESxT6n0oPnMN6Y6Vjjxasz8le4kJdJm6xI0cUPo7FM8G8hJ0ul/43dY7Qopl/Oz8N6s43yvkiEJN4x61Glc+Av/zm7mjVDJLKnKPsH5qRzTIj5JNR4Htwc17sgIvx30BYZqYCxpJHOI2OSIjiOBcjYlK6JkiKGvc1U45yLet42zw5gmAowwz2PfiiB5ZBpCJK41kY2sHHW6XvRwvAwMfklBYnYj51k3UCxkP4/V2Ayd0ohmg98uKEWaLXdOBdELimXlWfCtXd41Kap5FWM5u8y7QfzzGjE5dgm5on/SzGZ2DM82FtJ7oYZSSnlXEfLWAtUiw0iyA2nTN1grCWcVNX1H2hObLmkZ312iyvRLgQfrCxWJEiwoLbPwkmlVYSjHotrwuwVdomO9ZMPr3wWyzMkYNjjRMX6eD47Nqo+uxxvOxPOGnHY05b1Y0aUcYH+axtGP6dudxjBTljjC1phL7IQVSSaUtzKmLZVg5e2eyH1HUzEg73hOY3tumiYx/NOZHDdHAE/kEgt76trDy/iGUFa/vPyWguB+A+2PZCxNE6NFpKb/ToEEQPX73+b/T5hESwa35uzdfaNyyr/+iCNLd4FuS9gOGMq3NafU+UP2+efyKjtoWCo6r4+bFUymbWXIMNEE6WtNa6xk1QTIMQ+PTlIznys3d3ALvUlyJpmn70CG4lmfGVEJq6Vu3gA+gzco9T/EGfKAhbMv4I/ZrRJ1Cpr44gFah7CehaxTiqEJMsBA2Zqjbk4pCp1PU23JfMX8Qb0eTfa3/iCatYv5l1ItRgka7asdD2JGVh5dDS+PUK9Al4kGZ5jlFcdKt62cGwlOQl5aaMdk9dtp/HjJkQQ7rFnnwgpKboBnA5j8Ec2q0XrMGWooaa4UD1yr4OIgahHKRHnZKq4UilajCmNbh3+vTq6ImiUN7LLAMEthT9iWnE5Du4DMkdDOsLiLGUIXq2LF83Fjh98PKD8K6KDtCm3MUUEJ5Cx4SQs2rQZHqdi0qXhiE2qvQE9zWNqxIGDw7WvB+XcoWywse9+JcBwlfJXkf9P01o9pO/S3+RLXeP+ijlLAOi+YCl2vRpD7NMaDQffrtPv90Up7nODxZp9Y3hBTkjblJ74IAJgi0dkS+YLkwLedr6KI95oZeoJzgLnVHcPZUXaIAEy2aCW17B1ERjh5SFJNZSoWbc/W0EDbSDEzbF3KCAU7wlgbN8N60HPm18ADgO+VEBgvHDyNxe6BnwIc/+2GCWoEOhLjyxodhC5jyh3Yq20FknT48jutAVGuUEDZ5u9MIjj0TkRFUnB3QIF1sw0BpKHYm48mSovnvYCeZhSFqW6gr6cMsbbR5aEqpa6vnJ8JOOSP8z/XUFxvhRs6E8Fcr2/xhnhLmz4IclsPGV+wnxvrnUwGoTHo6V0zZTuz0JFr3U+DGLmLnjNXyFIP4CCUMeOuskWOaOvmVpsDk12tb+msxIxoNRP45Lg/VA9bxSge0aEq7OBiwRCx1KAuoIh6KMSbfu79A/5k4juej9TAHc7CB0QMtET/OYUGmC6cIdQKhzgqEgggnFc9lI4K+HiWpynHR7JXSYeqznXRcgkoIYRJoobI/BPZf6HgySDRhnIi6lSkJXziCmdE7isiFDLBvUUb3lgPAnbUctx9jnOmmhWNSpt2wu2SANeCLWAEwAfXemJdjauTnJ2FnoIfKEgyjRHs5b13K0JzWoHxKzifhs8JqIWHvRNjIdg0xrOCpo23Yd3cWiyK4R9h+FuSx1Ipss3lTj1xZ9E4iN1fid7qWcZz1QtN5erMJk8Q4NCe2NEPveYfzD7zSZ4AwpyOPSVzvuu1ldWbrMBm0piW46s5oLNsbrrhOYAGnJApFi+TFzkk1Eu41/tdmIZ+RkezhEqaxvdLN27ly36g6cOtKugkL/bVHzjaoBeyPhDqI//pk19u3bjDQ7xe7GtQZgn3S4D+zxHqTiHTU4egAIXqgelQWF15WbSa/2ULALKAqvgJwQ/YL6qQiqtG9BbVMgk7pkoVKSX1cetzNF6CNbqCQ598NjiE7noqAAKddVdT1lKbydvzGwkW23bY6Gm3YUKo0vLMPC7Pvuyrqme3O1zGCvDzHIYAsLbK0tSzS90sSD5w/MeWx/ja4agDtbYiVmpGKlEHekfVsIyWA01X6GKHYuVLv9GR2iuUy3zzG0bcx54a90hObdnJTa4FcUGyBo4LUeXZltUgzpGwLza0erkGhCw+4B7aAC29YlykajZ043Rk7vxfrmAR8Q8fZLjEzrQiDGboAAAbx+/nn5KH6hzYzOpKb4DAeElNa5gcxWrmYb8fAYqs1hH6zgROprWTcSndMcjy4SFa8ohIX8VBS1ZzVB9ZpTyc3yOvCr/W46quTtTmeDlfS+LyciDTwqytoxpoV9qH4aGvflK3rF2Ac9Np9+fi4T9Rkag/YIWJ9+/3T6lUYw/pdac/wlS2WbYzGwBBM1qTSZk2bIjjv6xLmS8ot+gDT4Ii7cUJ4OSB2GowYEodFVn1MeoX3zqt3CIDNcA3DNMRSNSWYZ6C4Ps9/ugpXs2OHr6u1OjFxnqMbFbIxsxMHzzesGzG/+6w00fZq3hnwpCEGgcLjs1odJBUKpeSpIQP4D+KC8N8TWtyouk2ZrkF/K+pHukoypr6XHXnAdeQAvr8PaJ32wgKBRp+gv14Y2eebDb8x3CbtjM/RMP2k/qs2OTLAslFwuG0WXEw6TAaR8Fms+nWWitcdrUli+E5VphRyVD9L3dUEExhrsVzU8rjQ+7KTomn25AhNVwLxZzgf8RkVPR5v4PUbCsclMbrxHFF9soltcJbJIbYbOb9LNxgwxniYha0GVX7J9n34dBOhQzMuIvO9cdBXzhbbPB0eaQql+nY8iIgHE5YE5bswonxBDuCLltLT2APo4aSCx4pGsNWgwA/1LtnznJHlRnGFg43WDpj/aB55Sjb7iHPnm28Xp9EHialYQfzaYhcu1Kz2mK41cQfFuZyYT8Eq9uwwMstp0nkhQ0UagINefjU3r+fTKAoKsbxTyftSh00VWy4S4Qqfm++yoEoRg3bSedBONyE/wLAb1KtWjnllXu/tKCgDE9Xmou992AGUBOs7jUr44K5DEPsn7+rc+LHA+yZkMAgXbzTOw9sAc3HSuJxh16wv5pQhd6ktOXx4+IqeCj4RNIJ8ku1phU8vfOcCBplHA4tE4oIvh+VD2Ec3zc6ccy9Ci6PRPUGkcdqhx13/msWaWD/zWLNN8XjHtdjjJ39z9KatkYUAgGq/Zw2UpcHCpy4pHaJ7wNv83BL2JYvBnvLtPJRY31MmWr+9d+tiv7gt6En34Z32t3I6/8X9dNRHLwWZavIZsA2fu3t6Eu2Amqws3BwEhLyA7oB5Piwk7veQCluBXl3wtC/xKSoAId+LhFTFsqZKeOUMnm0VaHUYC+bgWG7JNyKZCCg8vaXjrOwxgMA4z8wmM/X1tjCm8icJGQYCfQYLPexELcARE07sBtFizIH0VrbCSL6O31i0wEH9WXnyUIU2XmeHEErTJd7zSfANPe4nQ0S+lH8XrX1fOBGOh2jCEY+xguidn7+0BgNJvc30aXbNnVMguUEpOrKbaeOizT8e/seOe2XPe9BbcS0QumROv/euG/w9ik/ZPGWKeeNSoEqsqjJW+01n4JiZrWhvXLJQPBL6Pg2JX6qbSvVKv71UWtnHVjzvpbQjlQA5bIG+8lX5gePgjfKLKBX+TaVrUQ+7grO0wtkBVX8cpH1xpSTF20wI4TsaS/Fu33bpPAR9yyTwMDxiUJBOSoFbg81D5Ybi9tS5i6D2RyKIlDFUTyLpML5Q030Av9MVAN9rAoUhFa3NppgXfLggH4QCslratGQMdXmKQFW2D6T7sfuBZh3up5fu+N0DARiYj445510QMj3cAZmvYh6TvtkSxIR8xp19M+wR/2PW570tPw1Rrww3zUgwYJcw14jPCbHwiGqHNVOK6hCmbvHsYQT0XpyDCoNlpHh0Z39/L2T4974CDD0U8h5mH/KnuBnJupVZX1Cf5m1dvHm52fiMzT2RuIa61IQxu5ZFxIaXnb2VbHIf1xO/0PoJ8u0MwEjSp6TmIUw7Nv/9XDVxm600KpqBaLOtndDh6FKqkONjCuSXY4MaexVcEU3+Hbu4yV8lrwu+VU9g8xVdbP1hdl2+QRTP6aErsa7sDkUFZKN6wl8vTyxQxC0zaK3ez/62uJ9FN89TF6k88HTM7/cLh0QXeECHvT7l2YyPiWp8pCqgcJHOTXmfl3TJELc5prZUR+mauCc0hf4EYT3BddJuj3Ux0ayyO/5aPiv6WLj+TuPfgcICNKH8RjqEba2R6Qtbq2T326ZhkLkb9DXgukpl8Di6Ez+GH8DDbtJ5NIk+rvSutjG0Yv/cRyjvfhBR9pqFKi6X4+dLXv/3empQUlAsNRhVAm2BDgh+VrpVqZnl5p3gYUuDQq+w+xPGcpXd561Ti1AMQ25deHnBP/CNPT/oUf6dFBXaFOLWnD0n/yvCVskrCiq0xeqO6wZ6EuOQtMxvDzNmXPYoCkjedQNKtMNqJlW3yDqWfOSEUwi62osn70cvT7f6o+1YqU4tp+cQmYd2t8jo6R3TsRA2chIBba2vjvN9Rc3SPecAKGnnbLb/wGVz8DkVFQ11qS4LTCTKa6MOmmPmY7qNZaJethGRYexf7Oc8SC+l71mh7kwMGqjgNNXaRRb35PEaFXef+H9ne2WpugIx6LnLJP2GraNS2f/nYrQzSkhK7SgRm44ttWQoB79QfSq82f/mStua9voIsYhQUW7dLQF9hKob2gnvNDLKK36mkyVAa13ttPVmZXoVIbcOe5uYFiC16r+x7PuRmlG9rl7idurob+SiK/crq9D+uWeqBsK5qIFPfejx/m70eR6TGGcxy58N497JhVIWM3JNAAv0re6mxziFSzaLMsSEuU1anAZjyfiy3T5ljwojCOx0lqM9sPcx5b0CJe36eNHSe63Pak2MX2HFIwSi3n1LJ6pMmEysdDftAsrx6UYjWrFQzGBWHuWJcpNfja0+ZgCdE4iqrRCuwVFkY7fqLpIHuON1a0z+/PoMDn/sOVLzfFWsrHDlkOz++3Osfgt9Pbn5zA4yI3+npNxDUHsbh0yAWOAjXf6/Ig40tAFy25ghaEZX5QRPIgMxROhcg5DtgAb9Cz4pvZhzVfvergONKBpqpVO1RIAyBNYKELumwlZDZxY08l2yIuM7Q6wx7qCL3oqPf8avO6jhtRokQfh1hhJeoUWR86rOP2nBxtIsDsYzyZ5DPhtKUchq7JgTgtFuhuMZAeo5u+ocSqY+LzmkUEAB94/sgJ+5b/FYXq7qTUHz3MoWR+GO96iJMWIBPhbzlXVsK3Pa/ZmQEMgI9kN0EZZG4F7OOftx80k5B5X81F17+8Lnxe2Qvx/daAqfYy4hj9nH/qpUSG04eieyM/S2j10ssnP2q6iNmtKLMGjKsRENctdrAHlchT9Oy/e7qjERFcVgr6uGghXRiZa0d79I6A0/gWg2n+bF88wKr95BOEUgGLU7aIVgiV1bIamphlpNOZAWg7uHwKAueqYLRF0gsh82MzQcqsw+oLEDrc7cxCfRv3fA5HKQVup3HMFRexgXP3XeD897nUdyx09OLuujyr3/J0+UaeAEKlXdQg9RXf4H3KulAcOrPOkuKohah58KvXn5zpI2I2JhC9TbeyRc9G9hMfDJTq5bOrErJ+uW/Dw/vW7Pv7OcFW9L+LmlZ8U0BaciRseWrk9ye2mSJS1a3aCPvPo+M9V6Hw17cIoF0cUz4jkTFOiIw+LufFJjVAOBKWzha7yUoSBH8NY4PCuHCzEseSbV8jYyCmkLJGpQ1ObxclMUYiAWNMWyWhaq1wkzZR/CwKzhOtU9UiXZzQkOzziZok6WJ4n12oxf0U5yEG4neJ6LuIVm3QCHwHUxqLzpGcqqUg5xcLMhu8R48Hlv9kcv7npV3wNPTjaY3in9KZ4u1RPBmWi20442kFAh2FUpqChwqhUuvE+PNWBFIQXyy0VgxfUIKuMjPvII0oSODgV6wHUjSaFrv8brYGhyB6+VcVA5tXGkC2jKBhmR2AZNKlCZd0DbtH2t11o19a9KPxFlvYEtOMtxEu7p8/NqP8V7ddk0Uj1IH7eIUCxyy5hNOPfSQI/cm0+BwO4+Cwb0okT90kfHApq+BZq/qfq6NbSkoaQTV5mG0i7JztVRvr5DwKAAFEmHZPULyRNcAQc3xs9SP19hQvYyqCf0VxNG0APJyjGplqObrAXOI7zvr04wLaV1fZ4MyuWdcn3YaNPqkzsHC0dtuJt6J239DpgE2hszpXZhvWH8ReWcB9POLKdrIaqp5P5BjQLlQC8XhGKKOT5A0M/vAQhtU3Z5pcIqiGoZKIC04eudQsGOm7lEg1OEpLLZEMjaQHMbEC+m7sUIdbDsxJuHIiuZIJpC7pcHZia2vWFNzDHe5xgtomz0ZIbzj6MS0hEDcgcf/vbRft8XxI9pllusH2pnmi4AAAAAAA=';
+
+  const DEFAULT_HOTKEYS = {
+    modifiers: ['home', 'select'],
+    back_short_max_ms: 600,
+    modifier_tap_hold_ms: 150,
+    pause_menu: { kind: 'short_press', button: 'back' },
+    exit_game: { kind: 'long_press', button: 'back', hold_ms: 700 },
+    suspend_home: { kind: 'short_press', button: 'home' },
+    quick_save: { kind: 'modifier_combo', key: 'r1' },
+    quick_load: { kind: 'modifier_combo', key: 'l1' },
+    slot_prev: { kind: 'modifier_combo', key: 'left' },
+    slot_next: { kind: 'modifier_combo', key: 'right' },
+    aspect_cycle: { kind: 'modifier_combo', key: 'up' },
+    fast_forward_hold: { kind: 'hold', button: 'r2' },
+    fast_forward: { kind: 'double_tap', button: 'r2', window_ms: 320 },
+    rewind: { kind: 'hold', button: 'l2' },
+    open_guide: { kind: 'modifier_combo', key: 'x' },
+    toggle_fps: { kind: 'modifier_combo', key: 'y' },
+    shader_panel: { kind: 'modifier_combo', key: 'a' },
+    screenshot: { kind: 'modifier_combo', key: 'down' }
+  };
+
+  const PRESETS = {
+    fluxos: {
+      name: 'FluxOS 默认',
+      desc: 'Pocket AIS 原生人体工学：BACK 暂停/长按退出、L2 回溯、R2 快进',
+      config: DEFAULT_HOTKEYS
+    },
+    retroarch: {
+      name: 'RetroArch 习惯',
+      desc: 'SELECT 单引导键：SELECT+X 菜单、SELECT+START 退出、SELECT+R1/L1 存档读档',
+      config: {
+        modifiers: ['select'],
+        back_short_max_ms: 600,
+        modifier_tap_hold_ms: 160,
+        pause_menu: { kind: 'modifier_combo', key: 'x' },
+        exit_game: { kind: 'modifier_combo', key: 'start' },
+        suspend_home: { kind: 'short_press', button: 'home' },
+        quick_save: { kind: 'modifier_combo', key: 'r1' },
+        quick_load: { kind: 'modifier_combo', key: 'l1' },
+        slot_prev: { kind: 'modifier_combo', key: 'left' },
+        slot_next: { kind: 'modifier_combo', key: 'right' },
+        aspect_cycle: { kind: 'modifier_combo', key: 'up' },
+        fast_forward_hold: { kind: 'modifier_combo', key: 'r2' },
+        fast_forward: { kind: 'disabled' },
+        rewind: { kind: 'modifier_combo', key: 'l2' },
+        open_guide: { kind: 'modifier_combo', key: 'b' },
+        toggle_fps: { kind: 'modifier_combo', key: 'y' },
+        shader_panel: { kind: 'modifier_combo', key: 'a' },
+        screenshot: { kind: 'modifier_combo', key: 'down' }
+      }
+    },
+    safe: {
+      name: '精简防误触',
+      desc: '取消单键快进/回溯与双击，全部功能收拢至引导键组合，适合动作/格斗游戏',
+      config: {
+        modifiers: ['home', 'select'],
+        back_short_max_ms: 450,
+        modifier_tap_hold_ms: 200,
+        pause_menu: { kind: 'short_press', button: 'back' },
+        exit_game: { kind: 'long_press', button: 'back', hold_ms: 900 },
+        suspend_home: { kind: 'short_press', button: 'home' },
+        quick_save: { kind: 'modifier_combo', key: 'r1' },
+        quick_load: { kind: 'modifier_combo', key: 'l1' },
+        slot_prev: { kind: 'modifier_combo', key: 'left' },
+        slot_next: { kind: 'modifier_combo', key: 'right' },
+        aspect_cycle: { kind: 'modifier_combo', key: 'up' },
+        fast_forward_hold: { kind: 'modifier_combo', key: 'r2' },
+        fast_forward: { kind: 'disabled' },
+        rewind: { kind: 'modifier_combo', key: 'l2' },
+        open_guide: { kind: 'modifier_combo', key: 'x' },
+        toggle_fps: { kind: 'modifier_combo', key: 'y' },
+        shader_panel: { kind: 'modifier_combo', key: 'a' },
+        screenshot: { kind: 'modifier_combo', key: 'down' }
+      }
+    }
+  };
+
+  const GROUPS = [
+    {
+      id: 'sys',
+      title: '系统与菜单',
+      items: [
+        ['pause_menu', '暂停菜单', '呼出游戏内设置与快捷功能面板'],
+        ['exit_game', '退出游戏', '自动保存进度并返回 FluxOS 主界面'],
+        ['suspend_home', 'HOME 挂起', '秒回主界面并保持当前游戏后台驻留']
+      ]
+    },
+    {
+      id: 'save',
+      title: '存档与槽位',
+      items: [
+        ['quick_save', '即时存档', '将当前画面与内存写入当前槽位'],
+        ['quick_load', '即时读档', '立刻恢复当前槽位的即时存档'],
+        ['slot_prev', '上一槽位', '切换至前一个即时存档编号'],
+        ['slot_next', '下一槽位', '切换至下一个即时存档编号']
+      ]
+    },
+    {
+      id: 'speed',
+      title: '速度与画面',
+      items: [
+        ['fast_forward_hold', '按住快进', '按住期间以设定倍率加速，松手恢复'],
+        ['fast_forward', '锁定快进', '开关式快进锁定，适合刷级与过场'],
+        ['rewind', '实时回溯', '按住即可时光倒流（2D 机种默认开启）'],
+        ['aspect_cycle', '画面比例', '循环切换点对点 / 4:3 / 全屏等比例'],
+        ['shader_panel', '实时画面预览', '呼出滤镜、网格与色彩实时对比面板']
+      ]
+    },
+    {
+      id: 'util',
+      title: '截图与辅助',
+      items: [
+        ['screenshot', '游戏内截图', '保存当前游戏原生帧 PNG 至 Screenshots 目录'],
+        ['open_guide', '打开攻略', '悬浮阅读同目录 TXT / EPUB 游戏攻略'],
+        ['toggle_fps', '切换 FPS', '显示或隐藏左上角帧率与性能悬浮条']
+      ]
+    }
+  ];
+
+  const ACTION_META = {};
+  GROUPS.forEach(g => g.items.forEach(([k, label, desc]) => { ACTION_META[k] = { key: k, label, desc, group: g.title }; }));
+
+  const KIND_OPTIONS = [
+    ['modifier_combo', '修饰键组合'],
+    ['hold', '按住触发'],
+    ['double_tap', '双击触发'],
+    ['short_press', '短按'],
+    ['long_press', '长按'],
+    ['combo', '指定组合'],
+    ['disabled', '禁用']
+  ];
+
+  const BUTTON_BANKS = [
+    ['肩键', ['l1', 'r1', 'l2', 'r2']],
+    ['功能', ['home', 'back', 'select', 'start']],
+    ['动作', ['a', 'b', 'x', 'y']],
+    ['方向', ['up', 'down', 'left', 'right']],
+    ['摇杆', ['l3', 'r3']]
+  ];
+
+  const MOD_CANDIDATES = ['home', 'select', 'back', 'start', 'l1', 'r1', 'l2', 'r2'];
+
+  let hksDraft = null;
+  let hksSavedJson = '';
+  let hksSelectedPadBtn = null;
+  let hksHoveredPadBtn = null;
+  let hksHoveredActionKey = null;
+  let hksHoverBtns = new Set();
+  let hksEditKey = null;
+  let hksEditDraft = null;
+  let hksCapturing = false;
+  let hksCapLeftSec = 5.0;
+  let hksCapTimer = null;
+
+  function clone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function normHotkeys(hk) {
+    const out = clone(DEFAULT_HOTKEYS);
+    if (!hk || typeof hk !== 'object') return out;
+    if (Array.isArray(hk.modifiers)) out.modifiers = hk.modifiers.slice();
+    if (typeof hk.back_short_max_ms === 'number') out.back_short_max_ms = hk.back_short_max_ms;
+    if (typeof hk.modifier_tap_hold_ms === 'number') out.modifier_tap_hold_ms = hk.modifier_tap_hold_ms;
+    Object.keys(ACTION_META).forEach(k => {
+      if (hk[k] && typeof hk[k] === 'object') out[k] = clone(hk[k]);
+    });
+    return out;
+  }
+
+  function btnLabel(b) {
+    const map = { up: '▲', down: '▼', left: '◀', right: '▶', select: 'SE', start: 'ST', home: 'HOME', back: 'BACK' };
+    return map[b] || String(b || '').toUpperCase();
+  }
+
+  function triggerText(tr) {
+    if (!tr || tr.kind === 'disabled') return '已禁用';
+    if (tr.kind === 'modifier_combo') return `MOD + ${btnLabel(tr.key)}`;
+    if (tr.kind === 'combo') return `${btnLabel(tr.modifier)} + ${btnLabel(tr.key)}`;
+    if (tr.kind === 'short_press') return `短按 ${btnLabel(tr.button)}`;
+    if (tr.kind === 'long_press') return `长按 ${tr.hold_ms || 700}ms · ${btnLabel(tr.button)}`;
+    if (tr.kind === 'hold') return `按住 ${btnLabel(tr.button)}`;
+    if (tr.kind === 'double_tap') return `双击 ${tr.window_ms || 320}ms · ${btnLabel(tr.button)}`;
+    return '未配置';
+  }
+
+  function triggerButtons(tr) {
+    if (!tr || tr.kind === 'disabled') return [];
+    if (tr.kind === 'modifier_combo') return [tr.key].filter(Boolean);
+    if (tr.kind === 'combo') return [tr.modifier, tr.key].filter(Boolean);
+    return [tr.button].filter(Boolean);
+  }
+
+  function triggerSignature(tr) {
+    if (!tr || tr.kind === 'disabled') return null;
+    if (tr.kind === 'modifier_combo') return `mod+${tr.key || ''}`;
+    if (tr.kind === 'combo') return `combo:${tr.modifier || ''}+${tr.key || ''}`;
+    if (tr.kind === 'short_press') return `short:${tr.button || ''}`;
+    if (tr.kind === 'long_press') return `long:${tr.button || ''}`;
+    if (tr.kind === 'hold') return `hold:${tr.button || ''}`;
+    if (tr.kind === 'double_tap') return `dbl:${tr.button || ''}`;
+    return null;
+  }
+
+  function triggersConflict(a, b, modifiers) {
+    const sa = triggerSignature(a);
+    const sb = triggerSignature(b);
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    const mods = new Set(modifiers || []);
+    if (a.kind === 'modifier_combo' && b.kind === 'combo' && a.key === b.key && mods.has(b.modifier)) return true;
+    if (b.kind === 'modifier_combo' && a.kind === 'combo' && a.key === b.key && mods.has(a.modifier)) return true;
+    return false;
+  }
+
+  function findConflicts(hk) {
+    const map = {};
+    const keys = Object.keys(ACTION_META);
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) {
+        const ka = keys[i], kb = keys[j];
+        if (triggersConflict(hk[ka], hk[kb], hk.modifiers)) {
+          (map[ka] = map[ka] || []).push(kb);
+          (map[kb] = map[kb] || []).push(ka);
+        }
+      }
+    }
+    return map;
+  }
+
+  function activePresetName() {
+    if (!hksDraft) return 'FluxOS 默认';
+    const cur = JSON.stringify(hksDraft);
+    for (const pid of Object.keys(PRESETS)) {
+      if (JSON.stringify(normHotkeys(PRESETS[pid].config)) === cur) return PRESETS[pid].name;
+    }
+    return '自定义方案';
+  }
+
+  function isSameTrigger(a, b) {
+    return JSON.stringify(a || { kind: 'disabled' }) === JSON.stringify(b || { kind: 'disabled' });
+  }
+
+  function renderKeycapsHtml(tr) {
+    if (!tr || tr.kind === 'disabled') {
+      return '<span class="hks-cap off">已禁用</span>';
+    }
+    if (tr.kind === 'modifier_combo') {
+      return `<span class="hks-cap mod">MOD</span><span class="hks-plus">+</span><span class="hks-cap">${esc(btnLabel(tr.key))}</span>`;
+    }
+    if (tr.kind === 'combo') {
+      return `<span class="hks-cap mod">${esc(btnLabel(tr.modifier))}</span><span class="hks-plus">+</span><span class="hks-cap">${esc(btnLabel(tr.key))}</span>`;
+    }
+    if (tr.kind === 'short_press') {
+      return `<span class="hks-cap tag">短按</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    if (tr.kind === 'long_press') {
+      return `<span class="hks-cap tag">长按 ${esc(tr.hold_ms || 700)}ms</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    if (tr.kind === 'hold') {
+      return `<span class="hks-cap tag">按住</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    if (tr.kind === 'double_tap') {
+      return `<span class="hks-cap tag">双击 ${esc(tr.window_ms || 320)}ms</span><span class="hks-cap">${esc(btnLabel(tr.button))}</span>`;
+    }
+    return '<span class="hks-cap off">未配置</span>';
+  }
+
+  function buildControllerSvg() {
+    return `
+<svg class="hks-svg" id="hks-pad-svg" viewBox="0 0 680 506" aria-label="Pocket AIS 双视图实机交互按键图">
+  <defs>
+    <clipPath id="hks-lcd-clip">
+      <rect x="176" y="213" width="328" height="246" rx="4"/>
+    </clipPath>
+    <radialGradient id="hks-lcd-bg" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#0a203b"/>
+      <stop offset="62%" stop-color="#040d19"/>
+      <stop offset="100%" stop-color="#010409"/>
+    </radialGradient>
+    <filter id="hks-blue-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <image x="0" y="0" width="680" height="506" href="${POCKET_AIS_DUAL_WEBP}" preserveAspectRatio="xMidYMid meet"/>
+  <!-- Live FluxOS 4:3 Screen HUD -->
+  <g id="hks-screen-hud" clip-path="url(#hks-lcd-clip)"></g>
+  <!-- Top View: Triggers L2/R2 & Bumpers L1/R1 -->
+  <g class="pad-btn" data-btn="l2" onclick="hksOnPadClick('l2')" onmouseenter="hksPadHover('l2')" onmouseleave="hksPadHover(null)">
+    <title>L2 霍尔扳机</title>
+    <rect class="btn-shape" x="46" y="38" width="128" height="46" rx="14"/>
+  </g>
+  <g class="pad-btn" data-btn="l1" onclick="hksOnPadClick('l1')" onmouseenter="hksPadHover('l1')" onmouseleave="hksPadHover(null)">
+    <title>L1 肩键</title>
+    <rect class="btn-shape" x="46" y="88" width="128" height="30" rx="8"/>
+  </g>
+  <g class="pad-btn" data-btn="r2" onclick="hksOnPadClick('r2')" onmouseenter="hksPadHover('r2')" onmouseleave="hksPadHover(null)">
+    <title>R2 霍尔扳机</title>
+    <rect class="btn-shape" x="506" y="38" width="128" height="46" rx="14"/>
+  </g>
+  <g class="pad-btn" data-btn="r1" onclick="hksOnPadClick('r1')" onmouseenter="hksPadHover('r1')" onmouseleave="hksPadHover(null)">
+    <title>R1 肩键</title>
+    <rect class="btn-shape" x="506" y="88" width="128" height="30" rx="8"/>
+  </g>
+  <!-- Front View Left: L3 Stick, Circular D-Pad, BACK & HOME -->
+  <g class="pad-btn" data-btn="l3" onclick="hksOnPadClick('l3')" onmouseenter="hksPadHover('l3')" onmouseleave="hksPadHover(null)">
+    <title>L3 左摇杆按压</title>
+    <circle class="btn-shape" cx="110" cy="278" r="36"/>
+  </g>
+  <g class="pad-btn" data-btn="up" onclick="hksOnPadClick('up')" onmouseenter="hksPadHover('up')" onmouseleave="hksPadHover(null)">
+    <title>十字键 上</title>
+    <rect class="btn-shape" x="95" y="331" width="28" height="24" rx="8"/>
+  </g>
+  <g class="pad-btn" data-btn="down" onclick="hksOnPadClick('down')" onmouseenter="hksPadHover('down')" onmouseleave="hksPadHover(null)">
+    <title>十字键 下</title>
+    <rect class="btn-shape" x="95" y="393" width="28" height="24" rx="8"/>
+  </g>
+  <g class="pad-btn" data-btn="left" onclick="hksOnPadClick('left')" onmouseenter="hksPadHover('left')" onmouseleave="hksPadHover(null)">
+    <title>十字键 左</title>
+    <rect class="btn-shape" x="65" y="360" width="24" height="28" rx="8"/>
+  </g>
+  <g class="pad-btn" data-btn="right" onclick="hksOnPadClick('right')" onmouseenter="hksPadHover('right')" onmouseleave="hksPadHover(null)">
+    <title>十字键 右</title>
+    <rect class="btn-shape" x="129" y="360" width="24" height="28" rx="8"/>
+  </g>
+  <g class="pad-btn" data-btn="back" onclick="hksOnPadClick('back')" onmouseenter="hksPadHover('back')" onmouseleave="hksPadHover(null)">
+    <title>BACK 返回键</title>
+    <rect class="btn-shape" x="84" y="432" width="34" height="22" rx="7"/>
+  </g>
+  <g class="pad-btn" data-btn="home" onclick="hksOnPadClick('home')" onmouseenter="hksPadHover('home')" onmouseleave="hksPadHover(null)">
+    <title>HOME 主页键</title>
+    <rect class="btn-shape" x="120" y="432" width="34" height="22" rx="7"/>
+  </g>
+  <!-- Front View Right: X/Y/A/B, R3 Stick, SE (SELECT) & ST (START) -->
+  <g class="pad-btn" data-btn="x" onclick="hksOnPadClick('x')" onmouseenter="hksPadHover('x')" onmouseleave="hksPadHover(null)">
+    <title>X 键</title>
+    <circle class="btn-shape" cx="571" cy="245" r="16"/>
+  </g>
+  <g class="pad-btn" data-btn="y" onclick="hksOnPadClick('y')" onmouseenter="hksPadHover('y')" onmouseleave="hksPadHover(null)">
+    <title>Y 键</title>
+    <circle class="btn-shape" cx="540" cy="276" r="16"/>
+  </g>
+  <g class="pad-btn" data-btn="a" onclick="hksOnPadClick('a')" onmouseenter="hksPadHover('a')" onmouseleave="hksPadHover(null)">
+    <title>A 键</title>
+    <circle class="btn-shape" cx="602" cy="276" r="16"/>
+  </g>
+  <g class="pad-btn" data-btn="b" onclick="hksOnPadClick('b')" onmouseenter="hksPadHover('b')" onmouseleave="hksPadHover(null)">
+    <title>B 键</title>
+    <circle class="btn-shape" cx="571" cy="307" r="16"/>
+  </g>
+  <g class="pad-btn" data-btn="r3" onclick="hksOnPadClick('r3')" onmouseenter="hksPadHover('r3')" onmouseleave="hksPadHover(null)">
+    <title>R3 右摇杆按压</title>
+    <circle class="btn-shape" cx="570" cy="374" r="36"/>
+  </g>
+  <g class="pad-btn" data-btn="select" onclick="hksOnPadClick('select')" onmouseenter="hksPadHover('select')" onmouseleave="hksPadHover(null)">
+    <title>SE (SELECT)</title>
+    <circle class="btn-shape" cx="544" cy="443" r="16"/>
+  </g>
+  <g class="pad-btn" data-btn="start" onclick="hksOnPadClick('start')" onmouseenter="hksPadHover('start')" onmouseleave="hksPadHover(null)">
+    <title>ST (START)</title>
+    <circle class="btn-shape" cx="588" cy="443" r="16"/>
+  </g>
+</svg>`;
+  }
+
+  function renderScreenHud() {
+    const hud = document.getElementById('hks-screen-hud');
+    if (!hud) return;
+    const baseBg = `
+      <rect x="176" y="213" width="328" height="246" fill="url(#hks-lcd-bg)"/>
+      <line x1="190" y1="240" x2="490" y2="240" stroke="rgba(148,163,184,0.14)" stroke-width="1"/>
+      <text x="192" y="231" font-size="10.5" font-weight="700" fill="#94a3b8" font-family="var(--font-sans)">FluxOS</text>
+      <text x="488" y="231" text-anchor="end" font-size="10" fill="#64748b" font-family="var(--font-mono)">POCKET AIS</text>`;
+
+    // 1. Live Capture Mode
+    if (hksCapturing) {
+      const targetName = (hksEditKey && ACTION_META[hksEditKey]) ? ACTION_META[hksEditKey].label : '热键录入';
+      hud.innerHTML = `${baseBg}
+        <circle class="hks-hud-pulse" cx="340" cy="312" r="28" fill="none" stroke="#38bdf8" stroke-width="2.5"/>
+        <circle cx="340" cy="312" r="12" fill="#38bdf8" filter="url(#hks-blue-glow)"/>
+        <text x="340" y="366" text-anchor="middle" font-size="17" font-weight="700" fill="#f8fafc" font-family="var(--font-sans)">请在掌机上按键…</text>
+        <text x="340" y="394" text-anchor="middle" font-size="22" font-weight="800" fill="#38bdf8" font-family="var(--font-mono)">${hksCapLeftSec.toFixed(1)}s</text>
+        <text x="340" y="424" text-anchor="middle" font-size="11.5" fill="#94a3b8" font-family="var(--font-sans)">正在录入：${esc(targetName)}</text>`;
+      return;
+    }
+
+    const conflicts = hksDraft ? findConflicts(hksDraft) : {};
+
+    // 2. Hovered Action Row Mode
+    if (hksHoveredActionKey && hksDraft && ACTION_META[hksHoveredActionKey]) {
+      const meta = ACTION_META[hksHoveredActionKey];
+      const tr = hksDraft[hksHoveredActionKey];
+      const hasCf = !!(conflicts[hksHoveredActionKey] && conflicts[hksHoveredActionKey].length);
+      hud.innerHTML = `${baseBg}
+        <text x="340" y="274" text-anchor="middle" font-size="11.5" fill="#7dd3fc" font-family="var(--font-sans)">${esc(meta.group)}</text>
+        <text x="340" y="314" text-anchor="middle" font-size="24" font-weight="800" fill="#f8fafc" font-family="var(--font-sans)">${esc(meta.label)}</text>
+        <rect x="228" y="332" width="224" height="34" rx="17" fill="${hasCf ? 'rgba(245,158,11,0.18)' : 'rgba(56,189,248,0.16)'}" stroke="${hasCf ? '#f59e0b' : '#38bdf8'}" stroke-width="1.4"/>
+        <text x="340" y="354" text-anchor="middle" font-size="14.5" font-weight="700" fill="${hasCf ? '#fbbf24' : '#e0f2fe'}" font-family="var(--font-mono)">${esc(triggerText(tr))}</text>
+        <text x="340" y="394" text-anchor="middle" font-size="11.5" fill="${hasCf ? '#fbbf24' : '#94a3b8'}" font-family="var(--font-sans)">${hasCf ? '⚠ 与其他热键触发方式重叠' : esc(meta.desc.slice(0, 22))}</text>`;
+      return;
+    }
+
+    // 3. Hovered or Selected Hardware Button Mode
+    const focusBtn = hksHoveredPadBtn || hksSelectedPadBtn;
+    if (focusBtn && hksDraft) {
+      const isMod = (hksDraft.modifiers || []).includes(focusBtn);
+      const matched = Object.keys(ACTION_META).filter(k => {
+        const tr = hksDraft[k];
+        return tr && tr.kind !== 'disabled' && triggerButtons(tr).includes(focusBtn);
+      });
+      const shown = matched.slice(0, 4);
+      const listSvg = shown.length
+        ? shown.map((k, idx) => {
+            const y = 324 + idx * 28;
+            const hasCf = !!(conflicts[k] && conflicts[k].length);
+            return `
+              <rect x="196" y="${y - 16}" width="288" height="22" rx="6" fill="${hasCf ? 'rgba(245,158,11,0.16)' : 'rgba(15,23,42,0.72)'}" stroke="${hasCf ? 'rgba(245,158,11,0.55)' : 'rgba(148,163,184,0.18)'}" stroke-width="1"/>
+              <text x="206" y="${y - 1}" font-size="12" font-weight="650" fill="#f1f5f9" font-family="var(--font-sans)">${esc(ACTION_META[k].label)}</text>
+              <text x="474" y="${y - 1}" text-anchor="end" font-size="11" font-weight="700" fill="${hasCf ? '#fbbf24' : '#38bdf8'}" font-family="var(--font-mono)">${esc(triggerText(hksDraft[k]))}</text>`;
+          }).join('')
+        : `<text x="340" y="356" text-anchor="middle" font-size="13" fill="#64748b" font-family="var(--font-sans)">${isMod ? '作为共享修饰键配合其他按键触发' : '当前未绑定直接动作'}</text>`;
+      hud.innerHTML = `${baseBg}
+        <rect x="278" y="254" width="124" height="30" rx="15" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.5"/>
+        <text x="340" y="274" text-anchor="middle" font-size="14" font-weight="800" fill="#f8fafc" font-family="var(--font-mono)">${esc(btnLabel(focusBtn))}${isMod ? ' · MOD' : ''}</text>
+        ${listSvg}
+        ${matched.length > 4 ? `<text x="340" y="446" text-anchor="middle" font-size="10.5" fill="#64748b" font-family="var(--font-sans)">另有 ${matched.length - 4} 项绑定，详见下方</text>` : ''}`;
+      return;
+    }
+
+    // 4. Idle Standby: FluxOS Bootlogo-Blue Wordmark
+    const conflictCount = Object.keys(conflicts).length;
+    const presetLabel = activePresetName();
+    const activeCount = hksDraft
+      ? Object.keys(ACTION_META).filter(k => hksDraft[k] && hksDraft[k].kind !== 'disabled').length
+      : Object.keys(ACTION_META).length;
+    hud.innerHTML = `${baseBg}
+      <text x="340" y="330" text-anchor="middle" font-size="44" font-weight="800" letter-spacing="-1.2" font-family="var(--font-sans)">
+        <tspan fill="#f1f5f9">Flux</tspan><tspan fill="#38bdf8" filter="url(#hks-blue-glow)">OS</tspan>
+      </text>
+      <text x="340" y="358" text-anchor="middle" font-size="11.5" font-weight="600" letter-spacing="3.2" fill="#7dd3fc" opacity="0.88" font-family="var(--font-mono)">HOTKEY STUDIO</text>
+      <rect x="220" y="388" width="240" height="30" rx="15" fill="${conflictCount ? 'rgba(245,158,11,0.16)' : 'rgba(56,189,248,0.12)'}" stroke="${conflictCount ? 'rgba(245,158,11,0.65)' : 'rgba(56,189,248,0.36)'}" stroke-width="1.2"/>
+      <text x="340" y="407" text-anchor="middle" font-size="12" font-weight="650" fill="${conflictCount ? '#fbbf24' : '#bae6fd'}" font-family="var(--font-sans)">${conflictCount ? `⚠ 存在 ${conflictCount} 项热键冲突` : `${esc(presetLabel)} · ${activeCount}/${Object.keys(ACTION_META).length} 已启用`}</text>`;
+  }
+
+  function ensureStudioMount() {
+    const pane = document.getElementById('sub-app-hotkeys');
+    if (!pane || pane.dataset.studioMounted === '1') return;
+    pane.dataset.studioMounted = '1';
+    const prevDpad = document.getElementById('hw-dpad')?.value || 'off';
+    const prevTrig = document.getElementById('hw-trigger-digital')?.value || 'false';
+    pane.innerHTML = `
+<div class="hks-shell" id="hotkey-studio">
+  <div class="hks-topbar">
+    <div class="hks-preset-row">
+      <span style="font-size:12px;color:var(--text-muted);font-weight:600">预设方案：</span>
+      <button type="button" class="hks-preset-btn" data-preset="fluxos" onclick="hksApplyPreset('fluxos')">FluxOS 默认</button>
+      <button type="button" class="hks-preset-btn" data-preset="retroarch" onclick="hksApplyPreset('retroarch')">RetroArch 习惯</button>
+      <button type="button" class="hks-preset-btn" data-preset="safe" onclick="hksApplyPreset('safe')">精简防误触</button>
+    </div>
+    <div class="hks-actions-bar">
+      <span class="badge warn" id="hks-dirty-badge" style="display:none">有未保存更改</span>
+      <span class="badge err" id="hks-conflict-badge" style="display:none">0 项冲突</span>
+      <button type="button" class="btn-danger btn-sm" onclick="resetHotkeys()">恢复默认</button>
+      <button type="button" class="btn-primary btn-sm" onclick="saveHotkeys()">保存并热生效</button>
+    </div>
+  </div>
+
+  <div class="hks-grid">
+    <div class="hks-pad-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <div>
+          <div style="font-size:14.5px;font-weight:700">Pocket AIS 双视图实机按键图</div>
+          <div style="font-size:11.5px;color:var(--text-muted)">悬停双向联动 · 屏幕实时 HUD · 点击实体键定位</div>
+        </div>
+        <span class="badge overlay" id="hks-bound-count">15 项</span>
+      </div>
+      <div class="hks-svg-wrap">${buildControllerSvg()}</div>
+      <div class="hks-inspector" id="hks-inspector"></div>
+
+      <div class="hks-mod-bar">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span style="font-size:12.5px;font-weight:650">共享修饰键 (MOD)</span>
+          <span style="font-size:11px;color:var(--text-muted)">可多选，默认 HOME + SE</span>
+        </div>
+        <div class="hks-mod-pills" id="hks-mod-pills"></div>
+      </div>
+
+      <details class="hks-adv">
+        <summary><span>高级时序与硬件微调</span><span style="font-size:11px;color:var(--text-muted)">展开 / 收起 ▾</span></summary>
+        <div class="hks-adv-body">
+          <div>
+            <label>修饰键 Tap-Hold 阈值: <strong id="hk-tap-lbl">150ms</strong></label>
+            <input type="range" id="hk-tap-ms" min="50" max="400" step="10" value="150" oninput="hksOnTimingChange('modifier_tap_hold_ms',this.value,'hk-tap-lbl')">
+          </div>
+          <div>
+            <label>BACK 短按上限: <strong id="hk-back-lbl">600ms</strong></label>
+            <input type="range" id="hk-back-ms" min="250" max="1200" step="50" value="600" oninput="hksOnTimingChange('back_short_max_ms',this.value,'hk-back-lbl')">
+          </div>
+          <div>
+            <label>分体十字键防抖</label>
+            <div class="row" style="gap:8px;flex-wrap:nowrap">
+              <select id="hw-dpad" style="flex:1">
+                <option value="off">关闭 (0ms)</option>
+                <option value="light">轻度 (12ms)</option>
+                <option value="medium">标准 (20ms)</option>
+                <option value="strong">强力 (30ms)</option>
+              </select>
+              <button type="button" class="btn-sm" onclick="saveHardware()">应用</button>
+            </div>
+          </div>
+          <div>
+            <label>霍尔扳机模式 (L2 / R2)</label>
+            <div class="row" style="gap:8px;flex-wrap:nowrap">
+              <select id="hw-trigger-digital" style="flex:1">
+                <option value="false">线性模拟（霍尔全行程）</option>
+                <option value="true">数字扳机（25% 瞬发）</option>
+              </select>
+              <button type="button" class="btn-sm" onclick="saveHardware()">应用</button>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="hks-groups" id="hks-groups"></div>
+  </div>
+</div>`;
+    const dpadEl = document.getElementById('hw-dpad');
+    const trigEl = document.getElementById('hw-trigger-digital');
+    if (dpadEl) dpadEl.value = prevDpad;
+    if (trigEl) trigEl.value = prevTrig;
+    renderScreenHud();
+  }
+
+  function refreshStudioView() {
+    if (!hksDraft) return;
+    const conflicts = findConflicts(hksDraft);
+    const conflictKeys = Object.keys(conflicts);
+
+    const isDirty = JSON.stringify(hksDraft) !== hksSavedJson;
+    const dirtyEl = document.getElementById('hks-dirty-badge');
+    if (dirtyEl) dirtyEl.style.display = isDirty ? 'inline-flex' : 'none';
+    const cfBadge = document.getElementById('hks-conflict-badge');
+    if (cfBadge) {
+      cfBadge.style.display = conflictKeys.length ? 'inline-flex' : 'none';
+      cfBadge.textContent = `${conflictKeys.length} 项存在冲突`;
+    }
+
+    document.querySelectorAll('.hks-preset-btn').forEach(btn => {
+      const pid = btn.dataset.preset;
+      const preset = PRESETS[pid];
+      btn.classList.toggle('active', !!preset && JSON.stringify(normHotkeys(preset.config)) === JSON.stringify(hksDraft));
+    });
+
+    const mods = new Set(hksDraft.modifiers || []);
+    const allModBtns = [...MOD_CANDIDATES];
+    (hksDraft.modifiers || []).forEach(m => { if (!allModBtns.includes(m)) allModBtns.push(m); });
+    const modBox = document.getElementById('hks-mod-pills');
+    if (modBox) {
+      modBox.innerHTML = allModBtns.map(b =>
+        `<button type="button" class="hks-mod-pill ${mods.has(b) ? 'active' : ''}" onclick="hksToggleModifier('${b}')">${esc(btnLabel(b))}</button>`
+      ).join('');
+    }
+
+    const tapEl = document.getElementById('hk-tap-ms');
+    const backEl = document.getElementById('hk-back-ms');
+    if (tapEl) { tapEl.value = hksDraft.modifier_tap_hold_ms || 150; document.getElementById('hk-tap-lbl').textContent = tapEl.value + 'ms'; }
+    if (backEl) { backEl.value = hksDraft.back_short_max_ms || 600; document.getElementById('hk-back-lbl').textContent = backEl.value + 'ms'; }
+
+    const activeCount = Object.keys(ACTION_META).filter(k => hksDraft[k] && hksDraft[k].kind !== 'disabled').length;
+    const bc = document.getElementById('hks-bound-count');
+    if (bc) bc.textContent = `${activeCount} / ${Object.keys(ACTION_META).length} 已启用`;
+
+    const groupsEl = document.getElementById('hks-groups');
+    if (groupsEl) {
+      groupsEl.innerHTML = GROUPS.map(g => {
+        const enabledInGroup = g.items.filter(([k]) => hksDraft[k] && hksDraft[k].kind !== 'disabled').length;
+        const rowsHtml = g.items.map(([key, label, desc]) => {
+          const tr = hksDraft[key] || { kind: 'disabled' };
+          const isCustom = !isSameTrigger(tr, DEFAULT_HOTKEYS[key]);
+          const hasCf = !!(conflicts[key] && conflicts[key].length);
+          const hot = hksSelectedPadBtn && (
+            triggerButtons(tr).includes(hksSelectedPadBtn) ||
+            (tr.kind === 'modifier_combo' && mods.has(hksSelectedPadBtn))
+          );
+          return `<div class="hks-row ${hasCf ? 'is-conflict' : ''} ${hot ? 'is-hot' : ''}" data-action="${key}" onclick="hksOpenModal('${key}')" onmouseenter="hksRowHover('${key}')" onmouseleave="hksRowHover(null)">
+            <div class="hks-row-left">
+              <div class="hks-row-name">${esc(label)}${isCustom ? '<span class="hks-dot-custom" title="已自定义"></span>' : ''}${hasCf ? '<span class="badge warn" style="font-size:10.5px;padding:1px 7px">冲突</span>' : ''}</div>
+              <div class="hks-row-desc">${esc(desc)}</div>
+            </div>
+            <div class="hks-row-right">
+              <div class="hks-keycaps">${renderKeycapsHtml(tr)}</div>
+            </div>
+          </div>`;
+        }).join('');
+        return `<div class="hks-group-card">
+          <div class="hks-group-head">
+            <div class="hks-group-title">${esc(g.title)}</div>
+            <span class="hks-group-count">${enabledInGroup} / ${g.items.length} 启用</span>
+          </div>
+          <div class="hks-rows">${rowsHtml}</div>
+        </div>`;
+      }).join('');
+    }
+
+    syncSvgHighlights(conflicts);
+    renderInspector();
+    renderScreenHud();
+  }
+
+  function syncSvgHighlights(conflicts) {
+    const svg = document.getElementById('hks-pad-svg');
+    if (!svg || !hksDraft) return;
+    const mods = new Set(hksDraft.modifiers || []);
+    const bound = new Set();
+    const conflictBtns = new Set();
+    Object.keys(ACTION_META).forEach(k => {
+      const btns = triggerButtons(hksDraft[k]);
+      btns.forEach(b => bound.add(b));
+      if (conflicts && conflicts[k] && conflicts[k].length) {
+        btns.forEach(b => conflictBtns.add(b));
+      }
+    });
+    svg.querySelectorAll('.pad-btn').forEach(g => {
+      const b = g.dataset.btn;
+      g.classList.toggle('is-mod', mods.has(b));
+      g.classList.toggle('is-bound', bound.has(b));
+      g.classList.toggle('is-conflict', conflictBtns.has(b));
+      g.classList.toggle('is-hot', hksHoverBtns.has(b) || hksSelectedPadBtn === b);
+    });
+  }
+
+  function renderInspector() {
+    const box = document.getElementById('hks-inspector');
+    if (!box || !hksDraft) return;
+    const btn = hksSelectedPadBtn;
+    if (!btn) {
+      box.innerHTML = '<div style="color:var(--text-muted);line-height:1.55">点击上方任意实体按键查看其绑定的全部动作；点击右侧任意动作行即可打开精简改键弹窗或使用「掌机实体按键录入」。</div>';
+      return;
+    }
+    const mods = new Set(hksDraft.modifiers || []);
+    const matched = Object.keys(ACTION_META).filter(k => {
+      const tr = hksDraft[k];
+      if (!tr || tr.kind === 'disabled') return false;
+      return triggerButtons(tr).includes(btn);
+    });
+    const isMod = mods.has(btn);
+    const chips = matched.map(k =>
+      `<button type="button" class="hks-insp-chip" onclick="hksOpenModal('${k}')">${esc(ACTION_META[k].label)} · ${renderKeycapsHtml(hksDraft[k])}</button>`
+    ).join('');
+    box.innerHTML = `
+      <div class="hks-insp-title">
+        <span>实体键 <code style="color:var(--accent)">${esc(btnLabel(btn))}</code>${isMod ? ' <span class="badge overlay" style="font-size:10px">共享修饰键</span>' : ''}</span>
+        <button type="button" class="btn-sm" style="padding:2px 8px;font-size:11px" onclick="hksSelectPadBtn(null)">清除选中</button>
+      </div>
+      <div class="hks-insp-chips">${chips || '<span style="color:var(--text-muted)">当前无直接绑定动作</span>'}</div>`;
+  }
+
+  window.hksRowHover = function (key) {
+    hksHoveredActionKey = key || null;
+    hksHoverBtns = new Set();
+    if (key && hksDraft && hksDraft[key]) {
+      const tr = hksDraft[key];
+      triggerButtons(tr).forEach(b => hksHoverBtns.add(b));
+      if (tr.kind === 'modifier_combo') {
+        (hksDraft.modifiers || []).forEach(m => hksHoverBtns.add(m));
+      }
+    }
+    syncSvgHighlights(hksDraft ? findConflicts(hksDraft) : null);
+    renderScreenHud();
+  };
+
+  window.hksPadHover = function (btn) {
+    hksHoveredPadBtn = btn || null;
+    document.querySelectorAll('#hks-groups .hks-row').forEach(row => {
+      const k = row.dataset.action;
+      if (!btn || !hksDraft || !hksDraft[k]) {
+        const active = hksSelectedPadBtn && triggerButtons(hksDraft[k]).includes(hksSelectedPadBtn);
+        row.classList.toggle('is-hot', !!active);
+        return;
+      }
+      const tr = hksDraft[k];
+      const hit = triggerButtons(tr).includes(btn) ||
+        (tr.kind === 'modifier_combo' && (hksDraft.modifiers || []).includes(btn));
+      row.classList.toggle('is-hot', hit);
+    });
+    renderScreenHud();
+  };
+
+  window.hksSelectPadBtn = function (btn) {
+    hksSelectedPadBtn = btn;
+    refreshStudioView();
+  };
+
+  window.hksOnPadClick = function (btn) {
+    if (hksEditKey && hksEditDraft && hksEditDraft.kind !== 'disabled') {
+      hksPickButton(btn);
+      return;
+    }
+    hksSelectedPadBtn = (hksSelectedPadBtn === btn) ? null : btn;
+    refreshStudioView();
+  };
+
+  window.hksToggleModifier = function (btn) {
+    if (!hksDraft) return;
+    const set = new Set(hksDraft.modifiers || []);
+    if (set.has(btn)) {
+      if (set.size <= 1) {
+        toast('至少保留 1 个共享修饰键');
+        return;
+      }
+      set.delete(btn);
+    } else {
+      set.add(btn);
+    }
+    hksDraft.modifiers = Array.from(set);
+    refreshStudioView();
+  };
+
+  window.hksOnTimingChange = function (field, val, lblId) {
+    if (!hksDraft) return;
+    hksDraft[field] = Number(val);
+    const lbl = document.getElementById(lblId);
+    if (lbl) lbl.textContent = val + 'ms';
+    const dirtyEl = document.getElementById('hks-dirty-badge');
+    if (dirtyEl) dirtyEl.style.display = (JSON.stringify(hksDraft) !== hksSavedJson) ? 'inline-flex' : 'none';
+  };
+
+  window.hksApplyPreset = function (pid) {
+    const preset = PRESETS[pid];
+    if (!preset) return;
+    hksDraft = normHotkeys(preset.config);
+    refreshStudioView();
+    toast(`已套用「${preset.name}」预设，点击「保存并热生效」即可下发到掌机`);
+  };
+
+  // --- Modal Editor ---
+  window.hksOpenModal = function (key) {
+    if (!hksDraft || !ACTION_META[key]) return;
+    hksEditKey = key;
+    hksEditDraft = clone(hksDraft[key] || { kind: 'disabled' });
+    document.getElementById('hks-m-title').textContent = `编辑热键 · ${ACTION_META[key].label}`;
+    document.getElementById('hks-m-sub').textContent = ACTION_META[key].desc;
+    document.getElementById('hks-modal-backdrop').classList.add('open');
+    renderModalBody();
+  };
+
+  window.hksCloseModal = function () {
+    hksEditKey = null;
+    hksEditDraft = null;
+    hksStopCaptureUi();
+    document.getElementById('hks-modal-backdrop').classList.remove('open');
+  };
+
+  function currentDraftButton() {
+    if (!hksEditDraft) return 'r1';
+    if (hksEditDraft.kind === 'modifier_combo' || hksEditDraft.kind === 'combo') return hksEditDraft.key || 'r1';
+    return hksEditDraft.button || 'r1';
+  }
+
+  window.hksSetModalKind = function (kind) {
+    if (!hksEditDraft) return;
+    const prevBtn = currentDraftButton();
+    if (kind === 'modifier_combo') hksEditDraft = { kind, key: prevBtn };
+    else if (kind === 'combo') hksEditDraft = { kind, modifier: (hksDraft.modifiers && hksDraft.modifiers[0]) || 'select', key: prevBtn };
+    else if (kind === 'hold') hksEditDraft = { kind, button: prevBtn };
+    else if (kind === 'short_press') hksEditDraft = { kind, button: prevBtn };
+    else if (kind === 'long_press') hksEditDraft = { kind, button: prevBtn, hold_ms: hksEditDraft.hold_ms || 700 };
+    else if (kind === 'double_tap') hksEditDraft = { kind, button: prevBtn, window_ms: hksEditDraft.window_ms || 320 };
+    else hksEditDraft = { kind: 'disabled' };
+    renderModalBody();
+  };
+
+  window.hksPickButton = function (btn) {
+    if (!hksEditDraft || hksEditDraft.kind === 'disabled') return;
+    if (hksEditDraft.kind === 'modifier_combo' || hksEditDraft.kind === 'combo') hksEditDraft.key = btn;
+    else hksEditDraft.button = btn;
+    renderModalBody();
+  };
+
+  window.hksPickComboMod = function (btn) {
+    if (!hksEditDraft || hksEditDraft.kind !== 'combo') return;
+    hksEditDraft.modifier = btn;
+    renderModalBody();
+  };
+
+  window.hksOnMsChange = function (val) {
+    if (!hksEditDraft) return;
+    const n = Number(val);
+    if (hksEditDraft.kind === 'long_press') hksEditDraft.hold_ms = n;
+    else if (hksEditDraft.kind === 'double_tap') hksEditDraft.window_ms = n;
+    document.getElementById('hks-m-ms-val').textContent = n + ' ms';
+    document.getElementById('hks-m-preview').innerHTML = renderKeycapsHtml(hksEditDraft);
+  };
+
+  window.hksResetSingleAction = function () {
+    if (!hksEditKey) return;
+    hksEditDraft = clone(DEFAULT_HOTKEYS[hksEditKey] || { kind: 'disabled' });
+    renderModalBody();
+  };
+
+  function renderModalBody() {
+    if (!hksEditKey || !hksEditDraft) return;
+    const kind = hksEditDraft.kind || 'disabled';
+    const isDisabled = kind === 'disabled';
+    const curBtn = currentDraftButton();
+
+    document.getElementById('hks-m-kinds').innerHTML = KIND_OPTIONS.map(([k, lbl]) =>
+      `<button type="button" class="${kind === k ? 'active' : ''}" onclick="hksSetModalKind('${k}')">${esc(lbl)}</button>`
+    ).join('');
+
+    document.getElementById('hks-m-capture-wrap').style.display = isDisabled ? 'none' : 'flex';
+    document.getElementById('hks-m-btn-wrap').style.display = isDisabled ? 'none' : 'block';
+    document.getElementById('hks-m-combo-mod-wrap').style.display = (kind === 'combo') ? 'block' : 'none';
+
+    if (kind === 'combo') {
+      document.getElementById('hks-m-combo-mods').innerHTML = MOD_CANDIDATES.map(b =>
+        `<button type="button" class="hks-pick-btn ${hksEditDraft.modifier === b ? 'active' : ''}" onclick="hksPickComboMod('${b}')">${esc(btnLabel(b))}</button>`
+      ).join('');
+    }
+
+    if (!isDisabled) {
+      document.getElementById('hks-m-btn-lbl').textContent =
+        (kind === 'modifier_combo' || kind === 'combo') ? '选择配合修饰键按下的目标键' : '选择触发按键';
+      document.getElementById('hks-m-btn-bank').innerHTML = BUTTON_BANKS.map(([grp, list]) =>
+        `<div class="hks-bank-row"><span class="hks-bank-lbl">${esc(grp)}</span>${list.map(b =>
+          `<button type="button" class="hks-pick-btn ${curBtn === b ? 'active' : ''}" onclick="hksPickButton('${b}')">${esc(btnLabel(b))}</button>`
+        ).join('')}</div>`
+      ).join('');
+    }
+
+    const msWrap = document.getElementById('hks-m-ms-wrap');
+    const msSlider = document.getElementById('hks-m-ms');
+    if (kind === 'long_press') {
+      msWrap.style.display = 'block';
+      document.getElementById('hks-m-ms-title').textContent = '长按触发时长 (hold_ms)';
+      msSlider.min = '250'; msSlider.max = '2000'; msSlider.step = '50';
+      const v = hksEditDraft.hold_ms || 700;
+      msSlider.value = String(v);
+      document.getElementById('hks-m-ms-val').textContent = v + ' ms';
+    } else if (kind === 'double_tap') {
+      msWrap.style.display = 'block';
+      document.getElementById('hks-m-ms-title').textContent = '双击判定窗口 (window_ms)';
+      msSlider.min = '150'; msSlider.max = '600'; msSlider.step = '10';
+      const v = hksEditDraft.window_ms || 320;
+      msSlider.value = String(v);
+      document.getElementById('hks-m-ms-val').textContent = v + ' ms';
+    } else {
+      msWrap.style.display = 'none';
+    }
+
+    const cfBox = document.getElementById('hks-m-conflict-box');
+    const colliding = Object.keys(ACTION_META).filter(k =>
+      k !== hksEditKey && triggersConflict(hksEditDraft, hksDraft[k], hksDraft.modifiers)
+    );
+    if (colliding.length) {
+      const targetKey = colliding[0];
+      const names = colliding.map(k => `「${ACTION_META[k].label}」`).join('、');
+      cfBox.style.display = 'block';
+      cfBox.innerHTML = `
+        <div style="font-weight:650;margin-bottom:6px;color:var(--warn)">⚠ 检测到热键冲突：与 ${esc(names)} 的触发方式重叠</div>
+        <div class="row" style="gap:8px">
+          <button type="button" class="btn-sm btn-primary" onclick="hksResolveConflict('swap','${targetKey}')">一键互换绑定</button>
+          <button type="button" class="btn-sm btn-danger" onclick="hksResolveConflict('override','${targetKey}')">覆盖原绑定（禁用对方）</button>
+        </div>`;
+    } else {
+      cfBox.style.display = 'none';
+      cfBox.innerHTML = '';
+    }
+
+    document.getElementById('hks-m-preview').innerHTML = renderKeycapsHtml(hksEditDraft);
+  }
+
+  window.hksResolveConflict = function (mode, otherKey) {
+    if (!hksEditKey || !hksEditDraft || !hksDraft) return;
+    if (mode === 'swap') {
+      const oldMine = clone(hksDraft[hksEditKey] || { kind: 'disabled' });
+      hksDraft[hksEditKey] = clone(hksEditDraft);
+      hksDraft[otherKey] = oldMine;
+      toast(`已与「${ACTION_META[otherKey].label}」互换绑定`);
+    } else if (mode === 'override') {
+      hksDraft[hksEditKey] = clone(hksEditDraft);
+      Object.keys(ACTION_META).forEach(k => {
+        if (k !== hksEditKey && triggersConflict(hksEditDraft, hksDraft[k], hksDraft.modifiers)) {
+          hksDraft[k] = { kind: 'disabled' };
+        }
+      });
+      toast('已覆盖并禁用原冲突热键');
+    }
+    hksCloseModal();
+    refreshStudioView();
+  };
+
+  window.hksApplyModal = function () {
+    if (!hksEditKey || !hksEditDraft || !hksDraft) return;
+    hksDraft[hksEditKey] = clone(hksEditDraft);
+    hksCloseModal();
+    refreshStudioView();
+  };
+
+  function hksStopCaptureUi() {
+    hksCapturing = false;
+    if (hksCapTimer) { clearInterval(hksCapTimer); hksCapTimer = null; }
+    const box = document.getElementById('hks-m-capture-wrap');
+    const btn = document.getElementById('hks-m-cap-btn');
+    if (box) box.classList.remove('capturing');
+    if (btn) { btn.disabled = false; btn.textContent = '在掌机上按键录入 (5s)'; }
+    renderScreenHud();
+  }
+
+  window.hksStartCapture = async function () {
+    if (hksCapturing || !hksEditDraft) return;
+    hksCapturing = true;
+    hksCapLeftSec = 5.0;
+    const box = document.getElementById('hks-m-capture-wrap');
+    const btn = document.getElementById('hks-m-cap-btn');
+    const msg = document.getElementById('hks-m-cap-msg');
+    if (box) box.classList.add('capturing');
+    if (btn) btn.disabled = true;
+    const endAt = Date.now() + 5000;
+    const tick = () => {
+      hksCapLeftSec = Math.max(0, (endAt - Date.now()) / 1000);
+      if (btn) btn.textContent = `等待掌机按键... ${hksCapLeftSec.toFixed(1)}s`;
+      renderScreenHud();
+    };
+    tick();
+    hksCapTimer = setInterval(tick, 100);
+    if (msg) msg.textContent = '请在 Pocket AIS 掌机上直接按下目标键（按住修饰键再按目标键可自动识别组合键）...';
+
+    try {
+      const res = await api('/api/prefs/hotkeys/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timeout_ms: 5000 })
+      });
+      if (!hksEditDraft) return;
+      if (res && res.ok && res.button) {
+        if (res.suggested_kind === 'modifier_combo') {
+          hksEditDraft = { kind: 'modifier_combo', key: res.button };
+        } else if (hksEditDraft.kind === 'modifier_combo' || hksEditDraft.kind === 'combo') {
+          hksEditDraft.key = res.button;
+        } else if (hksEditDraft.kind === 'disabled') {
+          hksEditDraft = { kind: 'short_press', button: res.button };
+        } else {
+          hksEditDraft.button = res.button;
+        }
+        if (msg) msg.textContent = res.message || `已录入按键：${btnLabel(res.button)}`;
+        toast(res.message || `已录入按键：${btnLabel(res.button)}`);
+        renderModalBody();
+      } else {
+        const text = (res && res.message) || '未捕获到按键，请重试或手动点选';
+        if (msg) msg.textContent = text;
+        toast(text);
+      }
+    } catch (e) {
+      if (msg) msg.textContent = '录入失败：' + e.message;
+      toast('按键录入失败: ' + e.message);
+    } finally {
+      hksStopCaptureUi();
+    }
+  };
+
+  window.renderHotkeys = function (hk) {
+    ensureStudioMount();
+    hksDraft = normHotkeys(hk);
+    hksSavedJson = JSON.stringify(hksDraft);
+    refreshStudioView();
+  };
+
+  window.saveHotkeys = async function () {
+    if (!hksDraft) return;
+    gPrefs.hotkeys = clone(hksDraft);
+    await api('/api/prefs', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(gPrefs)
+    });
+    hksSavedJson = JSON.stringify(hksDraft);
+    toast('热键方案已保存并在掌机端免重启生效');
+    await refreshAll();
+  };
+
+  window.resetHotkeys = async function () {
+    if (!confirm('确认将全部 15 项热键与修饰键恢复为 FluxOS 默认方案？')) return;
+    await api('/api/prefs/hotkeys/reset', { method: 'POST' });
+    toast('已恢复默认热键方案');
+    await refreshAll();
+  };
+
+  if (typeof gPrefs === 'object' && gPrefs && gPrefs.hotkeys) {
+    window.renderHotkeys(gPrefs.hotkeys);
+  } else {
+    ensureStudioMount();
+  }
+})();
+</script>
