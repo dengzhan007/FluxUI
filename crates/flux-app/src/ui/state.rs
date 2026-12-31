@@ -2814,6 +2814,32 @@ impl AppState {
         }
     }
 
+    pub fn cycle_sleep_to_poweroff(&mut self, dir: i8) {
+        let presets = UserPrefs::SLEEP_TO_POWEROFF_PRESETS;
+        let idx = presets
+            .iter()
+            .position(|&m| m == self.user_prefs.sleep_to_poweroff_mins)
+            .unwrap_or(3);
+        let next = if dir < 0 {
+            if idx == 0 { presets.len() - 1 } else { idx - 1 }
+        } else {
+            (idx + 1) % presets.len()
+        };
+        self.user_prefs.sleep_to_poweroff_mins = presets[next];
+        self.save_user_prefs();
+    }
+
+    pub fn sleep_to_poweroff_label(&self) -> &'static str {
+        match self.user_prefs.sleep_to_poweroff_mins {
+            0 => "关闭",
+            15 => "15 分钟",
+            30 => "30 分钟",
+            60 => "1 小时",
+            120 => "2 小时",
+            _ => "1 小时",
+        }
+    }
+
     pub fn toggle_led_enabled(&mut self) {
         self.user_prefs.led_enabled = !self.user_prefs.led_enabled;
         self.save_user_prefs();
