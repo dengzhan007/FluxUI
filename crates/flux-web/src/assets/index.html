@@ -488,7 +488,7 @@ async function loadUsbMode(){
       badge.className='badge warn';
       sel.disabled=true;
       if(btn)btn.disabled=true;
-      if(msg)msg.textContent='未检测到 USB 切换工具（/usr/sbin/baseos-usb-role），仅真机环境支持切换。';
+      if(msg)msg.textContent='未检测到 USB 切换工具（/usr/sbin/fluxos-usb-role），仅真机环境支持切换。';
     }else{
       badge.textContent='当前: '+curLbl;
       badge.className='badge ok';
