@@ -1741,6 +1741,7 @@ pub(crate) fn play_boot_handoff_crossfade(
     anim_speed: AnimationSpeed,
     from_boot_anim: bool,
     from_preuploaded: bool,
+    bg_fn: impl Fn(Instant) -> crate::sdl2::DynamicBgUniforms,
 ) {
     let duration_ms = if from_boot_anim {
         boot_anim_crossfade_duration_ms(anim_speed)
@@ -1763,7 +1764,14 @@ pub(crate) fn play_boot_handoff_crossfade(
     let skip_from_upload = from_preuploaded && !from_boot_anim && from_matches;
 
     if matches!(
-        sdl.present_boot_crossfade_opts(from, &target, duration_ms, true, skip_from_upload),
+        sdl.present_boot_crossfade_with_bg(
+            from,
+            &target,
+            duration_ms,
+            true,
+            skip_from_upload,
+            bg_fn,
+        ),
         Ok(true)
     ) {
         canvas.pixels.copy_from_slice(&target);

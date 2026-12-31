@@ -923,14 +923,9 @@ pub fn run_ui(
                 state.effective_anim_speed(),
                 from_boot_anim,
                 boot_handoff_preuploaded && !from_boot_anim,
+                |now| state.dynamic_bg_uniforms(now),
             );
             boot_timing.mark_crossfade();
-            if state.has_active_dynamic_bg_shader() {
-                let _ = sdl_slot.as_mut().unwrap().present_with_dynamic_bg(
-                    &canvas.pixels,
-                    state.dynamic_bg_uniforms(Instant::now()),
-                );
-            }
         } else {
             sdl_slot
                 .as_mut()
@@ -4096,6 +4091,7 @@ pub fn run_ui(
                                 LaunchTransitionDir::EnterGame,
                                 state.current_display_accent(Instant::now()),
                                 false,
+                                Some(&|now| state.dynamic_bg_uniforms(now)),
                             );
                         }
                         let run_res = run_ingame_loop(
@@ -4291,6 +4287,7 @@ fn launch_or_resume_row(
                     LaunchTransitionDir::EnterGame,
                     state.current_display_accent(Instant::now()),
                     false,
+                    Some(&|now| state.dynamic_bg_uniforms(now)),
                 );
             }
             let run_res = run_ingame_loop(
@@ -4980,6 +4977,7 @@ fn launch_game_now_opts(
                             LaunchTransitionDir::EnterGame,
                             state.current_display_accent(Instant::now()),
                             false,
+                            Some(&|now| state.dynamic_bg_uniforms(now)),
                         );
                     }
                     let dim_ms = dim_t0.elapsed().as_millis() as u64;
@@ -5021,6 +5019,7 @@ fn launch_game_now_opts(
                                 LaunchTransitionDir::EnterGame,
                                 state.current_display_accent(Instant::now()),
                                 false,
+                                Some(&|now| state.dynamic_bg_uniforms(now)),
                             );
                         }
                     }
@@ -5141,6 +5140,7 @@ fn launch_game_now_opts(
                 LaunchTransitionDir::EnterGame,
                 state.current_display_accent(Instant::now()),
                 false,
+                Some(&|now| state.dynamic_bg_uniforms(now)),
             );
         }
     }
@@ -5356,6 +5356,7 @@ fn launch_game_now_opts(
                 menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
+                Some(&|now| state.dynamic_bg_uniforms(now)),
             );
         }
     }
@@ -5408,6 +5409,7 @@ fn menu_return_transition_dir(style: LaunchTransitionStyle) -> LaunchTransitionD
 /// Play a CRT or Handheld LCD transition using the current `canvas.pixels` as the snapshot.
 /// When `warmup_black` is `true`, flushes one pure-black frame before starting the animation
 /// timer so KMSDRM mode-set latency never consumes the fade-in / power-ON window.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn play_launch_transition_with_style(
     sdl: &mut SdlVideo,
     canvas: &mut Canvas,
@@ -5416,16 +5418,18 @@ pub(super) fn play_launch_transition_with_style(
     dir: LaunchTransitionDir,
     accent: u32,
     warmup_black: bool,
+    bg_fn: Option<&dyn Fn(Instant) -> crate::sdl2::DynamicBgUniforms>,
 ) {
-    play_launch_transition_with_style_rotated(
+    play_launch_transition_with_duration_ms_rotated(
         sdl,
         canvas,
         style,
-        anim_speed,
+        launch_transition_duration_ms(anim_speed),
         dir,
         accent,
         warmup_black,
         false,
+        bg_fn,
     );
 }
 
@@ -5449,9 +5453,11 @@ pub(super) fn play_launch_transition_with_style_rotated(
         accent,
         warmup_black,
         tate_ccw90,
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn play_launch_transition_with_duration_ms(
     sdl: &mut SdlVideo,
     canvas: &mut Canvas,
@@ -5460,6 +5466,7 @@ pub(super) fn play_launch_transition_with_duration_ms(
     dir: LaunchTransitionDir,
     accent: u32,
     warmup_black: bool,
+    bg_fn: Option<&dyn Fn(Instant) -> crate::sdl2::DynamicBgUniforms>,
 ) {
     play_launch_transition_with_duration_ms_rotated(
         sdl,
@@ -5470,6 +5477,7 @@ pub(super) fn play_launch_transition_with_duration_ms(
         accent,
         warmup_black,
         false,
+        bg_fn,
     );
 }
 
@@ -5483,6 +5491,7 @@ fn play_launch_transition_with_duration_ms_rotated(
     accent: u32,
     warmup_black: bool,
     tate_ccw90: bool,
+    bg_fn: Option<&dyn Fn(Instant) -> crate::sdl2::DynamicBgUniforms>,
 ) {
     if duration_ms == 0 {
         return;
@@ -5492,6 +5501,9 @@ fn play_launch_transition_with_duration_ms_rotated(
         canvas.pixels.fill(0xFF00_0000);
         let _ = sdl.present(&canvas.pixels);
     }
+    let dynamic_bg_active = bg_fn.is_some_and(|f| f(Instant::now()).is_active());
+    let base_color = sdl.ui_color();
+    let mut uploaded_snapshot = false;
     let mut elapsed_ms = 0.0f32;
     let mut last_frame = Instant::now();
     loop {
@@ -5504,10 +5516,41 @@ fn play_launch_transition_with_duration_ms_rotated(
         last_frame = frame_t0;
         elapsed_ms += dt_ms;
         let progress = (elapsed_ms / duration_ms as f32).clamp(0.0, 1.0);
-        render_launch_transition_frame_rotated(
-            canvas, &snapshot, style, dir, progress, accent, tate_ccw90,
-        );
-        let _ = sdl.present(&canvas.pixels);
+        if dynamic_bg_active {
+            let bg = bg_fn.unwrap()(frame_t0);
+            match style {
+                LaunchTransitionStyle::HandheldLcd => {
+                    let collapse = match dir {
+                        LaunchTransitionDir::EnterGame => progress,
+                        LaunchTransitionDir::ExitGame => 1.0 - progress,
+                    };
+                    let smooth = collapse * collapse * (3.0 - 2.0 * collapse);
+                    let keep = (1.0 - smooth).clamp(0.0, 1.0);
+                    let mut dimmed = base_color;
+                    dimmed.tint[0] *= keep;
+                    dimmed.tint[1] *= keep;
+                    dimmed.tint[2] *= keep;
+                    sdl.set_display_color(dimmed);
+                    if !uploaded_snapshot {
+                        let _ = sdl.present_with_dynamic_bg(&snapshot, bg);
+                        uploaded_snapshot = true;
+                    } else {
+                        let _ = sdl.present_dynamic_bg_cached(&snapshot, bg);
+                    }
+                }
+                LaunchTransitionStyle::Crt => {
+                    render_launch_transition_frame_rotated(
+                        canvas, &snapshot, style, dir, progress, accent, tate_ccw90,
+                    );
+                    let _ = sdl.present_with_dynamic_bg(&canvas.pixels, bg);
+                }
+            }
+        } else {
+            render_launch_transition_frame_rotated(
+                canvas, &snapshot, style, dir, progress, accent, tate_ccw90,
+            );
+            let _ = sdl.present(&canvas.pixels);
+        }
         if progress >= 1.0 {
             break;
         }
@@ -5515,6 +5558,10 @@ fn play_launch_transition_with_duration_ms_rotated(
         if elapsed_us < 16_600 {
             std::thread::sleep(std::time::Duration::from_micros(16_600 - elapsed_us));
         }
+    }
+    if dynamic_bg_active && style == LaunchTransitionStyle::HandheldLcd {
+        sdl.set_display_color(base_color);
+        canvas.pixels.copy_from_slice(&snapshot);
     }
 }
 
@@ -5622,6 +5669,7 @@ fn finish_ingame_return(
                 menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
+                Some(&|now| state.dynamic_bg_uniforms(now)),
             );
         }
     }
