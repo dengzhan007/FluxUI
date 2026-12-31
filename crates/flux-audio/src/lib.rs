@@ -12,7 +12,10 @@ pub mod wav;
 use sdl_audio::SdlAudioBackend;
 use sfx::{SAMPLE_RATE, SfxBank};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use wav::BgmTrack;
 
@@ -389,29 +392,39 @@ fn compute_sounds_fingerprint(sounds_dir: &Path, theme_sfx_dir: Option<&Path>) -
         mix(h, 0);
     };
 
-    stat_file(&mut hash, sounds_dir.join("preset.txt"), 0x100);
-    for (idx, kind) in SfxKind::ALL.iter().enumerate() {
-        for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
-            stat_file(
-                &mut hash,
-                sounds_dir.join(format!("{}.{ext}", kind.key())),
-                ((idx as u64 + 1) << 4) | ext_idx as u64,
-            );
+    if sounds_dir.is_dir() {
+        mix(&mut hash, 0x101);
+        stat_file(&mut hash, sounds_dir.join("preset.txt"), 0x100);
+        for (idx, kind) in SfxKind::ALL.iter().enumerate() {
+            for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
+                stat_file(
+                    &mut hash,
+                    sounds_dir.join(format!("{}.{ext}", kind.key())),
+                    ((idx as u64 + 1) << 4) | ext_idx as u64,
+                );
+            }
         }
+    } else {
+        mix(&mut hash, 0x100);
     }
     if let Some(tdir) = theme_sfx_dir {
         mix(&mut hash, 0x200);
         for b in tdir.to_string_lossy().as_bytes() {
             mix(&mut hash, *b as u64);
         }
-        for (idx, kind) in SfxKind::ALL.iter().enumerate() {
-            for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
-                stat_file(
-                    &mut hash,
-                    tdir.join(format!("{}.{ext}", kind.key())),
-                    0x200 | ((idx as u64 + 1) << 4) | ext_idx as u64,
-                );
+        if tdir.is_dir() {
+            mix(&mut hash, 0x201);
+            for (idx, kind) in SfxKind::ALL.iter().enumerate() {
+                for (ext_idx, ext) in ["wav", "ogg", "mp3"].iter().enumerate() {
+                    stat_file(
+                        &mut hash,
+                        tdir.join(format!("{}.{ext}", kind.key())),
+                        0x200 | ((idx as u64 + 1) << 4) | ext_idx as u64,
+                    );
+                }
             }
+        } else {
+            mix(&mut hash, 0x202);
         }
     } else {
         mix(&mut hash, 0x2FF);
@@ -422,10 +435,160 @@ fn compute_sounds_fingerprint(sounds_dir: &Path, theme_sfx_dir: Option<&Path>) -
 /// Non-blocking audio engine with lazy open, idle auto-suspend (prevents RK817 amp hiss),
 /// live custom SFX hot-reload from `/mnt/sdcard/Sounds/` and active theme `sfx/`,
 /// graceful silent fallback, and emulator handoff release/resume.
+enum BackendCmd {
+    EnsureOpen,
+    Close,
+    CloseSync(mpsc::Sender<()>),
+    Shutdown,
+}
+
+/// Dedicated background worker that serializes all `SdlAudioBackend` open/close calls off the UI
+/// thread so blocking ALSA/RK817 DAPM power-down (~200ms) never stalls rendering.
+struct AudioBackendWorker {
+    tx: mpsc::Sender<BackendCmd>,
+    open: Arc<AtomicBool>,
+    desired_open: Arc<AtomicBool>,
+    open_queued: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioBackendWorker {
+    fn spawn(mixer: Arc<Mutex<MixerState>>) -> Self {
+        let (tx, rx) = mpsc::channel::<BackendCmd>();
+        let open = Arc::new(AtomicBool::new(false));
+        let desired_open = Arc::new(AtomicBool::new(false));
+        let open_queued = Arc::new(AtomicBool::new(false));
+        let open_bg = Arc::clone(&open);
+        let desired_open_bg = Arc::clone(&desired_open);
+        let open_queued_bg = Arc::clone(&open_queued);
+
+        let handle = thread::Builder::new()
+            .name("fluxui-audio-ctl".to_string())
+            .spawn(move || {
+                let mut backend: Option<SdlAudioBackend> = None;
+                while let Ok(cmd) = rx.recv() {
+                    let mut latest = cmd;
+                    let mut acks: Vec<mpsc::Sender<()>> = Vec::new();
+                    let mut shutdown = matches!(latest, BackendCmd::Shutdown);
+                    if let BackendCmd::CloseSync(ack) = latest {
+                        acks.push(ack);
+                        latest = BackendCmd::Close;
+                    }
+                    while !shutdown {
+                        match rx.try_recv() {
+                            Ok(BackendCmd::Shutdown) => {
+                                shutdown = true;
+                                latest = BackendCmd::Shutdown;
+                            }
+                            Ok(BackendCmd::CloseSync(ack)) => {
+                                acks.push(ack);
+                                latest = BackendCmd::Close;
+                            }
+                            Ok(other) => {
+                                latest = other;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+
+                    if shutdown {
+                        backend = None;
+                        open_bg.store(false, Ordering::Release);
+                        open_queued_bg.store(false, Ordering::Release);
+                        for ack in acks {
+                            let _ = ack.send(());
+                        }
+                        break;
+                    }
+
+                    match latest {
+                        BackendCmd::EnsureOpen => {
+                            open_queued_bg.store(false, Ordering::Release);
+                            if desired_open_bg.load(Ordering::Acquire) && backend.is_none() {
+                                if let Ok(mut guard) = mixer.lock() {
+                                    guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
+                                }
+                                backend = SdlAudioBackend::open(Arc::clone(&mixer));
+                            }
+                            open_bg.store(backend.is_some(), Ordering::Release);
+                            for ack in acks {
+                                let _ = ack.send(());
+                            }
+                        }
+                        BackendCmd::Close => {
+                            backend = None;
+                            open_bg.store(false, Ordering::Release);
+                            for ack in acks {
+                                let _ = ack.send(());
+                            }
+                        }
+                        BackendCmd::CloseSync(_) | BackendCmd::Shutdown => unreachable!(),
+                    }
+                }
+                drop(backend);
+                open_bg.store(false, Ordering::Release);
+                open_queued_bg.store(false, Ordering::Release);
+            })
+            .ok();
+
+        Self {
+            tx,
+            open,
+            desired_open,
+            open_queued,
+            handle,
+        }
+    }
+
+    fn ensure_open_async(&self) {
+        let was_desired = self.desired_open.swap(true, Ordering::AcqRel);
+        if self.open.load(Ordering::Acquire) && was_desired {
+            return;
+        }
+        if !self.open_queued.swap(true, Ordering::AcqRel)
+            && self.tx.send(BackendCmd::EnsureOpen).is_err()
+        {
+            self.open_queued.store(false, Ordering::Release);
+        }
+    }
+
+    fn close_async(&self) {
+        if !self.desired_open.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.tx.send(BackendCmd::Close);
+    }
+
+    fn close_sync(&self) {
+        self.desired_open.store(false, Ordering::Release);
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(BackendCmd::CloseSync(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    fn is_desired_open(&self) -> bool {
+        self.desired_open.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for AudioBackendWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(BackendCmd::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct AudioEngine {
     enabled: bool,
     mixer: Arc<Mutex<MixerState>>,
-    backend: Option<SdlAudioBackend>,
+    worker: Option<AudioBackendWorker>,
     last_activity: Option<Instant>,
     sounds_dir: PathBuf,
     theme_sfx_dir: Option<PathBuf>,
@@ -445,10 +608,11 @@ impl AudioEngine {
         let bank = SfxBank::load_layered(preset, Some(&sounds_dir), None);
         let fp = compute_sounds_fingerprint(&sounds_dir, None);
         let mixer = Arc::new(Mutex::new(MixerState::new_with_sfx(bank)));
+        let worker = enabled.then(|| AudioBackendWorker::spawn(Arc::clone(&mixer)));
         Self {
             enabled,
             mixer,
-            backend: None,
+            worker,
             last_activity: None,
             sounds_dir,
             theme_sfx_dir: None,
@@ -457,16 +621,16 @@ impl AudioEngine {
         }
     }
 
-    fn ensure_backend(&mut self) -> bool {
-        if self.enabled && self.backend.is_none() {
-            self.backend = SdlAudioBackend::open(Arc::clone(&self.mixer));
-            return self.backend.is_some();
+    fn ensure_backend(&mut self) {
+        if self.enabled {
+            if let Some(worker) = self.worker.as_ref() {
+                worker.ensure_open_async();
+            }
         }
-        false
     }
 
     pub fn is_active(&self) -> bool {
-        self.enabled && self.backend.is_some()
+        self.enabled && self.worker.as_ref().is_some_and(|w| w.is_open())
     }
 
     /// Hot-reload the UI SFX bank from a procedural preset, global `sounds_dir`, and active `theme_sfx_dir`.
@@ -515,14 +679,8 @@ impl AudioEngine {
         if !self.enabled || self.is_muted() {
             return;
         }
-        let just_opened = self.ensure_backend();
-        if self.backend.is_none() {
-            return;
-        }
+        self.ensure_backend();
         if let Ok(mut guard) = self.mixer.lock() {
-            if just_opened {
-                guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
-            }
             guard.trigger_sfx(kind);
             self.last_activity = Some(Instant::now());
         }
@@ -598,7 +756,9 @@ impl AudioEngine {
             }
         }
         if muted {
-            self.backend = None;
+            if let Some(worker) = self.worker.as_ref() {
+                worker.close_async();
+            }
             self.last_activity = None;
         } else if self.has_bgm() {
             self.ensure_backend();
@@ -610,7 +770,10 @@ impl AudioEngine {
     /// of outputting hiss.
     pub fn tick_idle(&mut self) {
         self.check_sfx_hot_reload(false);
-        if self.backend.is_none() {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        if !worker.is_desired_open() {
             return;
         }
         let is_silent = self
@@ -629,7 +792,7 @@ impl AudioEngine {
                 .map(|t| t.elapsed() >= IDLE_SUSPEND_DELAY)
                 .unwrap_or(true);
             if expired {
-                self.backend = None;
+                worker.close_async();
                 self.last_activity = None;
             }
         }
@@ -643,12 +806,7 @@ impl AudioEngine {
             guard.clear_pcm();
         }
         if self.enabled && !self.is_muted() {
-            let just_opened = self.ensure_backend();
-            if just_opened {
-                if let Ok(mut guard) = self.mixer.lock() {
-                    guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
-                }
-            }
+            self.ensure_backend();
             self.last_activity = Some(Instant::now());
         }
     }
@@ -658,11 +816,8 @@ impl AudioEngine {
         if !self.enabled || self.is_muted() || samples.len() < 2 {
             return;
         }
-        let just_opened = self.ensure_backend();
+        self.ensure_backend();
         if let Ok(mut guard) = self.mixer.lock() {
-            if just_opened {
-                guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
-            }
             guard.pcm_active = true;
             guard.push_pcm_i16(samples);
             self.last_activity = Some(Instant::now());
@@ -691,9 +846,12 @@ impl AudioEngine {
         self.last_activity = Some(Instant::now());
     }
 
-    /// Release ALSA / SDL audio device before handing off to an external emulator.
+    /// Release ALSA / SDL audio device synchronously before handing off to an external emulator
+    /// or entering system suspend.
     pub fn pause_and_release(&mut self) {
-        self.backend = None;
+        if let Some(worker) = self.worker.as_ref() {
+            worker.close_sync();
+        }
         self.last_activity = None;
         if let Ok(mut guard) = self.mixer.lock() {
             guard.reset_fade_and_spectrum();
@@ -1056,6 +1214,22 @@ mod tests {
         assert!(out2[out2.len() - 2] > 10_000);
         assert!(out2[out2.len() - 1] > 10_000);
     }
+    #[test]
+    fn async_backend_worker_handles_idle_suspend_and_sync_release() {
+        let mut engine = AudioEngine::open_best_effort(true);
+        engine.play_sfx(SfxKind::Tick);
+        engine.last_activity =
+            Some(Instant::now() - IDLE_SUSPEND_DELAY - Duration::from_millis(50));
+        if let Ok(mut g) = engine.mixer.lock() {
+            g.voices = [None; MAX_VOICES];
+        }
+        let start = Instant::now();
+        engine.tick_idle();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(engine.last_activity.is_none());
+        engine.pause_and_release();
+        assert!(!engine.is_active());
+    }
 }
 
 impl AudioEngine {
@@ -1067,11 +1241,8 @@ impl AudioEngine {
             return;
         }
         samples.truncate(valid);
-        let just_opened = self.ensure_backend();
+        self.ensure_backend();
         if let Ok(mut guard) = self.mixer.lock() {
-            if just_opened {
-                guard.warmup_samples = AMP_WAKE_SILENCE_SAMPLES;
-            }
             guard.clear_pcm();
             guard.pcm_active = true;
             guard.pcm_clip_auto_release = true;
