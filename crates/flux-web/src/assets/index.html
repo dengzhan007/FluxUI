@@ -323,7 +323,7 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 
 <!-- 3. Appearance & Interaction -->
 <section class="section-panel" id="sec-appearance">
-<div class="section-header"><div><div class="section-eyebrow">APPEARANCE &amp; CONTROLS</div><h1 class="section-title">外观与交互</h1><p class="section-desc">掌机主题、全局强调色、壁纸与摇杆灯效联动、自定义字体/音效及 13 项热键映射。</p></div></div>
+<div class="section-header"><div><div class="section-eyebrow">APPEARANCE &amp; CONTROLS</div><h1 class="section-title">外观与交互</h1><p class="section-desc">掌机主题、全局强调色、壁纸与摇杆灯效联动、自定义字体/音效及 15 项热键映射。</p></div></div>
 <div class="subtabs" data-sec="appearance">
 <button class="subtab active" data-sub="sub-app-theme" onclick="switchSubtab('appearance','sub-app-theme')">主题与配色</button>
 <button class="subtab" data-sub="sub-app-wp" onclick="switchSubtab('appearance','sub-app-wp')">壁纸与灯效</button>
@@ -464,6 +464,61 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <div style="margin-top:10px;overflow-x:auto"><table><thead><tr><th>平台</th><th>专属性能模式</th><th>操作</th></tr></thead><tbody id="perf-plat-tbody"></tbody></table></div>
 </div>
 </div>
+<div class="card" id="usb-mode-card"><h2>USB-C 端口模式（ADB / UMS U 盘 / OTG 主机）<span class="row" style="gap:6px"><span class="badge overlay" id="usb-mode-badge">检测中...</span><button class="btn-sm" onclick="loadUsbMode()">刷新状态</button></span></h2>
+<div class="card-sub" style="margin-bottom:12px">切换 Pocket AIS 的 USB-C 端口工作模式：默认「充电与 ADB」支持调试与供电；「独占 UMS」可将 TF 卡挂载为电脑 U 盘；「OTG 主机」用于外接手柄或键鼠。</div>
+<div class="form-grid">
+<div><label>USB-C 工作模式</label><select id="usb-mode-select"><option value="adb">充电与 ADB（默认）</option><option value="ums">独占 UMS（U 盘模式）</option><option value="host">OTG 主机（外接手柄/键鼠）</option></select></div>
+<div style="display:flex;align-items:flex-end;gap:8px"><button class="btn-primary" id="usb-mode-apply-btn" onclick="applyUsbMode()">应用 USB 模式</button></div>
+</div>
+<div id="usb-mode-msg" style="font-size:12px;color:var(--text-muted);margin-top:8px"></div>
+</div>
+<script>
+async function loadUsbMode(){
+  const badge=document.getElementById('usb-mode-badge'),sel=document.getElementById('usb-mode-select'),btn=document.getElementById('usb-mode-apply-btn'),msg=document.getElementById('usb-mode-msg');
+  if(!badge||!sel)return;
+  try{
+    const d=await api('/api/system/usb-mode');
+    const opts=Array.isArray(d.options)&&d.options.length?d.options:[{id:'adb',label:'充电与 ADB（默认）'},{id:'ums',label:'独占 UMS（U 盘模式）'},{id:'host',label:'OTG 主机（外接手柄/键鼠）'}];
+    sel.innerHTML=opts.map(o=>`<option value="${esc(o.id)}">${esc(o.label)}</option>`).join('');
+    const cur=d.mode||'adb';
+    sel.value=cur;
+    const curLbl=(opts.find(o=>o.id===cur)||{}).label||cur;
+    if(d.supported===false){
+      badge.textContent='当前环境不支持';
+      badge.className='badge warn';
+      sel.disabled=true;
+      if(btn)btn.disabled=true;
+      if(msg)msg.textContent='未检测到 USB 切换脚本（/usr/share/baseos/usb-mode.sh），仅真机环境支持切换。';
+    }else{
+      badge.textContent='当前: '+curLbl;
+      badge.className='badge ok';
+      sel.disabled=false;
+      if(btn)btn.disabled=false;
+      if(msg)msg.textContent='';
+    }
+  }catch(e){
+    badge.textContent='读取失败';
+    badge.className='badge err';
+    if(msg)msg.textContent='读取 USB 模式失败: '+e.message;
+  }
+}
+async function applyUsbMode(){
+  const sel=document.getElementById('usb-mode-select'),msg=document.getElementById('usb-mode-msg');
+  if(!sel)return;
+  const mode=sel.value||'adb';
+  if(mode==='ums'&&!confirm('切换为独占 UMS（U 盘模式）会暂时卸载 TF 卡供电脑读写，确认切换？'))return;
+  if(msg)msg.textContent='正在切换 USB-C 模式...';
+  try{
+    const r=await api('/api/system/usb-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});
+    toast('USB-C 模式已切换为: '+(r.mode||mode));
+    await loadUsbMode();
+  }catch(e){
+    if(msg)msg.textContent='切换失败: '+e.message;
+    toast('USB-C 模式切换失败: '+e.message);
+  }
+}
+window.addEventListener('DOMContentLoaded',()=>setTimeout(loadUsbMode,450));
+</script>
 </div>
 <div class="subpane" id="sub-hw-display">
 <div class="card"><h2>屏幕色彩校准与护眼（色温 / BCSH / 掌机校色）<span class="row" style="gap:6px"><button class="btn-sm" onclick="applyDisplayPreset('standard')">标准</button><button class="btn-sm" onclick="applyDisplayPreset('warm_eye_care')">暖色护眼</button><button class="btn-sm" onclick="applyDisplayPreset('vivid')">鲜艳</button><button class="btn-sm" onclick="applyDisplayPreset('retro_film')">复古胶片</button></span></h2>
