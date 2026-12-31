@@ -641,4 +641,16 @@ mod tests {
         assert_eq!(val["ssh"]["port"], 22);
         assert_eq!(val["ssh"]["enabled"], false);
     }
+
+    #[test]
+    fn retry_smb_records_attempt_and_reports_host_status() {
+        let mgr = NetServicesManager::new(std::env::temp_dir(), std::env::temp_dir());
+        assert!(!mgr.is_smb_running());
+        if !NetServicesManager::has_emmc_bridge() {
+            assert!(!mgr.retry_smb_if_needed());
+            let snap = mgr.snapshot("192.168.1.42");
+            assert!(!snap.smb.running);
+            assert!(snap.smb.error.is_some());
+        }
+    }
 }
