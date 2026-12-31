@@ -3638,7 +3638,9 @@ impl AppState {
         if let Some(entry) = self.play_stats.entries.get_mut(&rom_key) {
             entry.last_played_unix = 0;
         }
-        let _ = self.play_stats.save(&self.play_stats_path);
+        if let Some(ref p) = self.play_stats_path {
+            let _ = self.play_stats.save(p);
+        }
         let saves_root = super::ingame::saves_root_dir();
         let resume_path = super::ingame::rom_resume_state_path(
             &saves_root,
