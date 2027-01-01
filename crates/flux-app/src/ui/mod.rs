@@ -52,7 +52,7 @@ use page_fx::{
     LaunchTransitionDir, LaunchTransitionStyle, TransitionAxis, launch_dim_out_duration_ms,
     launch_transition_duration_ms, render_launch_transition_frame_rotated,
 };
-use render::{render_frame, render_frame_with_net, render_frame_with_net_timed};
+use render::{render_frame, render_frame_with_net_timed};
 use state::{
     ActiveGameRow, AppState, BiosAlertModalState, BrowseItem, CategoryTab, CloudSyncStage,
     DiscSelectState, EmmcHookModalState, EmmcHookStatus, LedPulseState, NetworkPage, SearchFocus,
@@ -1311,6 +1311,7 @@ pub fn run_ui(
         let mut stall_prefs_ms = 0.0f32;
         let mut stall_perf_ms = 0.0f32;
         let mut stall_render_ms = 0.0f32;
+        let mut stall_render_breakdown = boot_fx::FirstRenderBreakdown::default();
         let mut stall_swap_ms = 0.0f32;
 
         if let Some(ref rx) = deferred_boot_rx {
@@ -1871,7 +1872,13 @@ pub fn run_ui(
             }
             frame_started = Some(frame_t0);
             let t0 = if bench_fps { Some(frame_t0) } else { None };
-            render_frame_with_net(&mut canvas, &mut state, &sys, Some(&net_mgr.snapshot));
+            render_frame_with_net_timed(
+                &mut canvas,
+                &mut state,
+                &sys,
+                Some(&net_mgr.snapshot),
+                &mut stall_render_breakdown,
+            );
             let t1 = if bench_fps { Some(Instant::now()) } else { None };
             stall_render_ms = frame_t0.elapsed().as_secs_f32() * 1000.0;
             if let (Some(s0), Some(s1)) = (t0, t1) {
@@ -4484,9 +4491,17 @@ pub fn run_ui(
             250.0
         };
         if !state.sleeping && loop_ms >= stall_threshold_ms && loop_ms < 5000.0 {
-            eprintln!(
-                "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0} swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} action={stall_action_ms:.0} queued_actions={queued_actions})"
-            );
+            if stall_render_ms >= 30.0 {
+                let b = &stall_render_breakdown;
+                eprintln!(
+                    "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0}[bg={} top={} list={} stage={} cov={}/{} rest={}] swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} action={stall_action_ms:.0} queued_actions={queued_actions})",
+                    b.bg_ms, b.topbar_ms, b.list_ms, b.stage_ms, b.cover_ms, b.cover_count, b.rest_ms
+                );
+            } else {
+                eprintln!(
+                    "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0} swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} action={stall_action_ms:.0} queued_actions={queued_actions})"
+                );
+            }
         }
         if let Some(t0) = frame_started {
             let elapsed_us = t0.elapsed().as_micros() as u64;
