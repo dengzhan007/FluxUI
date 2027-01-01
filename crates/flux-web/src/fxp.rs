@@ -1,5 +1,6 @@
 //! `.fxp` (FluxUI Pack) extension package installer with SHA-256 verification,
-//! destination whitelist, BIOS overwrite protection, and safe uninstall.
+//! destination whitelist, aarch64 ELF core validation, BIOS overwrite protection,
+//! and safe uninstall.
 
 use crate::modzip::{MAX_ZIP_ENTRY_COUNT, MAX_ZIP_UNCOMPRESSED_BYTES, validate_zip_entry_path};
 use flux_cloud::crypto::Sha256;
@@ -166,6 +167,31 @@ fn is_forbidden_dest(parts: &[String]) -> bool {
     false
 }
 
+/// Verify that a staged libretro core `.so` is a valid 64-bit little-endian ARM64 ELF
+/// (`\x7FELF`, `ELFCLASS64`, `EM_AARCH64 == 183`).
+fn validate_aarch64_elf(path: &Path, label: &str) -> Result<(), String> {
+    let mut f = File::open(path).map_err(|e| format!("open staged core {label} failed: {e}"))?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr)
+        .map_err(|_| format!("invalid core binary {label}: file smaller than ELF header"))?;
+    if &hdr[0..4] != b"\x7FELF" {
+        return Err(format!("invalid core binary {label}: not an ELF file"));
+    }
+    if hdr[4] != 2 {
+        return Err(format!(
+            "invalid core binary {label}: expected 64-bit ELF (ELFCLASS64), got class={}",
+            hdr[4]
+        ));
+    }
+    let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+    if e_machine != 183 {
+        return Err(format!(
+            "architecture mismatch for {label}: expected aarch64 (EM_AARCH64=183), got e_machine={e_machine}"
+        ));
+    }
+    Ok(())
+}
+
 /// Map a validated destination relative path to an absolute target path on disk,
 /// enforcing per-`kind` whitelists and forbidden path rules.
 fn resolve_fxp_dest(
@@ -187,6 +213,7 @@ fn resolve_fxp_dest(
 
     let (base, is_bios) = match (kind, head) {
         (FxpKind::Core, "Cores") => (&roots.cores_dir, false),
+        (FxpKind::Core, "platforms.d") => (&roots.platforms_overlay_dir, false),
         (FxpKind::Core, "Mods") if parts.len() >= 3 && parts[1] == pack_id => (&roots.mods_dir, false),
         (FxpKind::Platform, "platforms.d") => (&roots.platforms_overlay_dir, false),
         (FxpKind::Platform, "BIOS") => (&roots.bios_dir, true),
@@ -224,11 +251,21 @@ fn resolve_installed_rel_to_path(norm_rel: &str, roots: &FxpTargetRoots) -> Opti
     Some(base.join(tail))
 }
 
-/// Validate and install a `.fxp` archive. On any hash/size/whitelist error, staging is rolled back
-/// with zero changes written to target directories.
+/// Validate and install a `.fxp` archive. On any hash/size/whitelist/ELF error, staging is
+/// rolled back with zero changes written to target directories.
 pub fn install_fxp_package(
     fxp_path: &Path,
     roots: &FxpTargetRoots,
+) -> Result<FxpInstallReport, String> {
+    install_fxp_package_with_opts(fxp_path, roots, cfg!(target_arch = "aarch64"))
+}
+
+/// Validate and install a `.fxp` archive with explicit `strict_arch` control for `Cores/*.so`
+/// ELF64/aarch64 enforcement.
+pub fn install_fxp_package_with_opts(
+    fxp_path: &Path,
+    roots: &FxpTargetRoots,
+    strict_arch: bool,
 ) -> Result<FxpInstallReport, String> {
     let file = File::open(fxp_path).map_err(|e| format!("open fxp failed: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("invalid fxp zip: {e}"))?;
@@ -362,6 +399,13 @@ pub fn install_fxp_package(
                     "sha256 mismatch for {}: expected {}, got {}",
                     fdef.src, fdef.sha256, actual_sha
                 ));
+            }
+
+            if strict_arch
+                && norm_rel.starts_with("Cores/")
+                && norm_rel.to_ascii_lowercase().ends_with(".so")
+            {
+                validate_aarch64_elf(&staged_path, &norm_rel)?;
             }
 
             items.push(StagedItem {
@@ -538,6 +582,17 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    fn make_fake_elf64(e_machine: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7FELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        buf
+    }
+
     #[test]
     fn install_verify_bios_protect_and_uninstall() {
         let root = temp_dir("lifecycle");
@@ -607,6 +662,91 @@ mod tests {
         assert!(!roots.dat_dir.join("psx.dat").exists());
         // Original user BIOS preserved!
         assert_eq!(fs::read(&user_bios).unwrap(), b"ORIGINAL_USER_BIOS");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn core_pack_allows_cores_and_platforms_overlay_with_strict_aarch64_elf() {
+        let root = temp_dir("core_with_platform");
+        let roots = make_roots(&root);
+        let core_bytes = make_fake_elf64(183);
+        let toml_bytes = b"[[platforms]]\nid = \"easyrpg\"\n";
+        let manifest = FxpManifest {
+            schema_version: 1,
+            id: "core-easyrpg".into(),
+            name: "EasyRPG Core".into(),
+            version: "1.0.0".into(),
+            kind: FxpKind::Core,
+            description: "RPG Maker 2000/2003".into(),
+            files: vec![
+                FxpFileEntry {
+                    src: "payload/easyrpg_libretro.so".into(),
+                    dest: "Cores/easyrpg_libretro.so".into(),
+                    size: core_bytes.len() as u64,
+                    sha256: Sha256::digest_hex(&core_bytes),
+                    no_overwrite: false,
+                },
+                FxpFileEntry {
+                    src: "payload/easyrpg.toml".into(),
+                    dest: "platforms.d/easyrpg.toml".into(),
+                    size: toml_bytes.len() as u64,
+                    sha256: Sha256::digest_hex(toml_bytes),
+                    no_overwrite: false,
+                },
+            ],
+        };
+        let fxp_path = root.join("fluxos-core-easyrpg.fxp");
+        build_fxp(
+            &fxp_path,
+            &manifest,
+            &[
+                ("payload/easyrpg_libretro.so", &core_bytes),
+                ("payload/easyrpg.toml", toml_bytes),
+            ],
+        );
+
+        let report = install_fxp_package_with_opts(&fxp_path, &roots, true).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.files_installed, 2);
+        assert!(roots.cores_dir.join("easyrpg_libretro.so").is_file());
+        assert!(roots.platforms_overlay_dir.join("easyrpg.toml").is_file());
+
+        let removed = uninstall_fxp_package("core-easyrpg", &roots).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!roots.cores_dir.join("easyrpg_libretro.so").exists());
+        assert!(!roots.platforms_overlay_dir.join("easyrpg.toml").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strict_arch_rejects_wrong_elf_core_with_zero_residue() {
+        let root = temp_dir("wrong_arch");
+        let roots = make_roots(&root);
+        let x86_elf = make_fake_elf64(62); // EM_X86_64
+        let manifest = FxpManifest {
+            schema_version: 1,
+            id: "bad-arch-core".into(),
+            name: "Wrong Arch".into(),
+            version: "1.0.0".into(),
+            kind: FxpKind::Core,
+            description: "".into(),
+            files: vec![FxpFileEntry {
+                src: "payload/x86_libretro.so".into(),
+                dest: "Cores/x86_libretro.so".into(),
+                size: x86_elf.len() as u64,
+                sha256: Sha256::digest_hex(&x86_elf),
+                no_overwrite: false,
+            }],
+        };
+        let fxp_path = root.join("wrong_arch.fxp");
+        build_fxp(&fxp_path, &manifest, &[("payload/x86_libretro.so", &x86_elf)]);
+
+        let err = install_fxp_package_with_opts(&fxp_path, &roots, true).unwrap_err();
+        assert!(err.contains("architecture mismatch"), "unexpected err: {err}");
+        assert!(!roots.cores_dir.join("x86_libretro.so").exists());
+        assert!(!roots.installed_json_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
