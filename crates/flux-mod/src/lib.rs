@@ -9,6 +9,11 @@
 pub mod fan;
 pub mod layout;
 pub mod lua_sandbox;
+pub mod tf_cores;
+pub use tf_cores::{
+    BUILTIN_SS_STANDALONE_CORE_ID, TF_EXTENSION_CORE_MOD_ID, default_tf_cores_dir,
+    discover_tf_extension_cores, discover_tf_extension_cores_in, has_emmc_bridge,
+};
 pub use fan::{
     DEFAULT_FAN_HYSTERESIS_C, FanCurvePoint, FanCustomKind, FanCustomPreset, FanMode, FanPerfMap,
     FanPrefs, MAX_CUSTOM_FAN_PRESETS, MAX_FAN_HYSTERESIS_C, MIN_FAN_SPIN_DUTY_PCT,
@@ -1628,6 +1633,29 @@ pub fn discover_builtin_alt_cores_in_with_bridge(
             },
             so_path: PathBuf::from("ppsspp"),
         });
+        let mut ss_env = BTreeMap::new();
+        ss_env.insert("SDL_AUDIODRIVER".to_string(), "alsa".to_string());
+        out.push(DiscoveredCoreMod {
+            mod_id: BUILTIN_ALT_CORE_MOD_ID.to_string(),
+            mod_root: PathBuf::from("/usr/sbin"),
+            entry: CoreModEntry {
+                id: BUILTIN_SS_STANDALONE_CORE_ID.to_string(),
+                name: "YabaSanshiro 独立版 · 土星备选".to_string(),
+                platforms: vec!["ss".to_string()],
+                core_so: "yabasanshiro".to_string(),
+                runner: CoreRunnerPreference::EmmcBridge,
+                priority: 0,
+                args: vec![
+                    "-r".to_string(),
+                    "2".to_string(),
+                    "-i".to_string(),
+                    "{chroot_rom}".to_string(),
+                ],
+                env: ss_env,
+                wayland: true,
+            },
+            so_path: PathBuf::from("yabasanshiro"),
+        });
     }
     out
 }
@@ -1641,13 +1669,22 @@ pub fn discover_builtin_alt_cores() -> Vec<DiscoveredCoreMod> {
         .iter()
         .map(PathBuf::from)
         .collect();
-    discover_builtin_alt_cores_in_with_bridge(&dirs, Path::new(EMMC_BRIDGE_BIN).exists())
+    discover_builtin_alt_cores_in_with_bridge(
+        &dirs,
+        has_emmc_bridge() || Path::new(EMMC_BRIDGE_BIN).exists(),
+    )
 }
 
-/// Discover user core Mods plus verified built-in alternate eMMC cores (without overriding user IDs).
+/// Discover user core Mods, TF-card `.fxp` extension cores, and verified built-in alternate eMMC
+/// cores (without overriding user IDs).
 pub fn discover_all_core_mods(mods_roots: &[PathBuf]) -> Vec<DiscoveredCoreMod> {
     let mut out = discover_core_mods(mods_roots);
     let mut seen_ids: HashSet<String> = out.iter().map(|m| m.entry.id.clone()).collect();
+    for tf_core in discover_tf_extension_cores() {
+        if seen_ids.insert(tf_core.entry.id.clone()) {
+            out.push(tf_core);
+        }
+    }
     for builtin in discover_builtin_alt_cores() {
         if seen_ids.insert(builtin.entry.id.clone()) {
             out.push(builtin);
