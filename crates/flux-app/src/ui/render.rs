@@ -5719,20 +5719,17 @@ fn read_about_sys_info() -> &'static AboutSysInfo {
         let mut ver = String::new();
         let mut build = String::new();
         let rel = std::fs::read_to_string("/etc/fluxos-release")
-            .or_else(|_| std::fs::read_to_string("/etc/baseos-release"))
             .unwrap_or_default();
         for line in rel.lines() {
             let line = line.trim();
             if let Some(v) = line
                 .strip_prefix("FLUXOS_VERSION=")
-                .or_else(|| line.strip_prefix("BASEOS_VERSION="))
             {
                 if ver.is_empty() {
                     ver = v.trim_matches('"').to_string();
                 }
             } else if let Some(b) = line
                 .strip_prefix("FLUXOS_BUILD=")
-                .or_else(|| line.strip_prefix("BASEOS_BUILD="))
             {
                 if build.is_empty() {
                     build = b.trim_matches('"').to_string();
