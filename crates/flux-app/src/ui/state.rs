@@ -4751,6 +4751,10 @@ impl AppState {
         if std::thread::Builder::new()
             .name("fluxui-cover".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                }
                 loop {
                     let next_path = {
                         let (lock, cv) = &*worker_shared;
