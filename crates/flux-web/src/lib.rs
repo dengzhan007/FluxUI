@@ -3,6 +3,7 @@
 pub mod bios_pack;
 pub mod charge_anim;
 pub mod collection;
+pub mod core_guide;
 pub mod esde;
 pub mod fan;
 pub mod ftp;
@@ -56,6 +57,7 @@ const ACCENT_PANEL_HTML: &str = include_str!("assets/accent_panel.html");
 const CHARGE_ANIM_PANEL_HTML: &str = include_str!("assets/charge_anim_panel.html");
 const BIOS_BOOT_ANIM_PANEL_HTML: &str = include_str!("assets/bios_boot_anim_panel.html");
 const HOTKEY_STUDIO_HTML: &str = include_str!("assets/hotkey_studio.html");
+const CORE_GUIDE_PANEL_HTML: &str = include_str!("assets/core_guide_panel.html");
 const POCKET_AIS_DUAL_B64: &str = include_str!("assets/pocket_ais_dual.b64");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -94,7 +96,8 @@ fn serve_index_html() -> String {
                 + CHARGE_ANIM_PANEL_HTML.len()
                 + BIOS_BOOT_ANIM_PANEL_HTML.len()
                 + hotkey_html.len()
-                + 8,
+                + CORE_GUIDE_PANEL_HTML.len()
+                + 10,
         );
         out.push_str(&INDEX_HTML[..pos]);
         out.push('\n');
@@ -106,11 +109,13 @@ fn serve_index_html() -> String {
         out.push('\n');
         out.push_str(&hotkey_html);
         out.push('\n');
+        out.push_str(CORE_GUIDE_PANEL_HTML);
+        out.push('\n');
         out.push_str(&INDEX_HTML[pos..]);
         out
     } else {
         format!(
-            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{hotkey_html}"
+            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{hotkey_html}\n{CORE_GUIDE_PANEL_HTML}"
         )
     }
 }
@@ -2587,8 +2592,9 @@ fn handle_request(
             json_response(200, json!({ "themes": themes }))
         }
         (Method::Get, "/api/cores") => {
-            let core_mods: Vec<serde_json::Value> = discover_all_core_mods(&ctx.mods_roots)
-                .into_iter()
+            let discovered_mods = discover_all_core_mods(&ctx.mods_roots);
+            let core_mods: Vec<serde_json::Value> = discovered_mods
+                .iter()
                 .map(|m| {
                     json!({
                         "id": m.entry.id,
@@ -2602,16 +2608,79 @@ fn handle_request(
                         "args": m.entry.args,
                         "env": m.entry.env,
                         "so_path": m.so_path.to_string_lossy(),
+                        "guide": core_guide::lookup_core_guide(&m.entry.id)
+                            .or_else(|| core_guide::lookup_core_guide(&m.entry.core_so)),
                     })
                 })
                 .collect();
             let mut core_dirs = ctx.mods_roots.clone();
             let user_cores_dir = modzip::default_user_cores_dir();
             if !core_dirs.contains(&user_cores_dir) {
-                core_dirs.push(user_cores_dir);
+                core_dirs.push(user_cores_dir.clone());
             }
             let emmc_cores = discover_emmc_cores(&core_dirs);
-            json_response(200, json!({ "core_mods": core_mods, "emmc_cores": emmc_cores }))
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+            let platform_defaults = core_guide::build_platform_core_overviews(
+                &catalog,
+                &prefs,
+                &discovered_mods,
+                &user_cores_dir,
+                &bios_dir,
+            );
+            json_response(
+                200,
+                json!({
+                    "core_mods": core_mods,
+                    "emmc_cores": emmc_cores,
+                    "platform_defaults": platform_defaults,
+                    "core_guides": core_guide::all_core_guides(),
+                }),
+            )
+        }
+        (Method::Post, "/api/cores/platform-default") => {
+            #[derive(Deserialize)]
+            struct PlatformCoreReq {
+                platform_id: String,
+                #[serde(default)]
+                core_id: String,
+            }
+            match read_body_limited(&mut req, 16 * 1024) {
+                Ok(body) => match serde_json::from_slice::<PlatformCoreReq>(&body) {
+                    Ok(pc) => {
+                        let pid = pc.platform_id.trim().to_ascii_lowercase();
+                        if pid.is_empty() {
+                            err_response(400, "platform_id is required")
+                        } else {
+                            let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                            let cid = pc.core_id.trim().to_string();
+                            let configured = if cid.is_empty() || cid == "default" {
+                                prefs.platform_cores.remove(&pid);
+                                "default".to_string()
+                            } else {
+                                prefs.platform_cores.insert(pid.clone(), cid.clone());
+                                cid
+                            };
+                            if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                                err_response(500, &format!("failed to save prefs: {e}"))
+                            } else {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "platform_id": pid,
+                                        "configured_core": configured,
+                                    }),
+                                )
+                            }
+                        }
+                    }
+                    Err(e) => err_response(400, &format!("invalid json: {e}")),
+                },
+                Err(e) => err_response(400, e),
+            }
         }
         (Method::Get, "/api/platforms") => {
             let base = PlatformCatalog::load_file(&ctx.base_platforms_path).unwrap_or_default();
