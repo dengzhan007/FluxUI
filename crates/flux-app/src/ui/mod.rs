@@ -733,6 +733,7 @@ pub fn run_ui(
     let mut led_throttler = LedAudioThrottler::default_25hz();
     let mut sys = SystemStatus::new();
     let sys_poller = sysinfo::SystemStatusPoller::spawn();
+    let mut last_audio_poll = Instant::now();
 
     let reload_seq = Arc::new(AtomicU64::new(0));
     let mut last_reload_seq = 0u64;
@@ -1287,11 +1288,16 @@ pub fn run_ui(
             dirty_frames = dirty_frames.max(1);
         }
 
-        if sys_poller.apply_pending(&mut sys) {
-            dirty_frames = dirty_frames.max(2);
+        if last_audio_poll.elapsed() >= std::time::Duration::from_millis(500) {
+            last_audio_poll = Instant::now();
             if let Some(msg) = state.poll_audio_output_switch() {
                 state.set_toast(msg);
+                dirty_frames = dirty_frames.max(2);
             }
+        }
+
+        if sys_poller.apply_pending(&mut sys) {
+            dirty_frames = dirty_frames.max(2);
             match low_battery_guard.update(sys.battery_pct, sys.charging) {
                 LowBatteryAction::None => {}
                 LowBatteryAction::Warn(pct) => {
