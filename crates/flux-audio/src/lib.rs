@@ -22,6 +22,168 @@ use wav::BgmTrack;
 pub use sfx::{SfxKind, SfxPreset, encode_mono_wav};
 pub use spectrum::{LedAudioThrottler, SpectrumAnalyzer, SpectrumFrame};
 
+/// Preloaded custom SFX bank and optional decoded BGM track built on a background thread
+/// so boot-time disk I/O and OGG/MP3/WAV decoding never stall the UI event loop.
+pub struct BootAudioAssets {
+    sounds_dir: PathBuf,
+    theme_sfx_dir: Option<PathBuf>,
+    sfx_bank: SfxBank,
+    sfx_fingerprint: u64,
+    bgm: Option<(PathBuf, BgmTrack)>,
+    bgm_volume: u8,
+}
+
+/// Load custom/theme SFX overrides and optionally resolve + decode the initial BGM track
+/// off the main UI thread.
+#[allow(clippy::too_many_arguments)]
+pub fn load_boot_audio_assets(
+    sounds_dir: PathBuf,
+    theme_sfx_dir: Option<PathBuf>,
+    bgm_dir: PathBuf,
+    mod_root: Option<PathBuf>,
+    platform_id: String,
+    scheme_bgm: Option<String>,
+    fallback_bgm_paths: Vec<PathBuf>,
+    want_bgm: bool,
+    bgm_volume: u8,
+) -> BootAudioAssets {
+    let preset = read_sounds_preset(&sounds_dir);
+    let sfx_bank = SfxBank::load_layered(preset, Some(&sounds_dir), theme_sfx_dir.as_deref());
+    let sfx_fingerprint = compute_sounds_fingerprint(&sounds_dir, theme_sfx_dir.as_deref());
+    let mut bgm: Option<(PathBuf, BgmTrack)> = None;
+    if want_bgm {
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(1 + fallback_bgm_paths.len());
+        if let Some(candidate) = resolve_platform_bgm_path(
+            &bgm_dir,
+            mod_root.as_deref(),
+            &platform_id,
+            scheme_bgm.as_deref(),
+        ) {
+            candidates.push(candidate);
+        }
+        for fb in fallback_bgm_paths {
+            if fb.is_file() {
+                candidates.push(fb);
+            }
+        }
+        for path in candidates {
+            if let Ok(track) = decoder::decode_audio_file(&path) {
+                bgm = Some((path, track));
+                break;
+            }
+        }
+    }
+    BootAudioAssets {
+        sounds_dir,
+        theme_sfx_dir,
+        sfx_bank,
+        sfx_fingerprint,
+        bgm,
+        bgm_volume,
+    }
+}
+
+impl AudioEngine {
+    /// Zero-disk-I/O fast-boot constructor: starts immediately with procedural SFX so the UI
+    /// event loop can begin rendering and handling button presses right after boot crossfade,
+    /// then swaps in custom SFX / decoded BGM via `apply_boot_audio_assets` once ready.
+    pub fn open_fast_boot(enabled: bool) -> Self {
+        let mixer = Arc::new(Mutex::new(MixerState::new_with_sfx(SfxBank::new())));
+        let worker = enabled.then(|| AudioBackendWorker::spawn(Arc::clone(&mixer)));
+        Self {
+            enabled,
+            mixer,
+            worker,
+            last_activity: None,
+            sounds_dir: default_sounds_dir(),
+            theme_sfx_dir: None,
+            sfx_fingerprint: 0,
+            sfx_last_check: Instant::now(),
+        }
+    }
+
+    /// Install custom/theme SFX and optional decoded BGM preloaded by `load_boot_audio_assets`.
+    /// When `install_bgm` is true and no newer BGM has been started yet, the track fades in
+    /// immediately without blocking the main thread.
+    pub fn apply_boot_audio_assets(&mut self, assets: BootAudioAssets, install_bgm: bool) {
+        self.sounds_dir = assets.sounds_dir;
+        self.theme_sfx_dir = assets.theme_sfx_dir;
+        self.sfx_fingerprint = assets.sfx_fingerprint;
+        self.sfx_last_check = Instant::now();
+        let bgm_vol = (assets.bgm_volume.min(100) as f32) / 100.0;
+        let mut started_bgm = false;
+        if let Ok(mut guard) = self.mixer.lock() {
+            let mixer = &mut *guard;
+            mixer.sfx = assets.sfx_bank;
+            for slot in &mut mixer.voices {
+                if let Some(v) = slot {
+                    if v.pos >= mixer.sfx.samples(v.kind).len() {
+                        *slot = None;
+                    }
+                }
+            }
+            mixer.bgm_volume = bgm_vol;
+            if install_bgm && mixer.bgm.is_none() && mixer.pending_bgm.is_none() {
+                if let Some((path, track)) = assets.bgm {
+                    guard.set_bgm(path, track);
+                    started_bgm = true;
+                }
+            }
+        }
+        if started_bgm {
+            if !self.is_muted() {
+                self.ensure_backend();
+            }
+            self.last_activity = Some(Instant::now());
+        }
+    }
+}
+
+#[cfg(test)]
+mod boot_audio_tests {
+    use super::*;
+
+    #[test]
+    fn fast_boot_audio_applies_background_sfx_and_bgm_assets() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fluxui_fast_boot_audio_{nanos}"));
+        let sounds_dir = root.join("Sounds");
+        let bgm_dir = root.join("Bgm");
+        std::fs::create_dir_all(&sounds_dir).unwrap();
+        std::fs::create_dir_all(&bgm_dir).unwrap();
+
+        let wav = encode_mono_wav(&[0.25, -0.25, 0.5, -0.5]);
+        std::fs::write(sounds_dir.join("tick.wav"), &wav).unwrap();
+        std::fs::write(bgm_dir.join("default.wav"), &wav).unwrap();
+
+        let mut engine = AudioEngine::open_fast_boot(false);
+        assert!(!engine.has_bgm());
+
+        let assets = load_boot_audio_assets(
+            sounds_dir,
+            None,
+            bgm_dir,
+            None,
+            "gba".to_string(),
+            None,
+            Vec::new(),
+            true,
+            75,
+        );
+        engine.apply_boot_audio_assets(assets, true);
+
+        let tick_len = engine.mixer.lock().unwrap().sfx.samples(SfxKind::Tick).len();
+        assert_eq!(tick_len, 4);
+        assert!(engine.has_bgm());
+        assert!(!engine.check_sfx_hot_reload(true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 const MAX_VOICES: usize = 8;
 #[cfg_attr(not(unix), allow(dead_code))]
 const BGM_MAX_GAIN: f32 = 0.80;
