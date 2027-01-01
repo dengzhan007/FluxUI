@@ -1264,6 +1264,8 @@ mod unix_core {
     render_scale: u8,
     core_opt_overrides: Vec<(String, CString)>,
     variables_updated: bool,
+    frame_time_cb: Option<RetroFrameTimeCallback>,
+    audio_cb: Option<RetroAudioCallback>,
 }
 
 impl CallbackContext {
@@ -1320,6 +1322,8 @@ impl CallbackContext {
             render_scale: 1,
             core_opt_overrides,
             variables_updated: false,
+            frame_time_cb: None,
+            audio_cb: None,
         }
     }
 
@@ -1331,6 +1335,15 @@ impl CallbackContext {
                 self.core_opt_overrides.push((key.to_string(), cv));
             }
             self.variables_updated = true;
+        }
+    }
+
+    pub(super) fn seed_core_option_default(&mut self, key: &str, default_val: &str) {
+        if self.core_opt_overrides.iter().any(|(k, _)| k == key) {
+            return;
+        }
+        if let Ok(cv) = CString::new(default_val.as_bytes()) {
+            self.core_opt_overrides.push((key.to_string(), cv));
         }
     }
 
@@ -1643,8 +1656,62 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
                 }
                 true
             }
-            RETRO_ENVIRONMENT_SET_VARIABLES
-            | RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS
+            RETRO_ENVIRONMENT_SET_VARIABLES => {
+                if !data.is_null() {
+                    let vars = data as *const RetroVariable;
+                    for i in 0..512usize {
+                        let var = *vars.add(i);
+                        if var.key.is_null() || var.value.is_null() {
+                            break;
+                        }
+                        if let (Ok(key), Ok(desc)) = (
+                            CStr::from_ptr(var.key).to_str(),
+                            CStr::from_ptr(var.value).to_str(),
+                        ) {
+                            if let Some((_, rest)) = desc.split_once(';') {
+                                let default_val = rest
+                                    .split('|')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim();
+                                if !default_val.is_empty() {
+                                    ctx.seed_core_option_default(key, default_val);
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK => {
+                if !data.is_null() {
+                    ctx.frame_time_cb = Some(*(data as *const RetroFrameTimeCallback));
+                } else {
+                    ctx.frame_time_cb = None;
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK => {
+                if !data.is_null() {
+                    let cb = *(data as *const RetroAudioCallback);
+                    if cb.callback.is_some() {
+                        ctx.audio_cb = Some(cb);
+                        if let Some(set_state) = cb.set_state {
+                            set_state(true);
+                        }
+                    } else if let Some(prev) = ctx.audio_cb.take() {
+                        if let Some(set_state) = prev.set_state {
+                            set_state(false);
+                        }
+                    }
+                } else if let Some(prev) = ctx.audio_cb.take() {
+                    if let Some(set_state) = prev.set_state {
+                        set_state(false);
+                    }
+                }
+                true
+            }
+            RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS
             | RETRO_ENVIRONMENT_SET_CONTROLLER_INFO
             | RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL
             | RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME
@@ -2805,7 +2872,17 @@ impl LibretroCore {
         let ctx_ptr = &mut *self.ctx as *mut CallbackContext;
         ACTIVE_CTX.with(|c| c.set(ctx_ptr));
         unsafe {
+            if let Some(ft) = self.ctx.frame_time_cb {
+                if let Some(cb) = ft.callback {
+                    cb(ft.reference.max(1));
+                }
+            }
             (self.fn_run)();
+            if let Some(ac) = self.ctx.audio_cb {
+                if let Some(cb) = ac.callback {
+                    cb();
+                }
+            }
         }
 
         if self.ctx.hw_render_enabled {
@@ -3125,6 +3202,11 @@ impl Drop for LibretroCore {
                 if let Some(mut fbo) = self.ctx.hw_fbo.take() {
                     fbo.reset_gl_baseline();
                     fbo.destroy();
+                }
+            }
+            if let Some(ac) = self.ctx.audio_cb.take() {
+                if let Some(set_state) = ac.set_state {
+                    set_state(false);
                 }
             }
             if self.game_loaded {
@@ -3638,6 +3720,35 @@ mod tests {
             ));
             assert_eq!(av_enable, 0b11);
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, ptr::null_mut()));
+            // Verify SET_VARIABLES populates default core options (fixes EasyRPG strcmp(NULL) SIGSEGV)
+            let k_dbg = CString::new("easyrpg_debug_mode").unwrap();
+            let v_dbg = CString::new("Debug menu and walk through walls; Disabled|Enabled").unwrap();
+            let vars = [
+                RetroVariable { key: k_dbg.as_ptr(), value: v_dbg.as_ptr() },
+                RetroVariable { key: ptr::null(), value: ptr::null() },
+            ];
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_VARIABLES,
+                vars.as_ptr() as *mut c_void
+            ));
+            let mut query = RetroVariable { key: k_dbg.as_ptr(), value: ptr::null() };
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_GET_VARIABLE,
+                &mut query as *mut RetroVariable as *mut c_void
+            ));
+            assert!(!query.value.is_null());
+            assert_eq!(std::ffi::CStr::from_ptr(query.value).to_str().unwrap(), "Disabled");
+            // Verify SET_FRAME_TIME_CALLBACK and SET_AUDIO_CALLBACK are accepted cleanly
+            let ft_cb = RetroFrameTimeCallback { callback: None, reference: 16667 };
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK,
+                &ft_cb as *const RetroFrameTimeCallback as *mut c_void
+            ));
+            let au_cb = RetroAudioCallback { callback: None, set_state: None };
+            assert!(unix_core::environment_cb(
+                RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK,
+                &au_cb as *const RetroAudioCallback as *mut c_void
+            ));
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, ptr::null_mut()));
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, ptr::null_mut()));
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ptr::null_mut()));
