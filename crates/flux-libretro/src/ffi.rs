@@ -243,6 +243,25 @@ pub struct RetroMessage {
     pub frames: c_uint,
 }
 
+pub type RetroFrameTimeCallbackFn = unsafe extern "C" fn(usec: i64);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroFrameTimeCallback {
+    pub callback: Option<RetroFrameTimeCallbackFn>,
+    pub reference: i64,
+}
+
+pub type RetroAudioCallbackFn = unsafe extern "C" fn();
+pub type RetroAudioSetStateCallbackFn = unsafe extern "C" fn(enabled: bool);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RetroAudioCallback {
+    pub callback: Option<RetroAudioCallbackFn>,
+    pub set_state: Option<RetroAudioSetStateCallbackFn>,
+}
+
 // Hardware rendering callbacks (`RETRO_ENVIRONMENT_SET_HW_RENDER`)
 pub type RetroHwContextResetFn = unsafe extern "C" fn();
 pub type RetroHwGetCurrentFramebufferFn = unsafe extern "C" fn() -> usize;
