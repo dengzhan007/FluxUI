@@ -500,16 +500,16 @@ impl Canvas {
                     #[cfg(target_os = "linux")]
                     use std::os::unix::io::AsRawFd;
 
-                    // Defer full-font trickle until after the cold-boot interaction window
-                    // (BOOT_CHROME_EXTRA + extra_boot_text already pre-warmed boot chrome,
-                    // power menu, stage badges, and first-screen game glyphs), and throttle
-                    // to ~1.6 MB/s at nice +15 so single-queue mmcblk1 is never saturated.
-                    std::thread::sleep(std::time::Duration::from_millis(10000));
+                    // Start sequential pre-read right after boot crossfade settles (1.5s)
+                    // at ~16 MB/s so the 15.7 MB squashfs-compressed CJK OTF is fully resident
+                    // in page cache by t~3s; now that stage is zero-stat and prefs is async,
+                    // foreground navigation never contends with this sequential stream.
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
                     #[cfg(target_os = "linux")]
                     unsafe {
-                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                     }
-                    let mut buf = [0u8; 32 * 1024];
+                    let mut buf = [0u8; 64 * 1024];
                     for path in paths {
                         let Ok(mut file) = fs::File::open(&path) else {
                             continue;
@@ -527,9 +527,9 @@ impl Canvas {
                             match file.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(_) => {
-                                    // Gentle pacing (~8 MB/s ceiling) so single-queue TF-card
-                                    // reads never starve foreground UI cover/icon/audio I/O.
-                                    std::thread::sleep(std::time::Duration::from_millis(20));
+                                    // Gentle pacing (~16 MB/s ceiling) finishes 15.7 MB in ~1s
+                                    // without starving foreground UI cover/icon/audio I/O.
+                                    std::thread::sleep(std::time::Duration::from_millis(4));
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                                 Err(_) => break,
