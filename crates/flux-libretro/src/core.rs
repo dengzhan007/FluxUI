@@ -1645,6 +1645,7 @@ pub(super) unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -
             }
             RETRO_ENVIRONMENT_SET_VARIABLES
             | RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS
+            | RETRO_ENVIRONMENT_SET_CONTROLLER_INFO
             | RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL
             | RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME
             | RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS
@@ -2306,13 +2307,17 @@ impl LibretroCore {
             ctx.variables_updated = false;
             ACTIVE_CTX.with(|c| c.set(&mut *ctx as *mut CallbackContext));
 
+            // Libretro spec & RetroArch order: `retro_set_environment()` before `retro_init()`,
+            // then video/audio/input callbacks AFTER `retro_init()`. Cores like Mesen allocate
+            // internal console/input managers inside `retro_init()` and dereference them directly
+            // in `retro_set_video_refresh`/`retro_set_audio_sample_batch`/`retro_set_input_*`.
             fn_set_env(environment_cb);
+            fn_init();
             fn_set_video(video_refresh_cb);
             fn_set_audio(audio_sample_cb);
             fn_set_audio_batch(audio_sample_batch_cb);
             fn_set_input_poll(input_poll_cb);
             fn_set_input_state(input_state_cb);
-            fn_init();
 
             // Construct core immediately after `retro_init()` so any failure below triggers
             // deterministic `retro_deinit()` cleanup via `Drop`.
@@ -3632,6 +3637,7 @@ mod tests {
                 &mut av_enable as *mut c_uint as *mut c_void
             ));
             assert_eq!(av_enable, 0b11);
+            assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, ptr::null_mut()));
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, ptr::null_mut()));
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, ptr::null_mut()));
             assert!(unix_core::environment_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ptr::null_mut()));
