@@ -504,7 +504,7 @@ impl Canvas {
                     // at ~16 MB/s so the 15.7 MB squashfs-compressed CJK OTF is fully resident
                     // in page cache by t~3s; now that stage is zero-stat and prefs is async,
                     // foreground navigation never contends with this sequential stream.
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    std::thread::sleep(std::time::Duration::from_millis(250));
                     #[cfg(target_os = "linux")]
                     unsafe {
                         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
