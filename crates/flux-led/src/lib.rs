@@ -1,4 +1,4 @@
-//! Non-blocking Unix datagram client for BaseOS `/run/baseos-led.sock`.
+//! Non-blocking Unix datagram client for FluxOS `/run/fluxos-led.sock`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,8 @@ use std::time::Instant;
 #[cfg(unix)]
 use std::os::unix::net::UnixDatagram;
 
-pub const DEFAULT_SOCKET_PATH: &str = "/run/baseos-led.sock";
+pub const DEFAULT_SOCKET_PATH: &str = "/run/fluxos-led.sock";
+const LEGACY_SOCKET_PATH: &str = "/run/baseos-led.sock";
 pub const DEFAULT_LED_CONF_PATH: &str = "/data/led.conf";
 pub const DEFAULT_BOOT_CYCLE_MS: u32 = 2500;
 pub const MIN_BOOT_CYCLE_MS: u32 = 1100;
@@ -202,8 +203,13 @@ impl LedClient {
     }
 
     pub fn from_env() -> Self {
-        let path = std::env::var("FLUXUI_LED_SOCKET")
-            .unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string());
+        let path = std::env::var("FLUXUI_LED_SOCKET").unwrap_or_else(|_| {
+            if Path::new(DEFAULT_SOCKET_PATH).exists() || !Path::new(LEGACY_SOCKET_PATH).exists() {
+                DEFAULT_SOCKET_PATH.to_string()
+            } else {
+                LEGACY_SOCKET_PATH.to_string()
+            }
+        });
         Self::new(path)
     }
 
