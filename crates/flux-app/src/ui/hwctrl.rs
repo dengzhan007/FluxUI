@@ -12,8 +12,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// `(profile, is_sleep)` cache so dedicated `Sleep` (`powersave` min OPP) never collides with `PowerSave`.
-static LAST_APPLIED_STATE: Mutex<Option<(PerfProfile, bool)>> = Mutex::new(None);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerfCacheKey {
+    Sleep,
+    MenuAnimPin,
+    MenuDynamic(PerfProfile),
+    Standard(PerfProfile),
+}
+
+/// Cache of the last applied CPU/GPU/DMC tuning state so dedicated `Sleep`, `MenuAnimPin`,
+/// and `MenuDynamic` never collide with generic `PerfProfile` transitions.
+static LAST_APPLIED_STATE: Mutex<Option<PerfCacheKey>> = Mutex::new(None);
+
+/// Optional join handle for the early `boot-dvfs` thread so `MenuPerfWorker` always waits for
+/// initial Boot boost to finish before applying the first menu transition (zero race).
+static BOOT_DVFS_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+pub fn register_boot_dvfs_handle(handle: std::thread::JoinHandle<()>) {
+    let mut guard = BOOT_DVFS_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(handle);
+}
+
+pub fn wait_boot_dvfs_complete() {
+    let handle = {
+        let mut guard = BOOT_DVFS_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
 
 const DEFAULT_PANEL_REFRESH_ROOT: &str = "/sys/kernel/baseos_panel";
 const DEFAULT_PANEL_REFRESH_CONF: &str = "/data/baseos/panel-refresh.conf";
@@ -429,11 +457,15 @@ const CPU_BALANCED_MIN_KHZ: u64 = 600_000;
 const CPU_BALANCED_MAX_KHZ: u64 = 1_416_000;
 const CPU_PERFORMANCE_MIN_KHZ: u64 = 1_008_000;
 const CPU_PERFORMANCE_MAX_KHZ: u64 = 1_800_000;
+const CPU_MENU_ANIM_MIN_KHZ: u64 = 1_200_000;
+const CPU_MENU_ANIM_MAX_KHZ: u64 = 1_800_000;
 const CPU_STOCK_MAX_KHZ: u64 = 2_016_000;
 
 const GPU_POWERSAVE_MAX_HZ: u64 = 400_000_000;
 const GPU_BALANCED_MIN_HZ: u64 = 300_000_000;
 const GPU_BALANCED_MAX_HZ: u64 = 600_000_000;
+const GPU_MENU_ANIM_MIN_HZ: u64 = 400_000_000;
+const GPU_MENU_ANIM_MAX_HZ: u64 = 700_000_000;
 const GPU_PERFORMANCE_MIN_HZ: u64 = 500_000_000;
 const GPU_PERFORMANCE_MAX_HZ: u64 = 800_000_000;
 
@@ -465,9 +497,9 @@ pub fn resolve_effective_perf_profile_for_game(
             PerfProfile::Performance => PerfProfile::Performance,
             _ => PerfProfile::Balanced,
         },
-        // Short-lived menu interaction/page-switch burst (~1000ms): lift CPU/DMC via Performance
-        // (`schedutil` up to 2016 MHz) while keeping GPU on `simple_ondemand` (300–600 MHz)
-        // since GPU dynamic backgrounds use only ~24% @ 300 MHz and don't benefit from 900 MHz Max.
+        // Menu interaction/page-switch/boot-window burst: reports Performance, while
+        // `apply_perf_state_for_context` pins DMC to 798 MHz (`performance`) with CPU 1200–1800 MHz
+        // and GPU 400–700 MHz to eliminate RK3562 LPDDR retraining stutters.
         PerfContext::MenuAnim => PerfProfile::Performance,
         PerfContext::InGame => {
             if let Some(gov) = game_override.filter(|&p| p != PerfProfile::Auto) {
@@ -1232,24 +1264,95 @@ pub fn apply_dmc_sleep_profile_in(root: &Path) -> bool {
     fs::write(dmc_dir.join("governor"), format!("{gov}\n")).is_ok()
 }
 
-fn apply_perf_state(profile: PerfProfile, is_sleep: bool) -> usize {
+/// Apply dedicated `MenuAnim` tuning: CPU `schedutil` 1200–1800 MHz, GPU `simple_ondemand`
+/// 400–700 MHz, and DMC pinned to `performance` at top OPP (798 MHz) so RK3562 LPDDR never
+/// bounces across `528 <-> 780 <-> 798 MHz` during boot or interactive navigation.
+pub fn apply_menu_anim_pin_in(cpufreq: &Path, devfreq: &Path) -> usize {
+    let policies = discover_cpufreq_policies_in(cpufreq);
+    let mut applied = 0;
+    for pol in policies {
+        let avail = fs::read_to_string(pol.join("scaling_available_governors")).unwrap_or_default();
+        let gov = choose_governor(PerfProfile::Performance, &avail);
+        let opps_raw = fs::read_to_string(pol.join("scaling_available_frequencies")).unwrap_or_default();
+        let opps = parse_opp_frequencies(&opps_raw);
+        if let (Some(&min_opp), Some(&max_opp)) = (opps.first(), opps.last()) {
+            let target_min = nearest_opp_at_or_above(&opps, CPU_MENU_ANIM_MIN_KHZ).unwrap_or(min_opp);
+            let target_max = nearest_opp_at_or_below(&opps, CPU_MENU_ANIM_MAX_KHZ)
+                .unwrap_or(max_opp)
+                .max(target_min);
+            write_freq_bounds(
+                &pol.join("scaling_min_freq"),
+                &pol.join("scaling_max_freq"),
+                target_min,
+                target_max,
+            );
+        }
+        if fs::write(pol.join("scaling_governor"), format!("{gov}\n")).is_ok() {
+            applied += 1;
+        }
+    }
+    if let Some(gpu_dir) = discover_gpu_devfreq_in(devfreq) {
+        let avail = fs::read_to_string(gpu_dir.join("available_governors")).unwrap_or_default();
+        let gov = choose_gpu_governor(PerfProfile::Performance, &avail);
+        let opps_raw = fs::read_to_string(gpu_dir.join("available_frequencies")).unwrap_or_default();
+        let opps = parse_opp_frequencies(&opps_raw);
+        if let (Some(&min_opp), Some(&max_opp)) = (opps.first(), opps.last()) {
+            let target_min = nearest_opp_at_or_above(&opps, GPU_MENU_ANIM_MIN_HZ).unwrap_or(min_opp);
+            let target_max = nearest_opp_at_or_below(&opps, GPU_MENU_ANIM_MAX_HZ)
+                .unwrap_or(max_opp)
+                .max(target_min);
+            write_freq_bounds(
+                &gpu_dir.join("min_freq"),
+                &gpu_dir.join("max_freq"),
+                target_min,
+                target_max,
+            );
+        }
+        let _ = fs::write(gpu_dir.join("governor"), format!("{gov}\n"));
+    }
+    let _ = apply_dmc_perf_profile_in(devfreq, PerfProfile::Max);
+    applied
+}
+
+fn apply_perf_state_for_context(profile: PerfProfile, context: PerfContext) -> usize {
+    let key = match context {
+        PerfContext::Sleep => PerfCacheKey::Sleep,
+        PerfContext::MenuAnim => PerfCacheKey::MenuAnimPin,
+        PerfContext::MenuDynamic => PerfCacheKey::MenuDynamic(profile),
+        _ => PerfCacheKey::Standard(profile),
+    };
     let mut guard = LAST_APPLIED_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (profile, is_sleep);
     if *guard == Some(key) {
         return 0;
     }
-    let applied = if is_sleep {
-        let n = apply_sleep_profile_in(&cpufreq_root());
-        let devfreq = devfreq_root();
-        let _ = apply_gpu_sleep_profile_in(&devfreq);
-        let _ = apply_dmc_sleep_profile_in(&devfreq);
-        n
-    } else {
-        let n = apply_perf_profile_in(&cpufreq_root(), profile);
-        let devfreq = devfreq_root();
-        let _ = apply_gpu_perf_profile_in(&devfreq, profile);
-        let _ = apply_dmc_perf_profile_in(&devfreq, profile);
-        n
+    let applied = match key {
+        PerfCacheKey::Sleep => {
+            let n = apply_sleep_profile_in(&cpufreq_root());
+            let devfreq = devfreq_root();
+            let _ = apply_gpu_sleep_profile_in(&devfreq);
+            let _ = apply_dmc_sleep_profile_in(&devfreq);
+            n
+        }
+        PerfCacheKey::MenuAnimPin => apply_menu_anim_pin_in(&cpufreq_root(), &devfreq_root()),
+        PerfCacheKey::MenuDynamic(p) => {
+            let n = apply_perf_profile_in(&cpufreq_root(), p);
+            let devfreq = devfreq_root();
+            let _ = apply_gpu_perf_profile_in(&devfreq, p);
+            // Keep DMC floor at >=528 MHz during dynamic 60 Hz menu shaders to avoid 324 MHz stalls.
+            let dmc_profile = match p {
+                PerfProfile::Max | PerfProfile::Overclock => PerfProfile::Max,
+                _ => PerfProfile::Performance,
+            };
+            let _ = apply_dmc_perf_profile_in(&devfreq, dmc_profile);
+            n
+        }
+        PerfCacheKey::Standard(p) => {
+            let n = apply_perf_profile_in(&cpufreq_root(), p);
+            let devfreq = devfreq_root();
+            let _ = apply_gpu_perf_profile_in(&devfreq, p);
+            let _ = apply_dmc_perf_profile_in(&devfreq, p);
+            n
+        }
     };
     *guard = Some(key);
     applied
@@ -1257,7 +1360,7 @@ fn apply_perf_state(profile: PerfProfile, is_sleep: bool) -> usize {
 
 #[allow(dead_code)]
 pub fn apply_perf_profile(profile: PerfProfile) -> usize {
-    apply_perf_state(profile, false)
+    apply_perf_state_for_context(profile, PerfContext::InGame)
 }
 
 pub fn apply_perf_profile_for_context(
@@ -1266,7 +1369,7 @@ pub fn apply_perf_profile_for_context(
     context: PerfContext,
 ) -> usize {
     let target = resolve_effective_perf_profile(global, platform_override, context);
-    apply_perf_state(target, context == PerfContext::Sleep)
+    apply_perf_state_for_context(target, context)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1286,7 +1389,7 @@ pub fn apply_perf_profile_for_game_with_hint(
         platform_default,
         context,
     );
-    apply_perf_state(target, context == PerfContext::Sleep)
+    apply_perf_state_for_context(target, context)
 }
 
 pub fn apply_perf_profile_for_platform_with_hint(

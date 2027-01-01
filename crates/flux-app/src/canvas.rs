@@ -503,7 +503,7 @@ impl Canvas {
                     // Let post-boot TF-card I/O (Wi-Fi/adbd/deferred-init/audio) and initial
                     // user navigation settle before sequentially warming remaining font pages
                     // on single-queue mmcblk1.
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    std::thread::sleep(std::time::Duration::from_millis(12000));
                     #[cfg(target_os = "linux")]
                     unsafe {
                         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
