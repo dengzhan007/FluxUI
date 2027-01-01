@@ -596,6 +596,152 @@ impl ConfirmGuard {
 pub(crate) static WEB_RELOAD_SEQ: std::sync::OnceLock<Arc<AtomicU64>> =
     std::sync::OnceLock::new();
 
+struct MenuPerfPending {
+    latest: Option<(flux_mod::PerfProfile, hwctrl::PerfContext)>,
+    shutdown: bool,
+}
+
+/// Dedicated background worker for menu-mode CPU/GPU/DMC performance profile
+/// transitions (`MenuDynamic` <-> `MenuAnim` <-> `Menu`).
+///
+/// Applying `sysfs` OPP/governor knobs synchronously in the main 60 FPS loop
+/// can stall rendering for tens of milliseconds (especially on the first
+/// keypress right after boot, while dynamic wallpaper is flowing). Coalescing
+/// pending requests in a single-slot `Mutex` + `Condvar` keeps the main loop
+/// non-blocking while ensuring the latest target profile/context is applied
+/// without spawning per-keypress threads.
+struct MenuPerfWorker {
+    state: Arc<(std::sync::Mutex<MenuPerfPending>, std::sync::Condvar)>,
+}
+
+impl MenuPerfWorker {
+    fn spawn() -> Self {
+        let state = Arc::new((
+            std::sync::Mutex::new(MenuPerfPending {
+                latest: None,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("fluxui-perf".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                loop {
+                    if let Some((profile, ctx)) = guard.latest.take() {
+                        drop(guard);
+                        hwctrl::apply_perf_profile_for_context(profile, None, ctx);
+                        guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        continue;
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard = match cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                }
+            });
+        Self { state }
+    }
+
+    fn request(&self, profile: flux_mod::PerfProfile, ctx: hwctrl::PerfContext) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.latest = Some((profile, ctx));
+        cvar.notify_one();
+    }
+}
+
+impl Drop for MenuPerfWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.shutdown = true;
+        cvar.notify_one();
+    }
+}
+
+fn spawn_boot_audio_load(
+    state: &AppState,
+) -> std::sync::mpsc::Receiver<(usize, String, BootAudioAssets)> {
+    let init_theme_idx = state.theme_idx;
+    let init_plat_id = state
+        .active_library()
+        .map(|l| l.platform.id.clone())
+        .unwrap_or_default();
+    let theme = state.themes.get(init_theme_idx);
+    let theme_sfx_dir = theme.and_then(|t| t.resolve_sfx_dir());
+    let mod_root = theme.and_then(|t| t.root_dir.clone());
+    let scheme_bgm = theme.and_then(|t| t.scheme.bgm_file.clone());
+    let want_bgm =
+        state.user_prefs.bgm_enabled && state.user_prefs.effective_bgm_volume() > 0;
+    let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let fallback_bgm_paths = vec![
+        pkg_dir.join("assets").join("bgm.wav"),
+        PathBuf::from("assets/bgm.wav"),
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("fluxui-boot-audio".to_string())
+        .spawn(move || {
+            let assets = flux_audio::load_boot_audio_assets(
+                flux_audio::default_sounds_dir(),
+                theme_sfx_dir,
+                flux_audio::default_bgm_dir(),
+                mod_root,
+                init_plat_id.clone(),
+                scheme_bgm,
+                fallback_bgm_paths,
+                want_bgm,
+                BGM_SYSTEM_FOLLOW_GAIN,
+            );
+            let _ = tx.send((init_theme_idx, init_plat_id, assets));
+        });
+    rx
+}
+
+fn queue_async_theme_bgm(
+    state: &AppState,
+    audio: &mut AudioEngine,
+    boot_audio_rx: &mut Option<std::sync::mpsc::Receiver<(usize, String, BootAudioAssets)>>,
+    audio_enabled: bool,
+    platform_only: bool,
+    force_respawn: bool,
+) {
+    audio.set_bgm_volume(BGM_SYSTEM_FOLLOW_GAIN);
+    if !audio_enabled {
+        return;
+    }
+    let want_bgm =
+        state.user_prefs.bgm_enabled && state.user_prefs.effective_bgm_volume() > 0;
+    if !want_bgm {
+        audio.stop_bgm();
+        if platform_only && !force_respawn {
+            return;
+        }
+    }
+    if force_respawn || boot_audio_rx.is_none() {
+        *boot_audio_rx = Some(spawn_boot_audio_load(state));
+    }
+}
 pub fn run_ui(
     base_platforms_path: PathBuf,
     games_dir: PathBuf,
@@ -973,42 +1119,7 @@ pub fn run_ui(
     let mut boot_audio_rx: Option<
         std::sync::mpsc::Receiver<(usize, String, BootAudioAssets)>,
     > = if audio_enabled {
-        let init_theme_idx = state.theme_idx;
-        let init_plat_id = state
-            .active_library()
-            .map(|l| l.platform.id.clone())
-            .unwrap_or_default();
-        let theme = state.themes.get(init_theme_idx);
-        let theme_sfx_dir = theme.and_then(|t| t.resolve_sfx_dir());
-        let mod_root = theme.and_then(|t| t.root_dir.clone());
-        let scheme_bgm = theme.and_then(|t| t.scheme.bgm_file.clone());
-        let want_bgm =
-            state.user_prefs.bgm_enabled && state.user_prefs.effective_bgm_volume() > 0;
-        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        let fallback_bgm_paths = vec![
-            pkg_dir.join("assets").join("bgm.wav"),
-            PathBuf::from("assets/bgm.wav"),
-        ];
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("fluxui-boot-audio".to_string())
-            .spawn(move || {
-                let assets = flux_audio::load_boot_audio_assets(
-                    flux_audio::default_sounds_dir(),
-                    theme_sfx_dir,
-                    flux_audio::default_bgm_dir(),
-                    mod_root,
-                    init_plat_id.clone(),
-                    scheme_bgm,
-                    fallback_bgm_paths,
-                    want_bgm,
-                    BGM_SYSTEM_FOLLOW_GAIN,
-                );
-                let _ = tx.send((init_theme_idx, init_plat_id, assets));
-            });
-        Some(rx)
+        Some(spawn_boot_audio_load(&state))
     } else {
         None
     };
@@ -1098,6 +1209,7 @@ pub fn run_ui(
     }
 
     let mut last_tick = Instant::now();
+    let menu_perf_worker = MenuPerfWorker::spawn();
     let mut menu_perf_ctx: Option<hwctrl::PerfContext> = None;
     let mut menu_anim_hold_until: Option<Instant> = None;
     let mut was_led_preview_locked = false;
@@ -1105,6 +1217,7 @@ pub fn run_ui(
     let mut fast_swap_streak: u8 = 0;
     let mut sleep_entered_at: Option<Instant> = None;
     let mut low_battery_guard = LowBatteryGuard::new();
+    let ui_loop_started_at = Instant::now();
     loop {
         if state.sleeping {
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
@@ -1174,7 +1287,14 @@ pub fn run_ui(
                     led.brightness(0);
                 }
                 audio.resume();
-                sync_theme_bgm(&state, &mut audio);
+                queue_async_theme_bgm(
+                    &state,
+                    &mut audio,
+                    &mut boot_audio_rx,
+                    audio_enabled,
+                    false,
+                    true,
+                );
                 menu_perf_ctx = None;
                 menu_anim_hold_until = None;
                 dirty_frames = 2;
@@ -1218,9 +1338,15 @@ pub fn run_ui(
                         state.theme_idx == init_theme_idx && cur_plat_id == init_plat_id;
                     let want_bgm = state.user_prefs.bgm_enabled
                         && state.user_prefs.effective_bgm_volume() > 0;
-                    audio.apply_boot_audio_assets(assets, still_initial_target && want_bgm);
-                    if !still_initial_target {
-                        sync_theme_bgm(&state, &mut audio);
+                    audio.apply_async_audio_assets(
+                        assets,
+                        still_initial_target && want_bgm,
+                        still_initial_target,
+                    );
+                    if !still_initial_target && audio_enabled {
+                        // Reload updated theme/platform BGM & SFX off-thread instead of calling
+                        // synchronous `sync_theme_bgm` on the main render thread.
+                        boot_audio_rx = Some(spawn_boot_audio_load(&state));
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1268,7 +1394,14 @@ pub fn run_ui(
             hwctrl::apply_backlight_pct(state.user_prefs.effective_brightness_pct());
             menu_perf_ctx = None;
             menu_anim_hold_until = None;
-            sync_theme_bgm(&state, &mut audio);
+            queue_async_theme_bgm(
+                &state,
+                &mut audio,
+                &mut boot_audio_rx,
+                audio_enabled,
+                false,
+                true,
+            );
             led.set_effect_code(state.user_prefs.led_effect.as_u8());
             led.set_user_brightness(state.user_prefs.effective_led_brightness());
             led.set_enabled(state.user_prefs.led_enabled);
@@ -1714,11 +1847,7 @@ pub fn run_ui(
             select_menu_perf_context(interactive_animating, hold_active, ambient_or_dynamic);
         if menu_perf_ctx != Some(target_perf_ctx) {
             let perf_t0 = Instant::now();
-            hwctrl::apply_perf_profile_for_context(
-                state.user_prefs.perf_profile,
-                None,
-                target_perf_ctx,
-            );
+            menu_perf_worker.request(state.user_prefs.perf_profile, target_perf_ctx);
             stall_perf_ms = perf_t0.elapsed().as_secs_f32() * 1000.0;
             menu_perf_ctx = Some(target_perf_ctx);
         }
@@ -1833,13 +1962,7 @@ pub fn run_ui(
         let poll_t0 = Instant::now();
         let mut actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
         let stall_poll_ms = poll_t0.elapsed().as_secs_f32() * 1000.0;
-        let loop_ms = loop_t0.elapsed().as_secs_f32() * 1000.0;
-        if loop_ms >= 250.0 {
-            eprintln!(
-                "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0} swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} queued_actions={})",
-                actions.len()
-            );
-        }
+        let queued_actions = actions.len();
         if let Some(ref rx) = debug_input_rx {
             while let Ok(raw) = rx.try_recv() {
                 if let Some(act) = parse_debug_input_action(&raw) {
@@ -1868,9 +1991,8 @@ pub fn run_ui(
             menu_anim_hold_until =
                 Some(input_now + std::time::Duration::from_millis(MENU_ANIM_BOOST_HOLD_MS));
             if menu_perf_ctx != Some(hwctrl::PerfContext::MenuAnim) {
-                hwctrl::apply_perf_profile_for_context(
+                menu_perf_worker.request(
                     state.user_prefs.perf_profile,
-                    None,
                     hwctrl::PerfContext::MenuAnim,
                 );
                 menu_perf_ctx = Some(hwctrl::PerfContext::MenuAnim);
@@ -1915,6 +2037,7 @@ pub fn run_ui(
             Instant::now(),
             sdl_slot.as_ref().unwrap().is_a_held(),
         );
+        let action_t0 = Instant::now();
         for action in actions {
             if action == InputAction::Confirm && block_confirm {
                 continue;
@@ -3395,7 +3518,14 @@ pub fn run_ui(
                                         (state.theme_idx + 1) % len
                                     };
                                     state.set_theme_idx(next, &mut canvas);
-                                    sync_theme_bgm(&state, &mut audio);
+                                    queue_async_theme_bgm(
+                                        &state,
+                                        &mut audio,
+                                        &mut boot_audio_rx,
+                                        audio_enabled,
+                                        false,
+                                        false,
+                                    );
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::AccentMode => {
@@ -3445,7 +3575,14 @@ pub fn run_ui(
                                 }
                                 SysMenuItem::BgmToggle => {
                                     state.toggle_bgm_enabled();
-                                    sync_theme_bgm(&state, &mut audio);
+                                    queue_async_theme_bgm(
+                                        &state,
+                                        &mut audio,
+                                        &mut boot_audio_rx,
+                                        audio_enabled,
+                                        false,
+                                        false,
+                                    );
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
                                 SysMenuItem::FastForwardRate => {
@@ -3894,7 +4031,14 @@ pub fn run_ui(
                         }
                         let lcol = state.active_led_color().to_string();
                         led_state.set_color(&led, &lcol);
-                        sync_theme_bgm(&state, &mut audio);
+                        queue_async_theme_bgm(
+                            &state,
+                            &mut audio,
+                            &mut boot_audio_rx,
+                            audio_enabled,
+                            true,
+                            false,
+                        );
                     }
                     _ => {}
                 }
@@ -4048,7 +4192,14 @@ pub fn run_ui(
                     }
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
-                    sync_theme_bgm(&state, &mut audio);
+                    queue_async_theme_bgm(
+                        &state,
+                        &mut audio,
+                        &mut boot_audio_rx,
+                        audio_enabled,
+                        true,
+                        false,
+                    );
                 }
                 InputAction::NextCat => {
                     let tab_count = state.visible_tabs().len().max(1);
@@ -4070,7 +4221,14 @@ pub fn run_ui(
                     }
                     let lcol = state.active_led_color().to_string();
                     led_state.set_color(&led, &lcol);
-                    sync_theme_bgm(&state, &mut audio);
+                    queue_async_theme_bgm(
+                        &state,
+                        &mut audio,
+                        &mut boot_audio_rx,
+                        audio_enabled,
+                        true,
+                        false,
+                    );
                 }
                 InputAction::Left | InputAction::Right | InputAction::Up | InputAction::Down => {
                     let is_carousel = state.active_list_style() == ListStyle::Carousel;
@@ -4120,7 +4278,14 @@ pub fn run_ui(
                             }
                             let lcol = state.active_led_color().to_string();
                             led_state.set_color(&led, &lcol);
-                            sync_theme_bgm(&state, &mut audio);
+                            queue_async_theme_bgm(
+                                &state,
+                                &mut audio,
+                                &mut boot_audio_rx,
+                                audio_enabled,
+                                true,
+                                false,
+                            );
                         }
                     } else {
                         let count = state.active_browse_len();
@@ -4302,6 +4467,19 @@ pub fn run_ui(
             }
         }
 
+        let stall_action_ms = action_t0.elapsed().as_secs_f32() * 1000.0;
+        let loop_ms = loop_t0.elapsed().as_secs_f32() * 1000.0;
+        let stall_threshold_ms = if ui_loop_started_at.elapsed() < std::time::Duration::from_secs(8)
+        {
+            40.0
+        } else {
+            250.0
+        };
+        if !state.sleeping && loop_ms >= stall_threshold_ms && loop_ms < 5000.0 {
+            eprintln!(
+                "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0} swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} action={stall_action_ms:.0} queued_actions={queued_actions})"
+            );
+        }
         if let Some(t0) = frame_started {
             let elapsed_us = t0.elapsed().as_micros() as u64;
             // With KMSDRM `SDL_GL_SetSwapInterval(1)` active, `eglSwapBuffers` paces to

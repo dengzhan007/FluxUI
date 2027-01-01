@@ -493,35 +493,49 @@ impl Canvas {
             if paths.is_empty() {
                 return;
             }
-            std::thread::spawn(move || {
-                use std::io::Read;
-                #[cfg(target_os = "linux")]
-                use std::os::unix::io::AsRawFd;
+            let _ = std::thread::Builder::new()
+                .name("fluxui-font-warm".to_string())
+                .spawn(move || {
+                    use std::io::Read;
+                    #[cfg(target_os = "linux")]
+                    use std::os::unix::io::AsRawFd;
 
-                let mut buf = [0u8; 64 * 1024];
-                for path in paths {
-                    let Ok(mut file) = fs::File::open(&path) else {
-                        continue;
-                    };
+                    // Let post-boot TF-card I/O (Wi-Fi/adbd/deferred-init/audio) and initial
+                    // user navigation settle before sequentially warming remaining font pages
+                    // on single-queue mmcblk1.
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
                     #[cfg(target_os = "linux")]
                     unsafe {
-                        let _ = libc::posix_fadvise(
-                            file.as_raw_fd(),
-                            0,
-                            0,
-                            libc::POSIX_FADV_SEQUENTIAL,
-                        );
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                     }
-                    loop {
-                        match file.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(_) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
+                    let mut buf = [0u8; 64 * 1024];
+                    for path in paths {
+                        let Ok(mut file) = fs::File::open(&path) else {
+                            continue;
+                        };
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let _ = libc::posix_fadvise(
+                                file.as_raw_fd(),
+                                0,
+                                0,
+                                libc::POSIX_FADV_SEQUENTIAL,
+                            );
+                        }
+                        loop {
+                            match file.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    // Gentle pacing (~15 MB/s ceiling) so single-queue TF-card
+                                    // reads never starve foreground UI cover/icon/audio I/O.
+                                    std::thread::sleep(std::time::Duration::from_millis(4));
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
                         }
                     }
-                }
-            });
+                });
         }
     }
 

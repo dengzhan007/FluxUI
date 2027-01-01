@@ -106,6 +106,19 @@ impl AudioEngine {
     /// When `install_bgm` is true and no newer BGM has been started yet, the track fades in
     /// immediately without blocking the main thread.
     pub fn apply_boot_audio_assets(&mut self, assets: BootAudioAssets, install_bgm: bool) {
+        self.apply_async_audio_assets(assets, install_bgm, false);
+    }
+
+    /// Install custom/theme SFX and optional decoded BGM preloaded off the main UI thread.
+    /// When `replace_existing_bgm` is `true`, switching platforms or themes smoothly crossfades
+    /// into the newly decoded track (or stops BGM when `install_bgm` is `false` / no track exists)
+    /// without running any synchronous disk I/O or audio decoding on the UI thread.
+    pub fn apply_async_audio_assets(
+        &mut self,
+        assets: BootAudioAssets,
+        install_bgm: bool,
+        replace_existing_bgm: bool,
+    ) {
         self.sounds_dir = assets.sounds_dir;
         self.theme_sfx_dir = assets.theme_sfx_dir;
         self.sfx_fingerprint = assets.sfx_fingerprint;
@@ -123,11 +136,28 @@ impl AudioEngine {
                 }
             }
             mixer.bgm_volume = bgm_vol;
-            if install_bgm && mixer.bgm.is_none() && mixer.pending_bgm.is_none() {
+            if install_bgm {
                 if let Some((path, track)) = assets.bgm {
-                    guard.set_bgm(path, track);
-                    started_bgm = true;
+                    let same_active = mixer.bgm_path.as_deref() == Some(path.as_path())
+                        && mixer.bgm.is_some()
+                        && !mixer.pending_stop;
+                    let same_pending = mixer
+                        .pending_bgm
+                        .as_ref()
+                        .is_some_and(|(p, _)| p.as_path() == path.as_path());
+                    if same_active || same_pending {
+                        started_bgm = true;
+                    } else if replace_existing_bgm
+                        || (mixer.bgm.is_none() && mixer.pending_bgm.is_none())
+                    {
+                        guard.set_bgm(path, track);
+                        started_bgm = true;
+                    }
+                } else if replace_existing_bgm {
+                    guard.request_stop_bgm();
                 }
+            } else if replace_existing_bgm {
+                guard.request_stop_bgm();
             }
         }
         if started_bgm {
@@ -202,8 +232,11 @@ const MAX_GAME_PCM_LATENCY_SAMPLES: usize = 8_192;
 /// Gentle gain boost (~+3.2 dB) with soft knee so libretro core PCM matches UI SFX loudness.
 #[cfg_attr(not(unix), allow(dead_code))]
 const GAME_PCM_GAIN: f32 = 1.45;
-/// Minimum interval between lightweight stat checks on `/mnt/sdcard/Sounds` for live SFX hot-reload.
-const SFX_WATCH_INTERVAL: Duration = Duration::from_millis(900);
+/// Disable periodic synchronous `stat()` polling on `/mnt/sdcard/Sounds` from `play_sfx()` and
+/// `tick_idle()` on the main UI thread (22–44 TF-card stats every 900ms caused post-boot keypress
+/// hitches on single-queue `mmcblk1`). Explicit reloads (`check_sfx_hot_reload(true)` and Web
+/// `reload_seq` async audio reload) still apply SFX edits immediately.
+const SFX_WATCH_INTERVAL: Duration = Duration::MAX;
 
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
