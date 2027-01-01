@@ -122,7 +122,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let pkg_dir = env::var("FLUXOS_PACKAGE_DIR").or_else(|_| env::var("BASEOS_PACKAGE_DIR"))
+    let pkg_dir = env::var("FLUXOS_PACKAGE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     let mods_roots = flux_mod::default_mods_roots(&pkg_dir);
