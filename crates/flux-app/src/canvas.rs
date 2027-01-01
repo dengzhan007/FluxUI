@@ -2290,10 +2290,12 @@ impl Canvas {
 }
 
 fn detect_pkg_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("BASEOS_PACKAGE_DIR") {
-        let p = PathBuf::from(dir);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
+    for var in ["FLUXOS_PACKAGE_DIR", "BASEOS_PACKAGE_DIR"] {
+        if let Some(dir) = std::env::var_os(var) {
+            let p = PathBuf::from(dir);
+            if !p.as_os_str().is_empty() {
+                return Some(p);
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -2332,9 +2334,9 @@ pub fn resolve_font_candidates_with_pkg(
         }
     }
     let system_candidates = [
-        // Pocket AIS / BaseOS primary CJK font (must remain first system candidate)
-        "/usr/share/baseos/boot-cjk.ttc",
-        "/usr/share/baseos/boot.ttf",
+        // Pocket AIS / FluxOS primary CJK font (must remain first system candidate)
+        "/usr/share/fluxos/boot-cjk.ttc",
+        "/usr/share/fluxos/boot.ttf",
         // Desktop Linux CJK fallbacks
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -2512,7 +2514,7 @@ mod tests {
         let list = resolve_font_candidates(Some(custom), Some(env_p));
         assert_eq!(list[0], custom);
         assert_eq!(list[1], env_p);
-        assert_eq!(list[2], Path::new("/usr/share/baseos/boot-cjk.ttc"));
+        assert_eq!(list[2], Path::new("/usr/share/fluxos/boot-cjk.ttc"));
         assert!(list.iter().any(|p| p == Path::new(r"C:\Windows\Fonts\msyh.ttc")));
     }
 
@@ -2520,7 +2522,7 @@ mod tests {
     fn bundled_noto_font_precedes_baseos_boot_font_when_pkg_dir_present() {
         let custom = Path::new("themes/custom/font.ttf");
         let env_p = Path::new("/tmp/override.ttc");
-        let pkg = Path::new("/mnt/sdcard/.baseos/frontends/fluxui");
+        let pkg = Path::new("/mnt/sdcard/.fluxos/frontends/fluxui");
         let list = resolve_font_candidates_with_pkg(Some(custom), Some(env_p), Some(pkg));
         assert_eq!(list[0], custom);
         assert_eq!(list[1], env_p);
@@ -2530,14 +2532,14 @@ mod tests {
         );
         let baseos_pos = list
             .iter()
-            .position(|p| p == Path::new("/usr/share/baseos/boot-cjk.ttc"))
-            .expect("baseos boot-cjk.ttc must stay in fallback chain");
+            .position(|p| p == Path::new("/usr/share/fluxos/boot-cjk.ttc"))
+            .expect("fluxos boot-cjk.ttc must stay in fallback chain");
         assert!(baseos_pos > 2);
     }
 
     #[test]
     fn fallback_font_candidates_include_bundled_symbols_and_emoji_first() {
-        let pkg = Path::new("/mnt/sdcard/.baseos/frontends/fluxui");
+        let pkg = Path::new("/mnt/sdcard/.fluxos/frontends/fluxui");
         let list = resolve_fallback_font_candidates(Some(pkg));
         assert_eq!(
             list[0],
