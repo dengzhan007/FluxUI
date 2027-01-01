@@ -103,7 +103,7 @@ fn main() -> ExitCode {
         // on a background thread so `ui::run_ui()` enters immediately without stalling
         // `pre_ui`. `hwctrl::LAST_APPLIED_STATE` serializes this against later `Menu`
         // down-clocking after `first_render` + crossfade.
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("boot-dvfs".to_string())
             .spawn(|| {
                 ui::hwctrl::apply_perf_profile_for_context(
@@ -111,7 +111,10 @@ fn main() -> ExitCode {
                     None,
                     ui::hwctrl::PerfContext::Boot,
                 );
-            });
+            })
+        {
+            ui::hwctrl::register_boot_dvfs_handle(handle);
+        }
         if let Err(err) = ui::run_ui(platforms_path, games_dir, !no_audio) {
             eprintln!("FluxUI UI error: {err}");
             return ExitCode::from(1);
