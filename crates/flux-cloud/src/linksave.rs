@@ -127,7 +127,6 @@ pub fn find_linksave_bin() -> Option<PathBuf> {
     }
     if let Some(pkg) = std::env::var_os("FLUXOS_PACKAGE_DIR")
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("BASEOS_PACKAGE_DIR").filter(|v| !v.is_empty()))
     {
         let p = PathBuf::from(pkg).join("bin").join("linksave");
         if p.is_file() {
