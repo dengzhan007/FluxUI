@@ -26,7 +26,7 @@ pub const CHARGE_H: usize = 280;
 pub const MAX_CHARGE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub const STOCK_BACKUP_DIR: &str = "charge_bmp_stock";
 const BOOT_DEV: &str = "/dev/mmcblk1p1";
-const TEMP_MOUNT_DIR: &str = "/run/baseos-boot";
+const TEMP_MOUNT_DIR: &str = "/run/fluxos-boot";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ChargeFrameSpec {
@@ -149,7 +149,7 @@ pub(crate) fn is_pocket_ais_host() -> bool {
 }
 
 fn resolve_override_dir() -> Option<PathBuf> {
-    for var in ["FLUXUI_CHARGE_BMP_DIR", "BASEOS_BOOT_DIR"] {
+    for var in ["FLUXUI_CHARGE_BMP_DIR", "FLUXOS_BOOT_DIR", "BASEOS_BOOT_DIR"] {
         if let Ok(raw) = std::env::var(var) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -205,7 +205,7 @@ impl BootPartitionGuard {
             return Err("关机充电动画仅支持 Pocket AIS (RK3562)".to_string());
         }
         if !Path::new(BOOT_DEV).exists() {
-            return Err("未检测到 TF 卡启动分区 (/dev/mmcblk1p1 BASEOS_BOOT)".to_string());
+            return Err("未检测到 TF 卡启动分区 (/dev/mmcblk1p1 FLUXOS_BOOT)".to_string());
         }
 
         if let Some((mp, was_ro)) = find_mounted_boot_partition() {
@@ -215,15 +215,15 @@ impl BootPartitionGuard {
                     .args(["-o", "remount,rw"])
                     .arg(&mp)
                     .status()
-                    .map_err(|e| format!("无法重新挂载 BASEOS_BOOT 为可写: {e}"))?;
+                    .map_err(|e| format!("无法重新挂载 FLUXOS_BOOT 为可写: {e}"))?;
                 if !status.success() {
-                    return Err("无法重新挂载 BASEOS_BOOT 为可写".to_string());
+                    return Err("无法重新挂载 FLUXOS_BOOT 为可写".to_string());
                 }
                 remounted = true;
             }
             return Ok(Self {
                 dir: mp,
-                source_label: format!("{BOOT_DEV} (BASEOS_BOOT)"),
+                source_label: format!("{BOOT_DEV} (FLUXOS_BOOT)"),
                 mounted_by_us: false,
                 remounted_rw_from_ro: remounted,
             });
@@ -247,7 +247,7 @@ impl BootPartitionGuard {
 
         Ok(Self {
             dir: mp,
-            source_label: format!("{BOOT_DEV} (BASEOS_BOOT)"),
+            source_label: format!("{BOOT_DEV} (FLUXOS_BOOT)"),
             mounted_by_us: true,
             remounted_rw_from_ro: false,
         })
