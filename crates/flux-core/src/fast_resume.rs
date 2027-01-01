@@ -68,7 +68,15 @@ pub fn default_fast_resume_dir() -> PathBuf {
     std::env::var_os("FLUXUI_INSTANCE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.baseos/instances/fluxui--pocket-ais"))
+        .unwrap_or_else(|| {
+            let primary = PathBuf::from("/mnt/sdcard/.fluxos/instances/fluxui--pocket-ais");
+            let legacy = PathBuf::from("/mnt/sdcard/.baseos/instances/fluxui--pocket-ais");
+            if primary.exists() || !legacy.exists() {
+                primary
+            } else {
+                legacy
+            }
+        })
 }
 
 pub fn fast_resume_path(dir: &Path) -> PathBuf {
