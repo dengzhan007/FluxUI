@@ -2593,6 +2593,7 @@ fn handle_request(
         }
         (Method::Get, "/api/cores") => {
             let discovered_mods = discover_all_core_mods(&ctx.mods_roots);
+            let fxp_store = fxp::InstalledFxpStore::load(&build_fxp_roots(ctx).installed_json_path);
             let core_mods: Vec<serde_json::Value> = discovered_mods
                 .iter()
                 .map(|m| {
@@ -2608,8 +2609,8 @@ fn handle_request(
                         "args": m.entry.args,
                         "env": m.entry.env,
                         "so_path": m.so_path.to_string_lossy(),
-                        "guide": core_guide::lookup_core_guide(&m.entry.id)
-                            .or_else(|| core_guide::lookup_core_guide(&m.entry.core_so)),
+                        "guide": core_guide::lookup_core_guide_with_fxp(&m.entry.id, &fxp_store)
+                            .or_else(|| core_guide::lookup_core_guide_with_fxp(&m.entry.core_so, &fxp_store)),
                     })
                 })
                 .collect();
@@ -2628,6 +2629,7 @@ fn handle_request(
                 &discovered_mods,
                 &user_cores_dir,
                 &bios_dir,
+                &fxp_store,
             );
             json_response(
                 200,

@@ -41,7 +41,10 @@
     return `<div class="cg-guide">
       <div class="cg-meta-row" style="justify-content:space-between">
         <span class="cg-guide-tag">${esc(guide.tagline||guide.name)}</span>
-        ${guide.recommended_perf?`<span class="badge">${esc('推荐性能: '+guide.recommended_perf)}</span>`:''}
+        <div class="cg-meta-row">
+          ${guide.source==='fxp'?'<span class="badge ok">来自 .fxp</span>':''}
+          ${guide.recommended_perf?`<span class="badge">${esc('推荐性能: '+guide.recommended_perf)}</span>`:''}
+        </div>
       </div>
       <div>${esc(guide.summary||'')}</div>
       ${pros?`<div><strong style="color:var(--ok)">优势：</strong><ul class="cg-bullets">${pros}</ul></div>`:''}
