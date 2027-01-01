@@ -239,7 +239,7 @@ fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
             return;
         }
     }
-    let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+    let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     let pkg_bgm = pkg_dir.join("assets").join("bgm.wav");
@@ -743,7 +743,7 @@ fn spawn_boot_audio_load(
     let scheme_bgm = theme.and_then(|t| t.scheme.bgm_file.clone());
     let want_bgm =
         state.user_prefs.bgm_enabled && state.user_prefs.effective_bgm_volume() > 0;
-    let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+    let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     let fallback_bgm_paths = vec![
@@ -848,7 +848,7 @@ pub fn run_ui(
                             .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.fluxui/user.toml"))
                     });
                 flux_web::ops::syshealth::init_clock_on_startup(&startup_prefs_path);
-                let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+                let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("."));
                 let mut overlay_dirs = vec![default_platforms_overlay_dir()];
@@ -913,7 +913,7 @@ pub fn run_ui(
             .join()
             .map_err(|_| "FluxUI boot state thread panicked".to_string())??,
         None => {
-            let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+            let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("."));
             let mut overlay_dirs = vec![default_platforms_overlay_dir()];
@@ -1181,7 +1181,7 @@ pub fn run_ui(
     let mut boot_web_rx: Option<
         std::sync::mpsc::Receiver<(Arc<NetServicesManager>, Option<WebServerHandle>)>,
     > = if web_cfg.enabled {
-        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+        let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let prefs_path = state.user_prefs_path.clone().unwrap_or_else(|| {
