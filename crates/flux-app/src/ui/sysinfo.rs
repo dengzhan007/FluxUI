@@ -9,9 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const RK817_AUDIO_BIN: &str = "/usr/sbin/fluxos-rk817-audio";
-pub const BASEOS_REBOOT_BIN: &str = "/usr/sbin/fluxos-reboot";
-pub const BASEOS_POWEROFF_BIN: &str = "/usr/sbin/fluxos-poweroff";
-pub const BASEOS_USB_NEXT_BOOT_FLAG: &str = "/data/usb-storage-next-boot";
+pub const FLUXOS_REBOOT_BIN: &str = "/usr/sbin/fluxos-reboot";
+pub const FLUXOS_POWEROFF_BIN: &str = "/usr/sbin/fluxos-poweroff";
+pub const FLUXOS_USB_NEXT_BOOT_FLAG: &str = "/data/usb-storage-next-boot";
 
 /// Three-state Wi-Fi status for the status bar:
 /// - `Off`: radio disabled, rfkill-blocked, or no `wlan*` interface brought up (`IFF_UP` == 0).
@@ -615,7 +615,7 @@ pub fn write_usb_storage_next_boot_flag(flag_path: &Path) -> Result<(), String> 
 /// Request `baseos-init` to enter USB Mass Storage (UMS) mode on the next boot.
 /// Remounts `/data` read-write and retries once if `/data` is currently read-only.
 pub fn request_usb_storage_next_boot() -> Result<(), String> {
-    let flag_path = Path::new(BASEOS_USB_NEXT_BOOT_FLAG);
+    let flag_path = Path::new(FLUXOS_USB_NEXT_BOOT_FLAG);
     if let Err(first_err) = write_usb_storage_next_boot_flag(flag_path) {
         let _ = Command::new("mount")
             .args(["-o", "remount,rw", "/data"])
