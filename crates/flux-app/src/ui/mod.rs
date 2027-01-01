@@ -627,6 +627,7 @@ impl MenuPerfWorker {
         let _ = std::thread::Builder::new()
             .name("fluxui-perf".to_string())
             .spawn(move || {
+                hwctrl::wait_boot_dvfs_complete();
                 let (lock, cvar) = &*worker_state;
                 let mut guard = match lock.lock() {
                     Ok(g) => g,
@@ -1837,8 +1838,14 @@ pub fn run_ui(
             menu_anim_hold_until =
                 Some(boost_now + std::time::Duration::from_millis(MENU_ANIM_BOOST_HOLD_MS));
         }
-        let hold_active = menu_anim_hold_until.is_some_and(|until| boost_now < until)
-            || ui_loop_started_at.elapsed() < std::time::Duration::from_secs(BOOT_PERF_HOLD_SECS);
+        let bg_boot_pending =
+            deferred_boot_rx.is_some() || boot_audio_rx.is_some() || boot_web_rx.is_some();
+        let boot_elapsed = ui_loop_started_at.elapsed();
+        let boot_hold_active = boot_elapsed < std::time::Duration::from_secs(BOOT_PERF_MIN_HOLD_SECS)
+            || (bg_boot_pending
+                && boot_elapsed < std::time::Duration::from_secs(BOOT_PERF_MAX_HOLD_SECS));
+        let hold_active =
+            menu_anim_hold_until.is_some_and(|until| boost_now < until) || boot_hold_active;
         if !hold_active {
             menu_anim_hold_until = None;
         }
@@ -5645,7 +5652,8 @@ fn resolve_theme_launch_style(
     }
 }
 
-const BOOT_PERF_HOLD_SECS: u64 = 15;
+const BOOT_PERF_MIN_HOLD_SECS: u64 = 12;
+const BOOT_PERF_MAX_HOLD_SECS: u64 = 30;
 const MENU_ANIM_BOOST_HOLD_MS: u64 = 2000;
 
 fn select_menu_perf_context(
