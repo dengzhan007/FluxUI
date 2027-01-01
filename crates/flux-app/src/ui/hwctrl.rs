@@ -5,7 +5,7 @@
 //! - Linux S3 Suspend-to-RAM (`mem` / `deep`) ultra-low-power standby with graceful fallback
 //! - Power supply / charging detection so idle auto-sleep preserves USB/ADB while charging
 //! - CPU/GPU frequency & governor status reader for Web UI
-//! - RK3562 MIPI-DSI panel dynamic refresh-rate control (`/sys/kernel/baseos_panel/`)
+//! - RK3562 MIPI-DSI panel dynamic refresh-rate control (`/sys/kernel/fluxos_panel/`)
 
 use flux_mod::PerfProfile;
 use std::fs;
@@ -46,7 +46,7 @@ pub fn wait_boot_dvfs_complete() {
 const DEFAULT_PANEL_REFRESH_ROOT: &str = "/sys/kernel/fluxos_panel";
 const DEFAULT_PANEL_REFRESH_CONF: &str = "/data/fluxos/panel-refresh.conf";
 pub const DEFAULT_PANEL_STOCK_MHZ: u32 = 59_851;
-pub const DEFAULT_PANEL_SAFE_MIN_MHZ: u32 = 49_500;
+pub const DEFAULT_PANEL_SAFE_MIN_MHZ: u32 = 55_000;
 pub const DEFAULT_PANEL_SAFE_MAX_MHZ: u32 = 60_500;
 pub const PANEL_STOCK_TOLERANCE_MHZ: u32 = 50;
 
@@ -83,7 +83,7 @@ fn read_sysfs_u32(path: &Path) -> Option<u32> {
 }
 
 /// Read `(stock_mhz, safe_min_mhz, safe_max_mhz)` from sysfs + optional calibrated
-/// `/data/baseos/panel-refresh.conf` (`SAFE_MIN_MHZ=...`, `SAFE_MAX_MHZ=...`).
+/// `/data/fluxos/panel-refresh.conf` (`SAFE_MIN_MHZ=...`, `SAFE_MAX_MHZ=...`).
 /// Calibrated conf bounds take precedence over kernel defaults when valid.
 pub fn read_panel_refresh_bounds_in(root: &Path, conf_path: &Path) -> (u32, u32, u32) {
     let stock = read_sysfs_u32(&root.join("stock_mhz")).unwrap_or(DEFAULT_PANEL_STOCK_MHZ);
@@ -119,15 +119,22 @@ pub fn read_panel_refresh_bounds_in(root: &Path, conf_path: &Path) -> (u32, u32,
     (stock, safe_min, safe_max)
 }
 
+/// Check whether the panel sysfs is present and its safe refresh-rate lower bound allows 50 Hz PAL mode.
+pub fn panel_supports_50hz_in(root: &Path, conf_path: &Path) -> bool {
+    if !is_panel_refresh_supported_in(root) {
+        return false;
+    }
+    let (_, safe_min, _) = read_panel_refresh_bounds_in(root, conf_path);
+    safe_min <= 50_000
+}
+
 /// Cached check whether the active panel's safe refresh-rate lower bound allows 50 Hz PAL mode.
-/// Reads `/sys/kernel/baseos_panel/safe_min_mhz` + `/data/baseos/panel-refresh.conf` once per process
+/// Reads `/sys/kernel/fluxos_panel/safe_min_mhz` + `/data/fluxos/panel-refresh.conf` once per process
 /// so UI rendering never performs per-frame sysfs I/O.
 pub fn panel_supports_50hz() -> bool {
     static SUPPORTS_50HZ: OnceLock<bool> = OnceLock::new();
     *SUPPORTS_50HZ.get_or_init(|| {
-        let (_, safe_min, _) =
-            read_panel_refresh_bounds_in(&panel_refresh_root(), &panel_refresh_conf_path());
-        safe_min <= 50_000
+        panel_supports_50hz_in(&panel_refresh_root(), &panel_refresh_conf_path())
     })
 }
 
@@ -229,7 +236,7 @@ pub fn reset_panel_refresh_in(root: &Path) -> bool {
     fs::write(&reset_path, "1\n").is_ok()
 }
 
-/// Apply `target_mhz` to `/sys/kernel/baseos_panel/`.
+/// Apply `target_mhz` to `/sys/kernel/fluxos_panel/`.
 /// - Gracefully no-ops (`None`) if the sysfs ABI is absent.
 /// - If `target_mhz` is out of safe bounds or within `PANEL_STOCK_TOLERANCE_MHZ` of `stock_mhz`,
 ///   calls `reset` so the panel stays at exact stock VPLL (`59.851 Hz`) and returns `Some(stock_mhz)`.
@@ -393,6 +400,7 @@ mod panel_refresh_tests {
         let tmp = make_panel_tmp("abi");
         let missing = tmp.join("nonexistent");
         assert!(!is_panel_refresh_supported_in(&missing));
+        assert!(!panel_supports_50hz_in(&missing, &tmp.join("none.conf")));
         assert_eq!(apply_panel_refresh_mhz_in(&missing, &tmp.join("none.conf"), 50_000), None);
         assert!(!reset_panel_refresh_in(&missing));
 
@@ -409,6 +417,10 @@ mod panel_refresh_tests {
         fs::write(&conf, "# calibrated\nSAFE_MIN_MHZ=48000\nSAFE_MAX_MHZ=62000\n").unwrap();
 
         assert!(is_panel_refresh_supported_in(&sysfs));
+        assert!(panel_supports_50hz_in(&sysfs, &conf));
+        fs::write(sysfs.join("safe_min_mhz"), "55000\n").unwrap();
+        assert!(!panel_supports_50hz_in(&sysfs, &tmp.join("none.conf")));
+        fs::write(sysfs.join("safe_min_mhz"), "49500\n").unwrap();
         assert_eq!(read_panel_refresh_bounds_in(&sysfs, &conf), (59_851, 48_000, 62_000));
 
         // Non-stock rate within calibrated conf bounds writes refresh_mhz and disarms revert_ms
