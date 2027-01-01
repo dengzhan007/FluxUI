@@ -2290,7 +2290,7 @@ impl Canvas {
 }
 
 fn detect_pkg_dir() -> Option<PathBuf> {
-    for var in ["FLUXOS_PACKAGE_DIR", "BASEOS_PACKAGE_DIR"] {
+    for var in ["FLUXOS_PACKAGE_DIR"] {
         if let Some(dir) = std::env::var_os(var) {
             let p = PathBuf::from(dir);
             if !p.as_os_str().is_empty() {
@@ -2519,7 +2519,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_noto_font_precedes_baseos_boot_font_when_pkg_dir_present() {
+    fn bundled_noto_font_precedes_fluxos_boot_font_when_pkg_dir_present() {
         let custom = Path::new("themes/custom/font.ttf");
         let env_p = Path::new("/tmp/override.ttc");
         let pkg = Path::new("/mnt/sdcard/.fluxos/frontends/fluxui");
@@ -2530,11 +2530,11 @@ mod tests {
             list[2],
             pkg.join("assets/fonts/NotoSansCJKsc-Regular.otf")
         );
-        let baseos_pos = list
+        let fluxos_pos = list
             .iter()
             .position(|p| p == Path::new("/usr/share/fluxos/boot-cjk.ttc"))
             .expect("fluxos boot-cjk.ttc must stay in fallback chain");
-        assert!(baseos_pos > 2);
+        assert!(fluxos_pos > 2);
     }
 
     #[test]
