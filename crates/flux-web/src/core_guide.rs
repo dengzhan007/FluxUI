@@ -623,11 +623,11 @@ fn merge_fxp_guide(
                 fb.as_ref().map(|f| f.summary.as_str())
             },
         ),
-        pros: pick_vec(&fxp_guide.pros, fb.as_deref().map(|f| f.pros.as_slice())),
-        cons: pick_vec(&fxp_guide.cons, fb.as_deref().map(|f| f.cons.as_slice())),
+        pros: pick_vec(&fxp_guide.pros, fb.as_ref().map(|f| f.pros.as_slice())),
+        cons: pick_vec(&fxp_guide.cons, fb.as_ref().map(|f| f.cons.as_slice())),
         recommended_settings: pick_vec(
             &fxp_guide.recommended_settings,
-            fb.as_deref().map(|f| f.recommended_settings.as_slice()),
+            fb.as_ref().map(|f| f.recommended_settings.as_slice()),
         ),
         bios_note: pick_str(
             &fxp_guide.bios_note,
