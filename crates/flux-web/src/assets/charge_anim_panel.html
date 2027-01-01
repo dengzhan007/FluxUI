@@ -36,7 +36,7 @@
             <span id="ca-summary-badge" class="badge">加载中...</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-            自定义 TF 卡启动分区 <code>BASEOS_BOOT</code> 中的 7 帧 24-bit <code>420×280</code> BMP 充电画面（支持 PNG / JPG / BMP 自动缩放转码，首次覆盖自动备份出厂默认，绝不触碰内置 eMMC；下次关机插电生效）。
+            自定义 TF 卡启动分区 <code>FLUXOS_BOOT</code> 中的 7 帧 24-bit <code>420×280</code> BMP 充电画面（支持 PNG / JPG / BMP 自动缩放转码，首次覆盖自动备份出厂默认，绝不触碰内置 eMMC；下次关机插电生效）。
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -70,7 +70,7 @@
               </select>
             </label>
             <div style="font-size:12px;color:var(--text-subtle);line-height:1.5;padding:8px 10px;border-radius:8px;border:1px solid var(--hairline);background:var(--surface);">
-              <div>目标分区：<code id="ca-boot-src">BASEOS_BOOT</code></div>
+              <div>目标分区：<code id="ca-boot-src">FLUXOS_BOOT</code></div>
               <div>透明 PNG 会自动合成到纯黑 <code>#000000</code> 背景。</div>
             </div>
           </div>
@@ -143,7 +143,7 @@
     function render() {
       const frames = Array.isArray(state.frames) ? state.frames : [];
       const customCount = frames.filter(f => f.customized).length;
-      bootSrcEl.textContent = state.boot_source || '/dev/mmcblk1p1 (BASEOS_BOOT)';
+      bootSrcEl.textContent = state.boot_source || '/dev/mmcblk1p1 (FLUXOS_BOOT)';
       if (customCount > 0) {
         summaryBadge.textContent = `已自定义 ${customCount} / ${frames.length} 帧`;
         summaryBadge.className = 'badge ok';
@@ -296,7 +296,7 @@
           okCount += 1;
         }
         cacheBust = Date.now();
-        statusMsg.textContent = `批量更新完成！已写入 ${okCount} 帧 24-bit 420×280 BMP 到 BASEOS_BOOT。`;
+        statusMsg.textContent = `批量更新完成！已写入 ${okCount} 帧 24-bit 420×280 BMP 到 FLUXOS_BOOT。`;
         render();
         updateStage(plan[0].target);
       } catch (e) {

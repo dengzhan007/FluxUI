@@ -1391,7 +1391,7 @@ impl AppState {
         let scan_ms = t0.elapsed().as_millis() as u64;
 
         let t0 = Instant::now();
-        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+        let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
@@ -1572,7 +1572,7 @@ impl AppState {
             &super::ingame::default_bezels_dir(),
             &self.libraries,
         );
-        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+        let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
@@ -1618,7 +1618,7 @@ impl AppState {
                     &super::ingame::default_bezels_dir(),
                     &libraries,
                 );
-                let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+                let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("."));
                 let mods_roots = default_mods_roots(&pkg_dir);
@@ -4703,7 +4703,7 @@ impl AppState {
         self.platform_icon_cache.clear();
         self.theme_asset_cache.clear();
         self.theme_phase2_warmed = false;
-        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+        let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let mods_roots = default_mods_roots(&pkg_dir);
@@ -5202,7 +5202,7 @@ impl AppState {
             return self.theme_asset_cache.get(&rel).and_then(|o| o.as_ref());
         }
         if !self.platform_icon_cache.contains_key(&key) {
-            let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+            let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("."));
             let upper = key.to_uppercase();
@@ -5321,7 +5321,7 @@ pub fn visible_selected_row(state: &AppState) -> usize {
 }
 
 pub const EMMC_HOOK_BIN: &str = "/usr/sbin/fluxos-emmc-roms-hook";
-pub const EMMC_HOOK_PROMPT_MARKER: &str = "/run/baseos-emmc-roms-prompt-pending";
+pub const EMMC_HOOK_PROMPT_MARKER: &str = "/run/fluxos-emmc-roms-prompt-pending";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmmcHookStatus {

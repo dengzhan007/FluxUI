@@ -125,7 +125,10 @@ pub fn find_linksave_bin() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Some(pkg) = std::env::var_os("BASEOS_PACKAGE_DIR").filter(|v| !v.is_empty()) {
+    if let Some(pkg) = std::env::var_os("FLUXOS_PACKAGE_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BASEOS_PACKAGE_DIR").filter(|v| !v.is_empty()))
+    {
         let p = PathBuf::from(pkg).join("bin").join("linksave");
         if p.is_file() {
             return Some(p);
@@ -258,7 +261,7 @@ pub fn probe_linksave() -> LinkSaveProbe {
             bin_path: None,
             version: None,
             features: Vec::new(),
-            error: Some("未找到 linksave 可执行文件（可放入 $BASEOS_PACKAGE_DIR/bin/linksave 或设置 FLUXUI_LINKSAVE_BIN）".to_string()),
+            error: Some("未找到 linksave 可执行文件（可放入 $FLUXOS_PACKAGE_DIR/bin/linksave 或设置 FLUXUI_LINKSAVE_BIN）".to_string()),
         };
     };
     probe_linksave_at(&bin)

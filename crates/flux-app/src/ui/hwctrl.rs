@@ -43,8 +43,10 @@ pub fn wait_boot_dvfs_complete() {
     }
 }
 
-const DEFAULT_PANEL_REFRESH_ROOT: &str = "/sys/kernel/baseos_panel";
-const DEFAULT_PANEL_REFRESH_CONF: &str = "/data/baseos/panel-refresh.conf";
+const DEFAULT_PANEL_REFRESH_ROOT: &str = "/sys/kernel/fluxos_panel";
+const LEGACY_PANEL_REFRESH_ROOT: &str = "/sys/kernel/baseos_panel";
+const DEFAULT_PANEL_REFRESH_CONF: &str = "/data/fluxos/panel-refresh.conf";
+const LEGACY_PANEL_REFRESH_CONF: &str = "/data/baseos/panel-refresh.conf";
 pub const DEFAULT_PANEL_STOCK_MHZ: u32 = 59_851;
 pub const DEFAULT_PANEL_SAFE_MIN_MHZ: u32 = 49_500;
 pub const DEFAULT_PANEL_SAFE_MAX_MHZ: u32 = 60_500;
@@ -57,14 +59,28 @@ pub fn panel_refresh_root() -> PathBuf {
     std::env::var_os("FLUXUI_PANEL_REFRESH_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PANEL_REFRESH_ROOT))
+        .unwrap_or_else(|| {
+            let primary = PathBuf::from(DEFAULT_PANEL_REFRESH_ROOT);
+            if primary.exists() || !Path::new(LEGACY_PANEL_REFRESH_ROOT).exists() {
+                primary
+            } else {
+                PathBuf::from(LEGACY_PANEL_REFRESH_ROOT)
+            }
+        })
 }
 
 pub fn panel_refresh_conf_path() -> PathBuf {
     std::env::var_os("FLUXUI_PANEL_REFRESH_CONF")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PANEL_REFRESH_CONF))
+        .unwrap_or_else(|| {
+            let primary = PathBuf::from(DEFAULT_PANEL_REFRESH_CONF);
+            if primary.exists() || !Path::new(LEGACY_PANEL_REFRESH_CONF).exists() {
+                primary
+            } else {
+                PathBuf::from(LEGACY_PANEL_REFRESH_CONF)
+            }
+        })
 }
 
 pub fn is_panel_refresh_supported_in(root: &Path) -> bool {

@@ -1577,7 +1577,7 @@ const BUILTIN_CORE_SEARCH_DIRS: &[&str] = &[
 
 pub const BUILTIN_PSP_STANDALONE_CORE_ID: &str = "builtin-psp-standalone";
 
-const EMMC_BRIDGE_BIN: &str = "/usr/sbin/baseos-emmc-bridge";
+const EMMC_BRIDGE_BIN: &str = "/usr/sbin/fluxos-emmc-bridge";
 
 pub fn discover_builtin_alt_cores_in_with_bridge(
     search_dirs: &[PathBuf],
