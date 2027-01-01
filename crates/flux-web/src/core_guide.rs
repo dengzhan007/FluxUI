@@ -1,6 +1,11 @@
 //! Curated Pocket AIS core guide catalog and per-platform effective-core resolver
 //! for the Web management console (`GET /api/cores`).
+//!
+//! Resolution precedence for core guides:
+//! 1. Optional `guide` embedded in an installed `.fxp` package's `pack.json` (persisted in `installed.json`)
+//! 2. Built-in curated Pocket AIS core guide table below (used as fallback or to fill blank fields)
 
+use crate::fxp::{FxpCoreGuide, InstalledFxpRecord, InstalledFxpStore};
 use flux_core::PlatformCatalog;
 use flux_mod::{
     BUILTIN_ALT_CORE_MOD_ID, BUILTIN_PSP_STANDALONE_CORE_ID, BUILTIN_SS_STANDALONE_CORE_ID,
@@ -9,17 +14,52 @@ use flux_mod::{
 use serde::Serialize;
 use std::path::Path;
 
+struct BuiltinCoreGuide {
+    key: &'static str,
+    name: &'static str,
+    tagline: &'static str,
+    summary: &'static str,
+    pros: &'static [&'static str],
+    cons: &'static [&'static str],
+    recommended_settings: &'static [&'static str],
+    bios_note: &'static str,
+    recommended_perf: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CoreGuideEntry {
-    pub key: &'static str,
-    pub name: &'static str,
-    pub tagline: &'static str,
-    pub summary: &'static str,
-    pub pros: &'static [&'static str],
-    pub cons: &'static [&'static str],
-    pub recommended_settings: &'static [&'static str],
-    pub bios_note: &'static str,
-    pub recommended_perf: &'static str,
+    pub key: String,
+    pub name: String,
+    pub tagline: String,
+    pub summary: String,
+    pub pros: Vec<String>,
+    pub cons: Vec<String>,
+    pub recommended_settings: Vec<String>,
+    pub bios_note: String,
+    pub recommended_perf: String,
+    /// `"fxp"` when supplied (or overridden) by an installed `.fxp` manifest; `"builtin"` otherwise.
+    pub source: String,
+}
+
+impl BuiltinCoreGuide {
+    fn to_entry(&self) -> CoreGuideEntry {
+        CoreGuideEntry {
+            key: self.key.to_string(),
+            name: self.name.to_string(),
+            tagline: self.tagline.to_string(),
+            summary: self.summary.to_string(),
+            pros: self.pros.iter().map(|s| (*s).to_string()).collect(),
+            cons: self.cons.iter().map(|s| (*s).to_string()).collect(),
+            recommended_settings: self
+                .recommended_settings
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            bios_note: self.bios_note.to_string(),
+            recommended_perf: self.recommended_perf.to_string(),
+            source: "builtin".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,8 +91,8 @@ pub struct PlatformCoreOverview {
     pub options: Vec<PlatformCoreOption>,
 }
 
-const CORE_GUIDES: &[CoreGuideEntry] = &[
-    CoreGuideEntry {
+const CORE_GUIDES: &[BuiltinCoreGuide] = &[
+    BuiltinCoreGuide {
         key: "mgba",
         name: "mGBA",
         tagline: "GBA 默认主力 · 兼容性与精度最均衡",
@@ -63,7 +103,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "可选 gba_bios.bin（放入 BIOS/ 可启用原机开机动画与更高兼容性）",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "arq_gba",
         name: "arQ GBA",
         tagline: "高精度 GBA 备选 · ARM64 直启优化",
@@ -74,7 +114,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "可选 gba_bios.bin",
         recommended_perf: "省电 / 均衡",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "gpsp",
         name: "gpSP",
         tagline: "极速省电 GBA · Dynarec 动态重编译",
@@ -85,7 +125,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "建议放置 gba_bios.bin 以获得最佳兼容性",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "vba_next",
         name: "VBA Next",
         tagline: "轻量高速 GBA · eMMC 内置备选",
@@ -96,7 +136,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "beetle_gba",
         name: "Beetle GBA",
         tagline: "精准兼容 GBA · eMMC 内置备选",
@@ -107,7 +147,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "可选 gba_bios.bin",
         recommended_perf: "均衡 (Balanced)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "drastic",
         name: "DraStic 独立版",
         tagline: "NDS 默认主力 · RK3562 满帧首选",
@@ -118,7 +158,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需外部 BIOS（内置 HLE）",
         recommended_perf: "均衡 (Balanced)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "melondsds",
         name: "melonDS DS",
         tagline: "NDS 高精度直启 · 统一菜单与存档",
@@ -129,7 +169,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "建议放入 bios7.bin、bios9.bin、firmware.bin 到 BIOS/ 目录",
         recommended_perf: "性能 (Performance)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "ppsspp_libretro",
         name: "PPSSPP (libretro 直启)",
         tagline: "PSP 统一直启 · 热键与菜单无缝整合",
@@ -140,7 +180,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "必需 BIOS/PPSSPP/ppge_atlas.zim（否则自动回退独立版 PPSSPP）",
         recommended_perf: "性能 / 满血",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "ppsspp",
         name: "PPSSPP 独立版",
         tagline: "PSP 重度 3D 性能兜底 · eMMC 桥接",
@@ -151,7 +191,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需额外 BIOS",
         recommended_perf: "性能 / 满血",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "yabasanshiro_libretro",
         name: "YabaSanshiro (libretro 直启)",
         tagline: "世嘉土星直启 · 统一热键与菜单",
@@ -162,7 +202,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "建议放入 saturn_bios.bin（不放也可使用内置 HLE BIOS）",
         recommended_perf: "性能 / 满血",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "yabasanshiro",
         name: "YabaSanshiro 独立版",
         tagline: "世嘉土星独立版 · eMMC 桥接备选",
@@ -173,7 +213,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "可选 saturn_bios.bin",
         recommended_perf: "性能 / 满血",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "mupen64plus_next",
         name: "Mupen64Plus-Next",
         tagline: "N64 主力核心 · GLideN64 硬件渲染",
@@ -184,7 +224,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "性能 (Performance)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "parallel_n64",
         name: "ParaLLEl N64",
         tagline: "N64 备选核心 · 兼容排查",
@@ -195,7 +235,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "性能 / 满血",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "fbneo",
         name: "FinalBurn Neo (FBNeo)",
         tagline: "街机 / CPS / NeoGeo 推荐核心",
@@ -206,7 +246,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "NeoGeo 需 neogeo.zip，PGM 需 pgm.zip（放入 BIOS/ 或 ROM 同目录）",
         recommended_perf: "均衡 (Balanced)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "mame2003_plus",
         name: "MAME 2003-Plus",
         tagline: "经典街机兜底 · 轻量兼容旧 ROMSet",
@@ -217,7 +257,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "部分基板需对应 BIOS zip 放在 ROM 同目录",
         recommended_perf: "省电 / 均衡",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "pcsx_rearmed",
         name: "PCSX ReARMed",
         tagline: "PS1 默认主力 · ARM 专属高速优化",
@@ -228,7 +268,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "强烈建议放入 scph5501.bin / scph1001.bin（支持开机动画与高兼容）",
         recommended_perf: "均衡 (Balanced)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "flycast",
         name: "Flycast",
         tagline: "Dreamcast / NAOMI / Atomiswave 主力",
@@ -239,7 +279,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "建议放入 BIOS/dc/dc_boot.bin 与 dc_flash.bin（可播 DC 开机动画）",
         recommended_perf: "性能 (Performance)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "snes9x2010",
         name: "Snes9x 2010",
         tagline: "SFC 默认主力 · 精度与速度平衡",
@@ -250,7 +290,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 / 均衡",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "snes9x2005_plus",
         name: "Snes9x 2005+",
         tagline: "SFC 高速省电备选",
@@ -261,7 +301,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "snes9x2002",
         name: "Snes9x 2002",
         tagline: "SFC 极速轻量备选",
@@ -272,7 +312,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "beetle_supafaust",
         name: "Supafaust",
         tagline: "SFC 低延迟高精度备选",
@@ -283,7 +323,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "均衡 (Balanced)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "genesis_plus_gx",
         name: "Genesis Plus GX",
         tagline: "MD / Sega CD / GG 默认主力",
@@ -294,7 +334,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "MD 无需 BIOS；Sega CD 需 bios_CD_U/E/J.bin",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "picodrive",
         name: "PicoDrive",
         tagline: "MD 轻量高速 · 支持 Sega 32X",
@@ -305,7 +345,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS（Sega CD 需对应 BIOS）",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "genesis_plus_gx_wide",
         name: "Genesis Plus GX Wide",
         tagline: "MD 宽屏增强备选",
@@ -316,7 +356,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "gambatte",
         name: "Gambatte",
         tagline: "GB / GBC 默认主力 · 低延迟高兼容",
@@ -327,7 +367,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "可选 gb_bios.bin / gbc_bios.bin（可播原机开机动画）",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "sameboy",
         name: "SameBoy",
         tagline: "GB / GBC 极致精度",
@@ -338,7 +378,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "内置开源 Boot ROM，也支持原机 BIOS",
         recommended_perf: "省电 / 均衡",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "gearboy",
         name: "Gearboy",
         tagline: "GB / GBC 精准轻量备选",
@@ -349,7 +389,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "tgbdual",
         name: "TGB Dual",
         tagline: "GB / GBC 双机同屏联机",
@@ -360,7 +400,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "fceumm",
         name: "FCEUmm",
         tagline: "FC / NES 默认主力 · Mapper 兼容之王",
@@ -371,7 +411,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "FDS 磁碟机游戏需 disksys.rom",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "nestopia",
         name: "Nestopia UE",
         tagline: "FC / NES 高精度备选",
@@ -382,7 +422,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "FDS 磁碟机需 disksys.rom",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "quicknes",
         name: "QuickNES",
         tagline: "FC / NES 极速省电备选",
@@ -393,7 +433,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "dosbox_pure",
         name: "DOSBox Pure",
         tagline: "DOS 经典 PC 游戏整合核心",
@@ -404,7 +444,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS（如需 MIDI 音色可放 SoundFont）",
         recommended_perf: "均衡 / 性能",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "fake08",
         name: "FAKE-08",
         tagline: "PICO-8 幻想主机直启核心",
@@ -415,7 +455,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "省电 (PowerSave)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "scummvm",
         name: "ScummVM",
         tagline: "经典点击式文字冒险引擎",
@@ -426,7 +466,7 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
         bios_note: "无需 BIOS",
         recommended_perf: "均衡 (Balanced)",
     },
-    CoreGuideEntry {
+    BuiltinCoreGuide {
         key: "easyrpg",
         name: "EasyRPG Player",
         tagline: "RPG Maker 2000 / 2003 原生运行",
@@ -439,53 +479,186 @@ const CORE_GUIDES: &[CoreGuideEntry] = &[
     },
 ];
 
-/// Return the full curated Pocket AIS core guide catalog.
-pub fn all_core_guides() -> &'static [CoreGuideEntry] {
-    CORE_GUIDES
+/// Return the full curated Pocket AIS built-in core guide catalog.
+pub fn all_core_guides() -> Vec<CoreGuideEntry> {
+    CORE_GUIDES.iter().map(BuiltinCoreGuide::to_entry).collect()
 }
 
-/// Match a core filename, core ID, or runner name to its curated guide entry.
+fn normalize_core_stem(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let basename = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    basename
+        .strip_suffix("_libretro.so")
+        .or_else(|| basename.strip_suffix(".so"))
+        .unwrap_or(basename)
+        .replace('-', "_")
+}
+
+/// Match a core filename, core ID, or runner name to its built-in curated guide entry.
 pub fn lookup_core_guide(core_id_or_so: &str) -> Option<CoreGuideEntry> {
     let raw = core_id_or_so.trim().to_ascii_lowercase();
     if raw.is_empty() {
         return None;
     }
     if raw == BUILTIN_PSP_STANDALONE_CORE_ID || raw == "ppsspp" {
-        return CORE_GUIDES.iter().find(|g| g.key == "ppsspp").cloned();
+        return CORE_GUIDES
+            .iter()
+            .find(|g| g.key == "ppsspp")
+            .map(BuiltinCoreGuide::to_entry);
     }
     if raw == BUILTIN_SS_STANDALONE_CORE_ID || raw == "yabasanshiro" {
-        return CORE_GUIDES.iter().find(|g| g.key == "yabasanshiro").cloned();
+        return CORE_GUIDES
+            .iter()
+            .find(|g| g.key == "yabasanshiro")
+            .map(BuiltinCoreGuide::to_entry);
     }
     if raw.contains("ppsspp_libretro") || raw == "tf-psp-ppsspp" {
         return CORE_GUIDES
             .iter()
             .find(|g| g.key == "ppsspp_libretro")
-            .cloned();
+            .map(BuiltinCoreGuide::to_entry);
     }
     if raw.contains("yabasanshiro_libretro") || raw == "tf-ss-yabasanshiro" {
         return CORE_GUIDES
             .iter()
             .find(|g| g.key == "yabasanshiro_libretro")
-            .cloned();
+            .map(BuiltinCoreGuide::to_entry);
     }
 
-    let basename = Path::new(&raw)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&raw);
-    let stem = basename
-        .strip_suffix("_libretro.so")
-        .or_else(|| basename.strip_suffix(".so"))
-        .unwrap_or(basename)
-        .replace('-', "_");
-
+    let stem = normalize_core_stem(&raw);
     if let Some(exact) = CORE_GUIDES.iter().find(|g| g.key == stem) {
-        return Some(exact.clone());
+        return Some(exact.to_entry());
     }
     CORE_GUIDES
         .iter()
         .find(|g| stem.contains(g.key) || raw.contains(g.key))
-        .cloned()
+        .map(BuiltinCoreGuide::to_entry)
+}
+
+fn fxp_record_matches_core(rec: &InstalledFxpRecord, core_id_or_so: &str) -> bool {
+    let raw = core_id_or_so.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return false;
+    }
+    // Never let an installed `.fxp` libretro core override standalone eMMC bridge guides.
+    if raw == BUILTIN_PSP_STANDALONE_CORE_ID
+        || raw == BUILTIN_SS_STANDALONE_CORE_ID
+        || raw == "ppsspp"
+        || raw == "yabasanshiro"
+    {
+        return false;
+    }
+    if rec.id.eq_ignore_ascii_case(&raw) {
+        return true;
+    }
+    let needle_stem = normalize_core_stem(&raw);
+    for rel in &rec.files_installed {
+        let lower_rel = rel.to_ascii_lowercase();
+        if !lower_rel.starts_with("cores/") || !lower_rel.ends_with(".so") {
+            continue;
+        }
+        let file_name = Path::new(&lower_rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if file_name == raw {
+            return true;
+        }
+        let installed_stem = normalize_core_stem(file_name);
+        if !installed_stem.is_empty()
+            && (installed_stem == needle_stem || needle_stem.ends_with(&installed_stem))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_fxp_guide(
+    rec: &InstalledFxpRecord,
+    fxp_guide: &FxpCoreGuide,
+    fallback: Option<CoreGuideEntry>,
+) -> CoreGuideEntry {
+    let fb = fallback;
+    let pick_str = |primary: &str, fb_val: Option<&str>| -> String {
+        let t = primary.trim();
+        if !t.is_empty() {
+            t.to_string()
+        } else {
+            fb_val.unwrap_or("").to_string()
+        }
+    };
+    let pick_vec = |primary: &[String], fb_val: Option<&[String]>| -> Vec<String> {
+        if !primary.is_empty() {
+            primary.to_vec()
+        } else {
+            fb_val.map(|v| v.to_vec()).unwrap_or_default()
+        }
+    };
+
+    CoreGuideEntry {
+        key: fb
+            .as_ref()
+            .map(|f| f.key.clone())
+            .unwrap_or_else(|| rec.id.clone()),
+        name: if !rec.name.trim().is_empty() {
+            rec.name.clone()
+        } else {
+            fb.as_ref()
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| rec.id.clone())
+        },
+        tagline: pick_str(
+            &fxp_guide.tagline,
+            fb.as_ref().map(|f| f.tagline.as_str()),
+        ),
+        summary: pick_str(
+            &fxp_guide.summary,
+            if !rec.description.trim().is_empty() {
+                Some(rec.description.as_str())
+            } else {
+                fb.as_ref().map(|f| f.summary.as_str())
+            },
+        ),
+        pros: pick_vec(&fxp_guide.pros, fb.as_deref().map(|f| f.pros.as_slice())),
+        cons: pick_vec(&fxp_guide.cons, fb.as_deref().map(|f| f.cons.as_slice())),
+        recommended_settings: pick_vec(
+            &fxp_guide.recommended_settings,
+            fb.as_deref().map(|f| f.recommended_settings.as_slice()),
+        ),
+        bios_note: pick_str(
+            &fxp_guide.bios_note,
+            fb.as_ref().map(|f| f.bios_note.as_str()),
+        ),
+        recommended_perf: pick_str(
+            &fxp_guide.recommended_perf,
+            fb.as_ref().map(|f| f.recommended_perf.as_str()),
+        ),
+        source: "fxp".to_string(),
+    }
+}
+
+/// Resolve a core guide with `.fxp` manifest `guide` taking precedence over built-in guides.
+pub fn lookup_core_guide_with_fxp(
+    core_id_or_so: &str,
+    fxp_store: &InstalledFxpStore,
+) -> Option<CoreGuideEntry> {
+    let builtin = lookup_core_guide(core_id_or_so);
+    for rec in fxp_store.packages.iter().rev() {
+        let Some(ref g) = rec.guide else {
+            continue;
+        };
+        if g.is_empty() {
+            continue;
+        }
+        if fxp_record_matches_core(rec, core_id_or_so) {
+            return Some(merge_fxp_guide(rec, g, builtin));
+        }
+    }
+    builtin
 }
 
 fn core_mod_origin(m: &DiscoveredCoreMod) -> (&'static str, &'static str) {
@@ -504,9 +677,9 @@ fn core_mod_origin(m: &DiscoveredCoreMod) -> (&'static str, &'static str) {
     }
 }
 
-fn friendly_core_name(core_so: &str) -> String {
-    if let Some(g) = lookup_core_guide(core_so) {
-        return g.name.to_string();
+fn friendly_core_name(core_so: &str, fxp_store: &InstalledFxpStore) -> String {
+    if let Some(g) = lookup_core_guide_with_fxp(core_so, fxp_store) {
+        return g.name;
     }
     let basename = Path::new(core_so)
         .file_name()
@@ -526,6 +699,7 @@ pub fn build_platform_core_overviews(
     core_mods: &[DiscoveredCoreMod],
     tf_cores_dir: &Path,
     bios_dir: &Path,
+    fxp_store: &InstalledFxpStore,
 ) -> Vec<PlatformCoreOverview> {
     let mut out = Vec::with_capacity(catalog.platforms.len());
     for plat in &catalog.platforms {
@@ -582,7 +756,7 @@ pub fn build_platform_core_overviews(
                 )
             };
 
-        let def_name = friendly_core_name(&def_so);
+        let def_name = friendly_core_name(&def_so, fxp_store);
         let default_resolved_label = format!("自动默认 · {def_name} ({def_source_label})");
 
         let configured_raw = prefs
@@ -626,7 +800,8 @@ pub fn build_platform_core_overviews(
                 )
             };
 
-        let guide = lookup_core_guide(&eff_id).or_else(|| lookup_core_guide(&eff_so));
+        let guide = lookup_core_guide_with_fxp(&eff_id, fxp_store)
+            .or_else(|| lookup_core_guide_with_fxp(&eff_so, fxp_store));
 
         let mut options = Vec::with_capacity(matching_mods.len() + 1);
         options.push(PlatformCoreOption {
@@ -649,13 +824,13 @@ pub fn build_platform_core_overviews(
                 "独立模拟器".to_string()
             },
             wayland: false,
-            guide: lookup_core_guide(&def_so),
+            guide: lookup_core_guide_with_fxp(&def_so, fxp_store),
         });
 
         for m in matching_mods {
             let (origin, origin_label) = core_mod_origin(m);
-            let opt_guide =
-                lookup_core_guide(&m.entry.id).or_else(|| lookup_core_guide(&m.entry.core_so));
+            let opt_guide = lookup_core_guide_with_fxp(&m.entry.id, fxp_store)
+                .or_else(|| lookup_core_guide_with_fxp(&m.entry.core_so, fxp_store));
             options.push(PlatformCoreOption {
                 id: m.entry.id.clone(),
                 name: m.entry.name.clone(),
@@ -690,6 +865,7 @@ pub fn build_platform_core_overviews(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fxp::FxpKind;
     use flux_mod::discover_tf_extension_cores_in;
     use std::fs;
 
@@ -718,6 +894,68 @@ mod tests {
     }
 
     #[test]
+    fn fxp_guide_overrides_builtin_and_supports_brand_new_cores() {
+        let store = InstalledFxpStore {
+            packages: vec![
+                InstalledFxpRecord {
+                    id: "core-arq-gba".into(),
+                    name: "arQ GBA (FXP v2)".into(),
+                    version: "2.0.0".into(),
+                    kind: FxpKind::Core,
+                    description: "FXP desc".into(),
+                    guide: Some(FxpCoreGuide {
+                        tagline: "FXP 自定义标签".into(),
+                        summary: "来自 pack.json 的最新说明".into(),
+                        pros: vec!["自定义优势 A".into()],
+                        cons: vec![],
+                        recommended_settings: vec!["建议开启省电模式".into()],
+                        bios_note: "".into(),
+                        recommended_perf: "省电".into(),
+                    }),
+                    installed_at_unix: 1,
+                    files_installed: vec!["Cores/arq_gba_libretro.so".into()],
+                },
+                InstalledFxpRecord {
+                    id: "core-brand-new".into(),
+                    name: "BrandNew Core".into(),
+                    version: "1.0.0".into(),
+                    kind: FxpKind::Core,
+                    description: "全新第三方核心".into(),
+                    guide: Some(FxpCoreGuide {
+                        tagline: "社区扩展核心".into(),
+                        summary: "无需更新 FluxUI 即可显示".into(),
+                        pros: vec!["即装即用".into()],
+                        cons: vec!["实验性".into()],
+                        recommended_settings: vec!["均衡模式".into()],
+                        bios_note: "无需 BIOS".into(),
+                        recommended_perf: "均衡".into(),
+                    }),
+                    installed_at_unix: 2,
+                    files_installed: vec!["Cores/brand_new_libretro.so".into()],
+                },
+            ],
+        };
+
+        let arq = lookup_core_guide_with_fxp("arq_gba_libretro.so", &store).unwrap();
+        assert_eq!(arq.source, "fxp");
+        assert_eq!(arq.tagline, "FXP 自定义标签");
+        assert_eq!(arq.summary, "来自 pack.json 的最新说明");
+        assert_eq!(arq.pros, vec!["自定义优势 A"]);
+        // Blank fields in FXP guide fall back to built-in guide:
+        assert!(!arq.cons.is_empty());
+        assert_eq!(arq.bios_note, "可选 gba_bios.bin");
+
+        let custom = lookup_core_guide_with_fxp("brand_new_libretro.so", &store).unwrap();
+        assert_eq!(custom.source, "fxp");
+        assert_eq!(custom.name, "BrandNew Core");
+        assert_eq!(custom.tagline, "社区扩展核心");
+
+        // Uninstalled core still falls back cleanly to builtin:
+        let mgba = lookup_core_guide_with_fxp("mgba_libretro.so", &store).unwrap();
+        assert_eq!(mgba.source, "builtin");
+    }
+
+    #[test]
     fn overview_detects_tf_shadow_direct_takeover_and_manual_override() {
         let root = std::env::temp_dir().join(format!(
             "fluxui_core_guide_test_{}",
@@ -741,9 +979,16 @@ mod tests {
         prefs
             .platform_cores
             .insert("gba".to_string(), "tf-gba-arq".to_string());
+        let fxp_store = InstalledFxpStore::default();
 
-        let overviews =
-            build_platform_core_overviews(&catalog, &prefs, &tf_mods, &cores_dir, &bios_dir);
+        let overviews = build_platform_core_overviews(
+            &catalog,
+            &prefs,
+            &tf_mods,
+            &cores_dir,
+            &bios_dir,
+            &fxp_store,
+        );
 
         if let Some(gba) = overviews.iter().find(|o| o.platform_id == "gba") {
             assert_eq!(gba.effective_source, "user_override");
