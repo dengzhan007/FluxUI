@@ -43,6 +43,36 @@ pub struct FxpFileEntry {
     pub no_overwrite: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FxpCoreGuide {
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub pros: Vec<String>,
+    #[serde(default)]
+    pub cons: Vec<String>,
+    #[serde(default)]
+    pub recommended_settings: Vec<String>,
+    #[serde(default)]
+    pub bios_note: String,
+    #[serde(default)]
+    pub recommended_perf: String,
+}
+
+impl FxpCoreGuide {
+    pub fn is_empty(&self) -> bool {
+        self.tagline.trim().is_empty()
+            && self.summary.trim().is_empty()
+            && self.pros.is_empty()
+            && self.cons.is_empty()
+            && self.recommended_settings.is_empty()
+            && self.bios_note.trim().is_empty()
+            && self.recommended_perf.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FxpManifest {
     pub schema_version: u32,
@@ -52,6 +82,8 @@ pub struct FxpManifest {
     pub kind: FxpKind,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<FxpCoreGuide>,
     pub files: Vec<FxpFileEntry>,
 }
 
@@ -63,6 +95,8 @@ pub struct InstalledFxpRecord {
     pub kind: FxpKind,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<FxpCoreGuide>,
     pub installed_at_unix: u64,
     pub files_installed: Vec<String>,
 }
@@ -473,6 +507,7 @@ pub fn install_fxp_package_with_opts(
         version: manifest.version.clone(),
         kind: manifest.kind,
         description: manifest.description.clone(),
+        guide: manifest.guide.clone().filter(|g| !g.is_empty()),
         installed_at_unix: now_unix(),
         files_installed: installed_rels.clone(),
     });
@@ -613,6 +648,7 @@ mod tests {
             version: "1.0.0".into(),
             kind: FxpKind::Platform,
             description: "test".into(),
+            guide: None,
             files: vec![
                 FxpFileEntry {
                     src: "payload/psx.toml".into(),
@@ -679,6 +715,7 @@ mod tests {
             version: "1.0.0".into(),
             kind: FxpKind::Core,
             description: "RPG Maker 2000/2003".into(),
+            guide: None,
             files: vec![
                 FxpFileEntry {
                     src: "payload/easyrpg_libretro.so".into(),
@@ -732,6 +769,7 @@ mod tests {
             version: "1.0.0".into(),
             kind: FxpKind::Core,
             description: "".into(),
+            guide: None,
             files: vec![FxpFileEntry {
                 src: "payload/x86_libretro.so".into(),
                 dest: "Cores/x86_libretro.so".into(),
@@ -764,6 +802,7 @@ mod tests {
             version: "1.0.0".into(),
             kind: FxpKind::Core,
             description: "".into(),
+            guide: None,
             files: vec![FxpFileEntry {
                 src: "payload/test_libretro.so".into(),
                 dest: "Cores/test_libretro.so".into(),
@@ -799,6 +838,7 @@ mod tests {
                 version: "1.0.0".into(),
                 kind: FxpKind::Theme,
                 description: "".into(),
+                guide: None,
                 files: vec![FxpFileEntry {
                     src: "payload/f".into(),
                     dest: bad_dest.into(),
