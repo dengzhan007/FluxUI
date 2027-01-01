@@ -1,0 +1,207 @@
+<style>
+.cg-toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px}
+.cg-filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.cg-chip{padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600;background:var(--surface);border:1px solid var(--hairline);color:var(--text-subtle);cursor:pointer;transition:var(--transition)}
+.cg-chip.active{background:rgba(var(--accent-rgb),0.16);border-color:var(--accent);color:var(--text)}
+.cg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+.cg-card{background:var(--surface);border:1px solid var(--hairline);border-radius:var(--radius-md);padding:14px;display:flex;flex-direction:column;gap:10px;transition:var(--transition)}
+.cg-card:hover{border-color:var(--hairline-strong)}
+.cg-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.cg-plat-title{font-size:14.5px;font-weight:700;color:var(--text)}
+.cg-plat-id{font-family:var(--font-mono);font-size:11px;color:var(--text-muted);margin-left:6px}
+.cg-guide{background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-sm);padding:10px 12px;font-size:12px;color:var(--text-subtle);display:flex;flex-direction:column;gap:6px}
+.cg-guide-tag{font-weight:600;color:var(--text);font-size:12.5px}
+.cg-meta-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.cg-bullets{margin:0;padding-left:16px;display:flex;flex-direction:column;gap:2px}
+.cg-compare-list{display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:8px;border-top:1px dashed var(--hairline)}
+.cg-compare-item{background:var(--card);border:1px solid var(--hairline);border-radius:var(--radius-sm);padding:9px 10px;font-size:12px}
+.cg-compare-item.active{border-color:var(--accent)}
+.cg-rules-note{font-size:12px;color:var(--text-muted);background:var(--surface);border:1px solid var(--hairline);border-radius:var(--radius-sm);padding:9px 12px;margin-bottom:14px;line-height:1.55}
+</style>
+<script>
+(function initCoreGuidePanel(){
+  let gCoreFilter='multi';
+  let gCoreQuery='';
+  let gExpandedCompare={};
+
+  function sourceBadgeClass(src){
+    if(src==='user_override')return 'badge overlay';
+    if(src==='tf_direct_takeover'||src==='tf_shadow')return 'badge ok';
+    if(src==='standalone')return 'badge warn';
+    return 'badge';
+  }
+
+  function renderGuideBox(guide){
+    if(!guide){
+      return '<div class="cg-guide"><div style="color:var(--text-muted)">暂无该核心专属说明；切换后立即在掌机端热生效。</div></div>';
+    }
+    const pros=(guide.pros||[]).map(x=>`<li>${esc(x)}</li>`).join('');
+    const cons=(guide.cons||[]).map(x=>`<li>${esc(x)}</li>`).join('');
+    const tips=(guide.recommended_settings||[]).map(x=>`<li>${esc(x)}</li>`).join('');
+    return `<div class="cg-guide">
+      <div class="cg-meta-row" style="justify-content:space-between">
+        <span class="cg-guide-tag">${esc(guide.tagline||guide.name)}</span>
+        ${guide.recommended_perf?`<span class="badge">${esc('推荐性能: '+guide.recommended_perf)}</span>`:''}
+      </div>
+      <div>${esc(guide.summary||'')}</div>
+      ${pros?`<div><strong style="color:var(--ok)">优势：</strong><ul class="cg-bullets">${pros}</ul></div>`:''}
+      ${cons?`<div><strong style="color:var(--warn)">注意：</strong><ul class="cg-bullets">${cons}</ul></div>`:''}
+      ${tips?`<div><strong style="color:var(--accent)">Pocket AIS 建议：</strong><ul class="cg-bullets">${tips}</ul></div>`:''}
+      ${guide.bios_note?`<div style="font-size:11.5px;color:var(--text-muted)">BIOS / 资源：${esc(guide.bios_note)}</div>`:''}
+    </div>`;
+  }
+
+  function renderCompareDrawer(ov){
+    const opts=(ov.options||[]).filter(o=>o.id!=='default');
+    if(!opts.length)return '';
+    return `<div class="cg-compare-list">
+      ${opts.map(opt=>{
+        const isSel=ov.configured_core===opt.id;
+        const g=opt.guide;
+        return `<div class="cg-compare-item ${isSel?'active':''}">
+          <div class="row" style="justify-content:space-between;margin-bottom:4px">
+            <strong>${esc(opt.name)}</strong>
+            <span class="row" style="gap:4px">
+              <span class="badge">${esc(opt.origin_label||opt.origin)}</span>
+              ${isSel?'<span class="badge overlay">当前默认</span>':`<button class="btn-sm" onclick="window.cgSelectPlatformCore('${esc(ov.platform_id)}','${esc(opt.id)}')">设为默认</button>`}
+            </span>
+          </div>
+          <div style="color:var(--text-subtle)">${g?esc(g.tagline+' — '+g.summary):esc('核心文件: '+opt.core_so)}</div>
+          ${g&&g.recommended_settings&&g.recommended_settings.length?`<div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">建议：${esc(g.recommended_settings.join(' · '))}</div>`:''}
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  window.cgSetFilter=function(f){
+    gCoreFilter=f;
+    window.renderCoreGuidePanel(window.gCores||{});
+  };
+
+  window.cgSetQuery=function(q){
+    gCoreQuery=String(q||'').trim().toLowerCase();
+    window.renderCoreGuidePanel(window.gCores||{});
+  };
+
+  window.cgToggleCompare=function(pid){
+    gExpandedCompare[pid]=!gExpandedCompare[pid];
+    window.renderCoreGuidePanel(window.gCores||{});
+  };
+
+  window.cgSelectPlatformCore=async function(pid,coreId){
+    try{
+      const res=await api('/api/cores/platform-default',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({platform_id:pid,core_id:coreId||'default'})
+      });
+      if(window.gPrefs){
+        window.gPrefs.platform_cores=window.gPrefs.platform_cores||{};
+        if(!coreId||coreId==='default')delete window.gPrefs.platform_cores[pid];
+        else window.gPrefs.platform_cores[pid]=coreId;
+      }
+      toast(res.configured_core==='default'
+        ? `${pid.toUpperCase()} 已恢复自动默认核心`
+        : `${pid.toUpperCase()} 默认核心已设为 ${res.configured_core}`);
+      const latest=await api('/api/cores');
+      window.gCores=latest;
+      window.renderCoreGuidePanel(latest);
+    }catch(e){
+      toast('设置默认核心失败: '+e.message);
+    }
+  };
+
+  window.renderCoreGuidePanel=function(cores){
+    const box=document.getElementById('core-mods-list');
+    if(!box)return;
+    const card=box.closest('.card');
+    if(card){
+      const h2=card.querySelector('h2');
+      if(h2&&!h2.dataset.cgUpgraded){
+        h2.dataset.cgUpgraded='1';
+        h2.innerHTML='<span>平台默认核心与核心指南</span><span class="badge overlay" id="cg-summary-badge">Pocket AIS 调优参考</span>';
+      }
+    }
+    const overviews=Array.isArray(cores&&cores.platform_defaults)?cores.platform_defaults:[];
+    if(!overviews.length)return;
+    box.className='';
+
+    const multiCount=overviews.filter(o=>(o.options||[]).length>1||o.tf_shadow_installed).length;
+    const tfCount=overviews.filter(o=>o.tf_shadow_installed||o.effective_source==='tf_direct_takeover'||o.effective_source==='tf_shadow'||(o.options||[]).some(opt=>opt.origin==='tf_fxp')).length;
+    const manualCount=overviews.filter(o=>o.effective_source==='user_override').length;
+
+    const badge=document.getElementById('cg-summary-badge');
+    if(badge){
+      badge.textContent=`共 ${overviews.length} 平台 · ${tfCount} 含 TF 扩展 · ${manualCount} 手动指定`;
+    }
+
+    const filtered=overviews.filter(ov=>{
+      if(gCoreFilter==='multi'&&!((ov.options||[]).length>1||ov.tf_shadow_installed))return false;
+      if(gCoreFilter==='tf'&&!(ov.tf_shadow_installed||ov.effective_source==='tf_direct_takeover'||ov.effective_source==='tf_shadow'||(ov.options||[]).some(opt=>opt.origin==='tf_fxp')))return false;
+      if(gCoreFilter==='manual'&&ov.effective_source!=='user_override')return false;
+      if(gCoreQuery){
+        const hay=(ov.platform_id+' '+ov.platform_name+' '+ov.effective_core_name+' '+ov.effective_core_so+' '+(ov.options||[]).map(x=>x.name+' '+x.core_so).join(' ')).toLowerCase();
+        if(!hay.includes(gCoreQuery))return false;
+      }
+      return true;
+    });
+
+    const toolbarHtml=`<div class="cg-rules-note">
+      <strong>生效优先级：</strong>单游戏指定（掌机 START / 游戏库） &gt; <strong>平台默认核心（此处设置）</strong> &gt; <strong>TF 卡同名核心覆盖 / 直连接管</strong>（如 <code>mgba</code>、<code>fbneo</code>、<code>ppsspp</code>+<code>ppge_atlas.zim</code>、<code>yabasanshiro</code>） &gt; eMMC 系统内置核心。安装异名 <code>.fxp</code> 核心（如 <code>arQ GBA</code>、<code>gpSP</code>、<code>melonDS DS</code>）不会强行顶替原默认，可在此一键切换为平台默认。
+    </div>
+    <div class="cg-toolbar">
+      <div class="cg-filters">
+        <button type="button" class="cg-chip ${gCoreFilter==='multi'?'active':''}" onclick="window.cgSetFilter('multi')">可切换 / 已扩展 (${multiCount})</button>
+        <button type="button" class="cg-chip ${gCoreFilter==='tf'?'active':''}" onclick="window.cgSetFilter('tf')">含 TF .fxp 核心 (${tfCount})</button>
+        <button type="button" class="cg-chip ${gCoreFilter==='manual'?'active':''}" onclick="window.cgSetFilter('manual')">已手动指定 (${manualCount})</button>
+        <button type="button" class="cg-chip ${gCoreFilter==='all'?'active':''}" onclick="window.cgSetFilter('all')">全部平台 (${overviews.length})</button>
+      </div>
+      <div style="min-width:210px;flex:0 1 260px">
+        <input type="text" id="cg-search-inp" placeholder="搜索平台或核心名（如 gba / psp / melonds）..." value="${esc(gCoreQuery)}" oninput="window.cgSetQuery(this.value)">
+      </div>
+    </div>`;
+
+    const cardsHtml=filtered.length?`<div class="cg-grid">${filtered.map(ov=>{
+      const opts=ov.options||[];
+      const extraCount=Math.max(0,opts.length-1);
+      const isExpanded=!!gExpandedCompare[ov.platform_id];
+      return `<div class="cg-card">
+        <div class="cg-head">
+          <div>
+            <span class="cg-plat-title">${esc(ov.platform_name)}</span>
+            <span class="cg-plat-id">${esc(ov.platform_id.toUpperCase())}</span>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">当前生效：<code>${esc(ov.effective_core_so)}</code></div>
+          </div>
+          <span class="${sourceBadgeClass(ov.effective_source)}">${esc(ov.effective_source_label)}</span>
+        </div>
+        <div>
+          <label>平台默认核心</label>
+          <select onchange="window.cgSelectPlatformCore('${esc(ov.platform_id)}',this.value)">
+            ${opts.map(opt=>`<option value="${esc(opt.id)}" ${ov.configured_core===opt.id?'selected':''}>${esc(opt.name)}${opt.id==='default'?'':` (${esc(opt.origin_label)})`}</option>`).join('')}
+          </select>
+        </div>
+        ${renderGuideBox(ov.guide)}
+        ${extraCount>0?`<div class="row" style="justify-content:space-between;margin-top:auto">
+          <span style="font-size:11.5px;color:var(--text-muted)">可选核心 ${extraCount} 个</span>
+          <div class="row" style="gap:6px">
+            ${ov.configured_core!=='default'?`<button type="button" class="btn-sm" onclick="window.cgSelectPlatformCore('${esc(ov.platform_id)}','default')">恢复自动默认</button>`:''}
+            <button type="button" class="btn-sm" onclick="window.cgToggleCompare('${esc(ov.platform_id)}')">${isExpanded?'收起核心对比':'对比全部核心 ('+extraCount+')'}</button>
+          </div>
+        </div>${isExpanded?renderCompareDrawer(ov):''}`:''}
+      </div>`;
+    }).join('')}</div>`:'<div style="color:var(--text-muted);font-size:13px;padding:10px 0">当前筛选下暂无匹配平台，可切换上方筛选或安装 .fxp 核心包。</div>';
+
+    box.innerHTML=toolbarHtml+cardsHtml;
+  };
+
+  if(typeof window.renderThemesAndCores==='function'){
+    const origRender=window.renderThemesAndCores;
+    window.renderThemesAndCores=function(themes,cores){
+      origRender(themes,cores);
+      if(cores&&Array.isArray(cores.platform_defaults)&&cores.platform_defaults.length){
+        window.renderCoreGuidePanel(cores);
+      }
+    };
+  }
+})();
+</script>
