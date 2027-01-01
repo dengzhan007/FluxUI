@@ -429,6 +429,7 @@ const CPU_BALANCED_MIN_KHZ: u64 = 600_000;
 const CPU_BALANCED_MAX_KHZ: u64 = 1_416_000;
 const CPU_PERFORMANCE_MIN_KHZ: u64 = 1_008_000;
 const CPU_PERFORMANCE_MAX_KHZ: u64 = 1_800_000;
+const CPU_STOCK_MAX_KHZ: u64 = 2_016_000;
 
 const GPU_POWERSAVE_MAX_HZ: u64 = 400_000_000;
 const GPU_BALANCED_MIN_HZ: u64 = 300_000_000;
@@ -460,7 +461,7 @@ pub fn resolve_effective_perf_profile_for_game(
     match context {
         PerfContext::Sleep | PerfContext::Menu | PerfContext::Paused => PerfProfile::PowerSave,
         PerfContext::MenuDynamic => match global {
-            PerfProfile::Max => PerfProfile::Max,
+            PerfProfile::Max | PerfProfile::Overclock => PerfProfile::Max,
             PerfProfile::Performance => PerfProfile::Performance,
             _ => PerfProfile::Balanced,
         },
@@ -927,7 +928,7 @@ pub fn choose_governor(profile: PerfProfile, available: &str) -> &'static str {
         | PerfProfile::PowerSave
         | PerfProfile::Balanced
         | PerfProfile::Performance => &["schedutil", "ondemand", "interactive", "powersave"],
-        PerfProfile::Max => &["performance", "schedutil", "ondemand"],
+        PerfProfile::Max | PerfProfile::Overclock => &["performance", "schedutil", "ondemand"],
     };
     pick_governor(prefs, available)
 }
@@ -1007,7 +1008,7 @@ pub fn choose_gpu_governor(profile: PerfProfile, available: &str) -> &'static st
         | PerfProfile::PowerSave
         | PerfProfile::Balanced
         | PerfProfile::Performance => &["simple_ondemand", "dmc_ondemand", "powersave"],
-        PerfProfile::Max => &["performance", "simple_ondemand"],
+        PerfProfile::Max | PerfProfile::Overclock => &["performance", "simple_ondemand"],
     };
     pick_governor(prefs, available)
 }
@@ -1051,7 +1052,11 @@ pub fn apply_perf_profile_in(root: &Path, profile: PerfProfile) -> usize {
                     nearest_opp_at_or_above(&opps, CPU_PERFORMANCE_MIN_KHZ).unwrap_or(min_opp),
                     nearest_opp_at_or_below(&opps, CPU_PERFORMANCE_MAX_KHZ).unwrap_or(max_opp),
                 ),
-                PerfProfile::Max => (max_opp, max_opp),
+                PerfProfile::Max => {
+                    let stock_max = nearest_opp_at_or_below(&opps, CPU_STOCK_MAX_KHZ).unwrap_or(max_opp);
+                    (stock_max, stock_max)
+                }
+                PerfProfile::Overclock => (max_opp, max_opp),
             };
             let safe_max = target_max.max(target_min);
             write_freq_bounds(
@@ -1113,7 +1118,7 @@ pub fn apply_gpu_perf_profile_in(root: &Path, profile: PerfProfile) -> bool {
                 nearest_opp_at_or_above(&opps, GPU_PERFORMANCE_MIN_HZ).unwrap_or(min_opp),
                 nearest_opp_at_or_below(&opps, GPU_PERFORMANCE_MAX_HZ).unwrap_or(max_opp),
             ),
-            PerfProfile::Max => (max_opp, max_opp),
+            PerfProfile::Max | PerfProfile::Overclock => (max_opp, max_opp),
         };
         let safe_max = target_max.max(target_min);
         write_freq_bounds(
@@ -1171,7 +1176,7 @@ pub fn choose_dmc_governor(profile: PerfProfile, available: &str) -> &'static st
         | PerfProfile::PowerSave
         | PerfProfile::Balanced
         | PerfProfile::Performance => &["dmc_ondemand", "simple_ondemand", "powersave"],
-        PerfProfile::Max => &["performance", "dmc_ondemand", "simple_ondemand"],
+        PerfProfile::Max | PerfProfile::Overclock => &["performance", "dmc_ondemand", "simple_ondemand"],
     };
     pick_governor(prefs, available)
 }
@@ -1195,7 +1200,7 @@ pub fn apply_dmc_perf_profile_in(root: &Path, profile: PerfProfile) -> bool {
                 nearest_opp_at_or_above(&opps, DMC_PERFORMANCE_MIN_HZ).unwrap_or(min_opp),
                 max_opp,
             ),
-            PerfProfile::Max => (max_opp, max_opp),
+            PerfProfile::Max | PerfProfile::Overclock => (max_opp, max_opp),
         };
         let safe_max = target_max.max(target_min);
         write_freq_bounds(

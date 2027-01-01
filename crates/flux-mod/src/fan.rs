@@ -312,6 +312,10 @@ fn default_perf_fan_max() -> String {
     "turbo".to_string()
 }
 
+fn default_perf_fan_overclock() -> String {
+    "turbo".to_string()
+}
+
 /// Mapping from RK3562 `PerfProfile` to fan selector (`"quiet"`, `"balanced"`, `"performance"`,
 /// `"turbo"`, `"off"`, `"auto"`, `"custom_fixed"`, `"custom_curve"`, or `"preset:<id>"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +329,8 @@ pub struct FanPerfMap {
     pub performance: String,
     #[serde(default = "default_perf_fan_max")]
     pub max: String,
+    #[serde(default = "default_perf_fan_overclock")]
+    pub overclock: String,
 }
 
 impl Default for FanPerfMap {
@@ -334,6 +340,7 @@ impl Default for FanPerfMap {
             balanced: default_perf_fan_balanced(),
             performance: default_perf_fan_performance(),
             max: default_perf_fan_max(),
+            overclock: default_perf_fan_overclock(),
         }
     }
 }
@@ -345,6 +352,7 @@ impl FanPerfMap {
             PerfProfile::PowerSave => &self.power_save,
             PerfProfile::Performance => &self.performance,
             PerfProfile::Max => &self.max,
+            PerfProfile::Overclock => &self.overclock,
         }
     }
 
@@ -358,6 +366,8 @@ impl FanPerfMap {
                 .unwrap_or_else(default_perf_fan_performance),
             max: sanitize_selector(&self.max, valid_preset_ids, false)
                 .unwrap_or_else(default_perf_fan_max),
+            overclock: sanitize_selector(&self.overclock, valid_preset_ids, false)
+                .unwrap_or_else(default_perf_fan_overclock),
         }
     }
 }
