@@ -438,7 +438,7 @@ impl Canvas {
     /// pre-read while preventing cold-boot page-fault stalls in `topbar` and `list`.
     fn prewarm_boot_glyphs(&self, extra_boot_text: &str) {
         const BOOT_CHROME_EXTRA: &str =
-            "全部最近收藏掌机卡带光盘街机移植启动返回搜索平台核心云菜单游玩时长次数运行·×…（）【】《》「」『』—–★♥●◆▶";
+            "全部最近收藏掌机卡带光盘街机移植启动返回搜索平台核心云菜单游玩时长次数运行重启关机休眠存储模式电源电量选项确认取消执行系统显示声音控制性能网络关于退出保存切换加载删除重置安装更新蓝牙热点风扇灯光亮度音量均衡省电满频自动关闭开启·×…（）【】《》「」『』—–★♥●◆▶";
         let scale = PxScale::from(24.0);
         let touch = |ch: char| {
             let chosen = if let Some(primary) = self.font.as_ref() {
@@ -500,10 +500,11 @@ impl Canvas {
                     #[cfg(target_os = "linux")]
                     use std::os::unix::io::AsRawFd;
 
-                    // Let post-boot TF-card I/O (Wi-Fi/adbd/deferred-init/audio) and initial
-                    // user navigation settle before sequentially warming remaining font pages
-                    // on single-queue mmcblk1.
-                    std::thread::sleep(std::time::Duration::from_millis(12000));
+                    // Start after first-frame crossfade settles with gentle pacing so
+                    // early power/platform navigation (t=4..12s) does not hit synchronous
+                    // mmap major faults on NotoSansCJKsc-Regular.otf without saturating
+                    // single-queue mmcblk1 during early Wi-Fi/adbd bring-up.
+                    std::thread::sleep(std::time::Duration::from_millis(4000));
                     #[cfg(target_os = "linux")]
                     unsafe {
                         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
@@ -526,9 +527,9 @@ impl Canvas {
                             match file.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(_) => {
-                                    // Gentle pacing (~15 MB/s ceiling) so single-queue TF-card
+                                    // Gentle pacing (~8 MB/s ceiling) so single-queue TF-card
                                     // reads never starve foreground UI cover/icon/audio I/O.
-                                    std::thread::sleep(std::time::Duration::from_millis(4));
+                                    std::thread::sleep(std::time::Duration::from_millis(8));
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                                 Err(_) => break,
