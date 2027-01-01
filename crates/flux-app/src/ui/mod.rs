@@ -508,11 +508,37 @@ fn collect_boot_prewarm_text(state: &AppState) -> String {
         }
     }
     drop(push_str);
-    // Also harvest unique non-ASCII glyphs from game titles across all platforms
-    // (capped at 512 chars) so switching platforms right after cold boot never
-    // triggers cold squashfs font-block stalls in `list`.
-    const MAX_PREWARM_CHARS: usize = 512;
-    'outer: for lib in &state.libraries {
+    // Harvest unique non-ASCII glyphs from adjacent platforms first, then remaining
+    // platforms, hard-capped at 128 chars so cold-boot prewarm stays O(1) even with
+    // thousands of ROMs while covering the ~1.2s window before `fluxui-font-warm` finishes.
+    const MAX_PREWARM_CHARS: usize = 128;
+    let libs = state.filtered_libraries();
+    let n_libs = libs.len();
+    let mut order = Vec::with_capacity(n_libs);
+    if n_libs > 0 {
+        let cur = state.platform_idx.min(n_libs - 1);
+        for d in [0usize, 1, 2] {
+            if d == 0 {
+                order.push(cur);
+            } else {
+                let r = (cur + d) % n_libs;
+                if !order.contains(&r) {
+                    order.push(r);
+                }
+                let l = (cur + n_libs - (d % n_libs)) % n_libs;
+                if !order.contains(&l) {
+                    order.push(l);
+                }
+            }
+        }
+        for i in 0..n_libs {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+    'outer: for idx in order {
+        let lib = libs[idx];
         for ch in lib.platform.name.chars() {
             if !ch.is_ascii() && seen.insert(ch) {
                 out.push(ch);
@@ -521,7 +547,7 @@ fn collect_boot_prewarm_text(state: &AppState) -> String {
                 }
             }
         }
-        for game in lib.games.iter().take(32) {
+        for game in lib.games.iter().take(16) {
             for ch in game.title.chars() {
                 if !ch.is_ascii() && seen.insert(ch) {
                     out.push(ch);
