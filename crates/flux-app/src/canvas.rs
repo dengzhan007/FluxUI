@@ -438,7 +438,7 @@ impl Canvas {
     /// pre-read while preventing cold-boot page-fault stalls in `topbar` and `list`.
     fn prewarm_boot_glyphs(&self, extra_boot_text: &str) {
         const BOOT_CHROME_EXTRA: &str =
-            "全部最近收藏掌机卡带光盘街机移植启动返回搜索平台核心云菜单游玩时长次数运行重启关机休眠存储模式电源电量选项确认取消执行系统显示声音控制性能网络关于退出保存切换加载删除重置安装更新蓝牙热点风扇灯光亮度音量均衡省电满频自动关闭开启·×…（）【】《》「」『』—–★♥●◆▶";
+            "全部最近收藏掌机卡带光盘街机移植启动返回搜索平台核心云菜单游玩时长次数运行重启关机休眠存储模式电源电量选项确认取消执行系统显示声音控制性能网络关于退出保存切换加载删除重置安装更新蓝牙热点风扇灯光亮度音量均衡省电满频自动关闭开启包含进续秒无暂未始戏款子目录上级入按·×…（）【】《》「」『』—–★♥●◆▶";
         let scale = PxScale::from(24.0);
         let touch = |ch: char| {
             let chosen = if let Some(primary) = self.font.as_ref() {
@@ -500,16 +500,16 @@ impl Canvas {
                     #[cfg(target_os = "linux")]
                     use std::os::unix::io::AsRawFd;
 
-                    // Start after first-frame crossfade settles with gentle pacing so
-                    // early power/platform navigation (t=4..12s) does not hit synchronous
-                    // mmap major faults on NotoSansCJKsc-Regular.otf without saturating
-                    // single-queue mmcblk1 during early Wi-Fi/adbd bring-up.
-                    std::thread::sleep(std::time::Duration::from_millis(4000));
+                    // Defer full-font trickle until after the cold-boot interaction window
+                    // (BOOT_CHROME_EXTRA + extra_boot_text already pre-warmed boot chrome,
+                    // power menu, stage badges, and first-screen game glyphs), and throttle
+                    // to ~1.6 MB/s at nice +15 so single-queue mmcblk1 is never saturated.
+                    std::thread::sleep(std::time::Duration::from_millis(10000));
                     #[cfg(target_os = "linux")]
                     unsafe {
-                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 15);
                     }
-                    let mut buf = [0u8; 64 * 1024];
+                    let mut buf = [0u8; 32 * 1024];
                     for path in paths {
                         let Ok(mut file) = fs::File::open(&path) else {
                             continue;
@@ -529,7 +529,7 @@ impl Canvas {
                                 Ok(_) => {
                                     // Gentle pacing (~8 MB/s ceiling) so single-queue TF-card
                                     // reads never starve foreground UI cover/icon/audio I/O.
-                                    std::thread::sleep(std::time::Duration::from_millis(8));
+                                    std::thread::sleep(std::time::Duration::from_millis(20));
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                                 Err(_) => break,

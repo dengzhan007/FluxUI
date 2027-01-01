@@ -1166,6 +1166,9 @@ pub struct AppState {
     pub suspended_game: Option<SuspendedGameBadge>,
     /// Single-entry cache for the highlighted game's `.resume.state` existence check (zero disk scan).
     pub selected_resume_cache: Option<(PathBuf, bool)>,
+    /// Background-populated index of existing `.resume.state` files so `render()`
+    /// never performs synchronous TF-card `stat()` calls on the UI thread.
+    pub resume_state_index: std::sync::Arc<std::sync::RwLock<Option<HashSet<PathBuf>>>>,
     /// Debounced timestamp for flushing `last_category`/`last_platform_id` to `user.toml`
     /// without stalling rapid platform switching with synchronous TF-card writes.
     pub nav_prefs_dirty_at: Option<Instant>,
@@ -1486,6 +1489,7 @@ impl AppState {
             core_mods: Vec::new(),
             suspended_game: None,
             selected_resume_cache: None,
+            resume_state_index: std::sync::Arc::new(std::sync::RwLock::new(None)),
             nav_prefs_dirty_at: None,
             disc_select: None,
             jump_osd: None,
@@ -1799,6 +1803,7 @@ impl AppState {
             core_mods: Vec::new(),
             suspended_game: None,
             selected_resume_cache: None,
+            resume_state_index: std::sync::Arc::new(std::sync::RwLock::new(None)),
             nav_prefs_dirty_at: None,
             disc_select: None,
             jump_osd: None,
@@ -1877,12 +1882,14 @@ impl AppState {
         let Some(dirty_at) = self.nav_prefs_dirty_at else {
             return;
         };
-        if force
-            || now.saturating_duration_since(dirty_at)
-                >= std::time::Duration::from_millis(NAV_PREFS_DEBOUNCE_MS)
-        {
+        if force {
             self.nav_prefs_dirty_at = None;
             self.save_user_prefs();
+        } else if now.saturating_duration_since(dirty_at)
+            >= std::time::Duration::from_millis(NAV_PREFS_DEBOUNCE_MS)
+        {
+            self.nav_prefs_dirty_at = None;
+            self.save_user_prefs_async();
         }
     }
 
@@ -2333,6 +2340,33 @@ impl AppState {
         if let Some(path) = &self.user_prefs_path {
             let _ = self.user_prefs.save(path);
         }
+    }
+
+    /// Non-blocking `user.toml` persistence for debounced navigation updates so
+    /// single-queue TF-card writes never stall the UI main thread (`prefs=0ms`).
+    pub fn save_user_prefs_async(&self) {
+        let Some(path) = self.user_prefs_path.clone() else {
+            return;
+        };
+        let prefs = self.user_prefs.clone();
+        static PREFS_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(PathBuf, UserPrefs)>> =
+            std::sync::OnceLock::new();
+        let tx = PREFS_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, UserPrefs)>();
+            let _ = std::thread::Builder::new()
+                .name("fluxui-prefs-io".to_string())
+                .spawn(move || {
+                    while let Ok(mut latest) = rx.recv() {
+                        // Coalesce burst writes to the same/newest snapshot.
+                        while let Ok(newer) = rx.try_recv() {
+                            latest = newer;
+                        }
+                        let _ = latest.1.save(&latest.0);
+                    }
+                });
+            tx
+        });
+        let _ = tx.send((path, prefs));
     }
 
     pub fn set_theme_idx(&mut self, idx: usize, canvas: &mut Canvas) {
@@ -3823,6 +3857,11 @@ impl AppState {
         let thumb_path = super::ingame::rom_save_state_thumb_path(&resume_path);
         let _ = std::fs::remove_file(&resume_path);
         let _ = std::fs::remove_file(&thumb_path);
+        if let Ok(mut guard) = self.resume_state_index.write() {
+            if let Some(set) = guard.as_mut() {
+                set.remove(&resume_path);
+            }
+        }
         if sw.cards.is_empty() {
             self.game_switcher = None;
         } else {
@@ -4271,20 +4310,66 @@ impl AppState {
             .is_some_and(|s| s.rom_path == rom_path)
     }
 
-    /// Cached single-path `stat` check for the highlighted ROM's dedicated `.resume.state`.
+    /// Spawn a detached background scan of `saves_root/*/*.resume.state` to populate
+    /// `resume_state_index` without blocking the UI thread on TF-card `stat()` calls.
+    pub fn spawn_resume_state_scan(&self) {
+        let index = std::sync::Arc::clone(&self.resume_state_index);
+        let saves_root = super::ingame::saves_root_dir();
+        let _ = std::thread::Builder::new()
+            .name("fluxui-resume-scan".to_string())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                }
+                let mut found = HashSet::new();
+                if let Ok(entries) = std::fs::read_dir(&saves_root) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            if let Ok(sub) = std::fs::read_dir(&p) {
+                                for f in sub.flatten() {
+                                    let fp = f.path();
+                                    if fp
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| n.ends_with(".resume.state"))
+                                    {
+                                        found.insert(fp);
+                                    }
+                                }
+                            }
+                        } else if p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".resume.state"))
+                        {
+                            found.insert(p);
+                        }
+                    }
+                }
+                if let Ok(mut guard) = index.write() {
+                    *guard = Some(found);
+                }
+            });
+    }
+
+    /// Zero-I/O memory lookup for the highlighted ROM's dedicated `.resume.state`.
+    /// Returns `false` while the initial background scan is still running so `render()`
+    /// never blocks on synchronous TF-card `stat()` calls.
     pub fn selected_has_resume_state(&mut self, platform_id: &str, rom_path: &Path) -> bool {
         if !self.user_prefs.effective_auto_load_state(platform_id) {
             return false;
         }
-        if let Some((ref cached_path, exists)) = self.selected_resume_cache {
-            if cached_path == rom_path {
-                return exists;
-            }
-        }
+        let Ok(guard) = self.resume_state_index.try_read() else {
+            return false;
+        };
+        let Some(ref set) = *guard else {
+            return false;
+        };
         let saves_root = super::ingame::saves_root_dir();
-        let exists = super::ingame::rom_resume_state_path(&saves_root, platform_id, rom_path).is_file();
-        self.selected_resume_cache = Some((rom_path.to_path_buf(), exists));
-        exists
+        let expected = super::ingame::rom_resume_state_path(&saves_root, platform_id, rom_path);
+        set.contains(&expected)
     }
 
     pub fn save_play_stats(&self) {
