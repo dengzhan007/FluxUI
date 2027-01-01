@@ -480,8 +480,49 @@ const CORE_GUIDES: &[BuiltinCoreGuide] = &[
 ];
 
 /// Return the full curated Pocket AIS built-in core guide catalog.
+#[allow(dead_code)]
 pub fn all_core_guides() -> Vec<CoreGuideEntry> {
     CORE_GUIDES.iter().map(BuiltinCoreGuide::to_entry).collect()
+}
+
+/// Return the full core guide catalog with installed `.fxp` manifest `guide` entries
+/// taking precedence over built-in guides and brand-new `.fxp` cores appended.
+pub fn all_core_guides_with_fxp(fxp_store: &InstalledFxpStore) -> Vec<CoreGuideEntry> {
+    let mut out: Vec<CoreGuideEntry> = Vec::with_capacity(CORE_GUIDES.len() + fxp_store.packages.len());
+    let mut matched_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for builtin in CORE_GUIDES {
+        let mut entry = builtin.to_entry();
+        for rec in fxp_store.packages.iter().rev() {
+            let Some(ref g) = rec.guide else {
+                continue;
+            };
+            if g.is_empty() {
+                continue;
+            }
+            if fxp_record_matches_core(rec, builtin.key) {
+                entry = merge_fxp_guide(rec, g, Some(entry));
+                matched_ids.insert(rec.id.clone());
+                break;
+            }
+        }
+        out.push(entry);
+    }
+
+    for rec in &fxp_store.packages {
+        let Some(ref g) = rec.guide else {
+            continue;
+        };
+        if g.is_empty() || matched_ids.contains(&rec.id) {
+            continue;
+        }
+        if out.iter().any(|e| e.key == rec.id) {
+            continue;
+        }
+        out.push(merge_fxp_guide(rec, g, None));
+    }
+
+    out
 }
 
 fn normalize_core_stem(raw: &str) -> String {
@@ -953,6 +994,17 @@ mod tests {
         // Uninstalled core still falls back cleanly to builtin:
         let mgba = lookup_core_guide_with_fxp("mgba_libretro.so", &store).unwrap();
         assert_eq!(mgba.source, "builtin");
+
+        // Top-level catalog (`GET /api/cores` -> `core_guides`) must also merge FXP guides:
+        let catalog = all_core_guides_with_fxp(&store);
+        let cat_arq = catalog.iter().find(|e| e.key == "arq_gba").unwrap();
+        assert_eq!(cat_arq.source, "fxp");
+        assert_eq!(cat_arq.tagline, "FXP 自定义标签");
+        let cat_new = catalog.iter().find(|e| e.key == "core-brand-new").unwrap();
+        assert_eq!(cat_new.source, "fxp");
+        assert_eq!(cat_new.name, "BrandNew Core");
+        let cat_mgba = catalog.iter().find(|e| e.key == "mgba").unwrap();
+        assert_eq!(cat_mgba.source, "builtin");
     }
 
     #[test]

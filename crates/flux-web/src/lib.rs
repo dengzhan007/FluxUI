@@ -2637,7 +2637,7 @@ fn handle_request(
                     "core_mods": core_mods,
                     "emmc_cores": emmc_cores,
                     "platform_defaults": platform_defaults,
-                    "core_guides": core_guide::all_core_guides(),
+                    "core_guides": core_guide::all_core_guides_with_fxp(&fxp_store),
                 }),
             )
         }
