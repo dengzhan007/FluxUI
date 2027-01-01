@@ -1198,6 +1198,7 @@ pub fn run_ui(
     let _ = WEB_RELOAD_SEQ.set(Arc::clone(&reload_seq));
     spawn_save_cached_boot_prewarm_text(collect_boot_prewarm_text(&state));
     canvas.spawn_background_font_preread();
+    state.spawn_resume_state_scan();
     // Arm ConfirmGuard only when returning from fast-resume, skipping a custom boot animation,
     // or if A is physically held at handoff — never block fresh A presses on a normal cold boot.
     let mut confirm_guard = ConfirmGuard::default();
@@ -4494,8 +4495,8 @@ pub fn run_ui(
             if stall_render_ms >= 30.0 {
                 let b = &stall_render_breakdown;
                 eprintln!(
-                    "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0}[bg={} top={} list={} stage={} cov={}/{} rest={}] swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} action={stall_action_ms:.0} queued_actions={queued_actions})",
-                    b.bg_ms, b.topbar_ms, b.list_ms, b.stage_ms, b.cover_ms, b.cover_count, b.rest_ms
+                    "FluxUI stall: {loop_ms:.0}ms (audio={stall_audio_ms:.0} prefs={stall_prefs_ms:.0} perf={stall_perf_ms:.0} render={stall_render_ms:.0}[bg={} top={} list={} stage={}(m={}/r={}/s={}) cov={}/{} rest={}] swap={stall_swap_ms:.0} poll={stall_poll_ms:.0} action={stall_action_ms:.0} queued_actions={queued_actions})",
+                    b.bg_ms, b.topbar_ms, b.list_ms, b.stage_ms, b.stage_media_ms, b.stage_resume_ms, b.stage_spec_ms, b.cover_ms, b.cover_count, b.rest_ms
                 );
             } else {
                 eprintln!(
@@ -5605,6 +5606,7 @@ fn launch_game_now_opts(
         .set_display_color(state.display_color_uniforms(None));
     hwctrl::apply_perf_profile_for_context(state.user_prefs.perf_profile, None, hwctrl::PerfContext::MenuAnim);
     state.selected_resume_cache = None;
+    state.spawn_resume_state_scan();
     audio.resume();
     sync_theme_bgm(state, audio);
     led_throttler.reset();
@@ -5898,6 +5900,7 @@ fn finish_ingame_return(
     sdl.set_swap_interval(1);
     sdl.set_display_color(state.display_color_uniforms(None));
     state.selected_resume_cache = None;
+    state.spawn_resume_state_scan();
     state.last_activity = Instant::now();
     led_throttler.reset();
     *dirty_frames = 1;
