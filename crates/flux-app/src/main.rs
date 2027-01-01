@@ -122,7 +122,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let pkg_dir = env::var("BASEOS_PACKAGE_DIR")
+    let pkg_dir = env::var("FLUXOS_PACKAGE_DIR").or_else(|_| env::var("BASEOS_PACKAGE_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     let mods_roots = flux_mod::default_mods_roots(&pkg_dir);
@@ -260,7 +260,7 @@ fn main() -> ExitCode {
     if led_test {
         let led = LedClient::from_env();
         led.beat(4, "cyan");
-        println!("sent LED beat test to baseos-ledd");
+        println!("sent LED beat test to fluxos-ledd");
         return ExitCode::SUCCESS;
     }
 
@@ -535,7 +535,7 @@ fn print_help() {
            --games <DIR>        Root Games directory (default: $FLUXUI_GAMES_DIR or /mnt/sdcard/Games)\n\
            --list-platforms     Print all configured platforms and exit\n\
            --scan               Scan ROM library and print active platforms\n\
-           --led-test           Send a beat pulse to /run/baseos-led.sock\n\
+           --led-test           Send a beat pulse to /run/fluxos-led.sock\n\
            --no-audio           Disable UI sound effects and BGM\n\
            --dump-frame <DIR>   Render headless 1024x768 PNG snapshots to DIR and exit\n\
            -V, --version        Print version"
