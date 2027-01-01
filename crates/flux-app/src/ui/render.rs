@@ -723,6 +723,7 @@ fn render_frame_with_net_inner(
                                 .is_some_and(|p| state.is_cover_pending(p));
                         state.prefetch_adjacent_covers();
 
+                        let t_stage_media = timing.as_ref().map(|_| Instant::now());
                         if let Some(ptr) = cover_ptr {
                             let img = unsafe { &*ptr };
                             if state.user_prefs.cover_presentation == CoverPresentation::Framed {
@@ -785,7 +786,12 @@ fn render_frame_with_net_inner(
                             );
                         }
 
+                        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_stage_media) {
+                            t.stage_media_ms += t0.elapsed().as_millis() as u64;
+                        }
+
                         // Top-right cover badge when highlighted game is suspended in background or has `.resume.state`
+                        let t_stage_resume = timing.as_ref().map(|_| Instant::now());
                         let has_resume = !is_susp && state.selected_has_resume_state(&plat.id, &game.rom_path);
                         if is_susp || has_resume {
                             let (btxt, bcol) = if is_susp {
@@ -810,7 +816,12 @@ fn render_frame_with_net_inner(
                             );
                         }
 
+                        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_stage_resume) {
+                            t.stage_resume_ms += t0.elapsed().as_millis() as u64;
+                        }
+
                         // Editorial Spec Plate below showcase (compact Play Record + Hardware Watermark).
+                        let t_stage_spec = timing.as_ref().map(|_| Instant::now());
                         // Adapts cleanly to Dark/Light themes and protects readability over bright/busy wallpapers.
                         let has_wp = state.wallpaper_image.is_some();
                         let meta_y = content_y + 458;
@@ -966,6 +977,9 @@ fn render_frame_with_net_inner(
                             spec_max_w,
                             &hw_spec,
                         );
+                        if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_stage_spec) {
+                            t.stage_spec_ms += t0.elapsed().as_millis() as u64;
+                        }
                     }
                     None => {}
                 }
