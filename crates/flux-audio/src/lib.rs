@@ -232,8 +232,11 @@ const MAX_GAME_PCM_LATENCY_SAMPLES: usize = 8_192;
 /// Gentle gain boost (~+3.2 dB) with soft knee so libretro core PCM matches UI SFX loudness.
 #[cfg_attr(not(unix), allow(dead_code))]
 const GAME_PCM_GAIN: f32 = 1.45;
-/// Minimum interval between lightweight stat checks on `/mnt/sdcard/Sounds` for live SFX hot-reload.
-const SFX_WATCH_INTERVAL: Duration = Duration::from_millis(900);
+/// Disable periodic synchronous `stat()` polling on `/mnt/sdcard/Sounds` from `play_sfx()` and
+/// `tick_idle()` on the main UI thread (22–44 TF-card stats every 900ms caused post-boot keypress
+/// hitches on single-queue `mmcblk1`). Explicit reloads (`check_sfx_hot_reload(true)` and Web
+/// `reload_seq` async audio reload) still apply SFX edits immediately.
+const SFX_WATCH_INTERVAL: Duration = Duration::MAX;
 
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
