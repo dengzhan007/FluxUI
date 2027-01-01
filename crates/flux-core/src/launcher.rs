@@ -1037,7 +1037,9 @@ pub fn execute_launch_plan_cancellable_with_opts(
             }
             let mali_dir = Path::new("/run/emmc-sys/tmp/mali-wayland");
             let _ = std::fs::create_dir_all(mali_dir);
-            let pkg_dir = std::env::var_os("BASEOS_PACKAGE_DIR").map(PathBuf::from);
+            let pkg_dir = std::env::var_os("FLUXOS_PACKAGE_DIR")
+                .or_else(|| std::env::var_os("BASEOS_PACKAGE_DIR"))
+                .map(PathBuf::from);
             let exe_path = std::env::current_exe().ok();
             let stub_src = resolve_rkcrypto_stub_from(
                 pkg_dir.as_deref(),
