@@ -2504,14 +2504,16 @@ pub enum PerfProfile {
     Balanced,
     Performance,
     Max,
+    Overclock,
 }
 
 impl PerfProfile {
-    pub const FIXED_TIERS: [PerfProfile; 4] = [
+    pub const FIXED_TIERS: [PerfProfile; 5] = [
         Self::PowerSave,
         Self::Balanced,
         Self::Performance,
         Self::Max,
+        Self::Overclock,
     ];
 
     pub fn from_str_opt(raw: &str) -> Option<Self> {
@@ -2521,6 +2523,7 @@ impl PerfProfile {
             "balanced" => Some(Self::Balanced),
             "performance" | "perf" => Some(Self::Performance),
             "max" => Some(Self::Max),
+            "overclock" | "oc" => Some(Self::Overclock),
             _ => None,
         }
     }
@@ -2532,6 +2535,7 @@ impl PerfProfile {
             Self::Balanced => "balanced",
             Self::Performance => "performance",
             Self::Max => "max",
+            Self::Overclock => "overclock",
         }
     }
 
@@ -2541,7 +2545,8 @@ impl PerfProfile {
             Self::PowerSave => "省电",
             Self::Balanced => "均衡",
             Self::Performance => "性能",
-            Self::Max => "满血",
+            Self::Max => "满频",
+            Self::Overclock => "超频",
         }
     }
 
@@ -2552,6 +2557,7 @@ impl PerfProfile {
             Self::Balanced,
             Self::Performance,
             Self::Max,
+            Self::Overclock,
         ];
         let idx = all.iter().position(|&p| p == self).unwrap_or(0);
         let next = if dir < 0 {
@@ -2564,19 +2570,20 @@ impl PerfProfile {
 }
 
 /// Cycle an optional per-platform or per-game performance override:
-/// `None <-> PowerSave <-> Balanced <-> Performance <-> Max`.
+/// `None <-> PowerSave <-> Balanced <-> Performance <-> Max <-> Overclock`.
 /// `Some(PerfProfile::Auto)` is treated identically to `None` (follow parent).
 pub fn cycle_perf_override(current: Option<PerfProfile>, dir: i8) -> Option<PerfProfile> {
     let cur = match current {
         Some(PerfProfile::Auto) => None,
         other => other,
     };
-    let all: [Option<PerfProfile>; 5] = [
+    let all: [Option<PerfProfile>; 6] = [
         None,
         Some(PerfProfile::PowerSave),
         Some(PerfProfile::Balanced),
         Some(PerfProfile::Performance),
         Some(PerfProfile::Max),
+        Some(PerfProfile::Overclock),
     ];
     let idx = all.iter().position(|&p| p == cur).unwrap_or(0);
     let next = if dir < 0 {
@@ -4134,21 +4141,26 @@ priority = 200
         assert_eq!(PerfProfile::from_str_opt("BALANCED"), Some(PerfProfile::Balanced));
         assert_eq!(PerfProfile::from_str_opt("performance"), Some(PerfProfile::Performance));
         assert_eq!(PerfProfile::from_str_opt("max"), Some(PerfProfile::Max));
+        assert_eq!(PerfProfile::from_str_opt("overclock"), Some(PerfProfile::Overclock));
+        assert_eq!(PerfProfile::from_str_opt("oc"), Some(PerfProfile::Overclock));
         assert_eq!(PerfProfile::from_str_opt("unknown"), None);
 
         assert_eq!(PerfProfile::Auto.cycle(1), PerfProfile::PowerSave);
         assert_eq!(PerfProfile::PowerSave.cycle(1), PerfProfile::Balanced);
         assert_eq!(PerfProfile::Performance.cycle(1), PerfProfile::Max);
-        assert_eq!(PerfProfile::Max.cycle(1), PerfProfile::Auto);
-        assert_eq!(PerfProfile::Auto.cycle(-1), PerfProfile::Max);
+        assert_eq!(PerfProfile::Max.cycle(1), PerfProfile::Overclock);
+        assert_eq!(PerfProfile::Overclock.cycle(1), PerfProfile::Auto);
+        assert_eq!(PerfProfile::Auto.cycle(-1), PerfProfile::Overclock);
         assert_eq!(PerfProfile::Auto.label(), "自动");
-        assert_eq!(PerfProfile::Max.label(), "满血");
+        assert_eq!(PerfProfile::Max.label(), "满频");
+        assert_eq!(PerfProfile::Overclock.label(), "超频");
 
-        // Override cycler: None <-> PowerSave <-> Balanced <-> Performance <-> Max
+        // Override cycler: None <-> PowerSave <-> Balanced <-> Performance <-> Max <-> Overclock
         assert_eq!(cycle_perf_override(None, 1), Some(PerfProfile::PowerSave));
         assert_eq!(cycle_perf_override(Some(PerfProfile::Auto), 1), Some(PerfProfile::PowerSave));
-        assert_eq!(cycle_perf_override(Some(PerfProfile::Max), 1), None);
-        assert_eq!(cycle_perf_override(None, -1), Some(PerfProfile::Max));
+        assert_eq!(cycle_perf_override(Some(PerfProfile::Max), 1), Some(PerfProfile::Overclock));
+        assert_eq!(cycle_perf_override(Some(PerfProfile::Overclock), 1), None);
+        assert_eq!(cycle_perf_override(None, -1), Some(PerfProfile::Overclock));
 
         let mut prefs = UserPrefs::default();
         assert_eq!(prefs.perf_profile, PerfProfile::Auto);
