@@ -113,16 +113,17 @@ impl AudioEngine {
         let bgm_vol = (assets.bgm_volume.min(100) as f32) / 100.0;
         let mut started_bgm = false;
         if let Ok(mut guard) = self.mixer.lock() {
-            guard.sfx = assets.sfx_bank;
-            for slot in &mut guard.voices {
+            let mixer = &mut *guard;
+            mixer.sfx = assets.sfx_bank;
+            for slot in &mut mixer.voices {
                 if let Some(v) = slot {
-                    if v.pos >= guard.sfx.samples(v.kind).len() {
+                    if v.pos >= mixer.sfx.samples(v.kind).len() {
                         *slot = None;
                     }
                 }
             }
-            guard.bgm_volume = bgm_vol;
-            if install_bgm && guard.bgm.is_none() && guard.pending_bgm.is_none() {
+            mixer.bgm_volume = bgm_vol;
+            if install_bgm && mixer.bgm.is_none() && mixer.pending_bgm.is_none() {
                 if let Some((path, track)) = assets.bgm {
                     guard.set_bgm(path, track);
                     started_bgm = true;
