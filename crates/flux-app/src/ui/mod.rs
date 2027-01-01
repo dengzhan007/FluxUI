@@ -1837,7 +1837,8 @@ pub fn run_ui(
             menu_anim_hold_until =
                 Some(boost_now + std::time::Duration::from_millis(MENU_ANIM_BOOST_HOLD_MS));
         }
-        let hold_active = menu_anim_hold_until.is_some_and(|until| boost_now < until);
+        let hold_active = menu_anim_hold_until.is_some_and(|until| boost_now < until)
+            || ui_loop_started_at.elapsed() < std::time::Duration::from_secs(BOOT_PERF_HOLD_SECS);
         if !hold_active {
             menu_anim_hold_until = None;
         }
@@ -5644,7 +5645,8 @@ fn resolve_theme_launch_style(
     }
 }
 
-const MENU_ANIM_BOOST_HOLD_MS: u64 = 1000;
+const BOOT_PERF_HOLD_SECS: u64 = 15;
+const MENU_ANIM_BOOST_HOLD_MS: u64 = 2000;
 
 fn select_menu_perf_context(
     interactive_animating: bool,
