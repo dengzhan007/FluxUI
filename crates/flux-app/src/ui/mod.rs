@@ -20,7 +20,7 @@ pub mod sysinfo;
 
 use crate::canvas::{Canvas, SCREEN_H, SCREEN_W};
 use crate::sdl2::{InputAction, SdlVideo};
-use flux_audio::{AudioEngine, LedAudioThrottler, SfxKind};
+use flux_audio::{AudioEngine, BootAudioAssets, LedAudioThrottler, SfxKind};
 use flux_core::{
     FastResumeEntry, FastResumeStartup, LaunchHook, MediaType, PlatformCatalog,
     RetroarchAutoStateOpts, RunnerKind, WaylandBezelHole, build_launch_plan,
@@ -33,7 +33,7 @@ use flux_mod::{
     AnimationSpeed, CoreRunnerPreference, ListStyle, default_fonts_dir, default_mods_roots,
     default_wallpapers_dir,
 };
-use flux_web::{NetServicesManager, WebConfig, WebServerContext, spawn_server};
+use flux_web::{NetServicesManager, WebConfig, WebServerContext, WebServerHandle, spawn_server};
 use guide::GuideReaderState;
 use ingame::{
     InGameExit, InGameSessionState, SuspendedSession, persist_resume_for_suspended,
@@ -879,6 +879,7 @@ pub fn run_ui(
     }
 
     boot_timing.mark_sys_web();
+    let mut from_boot_anim = false;
     if !did_fast_resume {
         // Pre-render the first UI frame before playing any custom BIOS boot animation so the
         // boot-anim -> UI crossfade starts on the very next vblank after the final animation
@@ -909,7 +910,10 @@ pub fn run_ui(
             &mut audio_slot,
             audio_enabled,
         );
-        let from_boot_anim = custom_boot_last.is_some();
+        from_boot_anim = custom_boot_last.is_some();
+        // Clear any stale inputs queued during early boot or custom boot animation
+        // before the UI crossfades in; inputs pressed once the UI appears are preserved.
+        sdl_slot.as_mut().unwrap().drain_inputs(&mut axis_state, 0);
         let crossfade_ms = if from_boot_anim {
             boot_fx::boot_anim_crossfade_duration_ms(state.effective_anim_speed())
         } else {
@@ -950,29 +954,69 @@ pub fn run_ui(
         dirty_frames = 1;
     }
     drop(boot_handoff);
-    // Clear /dev/fb0 now that KMSDRM has scanned out multiple vblanks (crossfade / first UI),
-    // preventing both the 1-frame fb0 black flash during takeover and stale boot pixels on exit.
-    clear_linux_fb0();
-    boot_fx::trace_display_state("after_clear_fb0", "");
+    // Clear /dev/fb0 off the main UI thread now that KMSDRM has scanned out multiple vblanks,
+    // preventing both the 1-frame fb0 black flash during takeover and any post-crossfade stall.
+    let _ = std::thread::Builder::new()
+        .name("fluxui-clear-fb0".to_string())
+        .spawn(|| {
+            clear_linux_fb0();
+            boot_fx::trace_display_state("after_clear_fb0", "");
+        });
     // Run non-first-frame AppState scans (core_mods, cloud_config, RK817 volume,
     // wallpaper list, media dirs) on a background thread so the UI loop starts
     // animating dynamic backgrounds and accepting input immediately after crossfade.
     let mut deferred_boot_rx = state.spawn_deferred_boot_init();
-    // Defer ALSA audio open (~13ms) and HTTP Web UI server spawn (~5-6ms) until right after the
-    // first UI frame / boot crossfade is visible so they never sit on the cold-boot critical path.
-    let mut audio = match audio_slot {
-        Some(mut a) => {
-            sync_theme_bgm(&state, &mut a);
-            a
-        }
-        None => {
-            let mut a = AudioEngine::open_best_effort(audio_enabled);
-            sync_theme_bgm(&state, &mut a);
-            a
-        }
+    // Start audio with zero disk I/O so the main loop begins accepting button presses and
+    // animating dynamic wallpapers immediately; custom SFX and BGM decoding run off-thread.
+    let mut audio = audio_slot.unwrap_or_else(|| AudioEngine::open_fast_boot(audio_enabled));
+    let mut boot_audio_rx: Option<
+        std::sync::mpsc::Receiver<(usize, String, BootAudioAssets)>,
+    > = if audio_enabled {
+        let init_theme_idx = state.theme_idx;
+        let init_plat_id = state
+            .active_library()
+            .map(|l| l.platform.id.clone())
+            .unwrap_or_default();
+        let theme = state.themes.get(init_theme_idx);
+        let theme_sfx_dir = theme.and_then(|t| t.resolve_sfx_dir());
+        let mod_root = theme.and_then(|t| t.root_dir.clone());
+        let scheme_bgm = theme.and_then(|t| t.scheme.bgm_file.clone());
+        let want_bgm =
+            state.user_prefs.bgm_enabled && state.user_prefs.effective_bgm_volume() > 0;
+        let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let fallback_bgm_paths = vec![
+            pkg_dir.join("assets").join("bgm.wav"),
+            PathBuf::from("assets/bgm.wav"),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("fluxui-boot-audio".to_string())
+            .spawn(move || {
+                let assets = flux_audio::load_boot_audio_assets(
+                    flux_audio::default_sounds_dir(),
+                    theme_sfx_dir,
+                    flux_audio::default_bgm_dir(),
+                    mod_root,
+                    init_plat_id.clone(),
+                    scheme_bgm,
+                    fallback_bgm_paths,
+                    want_bgm,
+                    BGM_SYSTEM_FOLLOW_GAIN,
+                );
+                let _ = tx.send((init_theme_idx, init_plat_id, assets));
+            });
+        Some(rx)
+    } else {
+        None
     };
     let web_cfg = WebConfig::default();
-    let _web_handle = if web_cfg.enabled {
+    let mut _web_handle: Option<WebServerHandle> = None;
+    let mut web_port: Option<u16> = None;
+    let mut boot_web_rx: Option<
+        std::sync::mpsc::Receiver<(Arc<NetServicesManager>, Option<WebServerHandle>)>,
+    > = if web_cfg.enabled {
         let pkg_dir = std::env::var("BASEOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
@@ -987,57 +1031,70 @@ pub fn run_ui(
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| pkg_dir.clone());
-        let net_services = Arc::new(NetServicesManager::new(
-            PathBuf::from("/mnt/sdcard"),
-            config_dir,
-        ));
-        state.net_services = Some(Arc::clone(&net_services));
         let play_stats_path = state
             .play_stats_path
             .clone()
             .unwrap_or_else(flux_core::default_play_stats_path);
-        let ctx = WebServerContext {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            reload_seq: Arc::clone(&reload_seq),
-            user_prefs_path: prefs_path,
-            play_stats_path,
-            wallpapers_dir: default_wallpapers_dir(),
-            fonts_dir: default_fonts_dir(),
-            platforms_overlay_dir: default_platforms_overlay_dir(),
-            base_platforms_path: base_platforms_path.clone(),
-            themes_root: pkg_dir.join("themes"),
-            mods_roots: default_mods_roots(&pkg_dir),
-            games_dir,
-            cloud_config_path: flux_cloud::default_cloud_config_path(),
-            saves_dir: ingame::saves_root_dir(),
-            bezels_dir: ingame::default_bezels_dir(),
-            cheats_dir: flux_libretro::default_cheats_dir(),
-            suspended_game: Arc::clone(&web_suspended),
-            active_platform: Arc::clone(&web_active_platform),
-            debug_screenshot: debug_screenshot.clone(),
-            debug_input_tx: debug_input_tx.clone(),
-            net_services: Some(net_services),
-            netplay: state.netplay.clone(),
-        };
-        spawn_server(ctx, web_cfg.port)
+        let reload_seq_bg = Arc::clone(&reload_seq);
+        let base_platforms_bg = base_platforms_path.clone();
+        let web_suspended_bg = Arc::clone(&web_suspended);
+        let web_active_platform_bg = Arc::clone(&web_active_platform);
+        let debug_screenshot_bg = debug_screenshot.clone();
+        let debug_input_tx_bg = debug_input_tx.clone();
+        let netplay_bg = state.netplay.clone();
+        let web_cfg_port = web_cfg.port;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("fluxui-boot-web".to_string())
+            .spawn(move || {
+                let net_services = Arc::new(NetServicesManager::new(
+                    PathBuf::from("/mnt/sdcard"),
+                    config_dir,
+                ));
+                let ctx = WebServerContext {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    reload_seq: reload_seq_bg,
+                    user_prefs_path: prefs_path,
+                    play_stats_path,
+                    wallpapers_dir: default_wallpapers_dir(),
+                    fonts_dir: default_fonts_dir(),
+                    platforms_overlay_dir: default_platforms_overlay_dir(),
+                    base_platforms_path: base_platforms_bg,
+                    themes_root: pkg_dir.join("themes"),
+                    mods_roots: default_mods_roots(&pkg_dir),
+                    games_dir,
+                    cloud_config_path: flux_cloud::default_cloud_config_path(),
+                    saves_dir: ingame::saves_root_dir(),
+                    bezels_dir: ingame::default_bezels_dir(),
+                    cheats_dir: flux_libretro::default_cheats_dir(),
+                    suspended_game: web_suspended_bg,
+                    active_platform: web_active_platform_bg,
+                    debug_screenshot: debug_screenshot_bg,
+                    debug_input_tx: debug_input_tx_bg,
+                    net_services: Some(Arc::clone(&net_services)),
+                    netplay: netplay_bg,
+                };
+                let handle = spawn_server(ctx, web_cfg_port);
+                let _ = tx.send((net_services, handle));
+            });
+        Some(rx)
     } else {
         None
     };
-    let web_port = _web_handle.as_ref().map(|h| h.port);
     state.web_listen_addr = resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
     let _ = WEB_RELOAD_SEQ.set(Arc::clone(&reload_seq));
     spawn_save_cached_boot_prewarm_text(collect_boot_prewarm_text(&state));
     canvas.spawn_background_font_preread();
-    hwctrl::apply_perf_profile_for_context(
-        state.user_prefs.perf_profile,
-        None,
-        hwctrl::PerfContext::Menu,
-    );
-    // Drain any inputs queued during boot-anim, first_render, crossfade, BGM, or WebServer
-    // startup, and arm a 500ms ConfirmGuard requiring a clean A-button release before launching.
-    sdl_slot.as_mut().unwrap().drain_inputs(&mut axis_state, 0);
+    // Arm ConfirmGuard only when returning from fast-resume, skipping a custom boot animation,
+    // or if A is physically held at handoff — never block fresh A presses on a normal cold boot.
     let mut confirm_guard = ConfirmGuard::default();
-    confirm_guard.arm(Instant::now(), 500);
+    if did_fast_resume {
+        confirm_guard.arm(Instant::now(), 500);
+    } else if from_boot_anim {
+        confirm_guard.arm(Instant::now(), 350);
+    } else if sdl_slot.as_ref().unwrap().is_a_held() {
+        confirm_guard.arm(Instant::now(), 250);
+    }
 
     let mut last_tick = Instant::now();
     let mut menu_perf_ctx: Option<hwctrl::PerfContext> = None;
@@ -1143,6 +1200,48 @@ pub fn run_ui(
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     deferred_boot_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref rx) = boot_audio_rx {
+            match rx.try_recv() {
+                Ok((init_theme_idx, init_plat_id, assets)) => {
+                    boot_audio_rx = None;
+                    let cur_plat_id = state
+                        .active_library()
+                        .map(|l| l.platform.id.as_str())
+                        .unwrap_or("");
+                    let still_initial_target =
+                        state.theme_idx == init_theme_idx && cur_plat_id == init_plat_id;
+                    let want_bgm = state.user_prefs.bgm_enabled
+                        && state.user_prefs.effective_bgm_volume() > 0;
+                    audio.apply_boot_audio_assets(assets, still_initial_target && want_bgm);
+                    if !still_initial_target {
+                        sync_theme_bgm(&state, &mut audio);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    boot_audio_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref rx) = boot_web_rx {
+            match rx.try_recv() {
+                Ok((net_services, handle)) => {
+                    boot_web_rx = None;
+                    state.net_services = Some(net_services);
+                    web_port = handle.as_ref().map(|h| h.port);
+                    _web_handle = handle;
+                    state.web_listen_addr =
+                        resolve_web_listen_addr(web_port, &sys, &net_mgr.snapshot);
+                    dirty_frames = dirty_frames.max(1);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    boot_web_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
