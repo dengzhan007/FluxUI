@@ -507,6 +507,31 @@ fn collect_boot_prewarm_text(state: &AppState) -> String {
             }
         }
     }
+    drop(push_str);
+    // Also harvest unique non-ASCII glyphs from game titles across all platforms
+    // (capped at 512 chars) so switching platforms right after cold boot never
+    // triggers cold squashfs font-block stalls in `list`.
+    const MAX_PREWARM_CHARS: usize = 512;
+    'outer: for lib in &state.libraries {
+        for ch in lib.platform.name.chars() {
+            if !ch.is_ascii() && seen.insert(ch) {
+                out.push(ch);
+                if seen.len() >= MAX_PREWARM_CHARS {
+                    break 'outer;
+                }
+            }
+        }
+        for game in lib.games.iter().take(32) {
+            for ch in game.title.chars() {
+                if !ch.is_ascii() && seen.insert(ch) {
+                    out.push(ch);
+                    if seen.len() >= MAX_PREWARM_CHARS {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
