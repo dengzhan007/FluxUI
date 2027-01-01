@@ -106,7 +106,7 @@ fn set_executable(_path: &Path) {}
 
 /// Resolve the active BaseOS / FluxUI installation package directory.
 pub fn resolve_package_dir() -> Option<PathBuf> {
-    for var in ["FLUXOS_PACKAGE_DIR", "FLUXUI_PACKAGE_DIR", "BASEOS_PACKAGE_DIR"] {
+    for var in ["FLUXOS_PACKAGE_DIR", "FLUXUI_PACKAGE_DIR"] {
         if let Ok(v) = std::env::var(var) {
             let p = PathBuf::from(v.trim());
             if !v.trim().is_empty() && p.is_dir() {
@@ -1219,8 +1219,7 @@ fn extra_log_dirs(ctx: &WebServerContext) -> Vec<PathBuf> {
 fn emmc_hook_status_json() -> serde_json::Value {
     const BIN: &str = "/usr/sbin/fluxos-emmc-roms-hook";
     const PROMPT_MARKER: &str = "/run/fluxos-emmc-roms-prompt-pending";
-    const LEGACY_PROMPT_MARKER: &str = "/run/baseos-emmc-roms-prompt-pending";
-    let pending_prompt = Path::new(PROMPT_MARKER).exists() || Path::new(LEGACY_PROMPT_MARKER).exists();
+    let pending_prompt = Path::new(PROMPT_MARKER).exists();
     if !Path::new(BIN).exists() {
         return json!({
             "available": false,

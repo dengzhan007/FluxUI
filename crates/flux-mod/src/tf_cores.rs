@@ -14,7 +14,7 @@ pub const BUILTIN_SS_STANDALONE_CORE_ID: &str = "builtin-ss-standalone";
 
 const EMMC_BRIDGE_CANDIDATES: &[&str] = &[
     "/usr/sbin/fluxos-emmc-bridge",
-    "/usr/sbin/baseos-emmc-bridge",
+    "/usr/sbin/fluxos-emmc-bridge",
 ];
 
 /// Return `true` when either the FluxOS or legacy BaseOS eMMC bridge binary is present.

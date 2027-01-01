@@ -69,13 +69,7 @@ pub fn default_fast_resume_dir() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let primary = PathBuf::from("/mnt/sdcard/.fluxos/instances/fluxui--pocket-ais");
-            let legacy = PathBuf::from("/mnt/sdcard/.baseos/instances/fluxui--pocket-ais");
-            if primary.exists() || !legacy.exists() {
-                primary
-            } else {
-                legacy
-            }
+            PathBuf::from("/mnt/sdcard/.fluxos/instances/fluxui--pocket-ais")
         })
 }
 

@@ -17,7 +17,7 @@ use super::menu::{PowerAction, PowerMenuState};
 use super::render::{render_osd_bar, render_power_menu_modal, render_volume_osd};
 use super::state::AppState;
 use super::sysinfo::{
-    BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, SystemStatus, exec_power_command,
+    FLUXOS_POWEROFF_BIN, FLUXOS_REBOOT_BIN, SystemStatus, exec_power_command,
     request_usb_storage_next_boot,
 };
 use crate::canvas::{
@@ -1735,7 +1735,7 @@ pub fn run_ingame_loop_with_prewarm(
                             let _ = core.save_sram(&sram_path);
                         }
                         let _ = std::process::Command::new("sync").status();
-                        let _ = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff");
+                        let _ = exec_power_command(FLUXOS_POWEROFF_BIN, "poweroff");
                         persist_sram_and_finish(core, audio, state, &sram_path);
                         return Ok(InGameExit::ShutdownKeepResume);
                     }
@@ -1805,7 +1805,7 @@ pub fn run_ingame_loop_with_prewarm(
                         let _ = core.save_sram(&sram_path);
                     }
                     let _ = std::process::Command::new("sync").status();
-                    let _ = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff");
+                    let _ = exec_power_command(FLUXOS_POWEROFF_BIN, "poweroff");
                     persist_sram_and_finish(core, audio, state, &sram_path);
                     return Ok(InGameExit::ShutdownKeepResume);
                 }
@@ -1907,9 +1907,9 @@ pub fn run_ingame_loop_with_prewarm(
                                         let _ = core.save_sram(&sram_path);
                                     }
                                     let (primary, fallback) = if selected == PowerAction::Reboot {
-                                        (BASEOS_REBOOT_BIN, "reboot")
+                                        (FLUXOS_REBOOT_BIN, "reboot")
                                     } else {
-                                        (BASEOS_POWEROFF_BIN, "poweroff")
+                                        (FLUXOS_POWEROFF_BIN, "poweroff")
                                     };
                                     match exec_power_command(primary, fallback) {
                                         Ok(()) => {
@@ -1962,7 +1962,7 @@ pub fn run_ingame_loop_with_prewarm(
                                             let _ = core.save_sram(&sram_path);
                                         }
                                         let _ = std::process::Command::new("sync").status();
-                                        let _ = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff");
+                                        let _ = exec_power_command(FLUXOS_POWEROFF_BIN, "poweroff");
                                         persist_sram_and_finish(core, audio, state, &sram_path);
                                         return Ok(InGameExit::ShutdownKeepResume);
                                     }
@@ -2007,7 +2007,7 @@ pub fn run_ingame_loop_with_prewarm(
                                         }
                                         break;
                                     }
-                                    match exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                    match exec_power_command(FLUXOS_REBOOT_BIN, "reboot") {
                                         Ok(()) => {
                                             persist_sram_and_finish(core, audio, state, &sram_path);
                                             return Ok(InGameExit::Shutdown);

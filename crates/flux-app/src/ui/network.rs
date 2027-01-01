@@ -13,11 +13,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BASEOS_WIFI_LOAD_BIN: &str = "/usr/sbin/fluxos-wifi-load";
-const BASEOS_WIFI_DISABLED_FLAG_PATH: &str = "/data/wifi-disabled";
-const BASEOS_WPA_DATA_CONF_PATH: &str = "/data/wpa_supplicant.conf";
-const BASEOS_WPA_RUN_CONF_PATH: &str = "/run/wpa_supplicant.conf";
-const BASEOS_WPA_CTRL_DIR: &str = "/run/wpa_supplicant";
+const FLUXOS_WIFI_LOAD_BIN: &str = "/usr/sbin/fluxos-wifi-load";
+const FLUXOS_WIFI_DISABLED_FLAG_PATH: &str = "/data/wifi-disabled";
+const FLUXOS_WPA_DATA_CONF_PATH: &str = "/data/wpa_supplicant.conf";
+const FLUXOS_WPA_RUN_CONF_PATH: &str = "/run/wpa_supplicant.conf";
+const FLUXOS_WPA_CTRL_DIR: &str = "/run/wpa_supplicant";
 const FLUXUI_WPA_FALLBACK_CONF_PATH: &str = "/tmp/fluxui_wpa.conf";
 const UDHCPC_DEFAULT_SCRIPT: &str = "/usr/share/udhcpc/default.script";
 const WPA_DEFAULT_HEADER: &str = "ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n";
@@ -316,12 +316,12 @@ pub fn set_wifi_disabled_flag_at(path: &Path, disabled: bool) -> bool {
 }
 
 fn persist_wifi_disabled_state(disabled: bool) {
-    let _ = set_wifi_disabled_flag_at(Path::new(BASEOS_WIFI_DISABLED_FLAG_PATH), disabled);
+    let _ = set_wifi_disabled_flag_at(Path::new(FLUXOS_WIFI_DISABLED_FLAG_PATH), disabled);
 }
 
 fn ensure_wlan_interface_loaded() {
-    if !Path::new("/sys/class/net/wlan0").exists() && Path::new(BASEOS_WIFI_LOAD_BIN).exists() {
-        let _ = run_cmd(BASEOS_WIFI_LOAD_BIN, &["--driver-only"]);
+    if !Path::new("/sys/class/net/wlan0").exists() && Path::new(FLUXOS_WIFI_LOAD_BIN).exists() {
+        let _ = run_cmd(FLUXOS_WIFI_LOAD_BIN, &["--driver-only"]);
         thread::sleep(Duration::from_millis(300));
     }
 }
@@ -668,8 +668,8 @@ pub fn sync_wpa_conf_for_runtime(data_conf: &Path, run_conf: &Path) -> bool {
 fn read_saved_networks_from_conf_files() -> Vec<(String, bool)> {
     let mut entries: Vec<(String, bool)> = Vec::new();
     for path in [
-        BASEOS_WPA_DATA_CONF_PATH,
-        BASEOS_WPA_RUN_CONF_PATH,
+        FLUXOS_WPA_DATA_CONF_PATH,
+        FLUXOS_WPA_RUN_CONF_PATH,
         FLUXUI_WPA_FALLBACK_CONF_PATH,
     ] {
         if let Ok(raw) = fs::read_to_string(path) {
@@ -732,11 +732,11 @@ pub fn build_saved_wifi_list(
 }
 
 fn active_wpa_conf_path() -> &'static str {
-    let run_path = Path::new(BASEOS_WPA_RUN_CONF_PATH);
-    let data_path = Path::new(BASEOS_WPA_DATA_CONF_PATH);
+    let run_path = Path::new(FLUXOS_WPA_RUN_CONF_PATH);
+    let data_path = Path::new(FLUXOS_WPA_DATA_CONF_PATH);
     if Path::new("/run").is_dir() {
         if run_path.exists() || sync_wpa_conf_for_runtime(data_path, run_path) {
-            return BASEOS_WPA_RUN_CONF_PATH;
+            return FLUXOS_WPA_RUN_CONF_PATH;
         }
     }
     if !Path::new(FLUXUI_WPA_FALLBACK_CONF_PATH).exists() {
@@ -752,7 +752,7 @@ fn save_and_persist_wpa_config() {
     let _ = run_cmd("wpa_cli", &["-i", "wlan0", "enable_network", "all"]);
     let _ = run_cmd("wpa_cli", &["-i", "wlan0", "save_config"]);
     let active = active_wpa_conf_path();
-    let _ = persist_wpa_conf_from(Path::new(active), Path::new(BASEOS_WPA_DATA_CONF_PATH));
+    let _ = persist_wpa_conf_from(Path::new(active), Path::new(FLUXOS_WPA_DATA_CONF_PATH));
 }
 
 fn run_udhcpc_lease() {
@@ -882,7 +882,7 @@ fn ensure_wpa_supplicant_running() -> bool {
     if wpa_supplicant_is_alive() {
         return true;
     }
-    let _ = fs::create_dir_all(BASEOS_WPA_CTRL_DIR);
+    let _ = fs::create_dir_all(FLUXOS_WPA_CTRL_DIR);
     let conf_path = active_wpa_conf_path();
     let _ = run_cmd("wpa_supplicant", &["-B", "-i", "wlan0", "-c", conf_path]);
     for _ in 0..12 {
@@ -927,8 +927,8 @@ fn bring_up_wifi_and_sync_wpa() -> Result<bool, String> {
     }
 
     let _ = sync_wpa_conf_for_runtime(
-        Path::new(BASEOS_WPA_DATA_CONF_PATH),
-        Path::new(BASEOS_WPA_RUN_CONF_PATH),
+        Path::new(FLUXOS_WPA_DATA_CONF_PATH),
+        Path::new(FLUXOS_WPA_RUN_CONF_PATH),
     );
 
     if !ensure_wpa_supplicant_running() {
@@ -950,8 +950,8 @@ fn bring_up_wifi_and_sync_wpa() -> Result<bool, String> {
     if live_saved.is_empty() && !read_saved_networks_from_conf_files().is_empty() {
         stop_wpa_supplicant_cleanly();
         let _ = sync_wpa_conf_for_runtime(
-            Path::new(BASEOS_WPA_DATA_CONF_PATH),
-            Path::new(BASEOS_WPA_RUN_CONF_PATH),
+            Path::new(FLUXOS_WPA_DATA_CONF_PATH),
+            Path::new(FLUXOS_WPA_RUN_CONF_PATH),
         );
         if !ensure_wpa_supplicant_running() {
             return Err("无法重启 Wi-Fi 服务 (wpa_supplicant)".to_string());
@@ -1041,7 +1041,7 @@ where
 
     // BusyBox BaseOS fallback
     let has_wlan =
-        Path::new("/sys/class/net/wlan0").exists() || Path::new(BASEOS_WIFI_LOAD_BIN).exists();
+        Path::new("/sys/class/net/wlan0").exists() || Path::new(FLUXOS_WIFI_LOAD_BIN).exists();
     if !has_wlan {
         return Err("未检测到 Wi-Fi 硬件或网络接口，无法连接云端".to_string());
     }
@@ -1441,7 +1441,7 @@ fn query_wifi_state() -> WifiStateUpdate {
 
     // BusyBox BaseOS fallback: sysfs rfkill + ip + wpa_cli / iw
     let has_wlan =
-        Path::new("/sys/class/net/wlan0").exists() || Path::new(BASEOS_WIFI_LOAD_BIN).exists();
+        Path::new("/sys/class/net/wlan0").exists() || Path::new(FLUXOS_WIFI_LOAD_BIN).exists();
     if has_wlan {
         let enabled = Path::new("/sys/class/net/wlan0").exists()
             && !is_wlan_rfkill_blocked()
@@ -1716,9 +1716,9 @@ fn forget_wifi(ssid: &str) -> String {
     // Also remove directly from persistent & runtime conf files so forgetting works
     // reliably even when Wi-Fi is OFF or wpa_supplicant is not running.
     let removed_run =
-        remove_ssid_from_wpa_conf_file(Path::new(BASEOS_WPA_RUN_CONF_PATH), ssid, false);
+        remove_ssid_from_wpa_conf_file(Path::new(FLUXOS_WPA_RUN_CONF_PATH), ssid, false);
     let removed_data =
-        remove_ssid_from_wpa_conf_file(Path::new(BASEOS_WPA_DATA_CONF_PATH), ssid, true);
+        remove_ssid_from_wpa_conf_file(Path::new(FLUXOS_WPA_DATA_CONF_PATH), ssid, true);
     let removed_fallback =
         remove_ssid_from_wpa_conf_file(Path::new(FLUXUI_WPA_FALLBACK_CONF_PATH), ssid, false);
 

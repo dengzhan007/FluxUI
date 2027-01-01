@@ -133,7 +133,6 @@ fn boot_mount_lock() -> &'static Mutex<()> {
 
 pub(crate) fn is_pocket_ais_host() -> bool {
     if let Ok(rel) = fs::read_to_string("/etc/fluxos-release")
-        .or_else(|_| fs::read_to_string("/etc/baseos-release"))
     {
         if rel.to_ascii_lowercase().contains("pocket-ais") {
             return true;
@@ -149,7 +148,7 @@ pub(crate) fn is_pocket_ais_host() -> bool {
 }
 
 fn resolve_override_dir() -> Option<PathBuf> {
-    for var in ["FLUXUI_CHARGE_BMP_DIR", "FLUXOS_BOOT_DIR", "BASEOS_BOOT_DIR"] {
+    for var in ["FLUXUI_CHARGE_BMP_DIR", "FLUXOS_BOOT_DIR"] {
         if let Ok(raw) = std::env::var(var) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {

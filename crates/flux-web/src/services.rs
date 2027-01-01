@@ -416,7 +416,7 @@ fn reconcile_smb(st: &mut InnerState) {
     }
     st.smb_last_attempt = Some(Instant::now());
     if !Path::new(EMMC_BRIDGE_BIN).exists() {
-        st.smb_error = Some("baseos-emmc-bridge unavailable on host".to_string());
+        st.smb_error = Some("fluxos-emmc-bridge unavailable on host".to_string());
         return;
     }
 
@@ -564,7 +564,7 @@ fn reconcile_ssh(st: &mut InnerState, config_dir: &Path) {
     if std::net::TcpStream::connect(("127.0.0.1", SSH_PORT)).is_ok() {
         st.ssh_running = true;
         st.ssh_error = None;
-        eprintln!("FluxUI SSH: port {SSH_PORT} already active (BaseOS dropbear); root/root ensured");
+        eprintln!("FluxUI SSH: port {SSH_PORT} already active (FluxOS dropbear); root/root ensured");
         return;
     }
 

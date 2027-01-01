@@ -66,7 +66,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::{
-    BASEOS_POWEROFF_BIN, BASEOS_REBOOT_BIN, LowBatteryAction, LowBatteryGuard, SystemStatus,
+    FLUXOS_POWEROFF_BIN, FLUXOS_REBOOT_BIN, LowBatteryAction, LowBatteryGuard, SystemStatus,
     exec_power_command, request_usb_storage_next_boot,
 };
 
@@ -239,7 +239,7 @@ fn sync_theme_bgm(state: &AppState, audio: &mut AudioEngine) {
             return;
         }
     }
-    let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
+    let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     let pkg_bgm = pkg_dir.join("assets").join("bgm.wav");
@@ -360,7 +360,7 @@ fn execute_safe_menu_poweroff(
     hwctrl::reset_panel_refresh();
     drop(sdl_slot.take());
     let _ = std::process::Command::new("sync").status();
-    if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
+    if let Err(err) = exec_power_command(FLUXOS_POWEROFF_BIN, "poweroff") {
         eprintln!("FluxUI safe poweroff error ({reason}): {err}");
     }
 }
@@ -743,7 +743,7 @@ fn spawn_boot_audio_load(
     let scheme_bgm = theme.and_then(|t| t.scheme.bgm_file.clone());
     let want_bgm =
         state.user_prefs.bgm_enabled && state.user_prefs.effective_bgm_volume() > 0;
-    let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
+    let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     let fallback_bgm_paths = vec![
@@ -848,7 +848,7 @@ pub fn run_ui(
                             .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.fluxui/user.toml"))
                     });
                 flux_web::ops::syshealth::init_clock_on_startup(&startup_prefs_path);
-                let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
+                let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("."));
                 let mut overlay_dirs = vec![default_platforms_overlay_dir()];
@@ -913,7 +913,7 @@ pub fn run_ui(
             .join()
             .map_err(|_| "FluxUI boot state thread panicked".to_string())??,
         None => {
-            let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
+            let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("."));
             let mut overlay_dirs = vec![default_platforms_overlay_dir()];
@@ -1181,7 +1181,7 @@ pub fn run_ui(
     let mut boot_web_rx: Option<
         std::sync::mpsc::Receiver<(Arc<NetServicesManager>, Option<WebServerHandle>)>,
     > = if web_cfg.enabled {
-        let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR").or_else(|_| std::env::var("BASEOS_PACKAGE_DIR"))
+        let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let prefs_path = state.user_prefs_path.clone().unwrap_or_else(|| {
@@ -2259,7 +2259,7 @@ pub fn run_ui(
                                 audio.pause_and_release();
                                 hwctrl::reset_panel_refresh();
                                 drop(sdl_slot.take());
-                                if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                if let Err(err) = exec_power_command(FLUXOS_REBOOT_BIN, "reboot") {
                                     eprintln!("FluxUI reboot error: {err}");
                                 }
                                 return Ok(());
@@ -2275,7 +2275,7 @@ pub fn run_ui(
                                 audio.pause_and_release();
                                 hwctrl::reset_panel_refresh();
                                 drop(sdl_slot.take());
-                                if let Err(err) = exec_power_command(BASEOS_POWEROFF_BIN, "poweroff") {
+                                if let Err(err) = exec_power_command(FLUXOS_POWEROFF_BIN, "poweroff") {
                                     eprintln!("FluxUI poweroff error: {err}");
                                 }
                                 return Ok(());
@@ -2327,7 +2327,7 @@ pub fn run_ui(
                                 audio.pause_and_release();
                                 hwctrl::reset_panel_refresh();
                                 drop(sdl_slot.take());
-                                if let Err(err) = exec_power_command(BASEOS_REBOOT_BIN, "reboot") {
+                                if let Err(err) = exec_power_command(FLUXOS_REBOOT_BIN, "reboot") {
                                     eprintln!("FluxUI usb-storage reboot error: {err}");
                                 }
                                 return Ok(());
