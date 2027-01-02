@@ -165,6 +165,10 @@ code{font-family:var(--font-mono);font-size:0.9em;background:var(--surface);padd
 <span class="status-pill">地址 <strong id="st-url">--</strong></span>
 <span class="status-pill"><span class="led-dot" id="st-led-dot"></span>摇杆灯 <strong id="st-led">--</strong></span>
 <span class="status-pill">挂起 <strong id="st-susp">无</strong></span>
+<select id="lang-select" aria-label="Language" onchange="setUiLanguage(this.value)" style="width:auto;min-width:96px;padding:4px 8px;font-size:12px;height:30px">
+<option value="zh-CN">简体中文</option>
+<option value="en-US">English</option>
+</select>
 <div class="theme-switch" role="group" aria-label="界面风格">
 <button type="button" id="theme-btn-dark" class="active" onclick="setUiTheme('dark')">Dark</button>
 <button type="button" id="theme-btn-paper" onclick="setUiTheme('paper')">Paper</button>
@@ -985,7 +989,10 @@ function parseOfficialCatalogPackages(cat){
       tag:p.version?('v'+String(p.version).replace(/^v/i,'')):'latest',
       name,
       title:String(p.name||'').trim(),
+      name_en:String(p.name_en||'').trim(),
       desc:String(p.description||'').trim(),
+      desc_en:String(p.description_en||'').trim(),
+      kind:String(p.kind||'').trim(),
       platforms:Array.isArray(p.platforms)?p.platforms.map(x=>String(x).trim()).filter(Boolean):[],
       size:Number(p.fxp_size||p.size||0),
       url,
@@ -1306,6 +1313,49 @@ async function deleteBiosFile(relPath){
     loadBiosStatus();
   }catch(e){toast('删除失败: '+e.message);}
 }
+window.gUiLang='zh-CN';
+window.gI18nStrings={};
+window.t=function(key,fb){return (window.gI18nStrings&&window.gI18nStrings[key])||fb||key;};
+function applyUiLanguage(){
+  document.documentElement.lang=window.gUiLang||'zh-CN';
+  const bm=document.querySelector('.brand-mark');
+  if(bm){const dot=bm.querySelector('.brand-dot');bm.textContent='';if(dot)bm.appendChild(dot);bm.appendChild(document.createTextNode(window.t('brand.title','FluxOS 管理台')));}
+  const grpKeys=['nav.group.workspace','nav.group.personal','nav.group.ecosystem'];
+  document.querySelectorAll('.nav-group-label').forEach((el,i)=>{if(grpKeys[i])el.textContent=window.t(grpKeys[i],el.textContent);});
+  const navMap={overview:'nav.overview',library:'nav.library',appearance:'nav.appearance',hardware:'nav.hardware',platforms:'nav.platforms',cloud:'nav.cloud',ops:'nav.ops'};
+  document.querySelectorAll('.nav-item[data-sec]').forEach(btn=>{
+    const key=navMap[btn.dataset.sec];if(!key)return;
+    const svg=btn.querySelector('svg'),badge=btn.querySelector('.nav-badge');
+    const txt=window.t(key,btn.textContent.trim());
+    btn.textContent='';if(svg)btn.appendChild(svg);btn.appendChild(document.createTextNode(txt));if(badge)btn.appendChild(badge);
+  });
+  const secTitles={overview:'sec.overview.title',library:'sec.library.title',appearance:'sec.appearance.title',hardware:'sec.hardware.title',platforms:'sec.platforms.title',cloud:'sec.cloud.title',ops:'sec.ops.title'};
+  Object.entries(secTitles).forEach(([id,key])=>{const h=document.querySelector('#sec-'+id+' .section-title');if(h)h.textContent=window.t(key,h.textContent);});
+  if(typeof window.renderOfficialRepoTable==='function')window.renderOfficialRepoTable();
+}
+async function loadUiLanguage(){
+  try{
+    const d=await api('/api/i18n');
+    if(d&&d.active)window.gUiLang=d.active;
+    if(d&&d.strings)window.gI18nStrings=d.strings;
+    const sel=document.getElementById('lang-select');
+    if(sel&&Array.isArray(d?.locales)&&d.locales.length){
+      sel.innerHTML=d.locales.map(l=>`<option value="${esc(l.code)}">${esc(l.native_name||l.name||l.code)}${l.builtin?'':` (${l.coverage_pct}%)`}</option>`).join('');
+      sel.value=window.gUiLang;
+    }
+    applyUiLanguage();
+  }catch(_){}
+}
+async function setUiLanguage(code){
+  try{
+    const d=await api('/api/i18n',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({locale:code})});
+    if(d&&d.active)window.gUiLang=d.active;
+    if(d&&d.strings)window.gI18nStrings=d.strings;
+    applyUiLanguage();
+    toast(window.t('settings.language_saved','语言已切换'));
+  }catch(e){toast('切换语言失败: '+e.message);}
+}
+loadUiLanguage();
 setTimeout(()=>{loadUnifiedExtensions();loadBiosStatus();},700);
 </script>
 </body>
