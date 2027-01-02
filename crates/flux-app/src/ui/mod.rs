@@ -6511,6 +6511,9 @@ mod tests {
 
     #[test]
     fn rom_page_cache_warmer_debounces_dedups_and_cancels() {
+        use super::RomPageCacheWarmer;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
         let base = std::env::temp_dir().join(format!(
             "fluxui_rom_warm_{}",
             std::process::id()
