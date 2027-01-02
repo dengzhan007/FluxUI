@@ -1361,7 +1361,7 @@ pub struct AppState {
     cover_rx: Option<Receiver<(PathBuf, u64, Option<DecodedImage>)>>,
     cover_pending: HashSet<PathBuf>,
     cover_generation: u64,
-    cover_nav_context: Option<(usize, usize, usize, u64)>,
+    cover_nav_context: Option<(usize, usize, u64, u64)>,
     cover_nav_game_idx: Option<usize>,
     cover_prefetch_due: Option<Instant>,
     cover_disk_cache_dir: Option<PathBuf>,
@@ -5189,10 +5189,14 @@ impl AppState {
     /// `cart_faces::requeue` + generation invalidation) and `±1/±2` prefetch waits
     /// until the cursor settles.
     pub fn sync_cover_navigation(&mut self) {
+        let folder_hash = self
+            .current_folder
+            .as_deref()
+            .map_or(0, |s| cover_fnv1a64(s.as_bytes()));
         let ctx = (
             self.cat_idx,
             self.platform_idx,
-            self.folder_stack.len(),
+            folder_hash,
             self.browse_cache_epoch,
         );
         match self.cover_nav_context {
