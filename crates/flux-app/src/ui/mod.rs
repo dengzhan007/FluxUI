@@ -1453,6 +1453,7 @@ pub fn run_ui(
     loop {
         if state.sleeping {
             rom_warmer.cancel();
+            state.pause_cover_disk_writes();
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
             if let Some(ref rx) = debug_input_rx {
                 while let Ok(raw) = rx.try_recv() {
@@ -1909,10 +1910,14 @@ pub fn run_ui(
             dirty_frames = dirty_frames.max(2);
         }
         if state.active_overlay_key == 0 && !state.sleeping {
+            if state.is_cover_disk_write_paused() {
+                state.resume_cover_disk_writes_after(std::time::Duration::from_millis(2000));
+            }
             let selected_rom = state.active_selected_row().map(|r| r.game.rom_path);
             rom_warmer.tick(selected_rom.as_deref(), now_tick);
         } else {
             rom_warmer.cancel();
+            state.pause_cover_disk_writes();
         }
         let mut cloud_sfx: Option<SfxKind> = None;
         let mut cloud_finished = false;
@@ -4572,6 +4577,8 @@ pub fn run_ui(
                 }
                 InputAction::Home => {
                     if let Some(mut sess) = suspended_session.take() {
+                        rom_warmer.cancel();
+                        state.pause_cover_disk_writes();
                         trigger_sfx(&state, &mut audio, SfxKind::Confirm);
                         apply_ingame_led_state(&led, &state.user_prefs, &sess.platform.led_color);
                         let platform_perf_hint = sess
@@ -4785,6 +4792,7 @@ fn launch_or_resume_row(
     web_active_platform: &Arc<Mutex<Option<String>>>,
     dirty_frames: &mut u8,
 ) -> Result<bool, String> {
+    state.pause_cover_disk_writes();
     if suspended_session
         .as_ref()
         .is_some_and(|s| s.game.rom_path == row.game.rom_path)
@@ -4985,6 +4993,7 @@ fn launch_game_now_opts(
     fast_resume_mode: bool,
     ignore_bios_alert: bool,
 ) -> Result<bool, String> {
+    state.pause_cover_disk_writes();
     if platform.id.eq_ignore_ascii_case("ports")
         && !flux_core::is_portmaster_installed(Some(&state.games_dir))
     {
@@ -5874,16 +5883,17 @@ fn launch_game_now_opts(
     // the transition so Menu/paging presses while the exit toast is visible take effect immediately.
     sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 0);
     let exit_anim_speed = state.effective_anim_speed();
-    if launch_transition_duration_ms(exit_anim_speed) > 0 {
+    let exit_dur_ms = launch_transition_duration_ms(exit_anim_speed) / 2;
+    if exit_dur_ms > 0 {
         if let Some(launch_style) =
             resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
         {
             render_frame(canvas, state, sys);
-            play_launch_transition_with_style(
+            play_launch_transition_with_duration_ms(
                 sdl_slot.as_mut().unwrap(),
                 canvas,
                 launch_style,
-                exit_anim_speed,
+                exit_dur_ms,
                 menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
@@ -6190,16 +6200,17 @@ fn finish_ingame_return(
     let bgm_ms = bgm_t0.elapsed().as_secs_f32() * 1000.0;
     let anim_t0 = Instant::now();
     let exit_anim_speed = state.effective_anim_speed();
-    if launch_transition_duration_ms(exit_anim_speed) > 0 {
+    let exit_dur_ms = launch_transition_duration_ms(exit_anim_speed) / 2;
+    if exit_dur_ms > 0 {
         if let Some(launch_style) =
             resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
         {
             render_frame(canvas, state, sys);
-            play_launch_transition_with_style(
+            play_launch_transition_with_duration_ms(
                 sdl,
                 canvas,
                 launch_style,
-                exit_anim_speed,
+                exit_dur_ms,
                 menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
