@@ -548,7 +548,7 @@ window.addEventListener('DOMContentLoaded',()=>setTimeout(loadUsbMode,450));
 <button class="subtab" data-sub="sub-plat-pm" onclick="switchSubtab('platforms','sub-plat-pm')">PortMaster 适配</button>
 </div>
 <div class="subpane active" id="sub-plat-core">
-<div class="card"><h2>快速安装核心与扩展包（<code>.fxp</code> / <code>*_libretro.so</code> / <code>.zip</code>）<button class="btn-sm" onclick="switchSubtab('platforms','sub-plat-mods');loadUnifiedExtensions()">管理已安装扩展 →</button></h2>
+<div class="card"><h2><span>快速安装核心与扩展包（<code>.fxp</code> / <code>*_libretro.so</code> / <code>.zip</code>）</span><button class="btn-sm" onclick="switchSubtab('platforms','sub-plat-mods');loadUnifiedExtensions()">管理已安装扩展 →</button></h2>
 <div class="dropzone" id="core-batch-drop" onclick="document.getElementById('core-batch-file').click()"><div style="font-weight:600;margin-bottom:4px;color:var(--text)">拖拽一个或多个扩展包或核心文件到此处，或点击选择</div><div style="font-size:12px">自动按格式路由：<code>.fxp</code>（SHA-256 + aarch64 校验 + BIOS 保护）· <code>*_libretro.so</code>（直传核心）· <code>.zip</code>（兼容旧 Mod/核心包）</div><input type="file" id="core-batch-file" multiple accept=".fxp,.so,.zip" style="display:none" onchange="uploadCoresBatch(this.files)"></div>
 <div class="prog-wrap" id="core-batch-prog-wrap"><div class="prog-bar" id="core-batch-prog"></div></div>
 <div id="core-batch-summary" style="font-size:12px;color:var(--text-muted);margin-top:6px"></div>
@@ -576,7 +576,7 @@ window.addEventListener('DOMContentLoaded',()=>setTimeout(loadUsbMode,450));
 <div class="card"><h2>当前生效平台目录</h2><div style="overflow-x:auto"><table><thead><tr><th>ID</th><th>名称</th><th>运行器</th><th>核心</th><th>来源</th><th>操作</th></tr></thead><tbody id="pl-tbody"></tbody></table></div></div>
 </div>
 <div class="subpane" id="sub-plat-mods">
-<div class="card"><h2>扩展中心（一键安装 <code>.fxp</code> 扩展包 / 核心 <code>.so</code> / 兼容 <code>.zip</code>）<span class="row" style="gap:8px"><button class="btn-sm" onclick="loadUnifiedExtensions()">刷新列表</button></span></h2>
+<div class="card"><h2><span>扩展中心（一键安装 <code>.fxp</code> 扩展包 / 核心 <code>.so</code> / 兼容 <code>.zip</code>）</span><span class="row" style="gap:8px"><button class="btn-sm" onclick="loadUnifiedExtensions()">刷新列表</button></span></h2>
 <div class="dropzone" id="ext-drop" onclick="document.getElementById('ext-file').click()"><div style="font-weight:600;margin-bottom:4px;color:var(--text)">拖拽一个或多个 .fxp / *_libretro.so / .zip 文件到此处，或点击选择</div><div style="font-size:12px">统一安装入口：推荐官方 <code>.fxp</code>（SHA-256 校验 · aarch64 架构校验 · BIOS 保护 · 精准卸载），同时兼容单个 <code>*_libretro.so</code> 与旧版 <code>.zip</code></div><input type="file" id="ext-file" multiple accept=".fxp,.so,.zip" style="display:none" onchange="installExtensionsBatch(this.files)"></div>
 <div class="prog-wrap" id="ext-prog-wrap"><div class="prog-bar" id="ext-prog"></div></div>
 <div id="ext-summary" style="font-size:12px;color:var(--text-muted);margin-top:6px"></div>
@@ -593,7 +593,7 @@ window.addEventListener('DOMContentLoaded',()=>setTimeout(loadUsbMode,450));
 </div>
 <div id="ext-url-status" style="font-size:12px;color:var(--text-muted);margin-top:6px"></div>
 </div>
-<div class="subpanel" style="margin-top:14px"><h3>官方 <code>.fxp</code> 扩展仓库（<code>dengzhan007/FluxOS-Extensions</code>）<span class="row" style="gap:6px"><a class="btn btn-sm" href="https://github.com/dengzhan007/FluxOS-Extensions/releases" target="_blank" rel="noopener">打开 GitHub Releases</a><button type="button" class="btn-sm" onclick="loadOfficialExtensionRepo(true)">刷新官方目录</button></span></h3>
+<div class="subpanel" style="margin-top:14px"><h3><span>官方 <code>.fxp</code> 扩展仓库（<code>dengzhan007/FluxOS-Extensions</code>）</span><span class="row" style="gap:6px"><a class="btn btn-sm" href="https://github.com/dengzhan007/FluxOS-Extensions/releases" target="_blank" rel="noopener">打开 GitHub Releases</a><button type="button" class="btn-sm" onclick="loadOfficialExtensionRepo(true)">刷新官方目录</button></span></h3>
 <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">点击即可通过当前电脑网络（自动走电脑代理与上方加速源）拉取并安装官方 <code>.fxp</code> 扩展包，受 CORS 限制时自动回退掌机下载。</div>
 <div id="ext-repo-list" style="font-size:12.5px;color:var(--text-muted)">正在加载官方扩展目录...</div>
 </div>
@@ -973,34 +973,75 @@ function inferFileNameFromUrl(url,overrideName){
   }catch(_){}
   return String(url||'').split('?')[0].split('/').pop()||'extension.fxp';
 }
+const OFFICIAL_FXP_CATALOG_URL=`https://github.com/${OFFICIAL_FXP_REPO}/releases/latest/download/catalog.json`;
+function parseOfficialCatalogPackages(cat){
+  const pkgs=Array.isArray(cat?.packages)?cat.packages:[];
+  const out=[];
+  for(const p of pkgs){
+    const name=String(p.fxp_filename||p.name||'').trim();
+    const url=String(p.download_url||'').trim();
+    if(!name||!url)continue;
+    out.push({
+      tag:p.version?('v'+String(p.version).replace(/^v/i,'')):'latest',
+      name,
+      title:String(p.name||'').trim(),
+      desc:String(p.description||'').trim(),
+      size:Number(p.fxp_size||0),
+      url,
+    });
+  }
+  return out;
+}
 async function loadOfficialExtensionRepo(force){
   const box=document.getElementById('ext-repo-list');
   if(!box)return;
   if(gOfficialRepoLoaded&&!force)return;
-  box.innerHTML='<span style="color:var(--text-muted)">正在通过电脑网络拉取官方扩展仓库目录...</span>';
-  try{
-    const r=await fetch(`https://api.github.com/repos/${OFFICIAL_FXP_REPO}/releases?per_page=6`,{headers:{'Accept':'application/vnd.github+json'}});
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    const releases=await r.json();
-    const assets=[];
-    for(const rel of (Array.isArray(releases)?releases:[])){
-      const tag=rel.tag_name||rel.name||'release';
-      for(const a of (rel.assets||[])){
-        const name=String(a.name||'');
-        if(/\.(fxp|zip|so)$/i.test(name)){
-          assets.push({tag,name,size:a.size||0,url:a.browser_download_url||''});
+  box.innerHTML='<span style="color:var(--text-muted)">正在拉取官方扩展仓库目录...</span>';
+  const mirror=String(document.getElementById('ext-mirror-input')?.value||'').trim();
+  const errs=[];
+  let assets=[];
+  // 1. If a GitHub mirror is configured, fetch catalog.json via mirror directly from PC browser (no API rate limit).
+  if(mirror){
+    try{
+      const {effective}=applyGithubMirrorUrl(OFFICIAL_FXP_CATALOG_URL,mirror);
+      const r=await fetch(effective,{cache:'no-store'});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      assets=parseOfficialCatalogPackages(await r.json());
+    }catch(e){errs.push('加速源目录: '+e.message);}
+  }
+  // 2. Fetch catalog.json via device backend (no CORS, no api.github.com 60/h rate limit, honors saved mirror).
+  if(!assets.length){
+    try{
+      const r=await fetch('/api/extensions/official-catalog',{cache:'no-store'});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok||!j.ok)throw new Error(j.error||('HTTP '+r.status));
+      assets=parseOfficialCatalogPackages(j.catalog);
+    }catch(e){errs.push('掌机直拉目录: '+e.message);}
+  }
+  // 3. Fallback to PC browser GitHub Releases API (works when PC has proxy but handheld is offline).
+  if(!assets.length){
+    try{
+      const r=await fetch(`https://api.github.com/repos/${OFFICIAL_FXP_REPO}/releases?per_page=6`,{headers:{'Accept':'application/vnd.github+json'}});
+      if(!r.ok)throw new Error('HTTP '+r.status+(r.status===403?'（GitHub API 匿名 IP 限流）':''));
+      const releases=await r.json();
+      for(const rel of (Array.isArray(releases)?releases:[])){
+        const tag=rel.tag_name||rel.name||'release';
+        for(const a of (rel.assets||[])){
+          const name=String(a.name||'');
+          if(/\.(fxp|zip|so)$/i.test(name)){
+            assets.push({tag,name,title:'',desc:'',size:a.size||0,url:a.browser_download_url||''});
+          }
         }
       }
-    }
-    gOfficialRepoLoaded=true;
-    if(!assets.length){
-      box.innerHTML='<div style="color:var(--text-muted)">官方仓库暂未发布可下载的 .fxp 资产，可点击右上角打开 GitHub Releases 查看。</div>';
-      return;
-    }
-    box.innerHTML='<div style="overflow-x:auto"><table><thead><tr><th>扩展文件</th><th>版本</th><th>大小</th><th>操作</th></tr></thead><tbody>'+assets.map(a=>`<tr><td><strong>${esc(a.name)}</strong></td><td><span class="badge overlay">${esc(a.tag)}</span></td><td style="font-size:12px;color:var(--text-subtle)">${esc(fmtBytes(a.size))}</td><td><button type="button" class="btn-sm btn-primary" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>电脑下载并安装</button></td></tr>`).join('')+'</tbody></table></div>';
-  }catch(e){
-    box.innerHTML=`<div style="color:var(--text-muted)">拉取官方目录失败（${esc(e.message)}）。请确认电脑网络可访问 GitHub API，或直接点击右上角「打开 GitHub Releases」复制 <code>.fxp</code> 链接粘贴至上方安装。</div>`;
+    }catch(e){errs.push('GitHub API: '+e.message);}
   }
+  if(!assets.length){
+    const detail=errs.length?errs.join('；'):'无可用资产';
+    box.innerHTML=`<div style="color:var(--text-muted)">拉取官方目录失败（${esc(detail)}）。如出口 IP 触发 GitHub API 403 限流，可在上方填写 GitHub 加速前缀后点击「刷新官方目录」，或点击右上角「打开 GitHub Releases」复制 <code>.fxp</code> 链接粘贴至上方安装。</div>`;
+    return;
+  }
+  gOfficialRepoLoaded=true;
+  box.innerHTML='<div style="overflow-x:auto"><table><thead><tr><th>扩展文件</th><th>版本</th><th>大小</th><th>操作</th></tr></thead><tbody>'+assets.map(a=>`<tr><td><strong>${esc(a.title||a.name)}</strong>${a.title&&a.title!==a.name?`<div style="font-size:11.5px;color:var(--text-subtle);font-family:var(--font-mono)">${esc(a.name)}</div>`:''}</td><td><span class="badge overlay">${esc(a.tag)}</span></td><td style="font-size:12px;color:var(--text-subtle)">${esc(fmtBytes(a.size))}</td><td><button type="button" class="btn-sm btn-primary" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>电脑下载并安装</button></td></tr>`).join('')+'</tbody></table></div>';
 }
 async function installExtensionFromUrl(overrideUrl,overrideName){
   const urlInp=document.getElementById('ext-url-input');
