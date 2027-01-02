@@ -42,14 +42,36 @@ impl SysCategory {
         }
     }
 
+    pub fn title_key(self) -> &'static str {
+        match self {
+            SysCategory::Appearance => "sys.cat.appearance",
+            SysCategory::DisplayAudio => "sys.cat.display_audio",
+            SysCategory::GameVideo => "sys.cat.game_video",
+            SysCategory::Controls => "sys.cat.controls",
+            SysCategory::Network => "sys.cat.network",
+            SysCategory::System => "sys.cat.system",
+        }
+    }
+
     pub fn subtitle(self) -> &'static str {
         match self {
-            SysCategory::Appearance => "主题 · 强调色 · 壁纸 · 字号 · 封面 · 动效",
+            SysCategory::Appearance => "语言 · 主题 · 强调色 · 壁纸 · 字号 · 封面 · 动效",
             SysCategory::DisplayAudio => "亮度 · 蓝光 · 刷新率 · 音量 · 音效与背景音乐",
             SysCategory::GameVideo => "快进 · FPS · 回溯 · 自动存档 · 着色器 · 遮罩",
             SysCategory::Controls => "按键映射 · 按键与快捷键说明 · 防抖 · 霍尔扳机",
             SysCategory::Network => "Wi-Fi · 网络服务 · 云存档",
             SysCategory::System => "性能 · 风扇 · 息屏 · 摇杆灯效 · Mod · 扫描 · 关于",
+        }
+    }
+
+    pub fn subtitle_key(self) -> &'static str {
+        match self {
+            SysCategory::Appearance => "sys.cat.appearance.sub",
+            SysCategory::DisplayAudio => "sys.cat.display_audio.sub",
+            SysCategory::GameVideo => "sys.cat.game_video.sub",
+            SysCategory::Controls => "sys.cat.controls.sub",
+            SysCategory::Network => "sys.cat.network.sub",
+            SysCategory::System => "sys.cat.system.sub",
         }
     }
 
@@ -93,6 +115,12 @@ impl SysSubPage {
     pub fn title(self) -> &'static str {
         match self {
             SysSubPage::Led => "摇杆灯效",
+        }
+    }
+
+    pub fn title_key(self) -> &'static str {
+        match self {
+            SysSubPage::Led => "sys.sub.led",
         }
     }
 
@@ -155,6 +183,7 @@ impl Default for SysMenuVisibility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysMenuItem {
     // 1. 界面与外观 (Appearance)
+    Language,
     ThemeSelect,
     AccentMode,
     Wallpaper,
@@ -226,6 +255,7 @@ pub enum SysMenuItem {
 impl SysMenuItem {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Language => "界面语言",
             Self::ThemeSelect => "切换主题",
             Self::AccentMode => "强调色模式",
             Self::Wallpaper => "背景壁纸",
@@ -289,10 +319,76 @@ impl SysMenuItem {
         }
     }
 
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Language => "sys.item.language",
+            Self::ThemeSelect => "sys.item.theme_select",
+            Self::AccentMode => "sys.item.accent_mode",
+            Self::Wallpaper => "sys.item.wallpaper",
+            Self::WallpaperDim => "sys.item.wallpaper_dim",
+            Self::FontScale => "sys.item.font_scale",
+            Self::CoverPresentation => "sys.item.cover_presentation",
+            Self::ListLayout => "sys.item.list_layout",
+            Self::ShowRecentTab => "sys.item.show_recent_tab",
+            Self::AnimationSpeed => "sys.item.animation_speed",
+
+            Self::Brightness => "sys.item.brightness",
+            Self::BlueLight => "sys.item.blue_light",
+            Self::AutoRefreshRate => "sys.item.auto_refresh_rate",
+            Self::SystemVolume => "sys.item.system_volume",
+            Self::UiSfx => "sys.item.ui_sfx",
+            Self::BgmToggle => "sys.item.bgm_toggle",
+
+            Self::FastForwardRate => "sys.item.fast_forward_rate",
+            Self::ShowFps => "sys.item.show_fps",
+            Self::RewindMode => "sys.item.rewind_mode",
+            Self::AutoSaveLoad => "sys.item.auto_save_load",
+            Self::BiosBootAnim => "sys.item.bios_boot_anim",
+            Self::AspectRatio => "sys.item.aspect_ratio",
+            Self::ShaderFilter => "sys.item.shader_filter",
+            Self::FrameBlend => "sys.item.frame_blend",
+            Self::HandheldColor => "sys.item.handheld_color",
+            Self::GbPalette => "sys.item.gb_palette",
+            Self::BezelOverlay => "sys.item.bezel_overlay",
+            Self::DynamicBezel => "sys.item.dynamic_bezel",
+            Self::Screenshots => "sys.item.screenshots",
+
+            Self::HotkeyRemap => "sys.item.hotkey_remap",
+            Self::ControlsGuide => "sys.item.controls_guide",
+            Self::DpadDebounce => "sys.item.dpad_debounce",
+            Self::TriggerMode => "sys.item.trigger_mode",
+            Self::TriggerTest => "sys.item.trigger_test",
+
+            Self::WifiManager => "sys.item.wifi_manager",
+            Self::NetworkServices => "sys.item.network_services",
+            Self::CloudSyncProfile => "sys.item.cloud_sync_profile",
+            Self::CloudSyncContent => "sys.item.cloud_sync_content",
+
+            Self::PowerProfile => "sys.item.power_profile",
+            Self::FanMode => "sys.item.fan_mode",
+            Self::AutoSleep => "sys.item.auto_sleep",
+            Self::SleepToPoweroff => "sys.item.sleep_to_poweroff",
+            Self::LedSubmenu => "sys.item.led_submenu",
+            Self::UsbOtgMode => "sys.item.usb_otg_mode",
+            Self::ModsManager => "sys.item.mods_manager",
+            Self::RescanLibrary => "sys.item.rescan_library",
+            Self::EmmcRomsHook => "sys.item.emmc_roms_hook",
+            Self::DateTime => "sys.item.date_time",
+            Self::About => "sys.item.about",
+
+            Self::LedControl => "sys.item.led_control",
+            Self::LedBgmMode => "sys.item.led_bgm_mode",
+            Self::LedEffect => "sys.item.led_effect",
+            Self::LedColorSource => "sys.item.led_color_source",
+            Self::LedCustomColor => "sys.item.led_custom_color",
+            Self::LedOffInGame => "sys.item.led_off_in_game",
+        }
+    }
+
     /// Optional section group label shown as a compact strip above the first item of each sub-group.
     pub fn group_header(self) -> Option<&'static str> {
         match self {
-            Self::ThemeSelect => Some("主题与壁纸"),
+            Self::Language => Some("语言与主题"),
             Self::FontScale => Some("布局与动效"),
             Self::Brightness => Some("屏幕显示"),
             Self::SystemVolume => Some("声音与音效"),
@@ -309,11 +405,30 @@ impl SysMenuItem {
         }
     }
 
+    pub fn group_header_key(self) -> Option<&'static str> {
+        match self {
+            Self::Language => Some("sys.group.theme_wallpaper"),
+            Self::FontScale => Some("sys.group.layout_anim"),
+            Self::Brightness => Some("sys.group.display"),
+            Self::SystemVolume => Some("sys.group.audio"),
+            Self::FastForwardRate => Some("sys.group.gameplay"),
+            Self::AspectRatio => Some("sys.group.video_filter"),
+            Self::BezelOverlay => Some("sys.group.bezel"),
+            Self::HotkeyRemap => Some("sys.group.keys_help"),
+            Self::DpadDebounce => Some("sys.group.hw_input"),
+            Self::WifiManager => Some("sys.group.wifi_svc"),
+            Self::CloudSyncProfile => Some("sys.group.cloud"),
+            Self::PowerProfile => Some("sys.group.perf_thermal"),
+            Self::ModsManager => Some("sys.group.sys_mgmt"),
+            _ => None,
+        }
+    }
+
     /// Return the visible items for a category with true conditional hiding applied.
     pub fn items_for_category(cat: SysCategory, vis: SysMenuVisibility) -> Vec<SysMenuItem> {
         match cat {
             SysCategory::Appearance => {
-                let mut v = vec![Self::ThemeSelect, Self::AccentMode, Self::Wallpaper];
+                let mut v = vec![Self::Language, Self::ThemeSelect, Self::AccentMode, Self::Wallpaper];
                 if vis.has_custom_wallpaper {
                     v.push(Self::WallpaperDim);
                 }
@@ -605,12 +720,30 @@ impl PowerAction {
         }
     }
 
+    pub fn label_key(self) -> &'static str {
+        match self {
+            PowerAction::Reboot => "power.reboot",
+            PowerAction::PowerOff => "power.poweroff",
+            PowerAction::Sleep => "power.sleep",
+            PowerAction::UsbStorage => "power.usb_storage",
+        }
+    }
+
     pub fn subtitle(self) -> &'static str {
         match self {
             PowerAction::Reboot => "保存数据并重新启动设备",
             PowerAction::PowerOff => "安全保存并关闭电源",
             PowerAction::Sleep => "进入低功耗深度休眠，短按电源唤醒",
             PowerAction::UsbStorage => "重启进入 U 盘模式读写 TF 卡",
+        }
+    }
+
+    pub fn subtitle_key(self) -> &'static str {
+        match self {
+            PowerAction::Reboot => "power.reboot.sub",
+            PowerAction::PowerOff => "power.poweroff.sub",
+            PowerAction::Sleep => "power.sleep.sub",
+            PowerAction::UsbStorage => "power.usb_storage.sub",
         }
     }
 
@@ -707,6 +840,7 @@ mod tests {
 
         let app_min = SysMenuItem::items_for_category(SysCategory::Appearance, vis_min);
         let app_max = SysMenuItem::items_for_category(SysCategory::Appearance, vis_max);
+        assert_eq!(app_min.first(), Some(&SysMenuItem::Language));
         assert!(!app_min.contains(&SysMenuItem::WallpaperDim));
         assert!(app_max.contains(&SysMenuItem::WallpaperDim));
         assert!(app_max.contains(&SysMenuItem::AnimationSpeed));
