@@ -1182,4 +1182,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&eff);
     }
+
+    #[test]
+    fn resolve_existing_dir_ci_matches_case_variant_sibling() {
+        let root = make_temp_bios_dir("ci_resolve");
+        let upper = root.join("BIOS");
+        fs::create_dir_all(&upper).unwrap();
+
+        // Requesting `<root>/Bios` when `<root>/BIOS` exists returns `<root>/BIOS`.
+        assert_eq!(resolve_existing_dir_ci(&root.join("Bios")), upper);
+        // Requesting `<root>/bios` also resolves to `<root>/BIOS`.
+        assert_eq!(resolve_existing_dir_ci(&root.join("bios")), upper);
+        // Non-existent sibling without any case match returns requested path unchanged.
+        let missing = root.join("OtherDir");
+        assert_eq!(resolve_existing_dir_ci(&missing), missing);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
