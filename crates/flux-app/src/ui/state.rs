@@ -35,13 +35,146 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const COVER_QUEUE_HIGH_CAP: usize = 8;
+const COVER_QUEUE_HIGH_CAP: usize = 12;
 const COVER_QUEUE_LOW_CAP: usize = 6;
+const COVER_DECODE_WORKERS: usize = 2;
+const COVER_MAX_DIM: usize = 400;
+const COVER_PREFETCH_SETTLE_MS: u64 = 100;
+const COVER_DISK_CACHE_HEAD: usize = 32;
+const COVER_DISK_CACHE_MAGIC_VER: u32 = 0x4643_3031; // "FC01" (max_dim=400, ARGB u32 LE)
+
+fn cover_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn cover_disk_cache_path(cache_dir: &Path, src: &Path) -> PathBuf {
+    let hash = cover_fnv1a64(src.to_string_lossy().as_bytes());
+    cache_dir.join(format!("{hash:016x}.rgba"))
+}
+
+fn cover_src_stamp(src: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(src).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Some((meta.len(), mtime))
+}
+
+fn read_cover_disk_cache(
+    cache_dir: &Path,
+    src: &Path,
+    stamp: (u64, u64),
+) -> Option<Option<DecodedImage>> {
+    let bytes = std::fs::read(cover_disk_cache_path(cache_dir, src)).ok()?;
+    if bytes.len() < COVER_DISK_CACHE_HEAD {
+        return None;
+    }
+    let len = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let mtime = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let w = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+    let flags = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
+    let magic = u32::from_le_bytes(bytes[28..32].try_into().ok()?);
+    if (len, mtime) != stamp || magic != COVER_DISK_CACHE_MAGIC_VER {
+        return None;
+    }
+    if w == 0 && h == 0 {
+        return (bytes.len() == COVER_DISK_CACHE_HEAD).then_some(None);
+    }
+    if w > COVER_MAX_DIM || h > COVER_MAX_DIM {
+        return None;
+    }
+    let pixel_count = w.checked_mul(h)?;
+    let expected_body = pixel_count.checked_mul(4)?;
+    if bytes.len() != COVER_DISK_CACHE_HEAD + expected_body {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(pixel_count);
+    for chunk in bytes[COVER_DISK_CACHE_HEAD..].chunks_exact(4) {
+        pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some(Some(DecodedImage {
+        width: w,
+        height: h,
+        pixels,
+        is_opaque: (flags & 1) != 0,
+    }))
+}
+
+fn write_cover_disk_cache(
+    cache_dir: &Path,
+    src: &Path,
+    stamp: (u64, u64),
+    decoded: Option<&DecodedImage>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let (w, h, flags, body_len) = match decoded {
+        Some(img) => (
+            img.width as u32,
+            img.height as u32,
+            u32::from(img.is_opaque),
+            img.pixels.len() * 4,
+        ),
+        None => (0u32, 0u32, 0u32, 0usize),
+    };
+    let mut bytes = Vec::with_capacity(COVER_DISK_CACHE_HEAD + body_len);
+    bytes.extend_from_slice(&stamp.0.to_le_bytes());
+    bytes.extend_from_slice(&stamp.1.to_le_bytes());
+    bytes.extend_from_slice(&w.to_le_bytes());
+    bytes.extend_from_slice(&h.to_le_bytes());
+    bytes.extend_from_slice(&flags.to_le_bytes());
+    bytes.extend_from_slice(&COVER_DISK_CACHE_MAGIC_VER.to_le_bytes());
+    if let Some(img) = decoded {
+        for &px in &img.pixels {
+            bytes.extend_from_slice(&px.to_le_bytes());
+        }
+    }
+    let final_path = cover_disk_cache_path(cache_dir, src);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(
+        "{:016x}.{}.{}.tmp",
+        cover_fnv1a64(src.to_string_lossy().as_bytes()),
+        std::process::id(),
+        seq
+    ));
+    if std::fs::write(&tmp_path, &bytes).is_ok() {
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn load_cover_with_disk_cache(src: &Path, cache_dir: Option<&Path>) -> Option<DecodedImage> {
+    if let Some(dir) = cache_dir {
+        if let Some(stamp) = cover_src_stamp(src) {
+            if let Some(cached) = read_cover_disk_cache(dir, src, stamp) {
+                return cached;
+            }
+            let decoded = load_image(src).map(|img| img.downscale_max_dim(COVER_MAX_DIM));
+            write_cover_disk_cache(dir, src, stamp, decoded.as_ref());
+            return decoded;
+        }
+    }
+    load_image(src).map(|img| img.downscale_max_dim(COVER_MAX_DIM))
+}
 
 #[derive(Default)]
 struct CoverDecodeQueue {
     high: VecDeque<PathBuf>,
     low: VecDeque<PathBuf>,
+    generation: u64,
     closed: bool,
 }
 
@@ -49,6 +182,13 @@ impl CoverDecodeQueue {
     fn clear(&mut self) {
         self.high.clear();
         self.low.clear();
+    }
+
+    fn drain_queued(&mut self) -> Vec<PathBuf> {
+        let mut drained = Vec::with_capacity(self.high.len() + self.low.len());
+        drained.extend(self.high.drain(..));
+        drained.extend(self.low.drain(..));
+        drained
     }
 
     fn push(&mut self, path: PathBuf, high_priority: bool) -> Option<PathBuf> {
@@ -114,10 +254,20 @@ impl CoverWorkerHandle {
         Self { shared }
     }
 
-    fn clear_pending(&self) {
+    fn requeue_clear(&self, generation: u64) {
         let (lock, _) = &*self.shared;
         if let Ok(mut q) = lock.lock() {
+            q.generation = generation;
             q.clear();
+        }
+    }
+
+    fn drain_queued(&self) -> Vec<PathBuf> {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.drain_queued()
+        } else {
+            Vec::new()
         }
     }
 
@@ -1208,8 +1358,13 @@ pub struct AppState {
     browse_cache_epoch: u64,
     pub hide_selected_cover_for_launch: bool,
     cover_worker: Option<CoverWorkerHandle>,
-    cover_rx: Option<Receiver<(PathBuf, Option<DecodedImage>)>>,
+    cover_rx: Option<Receiver<(PathBuf, u64, Option<DecodedImage>)>>,
     cover_pending: HashSet<PathBuf>,
+    cover_generation: u64,
+    cover_nav_context: Option<(usize, usize, usize, u64)>,
+    cover_nav_game_idx: Option<usize>,
+    cover_prefetch_due: Option<Instant>,
+    cover_disk_cache_dir: Option<PathBuf>,
     pub sync_cover_decode: bool,
     pub platform_icons_dir: PathBuf,
     pub platform_icon_cache: HashMap<String, Option<DecodedImage>>,
@@ -1435,6 +1590,10 @@ impl AppState {
         let t0 = Instant::now();
         let user_prefs_path = std::env::var_os("FLUXUI_INSTANCE_DIR")
             .map(|d| PathBuf::from(d).join("user.toml"));
+        let cover_disk_cache_dir = user_prefs_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|d| d.join("cache").join("covers"));
         let user_prefs = user_prefs_path
             .as_deref()
             .map(UserPrefs::load)
@@ -1535,6 +1694,11 @@ impl AppState {
             cover_worker: None,
             cover_rx: None,
             cover_pending: HashSet::new(),
+            cover_generation: 0,
+            cover_nav_context: None,
+            cover_nav_game_idx: None,
+            cover_prefetch_due: None,
+            cover_disk_cache_dir,
             sync_cover_decode: false,
             platform_icons_dir,
             platform_icon_cache: HashMap::new(),
@@ -1902,6 +2066,11 @@ impl AppState {
             cover_worker: None,
             cover_rx: None,
             cover_pending: HashSet::new(),
+            cover_generation: 0,
+            cover_nav_context: None,
+            cover_nav_game_idx: None,
+            cover_prefetch_due: None,
+            cover_disk_cache_dir: None,
             sync_cover_decode: true,
             platform_icons_dir: PathBuf::from("/mnt/sdcard/PlatformIcons"),
             platform_icon_cache: HashMap::new(),
@@ -4869,8 +5038,12 @@ impl AppState {
         self.cover_cache.clear();
         self.cover_cache_lru.clear();
         self.cover_pending.clear();
+        self.cover_generation = self.cover_generation.wrapping_add(1);
+        self.cover_nav_context = None;
+        self.cover_nav_game_idx = None;
+        self.cover_prefetch_due = None;
         if let Some(worker) = self.cover_worker.as_ref() {
-            worker.clear_pending();
+            worker.requeue_clear(self.cover_generation);
         }
         self.platform_icon_cache.clear();
         self.theme_asset_cache.clear();
@@ -5003,48 +5176,110 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_cover_disk_cache_dir(&mut self, dir: Option<PathBuf>) {
+        self.cover_disk_cache_dir = dir;
+        self.cover_worker = None;
+        self.cover_rx = None;
+        self.cover_pending.clear();
+    }
+
+    /// Detect platform/folder switches or rapid game scrolling so queued-but-unstarted
+    /// covers from passed-over items are drained immediately (modeled on linkSlot's
+    /// `cart_faces::requeue` + generation invalidation) and `±1/±2` prefetch waits
+    /// until the cursor settles.
+    pub fn sync_cover_navigation(&mut self) {
+        let ctx = (
+            self.cat_idx,
+            self.platform_idx,
+            self.folder_stack.len(),
+            self.browse_cache_epoch,
+        );
+        match self.cover_nav_context {
+            None => {
+                self.cover_nav_context = Some(ctx);
+                self.cover_nav_game_idx = Some(self.game_idx);
+            }
+            Some(prev_ctx) if prev_ctx != ctx => {
+                self.cover_nav_context = Some(ctx);
+                self.cover_nav_game_idx = Some(self.game_idx);
+                self.cover_generation = self.cover_generation.wrapping_add(1);
+                self.cover_pending.clear();
+                if let Some(worker) = self.cover_worker.as_ref() {
+                    worker.requeue_clear(self.cover_generation);
+                }
+                self.cover_prefetch_due =
+                    Some(Instant::now() + Duration::from_millis(COVER_PREFETCH_SETTLE_MS));
+            }
+            Some(_) => {
+                if self.cover_nav_game_idx != Some(self.game_idx) {
+                    self.cover_nav_game_idx = Some(self.game_idx);
+                    if let Some(worker) = self.cover_worker.as_ref() {
+                        for dropped in worker.drain_queued() {
+                            self.cover_pending.remove(&dropped);
+                        }
+                    }
+                    self.cover_prefetch_due =
+                        Some(Instant::now() + Duration::from_millis(COVER_PREFETCH_SETTLE_MS));
+                }
+            }
+        }
+    }
+
     fn ensure_cover_worker(&mut self) {
         if self.cover_worker.is_some() {
             return;
         }
-        let shared = Arc::new((Mutex::new(CoverDecodeQueue::default()), Condvar::new()));
-        let worker_shared = Arc::clone(&shared);
-        let (res_tx, res_rx) = std::sync::mpsc::channel::<(PathBuf, Option<DecodedImage>)>();
-        if std::thread::Builder::new()
-            .name("fluxui-cover".into())
-            .spawn(move || {
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
-                }
-                loop {
-                    let next_path = {
-                        let (lock, cv) = &*worker_shared;
-                        let mut q = match lock.lock() {
-                            Ok(g) => g,
-                            Err(_) => break,
-                        };
-                        loop {
-                            if q.closed {
-                                return;
-                            }
-                            if let Some(p) = q.pop_next() {
-                                break p;
-                            }
-                            q = match cv.wait(q) {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
-                        }
-                    };
-                    let decoded = load_image(&next_path).map(|img| img.downscale_max_dim(400));
-                    if res_tx.send((next_path, decoded)).is_err() {
-                        break;
+        let mut init_q = CoverDecodeQueue::default();
+        init_q.generation = self.cover_generation;
+        let shared = Arc::new((Mutex::new(init_q), Condvar::new()));
+        let (res_tx, res_rx) =
+            std::sync::mpsc::channel::<(PathBuf, u64, Option<DecodedImage>)>();
+        let mut spawned = 0usize;
+        for idx in 0..COVER_DECODE_WORKERS {
+            let worker_shared = Arc::clone(&shared);
+            let tx = res_tx.clone();
+            let disk_cache_dir = self.cover_disk_cache_dir.clone();
+            if std::thread::Builder::new()
+                .name(format!("fluxui-cover-{idx}"))
+                .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
                     }
-                }
-            })
-            .is_ok()
-        {
+                    loop {
+                        let (next_path, job_gen) = {
+                            let (lock, cv) = &*worker_shared;
+                            let mut q = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            loop {
+                                if q.closed {
+                                    return;
+                                }
+                                if let Some(p) = q.pop_next() {
+                                    break (p, q.generation);
+                                }
+                                q = match cv.wait(q) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                        };
+                        let decoded =
+                            load_cover_with_disk_cache(&next_path, disk_cache_dir.as_deref());
+                        if tx.send((next_path, job_gen, decoded)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        if spawned > 0 {
             self.cover_worker = Some(CoverWorkerHandle::new(shared));
             self.cover_rx = Some(res_rx);
         }
@@ -5096,7 +5331,16 @@ impl AppState {
     }
 
     /// Prefetch up to 4 neighboring game covers (`±1`, `±2`) around the active selection.
+    /// Suppressed while rapidly scrolling until the cursor settles for `COVER_PREFETCH_SETTLE_MS`.
     pub fn prefetch_adjacent_covers(&mut self) {
+        self.sync_cover_navigation();
+        if self
+            .cover_prefetch_due
+            .is_some_and(|due| Instant::now() < due)
+        {
+            return;
+        }
+        self.cover_prefetch_due = None;
         let total = self.active_browse_len();
         if total <= 1 {
             return;
@@ -5127,6 +5371,14 @@ impl AppState {
     /// Returns `true` when at least one pending cover finished decoding (success or error) and
     /// the UI should redraw. Only resets `cover_fade` when the currently selected cover arrives.
     pub fn poll_async_covers(&mut self) -> bool {
+        self.sync_cover_navigation();
+        if self
+            .cover_prefetch_due
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            self.cover_prefetch_due = None;
+            self.prefetch_adjacent_covers();
+        }
         let mut any_finished = false;
         let mut selected_loaded = false;
         let mut finished = Vec::new();
@@ -5138,11 +5390,15 @@ impl AppState {
         if finished.is_empty() {
             return false;
         }
+        let current_gen = self.cover_generation;
         let selected_cover = match self.active_selected_browse_item() {
             Some(BrowseItem::Game(row)) => row.game.cover_path,
             _ => None,
         };
-        for (path, decoded) in finished {
+        for (path, job_gen, decoded) in finished {
+            if job_gen != current_gen {
+                continue;
+            }
             self.cover_pending.remove(&path);
             any_finished = true;
             if decoded.is_some() && selected_cover.as_deref() == Some(path.as_path()) {
@@ -5181,6 +5437,7 @@ impl AppState {
     }
 
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {
+        self.sync_cover_navigation();
         if self.cover_cache.contains_key(path) {
             if self.cover_cache.get(path).is_some_and(Option::is_some)
                 && self.cover_cache_lru.back().map(PathBuf::as_path) != Some(path)
@@ -5196,7 +5453,8 @@ impl AppState {
         let force_sync = self.sync_cover_decode
             || std::env::var_os("FLUXUI_SYNC_COVERS").is_some_and(|v| v == "1");
         if force_sync {
-            let decoded = load_image(path).map(|img| img.downscale_max_dim(400));
+            let decoded =
+                load_cover_with_disk_cache(path, self.cover_disk_cache_dir.as_deref());
             self.insert_cover_cache_entry(path.to_path_buf(), decoded);
             return self.cover_cache.get(path).and_then(|o| o.as_ref());
         }
@@ -5204,7 +5462,7 @@ impl AppState {
             return None;
         }
         // Fallback to sync only if spawning the worker thread failed.
-        let decoded = load_image(path).map(|img| img.downscale_max_dim(400));
+        let decoded = load_cover_with_disk_cache(path, self.cover_disk_cache_dir.as_deref());
         self.insert_cover_cache_entry(path.to_path_buf(), decoded);
         self.cover_cache.get(path).and_then(|o| o.as_ref())
     }
@@ -6659,6 +6917,93 @@ mod tests {
         assert!(!state.is_cover_pending(&selected_path));
         assert!(state.cover_cache.get(&selected_path).and_then(|o| o.as_ref()).is_some());
         assert_eq!(state.cover_fade, 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_scroll_drains_queued_covers_and_defers_prefetch_until_settled() {
+        let mut q = CoverDecodeQueue::default();
+        q.push(PathBuf::from("a.png"), true);
+        q.push(PathBuf::from("b.png"), false);
+        let drained = q.drain_queued();
+        assert_eq!(drained, vec![PathBuf::from("a.png"), PathBuf::from("b.png")]);
+        assert!(q.pop_next().is_none());
+
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        state.sync_cover_decode = false;
+        let plat = test_catalog().platforms[0].clone();
+        state.libraries = vec![PlatformLibrary {
+            platform: plat,
+            games: (0..5)
+                .map(|i| GameEntry {
+                    id: format!("g{i}"),
+                    title: format!("Game {i}"),
+                    rom_path: PathBuf::from(format!("/tmp/nonexistent_{i}.gba")),
+                    cover_path: Some(PathBuf::from(format!("/tmp/nonexistent_cov_{i}.png"))),
+                    disc_paths: vec![],
+                })
+                .collect(),
+        }];
+        state.cat_idx = 0;
+        state.platform_idx = 0;
+        state.game_idx = 0;
+        state.sync_cover_navigation();
+
+        // Moving game_idx triggers the settle window and suppresses immediate neighbor prefetch.
+        state.game_idx = 2;
+        state.prefetch_adjacent_covers();
+        assert!(state.cover_prefetch_due.is_some());
+        assert!(state.cover_pending.is_empty());
+
+        // Switching platform/category bumps generation and clears pending.
+        let prev_gen = state.cover_generation;
+        state.cat_idx = 1;
+        state.sync_cover_navigation();
+        assert_eq!(state.cover_generation, prev_gen.wrapping_add(1));
+    }
+
+    #[test]
+    fn cover_disk_rgba_cache_hits_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!("flux_cov_disk_{}", std::process::id()));
+        let cache_dir = dir.join("cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("boxart.png");
+        let mut canvas = Canvas::new();
+        canvas.pixels.fill(0xFF44_88CC);
+        let png = canvas.encode_png().unwrap();
+        std::fs::write(&src_path, &png).unwrap();
+
+        // First load decodes PNG and writes raw RGBA cache file.
+        let first = load_cover_with_disk_cache(&src_path, Some(&cache_dir)).expect("decode png");
+        assert!(first.width <= COVER_MAX_DIM && first.height <= COVER_MAX_DIM);
+        assert!(first.is_opaque);
+        let cache_file = cover_disk_cache_path(&cache_dir, &src_path);
+        assert!(cache_file.exists());
+
+        // Second load with matching stamp hits disk cache directly.
+        let stamp = cover_src_stamp(&src_path).unwrap();
+        let cached = read_cover_disk_cache(&cache_dir, &src_path, stamp)
+            .expect("disk cache hit")
+            .expect("cached image");
+        assert_eq!(cached.width, first.width);
+        assert_eq!(cached.height, first.height);
+        assert_eq!(cached.is_opaque, first.is_opaque);
+        assert_eq!(cached.pixels, first.pixels);
+
+        // Changing source file size invalidates the stale disk cache entry.
+        let mut bigger = png.clone();
+        bigger.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&src_path, &bigger).unwrap();
+        let new_stamp = cover_src_stamp(&src_path).unwrap();
+        assert_ne!(new_stamp.0, stamp.0);
+        assert!(read_cover_disk_cache(&cache_dir, &src_path, new_stamp).is_none());
+
+        // Truncated/corrupt cache file is safely ignored.
+        std::fs::write(&cache_file, b"short").unwrap();
+        assert!(read_cover_disk_cache(&cache_dir, &src_path, stamp).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
