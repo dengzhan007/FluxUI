@@ -385,7 +385,101 @@ fn install_portmaster_from_zip(
     })
 }
 
-fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
+const GITHUB_MIRROR_FILE: &str = "github_mirror.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubMirrorConfig {
+    #[serde(default)]
+    pub mirror_prefix: String,
+}
+
+pub fn normalize_mirror_prefix(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("加速前缀不能包含空白或控制字符".to_string());
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("加速前缀必须以 http:// 或 https:// 开头".to_string());
+    }
+    let normalized = if trimmed.ends_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/")
+    };
+    Ok(normalized)
+}
+
+fn is_github_host(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or("");
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "www.github.com"
+            | "raw.githubusercontent.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+            | "api.github.com"
+    )
+}
+
+pub fn apply_github_mirror(raw_url: &str, mirror_prefix: &str) -> Result<(String, bool), String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("请输入下载地址".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("下载地址不能包含空白或控制字符".to_string());
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅支持 http:// 或 https:// 下载地址".to_string());
+    }
+    let prefix = normalize_mirror_prefix(mirror_prefix)?;
+    if prefix.is_empty() || !is_github_host(trimmed) || trimmed.starts_with(&prefix) {
+        return Ok((trimmed.to_string(), false));
+    }
+    Ok((format!("{prefix}{trimmed}"), true))
+}
+
+pub fn load_github_mirror(config_dir: &Path) -> String {
+    let path = config_dir.join(GITHUB_MIRROR_FILE);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<GitHubMirrorConfig>(&raw).ok())
+        .and_then(|cfg| normalize_mirror_prefix(&cfg.mirror_prefix).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_github_mirror(config_dir: &Path, raw_prefix: &str) -> Result<String, String> {
+    let normalized = normalize_mirror_prefix(raw_prefix)?;
+    fs::create_dir_all(config_dir).map_err(|e| format!("create config dir failed: {e}"))?;
+    let path = config_dir.join(GITHUB_MIRROR_FILE);
+    let cfg = GitHubMirrorConfig {
+        mirror_prefix: normalized.clone(),
+    };
+    let text = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| format!("serialize github mirror config failed: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("write github mirror config failed: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("save github mirror config failed: {e}"))?;
+    Ok(normalized)
+}
+
+pub fn download_file_to_with_label(url: &str, dest: &Path, label: &str) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("仅支持 http:// 或 https:// 下载地址".to_string());
     }
@@ -402,7 +496,7 @@ fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
             "--max-time",
             "180",
             "-H",
-            "User-Agent: FluxUI-PortMaster-Installer",
+            "User-Agent: FluxUI-Installer",
             "-o",
             &dest_str,
             "--",
@@ -416,9 +510,9 @@ fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
             let _ = fs::remove_file(dest);
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             Err(if stderr.is_empty() {
-                format!("下载 PortMaster 失败（curl 退出码 {}），可尝试配置镜像或改用离线包", out.status)
+                format!("下载 {label} 失败（curl 退出码 {}），可尝试配置 GitHub 加速镜像或改用本地上传", out.status)
             } else {
-                format!("下载 PortMaster 失败：{stderr}")
+                format!("下载 {label} 失败：{stderr}")
             })
         }
         Err(curl_err) => {
@@ -430,14 +524,18 @@ fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
                 Ok(wout) => {
                     let _ = fs::remove_file(dest);
                     Err(format!(
-                        "下载 PortMaster 失败（wget 退出码 {}），可尝试配置镜像或改用离线包",
+                        "下载 {label} 失败（wget 退出码 {}），可尝试配置 GitHub 加速镜像或改用本地上传",
                         wout.status
                     ))
                 }
-                Err(_) => Err(format!("无法调用 curl/wget 下载 PortMaster：{curl_err}")),
+                Err(_) => Err(format!("无法调用 curl/wget 下载 {label}：{curl_err}")),
             }
         }
     }
+}
+
+fn download_file_to(url: &str, dest: &Path) -> Result<(), String> {
+    download_file_to_with_label(url, dest, "PortMaster")
 }
 
 /// Installs PortMaster onto the SD card from the built-in eMMC offline `PortMaster.zip` snapshot.
@@ -483,17 +581,34 @@ pub fn install_portmaster_online(
     let cfg_path = flux_core::PortMasterConfig::path_for_prefs(user_prefs_path);
     let mut cfg = flux_core::PortMasterConfig::load(&cfg_path);
 
+    let config_dir = user_prefs_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let global_mirror = load_github_mirror(config_dir);
     let effective_source = match custom_source {
         Some(raw) => {
             let trimmed = raw.trim();
-            let resolved = flux_core::resolve_portmaster_download_url(Some(trimmed))?;
+            let chosen = if trimmed.is_empty() && !global_mirror.is_empty() {
+                global_mirror.as_str()
+            } else {
+                trimmed
+            };
+            let resolved = flux_core::resolve_portmaster_download_url(Some(chosen))?;
             if cfg.download_source != trimmed {
                 cfg.download_source = trimmed.to_string();
                 let _ = cfg.save(&cfg_path);
             }
             resolved
         }
-        None => flux_core::resolve_portmaster_download_url(Some(&cfg.download_source))?,
+        None => {
+            let chosen = if cfg.download_source.trim().is_empty() && !global_mirror.is_empty() {
+                global_mirror.as_str()
+            } else {
+                cfg.download_source.as_str()
+            };
+            flux_core::resolve_portmaster_download_url(Some(chosen))?
+        }
     };
 
     let tmp_zip = std::env::temp_dir().join(format!(
@@ -2526,5 +2641,48 @@ mod tests {
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn github_mirror_prefix_normalizes_applies_and_persists() {
+        assert_eq!(normalize_mirror_prefix("  ").unwrap(), "");
+        assert_eq!(
+            normalize_mirror_prefix("https://ghfast.top").unwrap(),
+            "https://ghfast.top/"
+        );
+        assert!(normalize_mirror_prefix("ftp://mirror.example.com").is_err());
+        assert!(normalize_mirror_prefix("https://bad mirror.example.com").is_err());
+
+        let gh = "https://github.com/dengzhan007/FluxUI/releases/download/v1.0/core.fxp";
+        let (eff, used) = apply_github_mirror(gh, "https://ghfast.top").unwrap();
+        assert!(used);
+        assert_eq!(eff, format!("https://ghfast.top/{gh}"));
+
+        let (already, used_again) = apply_github_mirror(&eff, "https://ghfast.top/").unwrap();
+        assert!(!used_again);
+        assert_eq!(already, eff);
+
+        let lan = "http://192.168.1.10/core.fxp";
+        let (direct, used_lan) = apply_github_mirror(lan, "https://ghfast.top/").unwrap();
+        assert!(!used_lan);
+        assert_eq!(direct, lan);
+
+        let dir = std::env::temp_dir().join(format!(
+            "fluxui_gh_mirror_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        assert_eq!(load_github_mirror(&dir), "");
+        assert_eq!(
+            save_github_mirror(&dir, "https://ghfast.top").unwrap(),
+            "https://ghfast.top/"
+        );
+        assert_eq!(load_github_mirror(&dir), "https://ghfast.top/");
+        assert_eq!(save_github_mirror(&dir, "").unwrap(), "");
+        assert_eq!(load_github_mirror(&dir), "");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
