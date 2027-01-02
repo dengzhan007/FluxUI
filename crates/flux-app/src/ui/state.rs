@@ -1485,6 +1485,7 @@ pub struct AppState {
     pub cat_idx: usize,
     pub platform_idx: usize,
     pub game_idx: usize,
+    pub game_scroll: usize,
     pub current_folder: Option<String>,
     pub virtual_platform_filter: Option<String>,
     pub search_modal: Option<SearchModalState>,
@@ -1828,6 +1829,7 @@ impl AppState {
             cat_idx: 0,
             platform_idx: 0,
             game_idx: 0,
+            game_scroll: 0,
             current_folder: None,
             virtual_platform_filter: None,
             search_modal: None,
@@ -2105,6 +2107,8 @@ impl AppState {
             if self.game_idx >= cur_len {
                 self.game_idx = 0;
             }
+            self.game_scroll = 0;
+            self.sync_game_scroll();
         }
     }
 
@@ -2204,6 +2208,7 @@ impl AppState {
             cat_idx: 0,
             platform_idx: 0,
             game_idx: 0,
+            game_scroll: 0,
             current_folder: None,
             virtual_platform_filter: None,
             search_modal: None,
@@ -2361,6 +2366,7 @@ impl AppState {
         self.cat_idx = target_tab;
         self.platform_idx = 0;
         self.game_idx = 0;
+        self.game_scroll = 0;
         self.current_folder = None;
         self.virtual_platform_filter = None;
 
@@ -2958,6 +2964,7 @@ impl AppState {
             self.cat_idx = 0;
             self.platform_idx = 0;
             self.game_idx = 0;
+            self.game_scroll = 0;
         }
         self.save_user_prefs();
     }
@@ -2996,6 +3003,7 @@ impl AppState {
         self.user_prefs.browse_mode = self.user_prefs.browse_mode.toggle();
         self.current_folder = None;
         self.game_idx = 0;
+        self.game_scroll = 0;
         self.cursor_y_anim = 0.0;
         self.carousel_offset = 0.0;
         self.cover_fade = 0.25;
@@ -4226,6 +4234,7 @@ impl AppState {
             self.game_list_sort.prev()
         };
         self.game_idx = 0;
+        self.game_scroll = 0;
         self.cursor_y_anim = 0.0;
         self.carousel_offset = 0.0;
         self.reset_marquee();
@@ -4749,6 +4758,7 @@ impl AppState {
     pub fn enter_folder(&mut self, rel_path: String) {
         self.current_folder = Some(rel_path);
         self.game_idx = 0;
+        self.game_scroll = 0;
         self.cursor_y_anim = 0.0;
         self.carousel_offset = 0.0;
         self.cover_fade = 0.25;
@@ -4771,6 +4781,8 @@ impl AppState {
             .iter()
             .position(|it| matches!(it, BrowseItem::Folder { name, .. } if name == &prev_name))
             .unwrap_or(0);
+        self.game_scroll = 0;
+        self.sync_game_scroll();
         self.cursor_y_anim = visible_selected_row(self) as f32;
         self.carousel_offset = 0.0;
         self.cover_fade = 0.25;
@@ -4922,6 +4934,7 @@ impl AppState {
             } else {
                 self.game_idx.min(new_len - 1)
             };
+            self.sync_game_scroll();
         }
         Some((row.game.title, fav))
     }
@@ -4953,6 +4966,8 @@ impl AppState {
             .collect();
         let (next_idx, key) = compute_initial_jump(&titles, self.game_idx, forward)?;
         self.game_idx = next_idx;
+        self.sync_game_scroll();
+        self.cursor_y_anim = visible_selected_row(self) as f32;
         if self.active_list_style() == ListStyle::Carousel {
             self.nudge_carousel(if forward { 1.15 } else { -1.15 });
         }
@@ -5291,6 +5306,7 @@ impl AppState {
             if flen == 0 {
                 self.platform_idx = 0;
                 self.game_idx = 0;
+                self.game_scroll = 0;
                 self.current_folder = None;
             } else {
                 self.platform_idx = self.platform_idx.min(flen - 1);
@@ -5302,6 +5318,7 @@ impl AppState {
                 }
                 let glen = self.active_browse_items().len();
                 self.game_idx = if glen == 0 { 0 } else { self.game_idx.min(glen - 1) };
+                self.sync_game_scroll();
             }
             self.sync_wallpaper_for_active_platform();
         }
@@ -6064,19 +6081,112 @@ pub fn visible_window(total: usize, selected: usize, visible: usize) -> (usize, 
     (start, end)
 }
 
+pub fn edge_scroll_window(
+    total: usize,
+    selected: usize,
+    scroll: usize,
+    visible: usize,
+) -> (usize, usize) {
+    if total == 0 || visible == 0 {
+        return (0, 0);
+    }
+    let sel = selected.min(total - 1);
+    let max_start = total.saturating_sub(visible);
+    let mut start = scroll.min(max_start);
+    if sel < start {
+        start = sel;
+    } else if sel >= start + visible {
+        start = sel + 1 - visible;
+    }
+    start = start.min(max_start);
+    let end = (start + visible).min(total);
+    (start, end)
+}
+
+impl AppState {
+    pub fn game_visible_rows(&self) -> usize {
+        self.theme()
+            .layout
+            .as_ref()
+            .and_then(|l| l.primary_list_window_size())
+            .unwrap_or_else(|| self.theme().visible_rows.clamp(4, 6))
+    }
+
+    pub fn game_list_window(&self, total: usize, visible: usize) -> (usize, usize) {
+        edge_scroll_window(total, self.game_idx, self.game_scroll, visible)
+    }
+
+    pub fn sync_game_scroll(&mut self) {
+        let total = self.active_browse_len();
+        let visible = self.game_visible_rows();
+        let (start, _) = edge_scroll_window(total, self.game_idx, self.game_scroll, visible);
+        self.game_scroll = start;
+    }
+}
+
 pub fn visible_selected_row(state: &AppState) -> usize {
-    let visible = state
-        .theme()
-        .layout
-        .as_ref()
-        .and_then(|l| l.primary_list_window_size())
-        .unwrap_or_else(|| state.theme().visible_rows.clamp(4, 6));
+    let visible = state.game_visible_rows();
     let total = state.active_browse_len();
     if total > 0 {
-        let (start, _) = visible_window(total, state.game_idx, visible);
+        let (start, _) = state.game_list_window(total, visible);
         state.game_idx.saturating_sub(start)
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod edge_scroll_tests {
+    use super::edge_scroll_window;
+
+    #[test]
+    fn edge_scroll_tracks_bottom_on_down_and_top_on_up() {
+        let total = 12;
+        let visible = 5;
+        let mut scroll = 0;
+
+        // Moving down through the first page keeps scroll at 0.
+        for idx in 0..5 {
+            let (s, e) = edge_scroll_window(total, idx, scroll, visible);
+            scroll = s;
+            assert_eq!((s, e), (0, 5));
+            assert_eq!(idx - s, idx);
+        }
+
+        // Continuing down keeps selection pinned on the last visible row (row 4).
+        for idx in 5..12 {
+            let (s, e) = edge_scroll_window(total, idx, scroll, visible);
+            scroll = s;
+            assert_eq!(idx - s, visible - 1);
+            assert_eq!(e - s, visible);
+        }
+        assert_eq!(scroll, 7);
+
+        // Moving back up keeps scroll fixed until reaching top visible row (idx 7 -> row 0).
+        for idx in (7..=10).rev() {
+            let (s, _) = edge_scroll_window(total, idx, scroll, visible);
+            scroll = s;
+            assert_eq!(scroll, 7);
+        }
+
+        // Continuing up keeps selection pinned on the first visible row (row 0).
+        for idx in (0..7).rev() {
+            let (s, e) = edge_scroll_window(total, idx, scroll, visible);
+            scroll = s;
+            assert_eq!(idx - s, 0);
+            assert_eq!(e - s, visible);
+        }
+        assert_eq!(scroll, 0);
+
+        // Wrap from top (0) to bottom (11) jumps directly to last page with cursor on bottom row.
+        let (s, e) = edge_scroll_window(total, 11, scroll, visible);
+        assert_eq!((s, e), (7, 12));
+        assert_eq!(11 - s, visible - 1);
+
+        // Wrap from bottom (11) to top (0) jumps directly to first page with cursor on top row.
+        let (s, e) = edge_scroll_window(total, 0, s, visible);
+        assert_eq!((s, e), (0, 5));
+        assert_eq!(0 - s, 0);
     }
 }
 

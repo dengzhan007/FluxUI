@@ -21,9 +21,9 @@ use tiny_http::{Header, Method, Request, Response, StatusCode};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-pub const MAX_OTA_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_OTA_ZIP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_OTA_ENTRIES: usize = 512;
-const MAX_OTA_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_OTA_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_LOG_FILE_ZIP_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_PORTMASTER_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PORTMASTER_ZIP_ENTRIES: usize = 8192;
@@ -672,7 +672,7 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
         }
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
         if total_uncompressed > MAX_OTA_UNCOMPRESSED_BYTES {
-            return Err("ota zip uncompressed size exceeds 256 MiB limit".to_string());
+            return Err("ota zip uncompressed size exceeds 1 GiB limit".to_string());
         }
         raw_paths.push(sanitize_zip_rel_path(entry.name())?);
     }
@@ -712,27 +712,36 @@ pub fn apply_ota_zip(zip_path: &Path, pkg_dir: &Path) -> Result<OtaApplyResult, 
             if !is_allowed_ota_rel_path(&rel) {
                 continue;
             }
-            let remaining = MAX_OTA_UNCOMPRESSED_BYTES.saturating_sub(actual_uncompressed);
-            let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-            entry
-                .take(remaining.saturating_add(1))
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read zip entry failed: {e}"))?;
-            actual_uncompressed = actual_uncompressed.saturating_add(buf.len() as u64);
-            if actual_uncompressed > MAX_OTA_UNCOMPRESSED_BYTES {
-                return Err("ota zip uncompressed size exceeds 256 MiB limit".to_string());
-            }
-
-            if rel == Path::new("bin/fluxui") {
-                binary_arch = Some(validate_elf_header(&buf)?);
-            }
-
             let dst = staging_dir.join(&rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir staging parent failed: {e}"))?;
             }
-            fs::write(&dst, &buf).map_err(|e| format!("write staging file failed: {e}"))?;
+            let remaining = MAX_OTA_UNCOMPRESSED_BYTES.saturating_sub(actual_uncompressed);
+            let mut out_file =
+                File::create(&dst).map_err(|e| format!("write staging file failed: {e}"))?;
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut out_file)
+                .map_err(|e| format!("read zip entry failed: {e}"))?;
+            out_file
+                .flush()
+                .map_err(|e| format!("flush staging file failed: {e}"))?;
+            drop(out_file);
+            actual_uncompressed = actual_uncompressed.saturating_add(copied);
+            if actual_uncompressed > MAX_OTA_UNCOMPRESSED_BYTES {
+                let _ = fs::remove_file(&dst);
+                return Err("ota zip uncompressed size exceeds 1 GiB limit".to_string());
+            }
+
+            if rel == Path::new("bin/fluxui") {
+                let mut f = File::open(&dst)
+                    .map_err(|e| format!("open staged bin/fluxui failed: {e}"))?;
+                let mut hdr = [0u8; 64];
+                let n = f
+                    .read(&mut hdr)
+                    .map_err(|e| format!("read staged bin/fluxui header failed: {e}"))?;
+                binary_arch = Some(validate_elf_header(&hdr[..n])?);
+            }
             if should_be_executable(&rel) {
                 set_executable(&dst);
             }
@@ -877,6 +886,108 @@ pub fn schedule_frontend_restart() {
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(400));
         std::process::exit(0);
+    });
+}
+
+/// Validate that a staged `.aisupd` file is a USTAR/GNU tar archive containing a `manifest` entry.
+pub fn validate_aisupd_tar(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("open .aisupd failed: {e}"))?;
+    let total_len = file
+        .metadata()
+        .map_err(|e| format!("stat .aisupd failed: {e}"))?
+        .len();
+    if total_len < 512 {
+        return Err("无效的 .aisupd 系统升级包（文件过小）".to_string());
+    }
+
+    let mut hdr = [0u8; 512];
+    let mut found_manifest = false;
+    let mut entries = 0usize;
+
+    loop {
+        if entries >= 4096 {
+            return Err("无效的 .aisupd 系统升级包（条目过多）".to_string());
+        }
+        let pos = file
+            .stream_position()
+            .map_err(|e| format!("tell .aisupd failed: {e}"))?;
+        if pos >= total_len {
+            break;
+        }
+        if total_len - pos < 512 {
+            if entries == 0 {
+                return Err("无效的 .aisupd 系统升级包（tar 头不完整）".to_string());
+            }
+            break;
+        }
+        file.read_exact(&mut hdr)
+            .map_err(|e| format!("read .aisupd tar header failed: {e}"))?;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if &hdr[257..262] != b"ustar" {
+            return Err("无效的 .aisupd 系统升级包（非有效 USTAR tar 归档）".to_string());
+        }
+
+        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&hdr[..name_end]);
+        let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix = String::from_utf8_lossy(&hdr[345..345 + prefix_end]);
+        let full_name = if prefix.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let normalized = full_name.trim_start_matches("./").trim_start_matches('/');
+        if normalized == "manifest" {
+            found_manifest = true;
+        }
+
+        let size: u64 = if (hdr[124] & 0x80) != 0 {
+            let mut v = 0u64;
+            for &b in &hdr[128..136] {
+                v = (v << 8) | (b as u64);
+            }
+            v
+        } else {
+            let size_end = hdr[124..136].iter().position(|&b| b == 0).unwrap_or(12);
+            let size_str = std::str::from_utf8(&hdr[124..124 + size_end])
+                .unwrap_or("")
+                .trim();
+            if size_str.is_empty() {
+                0
+            } else {
+                u64::from_str_radix(size_str, 8)
+                    .map_err(|_| "无效的 .aisupd 系统升级包（tar 大小字段损坏）".to_string())?
+            }
+        };
+
+        let padded = size.div_ceil(512).saturating_mul(512);
+        let next_pos = pos.saturating_add(512).saturating_add(padded);
+        if next_pos > total_len {
+            return Err("无效的 .aisupd 系统升级包（文件截断）".to_string());
+        }
+        file.seek(SeekFrom::Start(next_pos))
+            .map_err(|e| format!("seek .aisupd failed: {e}"))?;
+        entries += 1;
+    }
+
+    if !found_manifest {
+        return Err("无效的 .aisupd 系统升级包（缺少 manifest 清单文件）".to_string());
+    }
+    Ok(())
+}
+
+/// Schedule a clean system reboot after 400ms so `baseos-update` can apply a staged `.aisupd`.
+pub fn schedule_system_reboot() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = Command::new("sync").status();
+        if Path::new("/usr/sbin/fluxos-reboot").is_file() {
+            let _ = Command::new("/usr/sbin/fluxos-reboot").status();
+        } else {
+            let _ = Command::new("reboot").status();
+        }
     });
 }
 
@@ -1472,51 +1583,107 @@ pub(crate) fn handle_ops_request(
             json_resp(200, check_github_latest_release(&ctx.version))
         }
         (Method::Post, "/api/ops/ota/upload") => {
-            let Some(pkg_dir) = resolve_package_dir() else {
-                let _ = req.respond(err_resp(
-                    400,
-                    "未检测到可写的 FluxOS 安装目录（FLUXOS_PACKAGE_DIR / bin/fluxui）",
-                ));
-                return;
-            };
-            let tmp_zip = std::env::temp_dir().join(format!(
-                "fluxui_ota_{}.zip",
-                std::time::SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let write_res = (|| -> Result<u64, String> {
-                let file =
-                    File::create(&tmp_zip).map_err(|e| format!("create tmp ota zip failed: {e}"))?;
-                let mut writer = BufWriter::with_capacity(64 * 1024, file);
-                let mut limited = req.as_reader().take(MAX_OTA_ZIP_BYTES + 1);
-                let written = std::io::copy(&mut limited, &mut writer)
-                    .map_err(|e| format!("stream copy failed: {e}"))?;
-                writer.flush().map_err(|e| format!("flush failed: {e}"))?;
-                if written > MAX_OTA_ZIP_BYTES {
-                    return Err("OTA zip exceeds 128 MiB limit".to_string());
+            let raw_name = header_val_ops(&req, "X-Filename")
+                .or_else(|| query_val(raw_url, "filename"))
+                .unwrap_or_default();
+            let is_aisupd = raw_name.trim().to_ascii_lowercase().ends_with(".aisupd");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+
+            if is_aisupd {
+                let safe_name = sanitize_plain_filename(&raw_name)
+                    .filter(|n| n.to_ascii_lowercase().ends_with(".aisupd"))
+                    .unwrap_or_else(|| "fluxos-update.aisupd".to_string());
+                let sd_root = resolve_storage_target_dir(ctx);
+                if !sd_root.is_dir() {
+                    let _ = req.respond(err_resp(400, "未检测到可写的 TF 卡根目录"));
+                    return;
                 }
-                Ok(written)
-            })();
-            let out = match write_res {
-                Ok(_) => match apply_ota_zip(&tmp_zip, &pkg_dir) {
-                    Ok(res) => json_resp(
-                        200,
-                        json!({
-                            "ok": true,
-                            "files_updated": res.files_updated,
-                            "binary_arch": res.binary_arch,
-                            "backed_up": res.backed_up,
-                            "package_dir": res.package_dir,
-                        }),
-                    ),
+                let tmp_path = sd_root.join(format!(".{safe_name}.{nanos}.tmp"));
+                let dest_path = sd_root.join(&safe_name);
+                let write_res = (|| -> Result<u64, String> {
+                    let file = File::create(&tmp_path)
+                        .map_err(|e| format!("create tmp aisupd failed: {e}"))?;
+                    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                    let mut limited = req.as_reader().take(MAX_OTA_ZIP_BYTES + 1);
+                    let written = std::io::copy(&mut limited, &mut writer)
+                        .map_err(|e| format!("stream copy failed: {e}"))?;
+                    writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                    if written == 0 {
+                        return Err("上传的 .aisupd 文件为空".to_string());
+                    }
+                    if written > MAX_OTA_ZIP_BYTES {
+                        return Err("OTA package exceeds 512 MiB limit".to_string());
+                    }
+                    Ok(written)
+                })();
+                let out = match write_res {
+                    Ok(written) => match validate_aisupd_tar(&tmp_path) {
+                        Ok(()) => match fs::rename(&tmp_path, &dest_path) {
+                            Ok(()) => json_resp(
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "kind": "aisupd",
+                                    "filename": safe_name,
+                                    "dest_path": dest_path.to_string_lossy(),
+                                    "size_bytes": written,
+                                }),
+                            ),
+                            Err(e) => err_resp(500, &format!("commit .aisupd failed: {e}")),
+                        },
+                        Err(e) => err_resp(400, &e),
+                    },
                     Err(e) => err_resp(400, &e),
-                },
-                Err(e) => err_resp(400, &e),
-            };
-            let _ = fs::remove_file(&tmp_zip);
-            out
+                };
+                let _ = fs::remove_file(&tmp_path);
+                out
+            } else {
+                let Some(pkg_dir) = resolve_package_dir() else {
+                    let _ = req.respond(err_resp(
+                        400,
+                        "未检测到可写的 FluxOS 安装目录（FLUXOS_PACKAGE_DIR / bin/fluxui）",
+                    ));
+                    return;
+                };
+                // Stage uploaded ZIP on TF card inside `pkg_dir` instead of `/tmp` tmpfs
+                // so 130+ MiB packages never exhaust RAM on 2 GB devices.
+                let tmp_zip = pkg_dir.join(format!(".ota_upload_{nanos}.zip"));
+                let write_res = (|| -> Result<u64, String> {
+                    let file = File::create(&tmp_zip)
+                        .map_err(|e| format!("create tmp ota zip failed: {e}"))?;
+                    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                    let mut limited = req.as_reader().take(MAX_OTA_ZIP_BYTES + 1);
+                    let written = std::io::copy(&mut limited, &mut writer)
+                        .map_err(|e| format!("stream copy failed: {e}"))?;
+                    writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+                    if written > MAX_OTA_ZIP_BYTES {
+                        return Err("OTA package exceeds 512 MiB limit".to_string());
+                    }
+                    Ok(written)
+                })();
+                let out = match write_res {
+                    Ok(_) => match apply_ota_zip(&tmp_zip, &pkg_dir) {
+                        Ok(res) => json_resp(
+                            200,
+                            json!({
+                                "ok": true,
+                                "kind": "fluxui_zip",
+                                "files_updated": res.files_updated,
+                                "binary_arch": res.binary_arch,
+                                "backed_up": res.backed_up,
+                                "package_dir": res.package_dir,
+                            }),
+                        ),
+                        Err(e) => err_resp(400, &e),
+                    },
+                    Err(e) => err_resp(400, &e),
+                };
+                let _ = fs::remove_file(&tmp_zip);
+                out
+            }
         }
         (Method::Post, "/api/ops/ota/rollback") => {
             let Some(pkg_dir) = resolve_package_dir() else {
@@ -1538,6 +1705,13 @@ pub(crate) fn handle_ops_request(
                     json!({ "ok": true, "message": "FluxOS 正在重启以应用新版本..." }),
                 )
             }
+        }
+        (Method::Post, "/api/ops/ota/reboot") => {
+            schedule_system_reboot();
+            json_resp(
+                200,
+                json!({ "ok": true, "message": "设备正在重启以进入系统升级..." }),
+            )
         }
 
         // ---- PortMaster Online/Offline/Upload Install & GUI Adaptation ----
@@ -2684,5 +2858,60 @@ mod tests {
         assert_eq!(save_github_mirror(&dir, "").unwrap(), "");
         assert_eq!(load_github_mirror(&dir), "");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_ustar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in entries {
+            let mut hdr = [0u8; 512];
+            let nb = name.as_bytes();
+            hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+            hdr[100..107].copy_from_slice(b"0000644");
+            let size_oct = format!("{:011o}", data.len());
+            hdr[124..135].copy_from_slice(size_oct.as_bytes());
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                out.resize(out.len() + (512 - rem), 0);
+            }
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn aisupd_tar_validation_accepts_manifest_and_rejects_invalid() {
+        let root = std::env::temp_dir().join(format!("fluxui_ops_aisupd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let valid = root.join("valid.aisupd");
+        fs::write(
+            &valid,
+            make_ustar_bytes(&[
+                ("manifest", b"version=2027.01\n"),
+                ("rootfs.squashfs", b"payload"),
+            ]),
+        )
+        .unwrap();
+        assert!(validate_aisupd_tar(&valid).is_ok());
+
+        let no_manifest = root.join("no_manifest.aisupd");
+        fs::write(
+            &no_manifest,
+            make_ustar_bytes(&[("rootfs.squashfs", b"payload")]),
+        )
+        .unwrap();
+        assert!(validate_aisupd_tar(&no_manifest).is_err());
+
+        let not_tar = root.join("garbage.aisupd");
+        fs::write(&not_tar, vec![0x42u8; 1024]).unwrap();
+        assert!(validate_aisupd_tar(&not_tar).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
