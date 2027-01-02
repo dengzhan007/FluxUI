@@ -154,6 +154,7 @@ pub struct FxpInstallReport {
     pub version: String,
     pub kind: String,
     pub files_installed: usize,
+    pub installed_files: Vec<String>,
     pub skipped_bios: Vec<String>,
     pub skipped_existing: Vec<String>,
 }
