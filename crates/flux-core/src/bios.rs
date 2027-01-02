@@ -446,27 +446,56 @@ pub fn normalize_bios_platform_id(platform_id: &str) -> String {
     }
 }
 
+/// Resolve a directory path case-insensitively against an existing sibling in its parent
+/// directory (e.g. `/mnt/sdcard/Bios` -> `/mnt/sdcard/BIOS` on Linux vfat mounts where
+/// `shortname=mixed,utf8` makes `stat("Bios")` return ENOENT while `mkdir("Bios")` returns EEXIST).
+pub fn resolve_existing_dir_ci(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        return path.to_path_buf();
+    }
+    if let (Some(parent), Some(target_name)) = (
+        path.parent(),
+        path.file_name().and_then(|n| n.to_str()),
+    ) {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                if candidate.is_dir()
+                    && candidate
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+                {
+                    return candidate;
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Resolve the BIOS directory from `games_dir` (`<sd_root>/Games` or `<sd_root>/Roms`),
-/// honoring `$FLUXUI_BIOS_DIR` first, then `<sd_root>/Bios`, `<sd_root>/BIOS`,
+/// honoring `$FLUXUI_BIOS_DIR` first (resolved case-insensitively against existing parent
+/// entries), then existing `<sd_root>/BIOS` / `<sd_root>/Bios` (or any case variant),
 /// defaulting to `<sd_root>/Bios` (or `/mnt/sdcard/Bios`).
 pub fn resolve_bios_dir_from_games(games_dir: &Path) -> PathBuf {
     if let Some(env_dir) = std::env::var_os("FLUXUI_BIOS_DIR") {
         if !env_dir.is_empty() {
-            return PathBuf::from(env_dir);
+            return resolve_existing_dir_ci(&PathBuf::from(env_dir));
         }
     }
     if let Some(sd_root) = games_dir.parent() {
-        let lower = sd_root.join("Bios");
-        if lower.is_dir() {
-            return lower;
-        }
         let upper = sd_root.join("BIOS");
         if upper.is_dir() {
             return upper;
         }
-        return lower;
+        let lower = sd_root.join("Bios");
+        if lower.is_dir() {
+            return lower;
+        }
+        return resolve_existing_dir_ci(&lower);
     }
-    PathBuf::from("/mnt/sdcard/Bios")
+    resolve_existing_dir_ci(Path::new("/mnt/sdcard/Bios"))
 }
 
 /// Validate a relative BIOS path (e.g. `scph5501.bin` or `dc/dc_boot.bin`),
