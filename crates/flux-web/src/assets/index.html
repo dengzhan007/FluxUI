@@ -583,7 +583,7 @@ window.addEventListener('DOMContentLoaded',()=>setTimeout(loadUsbMode,450));
 <div id="ext-queue" style="margin-top:10px;display:none;overflow-x:auto"><table><thead><tr><th>文件名</th><th>路由</th><th>大小</th><th>状态</th><th>详情</th></tr></thead><tbody id="ext-queue-tbody"></tbody></table></div>
 <div class="subpanel" style="margin-top:14px"><h3>在线链接安装与 GitHub 加速源<span class="badge" id="ext-mirror-badge">直连 GitHub</span></h3>
 <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
-<input type="text" id="ext-mirror-input" placeholder="GitHub 加速前缀（留空直连；如 https://ghfast.top/ 或自建反代，PortMaster 亦会自动共用）" style="flex:1;min-width:240px;font-family:var(--font-mono);font-size:12px">
+<input type="text" id="ext-mirror-input" placeholder="GitHub 加速前缀（留空直连；如 https://gh-proxy.com/ 或自建反代，PortMaster 亦会自动共用）" style="flex:1;min-width:240px;font-family:var(--font-mono);font-size:12px">
 <button type="button" class="btn-sm" onclick="saveExtensionMirror(false)">保存加速源</button>
 <button type="button" class="btn-sm" onclick="saveExtensionMirror(true)">清空</button>
 </div>
@@ -1094,7 +1094,7 @@ async function installExtensionFromUrl(overrideUrl,overrideName){
   }
 }
 async function loadUnifiedExtensions(){
-  loadExtensionMirror();
+  await loadExtensionMirror();
   loadOfficialExtensionRepo(false);
   const tb=document.getElementById('ext-installed-tbody');
   try{
