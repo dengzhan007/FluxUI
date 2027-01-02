@@ -21,9 +21,9 @@ use tiny_http::{Header, Method, Request, Response, StatusCode};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-pub const MAX_OTA_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_OTA_ZIP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_OTA_ENTRIES: usize = 512;
-const MAX_OTA_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_OTA_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_LOG_FILE_ZIP_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_PORTMASTER_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PORTMASTER_ZIP_ENTRIES: usize = 8192;
