@@ -62,6 +62,7 @@ const HOTKEY_STUDIO_HTML: &str = include_str!("assets/hotkey_studio.html");
 const CORE_GUIDE_PANEL_HTML: &str = include_str!("assets/core_guide_panel.html");
 const PACK_IMPORT_PANEL_HTML: &str = include_str!("assets/pack_import_panel.html");
 const SYNC_EXT_PANEL_HTML: &str = include_str!("assets/sync_ext_panel.html");
+const BIOS_SCAN_BATCH_PANEL_HTML: &str = include_str!("assets/bios_scan_batch_panel.html");
 const POCKET_AIS_DUAL_B64: &str = include_str!("assets/pocket_ais_dual.b64");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -103,7 +104,8 @@ fn serve_index_html() -> String {
                 + CORE_GUIDE_PANEL_HTML.len()
                 + PACK_IMPORT_PANEL_HTML.len()
                 + SYNC_EXT_PANEL_HTML.len()
-                + 12,
+                + BIOS_SCAN_BATCH_PANEL_HTML.len()
+                + 14,
         );
         out.push_str(&INDEX_HTML[..pos]);
         out.push('\n');
@@ -121,11 +123,13 @@ fn serve_index_html() -> String {
         out.push('\n');
         out.push_str(SYNC_EXT_PANEL_HTML);
         out.push('\n');
+        out.push_str(BIOS_SCAN_BATCH_PANEL_HTML);
+        out.push('\n');
         out.push_str(&INDEX_HTML[pos..]);
         out
     } else {
         format!(
-            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{hotkey_html}\n{CORE_GUIDE_PANEL_HTML}\n{PACK_IMPORT_PANEL_HTML}\n{SYNC_EXT_PANEL_HTML}"
+            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{hotkey_html}\n{CORE_GUIDE_PANEL_HTML}\n{PACK_IMPORT_PANEL_HTML}\n{SYNC_EXT_PANEL_HTML}\n{BIOS_SCAN_BATCH_PANEL_HTML}"
         )
     }
 }
