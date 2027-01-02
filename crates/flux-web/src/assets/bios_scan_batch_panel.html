@@ -462,7 +462,8 @@
     updateRepoSelectionSummary();
   }
 
-  // Override loadOfficialExtensionRepo with deduplicated latest-per-asset rendering + batch install controls
+  // Override loadOfficialExtensionRepo with 3-tier fallback (mirror catalog -> device proxy -> GitHub API),
+  // deduplicated latest-per-asset rendering + batch install controls.
   window.loadOfficialExtensionRepo = async function(force) {
     const box = document.getElementById('ext-repo-list');
     if (!box) return;
@@ -470,42 +471,80 @@
       renderOfficialRepoTable();
       return;
     }
-    box.innerHTML = '<span style="color:var(--text-muted)">正在通过电脑网络拉取官方扩展仓库目录...</span>';
-    try {
-      const r = await fetch(`https://api.github.com/repos/${OFFICIAL_FXP_REPO}/releases?per_page=8`, {
-        headers: { 'Accept': 'application/vnd.github+json' }
-      });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const releases = await r.json();
-      const seen = new Set();
-      const assets = [];
-      for (const rel of (Array.isArray(releases) ? releases : [])) {
-        const tag = rel.tag_name || rel.name || 'release';
-        for (const a of (rel.assets || [])) {
-          const name = String(a.name || '');
-          if (!/\.(fxp|zip|so)$/i.test(name)) continue;
-          // Deduplicate by logical package stem (strip -vX.Y.Z suffix) keeping newest release first
-          const dedupeKey = name.toLowerCase().replace(/-v\d+\.\d+\.\d+/, '');
-          if (seen.has(dedupeKey)) continue;
-          seen.add(dedupeKey);
-          assets.push({ tag, name, size: a.size || 0, url: a.browser_download_url || '' });
-        }
+    box.innerHTML = '<span style="color:var(--text-muted)">正在拉取官方扩展仓库目录...</span>';
+    const mirror = String(document.getElementById('ext-mirror-input')?.value || '').trim();
+    const errs = [];
+    let rawAssets = [];
+
+    // 1. If a GitHub mirror is configured, fetch catalog.json via mirror directly from PC browser (no API rate limit).
+    if (mirror && typeof OFFICIAL_FXP_CATALOG_URL === 'string' && typeof applyGithubMirrorUrl === 'function' && typeof parseOfficialCatalogPackages === 'function') {
+      try {
+        const { effective } = applyGithubMirrorUrl(OFFICIAL_FXP_CATALOG_URL, mirror);
+        const r = await fetch(effective, { cache: 'no-store' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        rawAssets = parseOfficialCatalogPackages(await r.json());
+      } catch (e) {
+        errs.push('加速源目录: ' + e.message);
       }
-      // Sort cores first, then alphabetically
-      assets.sort((a, b) => {
-        const ac = isCoreRepoAsset(a) ? 0 : 1;
-        const bc = isCoreRepoAsset(b) ? 0 : 1;
-        return ac - bc || a.name.localeCompare(b.name);
-      });
-      gRepoAssets = assets;
-      if (!assets.length) {
-        box.innerHTML = '<div style="color:var(--text-muted)">官方仓库暂未发布可下载的 .fxp 资产，可点击右上角打开 GitHub Releases 查看。</div>';
-        return;
-      }
-      renderOfficialRepoTable();
-    } catch (e) {
-      box.innerHTML = `<div style="color:var(--text-muted)">拉取官方目录失败（${esc(e.message)}）。请确认电脑网络可访问 GitHub API，或直接点击右上角「打开 GitHub Releases」复制 <code>.fxp</code> 链接粘贴至上方安装。</div>`;
     }
+
+    // 2. Fetch catalog.json via device backend proxy (no CORS, no api.github.com 60/h rate limit, honors saved mirror).
+    if (!rawAssets.length && typeof parseOfficialCatalogPackages === 'function') {
+      try {
+        const r = await fetch('/api/extensions/official-catalog', { cache: 'no-store' });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+        rawAssets = parseOfficialCatalogPackages(j.catalog);
+      } catch (e) {
+        errs.push('掌机直拉目录: ' + e.message);
+      }
+    }
+
+    // 3. Fallback to PC browser GitHub Releases API (works when PC has proxy but handheld is offline).
+    if (!rawAssets.length) {
+      try {
+        const r = await fetch(`https://api.github.com/repos/${OFFICIAL_FXP_REPO}/releases?per_page=8`, {
+          headers: { 'Accept': 'application/vnd.github+json' }
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status + (r.status === 403 ? '（GitHub API 匿名 IP 限流）' : ''));
+        const releases = await r.json();
+        for (const rel of (Array.isArray(releases) ? releases : [])) {
+          const tag = rel.tag_name || rel.name || 'release';
+          for (const a of (rel.assets || [])) {
+            const name = String(a.name || '');
+            if (!/\.(fxp|zip|so)$/i.test(name)) continue;
+            rawAssets.push({ tag, name, size: a.size || 0, url: a.browser_download_url || '' });
+          }
+        }
+      } catch (e) {
+        errs.push('GitHub API: ' + e.message);
+      }
+    }
+
+    const seen = new Set();
+    const assets = [];
+    for (const a of rawAssets) {
+      const name = String(a.name || '');
+      if (!/\.(fxp|zip|so)$/i.test(name)) continue;
+      // Deduplicate by logical package stem (strip -vX.Y.Z suffix) keeping newest release first
+      const dedupeKey = name.toLowerCase().replace(/-v\d+\.\d+\.\d+/, '');
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      assets.push({ tag: a.tag || 'release', name, title: a.title || '', desc: a.desc || '', size: a.size || 0, url: a.url || '' });
+    }
+    // Sort cores first, then alphabetically
+    assets.sort((a, b) => {
+      const ac = isCoreRepoAsset(a) ? 0 : 1;
+      const bc = isCoreRepoAsset(b) ? 0 : 1;
+      return ac - bc || a.name.localeCompare(b.name);
+    });
+    gRepoAssets = assets;
+    if (!assets.length) {
+      const detail = errs.length ? errs.join('；') : '无可用资产';
+      box.innerHTML = `<div style="color:var(--text-muted)">拉取官方目录失败（${esc(detail)}）。如出口 IP 触发 GitHub API 403 限流，可在上方填写 GitHub 加速前缀（如 <code>https://gh-proxy.com/</code>）后点击「刷新官方目录」，或点击右上角「打开 GitHub Releases」复制 <code>.fxp</code> 链接粘贴至上方安装。</div>`;
+      return;
+    }
+    renderOfficialRepoTable();
   };
 
   // Enhance single URL install to display missing_bios banner immediately after install
