@@ -428,23 +428,29 @@
   function renderOfficialRepoTable() {
     const box = document.getElementById('ext-repo-list');
     if (!box || !gRepoAssets.length) return;
+    const t = typeof window.t === 'function' ? window.t : (_k, fb) => fb;
+    const useEn = !String(window.gUiLang || 'zh-CN').toLowerCase().startsWith('zh');
     const rowsHtml = gRepoAssets.map((a, idx) => {
       const installed = isRepoAssetInstalled(a);
       const isCore = isCoreRepoAsset(a);
+      const isLocale = String(a.kind || '').toLowerCase() === 'locale' || /locale/i.test(a.name || '');
       const kindBadge = isCore
-        ? '<span class="badge overlay">核心</span>'
-        : '<span class="badge">扩展</span>';
-      const instBadge = installed ? ' <span class="badge ok">已安装</span>' : '';
-      const displayTitle = a.title || a.name;
+        ? `<span class="badge overlay">${esc(t('ext.repo.kind.core', '核心'))}</span>`
+        : isLocale
+          ? `<span class="badge ok">${esc(t('ext.repo.kind.locale', '语言包'))}</span>`
+          : `<span class="badge">${esc(t('ext.repo.kind.ext', '扩展'))}</span>`;
+      const instBadge = installed ? ` <span class="badge ok">${esc(t('ext.repo.installed', '已安装'))}</span>` : '';
+      const displayTitle = (useEn && a.name_en) ? a.name_en : (a.title || a.name);
+      const displayDesc = (useEn && a.desc_en) ? a.desc_en : (a.desc || a.desc_en || '');
       const plats = Array.isArray(a.platforms) ? a.platforms : [];
       const platBadges = plats.length
         ? ' ' + plats.slice(0, 6).map(p => `<span class="badge" style="font-size:10.5px;padding:1px 6px">${esc(p.toUpperCase())}</span>`).join(' ')
           + (plats.length > 6 ? ` <span class="badge" style="font-size:10.5px;padding:1px 6px">+${plats.length - 6}</span>` : '')
         : '';
-      const descHtml = a.desc
-        ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;line-height:1.45">${esc(a.desc)}</div>`
+      const descHtml = displayDesc
+        ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;line-height:1.45">${esc(displayDesc)}</div>`
         : '';
-      const fileHtml = a.title && a.title !== a.name
+      const fileHtml = displayTitle && displayTitle !== a.name
         ? `<div style="font-size:11px;color:var(--text-subtle);font-family:var(--font-mono);margin-top:2px">${esc(a.name)}</div>`
         : '';
       const sizeText = a.size > 0 ? esc(fmtBytes(a.size)) : '--';
@@ -454,26 +460,27 @@
         <td style="white-space:nowrap">${kindBadge}</td>
         <td style="white-space:nowrap"><span class="badge">${esc(a.tag)}</span></td>
         <td style="font-size:12px;color:var(--text-subtle);white-space:nowrap">${sizeText}</td>
-        <td style="white-space:nowrap"><button type="button" class="btn-sm ${installed ? '' : 'btn-primary'}" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>${installed ? '重装/更新' : '安装'}</button></td>
+        <td style="white-space:nowrap"><button type="button" class="btn-sm ${installed ? '' : 'btn-primary'}" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>${installed ? esc(t('ext.repo.reinstall', '重装/更新')) : esc(t('ext.repo.install', '安装'))}</button></td>
       </tr>`;
     }).join('');
     box.innerHTML = `
       <div class="ext-batch-bar">
         <div class="ext-batch-actions">
-          <button type="button" class="btn-sm btn-primary" id="ext-repo-install-all-btn" onclick="runOfficialRepoBatchInstall('all_cores')">一键安装全部未装核心</button>
+          <button type="button" class="btn-sm btn-primary" id="ext-repo-install-all-btn" onclick="runOfficialRepoBatchInstall('all_cores')">${esc(t('ext.repo.install_all_cores', '一键安装全部未装核心'))}</button>
           <button type="button" class="btn-sm" id="ext-repo-install-sel-btn" onclick="runOfficialRepoBatchInstall('selected')" disabled>批量安装已选 (0)</button>
-          <button type="button" class="btn-sm" onclick="selectOfficialRepoCores('uninstalled_cores')">全选未装核心</button>
-          <button type="button" class="btn-sm" onclick="selectOfficialRepoCores('none')">取消全选</button>
+          <button type="button" class="btn-sm" onclick="selectOfficialRepoCores('uninstalled_cores')">${esc(t('ext.repo.select_uninstalled', '全选未装核心'))}</button>
+          <button type="button" class="btn-sm" onclick="selectOfficialRepoCores('none')">${esc(t('ext.repo.select_none', '取消全选'))}</button>
           <button type="button" class="btn-sm btn-danger" id="ext-repo-stop-btn" style="display:none" onclick="stopOfficialRepoBatchInstall()">停止队列</button>
         </div>
         <div style="font-size:12px;color:var(--text-muted)">共 ${gRepoAssets.length} 个扩展包（非原厂系统可一键全装或按需勾选）</div>
       </div>
       <div class="prog-wrap" id="ext-repo-prog-wrap"><div class="prog-bar" id="ext-repo-prog"></div></div>
       <div id="ext-repo-batch-status" style="font-size:12px;color:var(--text-muted);margin:6px 0 8px"></div>
-      <div style="overflow-x:auto"><table><thead><tr><th style="width:32px;text-align:center">选</th><th>核心 / 扩展与简介</th><th>类型</th><th>版本</th><th>大小</th><th>操作</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+      <div style="overflow-x:auto"><table><thead><tr><th style="width:32px;text-align:center">选</th><th>${esc(t('ext.repo.col.name', '核心 / 扩展与简介'))}</th><th>${esc(t('ext.repo.col.kind', '类型'))}</th><th>${esc(t('ext.repo.col.version', '版本'))}</th><th>${esc(t('ext.repo.col.size', '大小'))}</th><th>${esc(t('ext.repo.col.action', '操作'))}</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
     `;
     updateRepoSelectionSummary();
   }
+  window.renderOfficialRepoTable = renderOfficialRepoTable;
 
   // Override loadOfficialExtensionRepo with 3-tier fallback (mirror catalog -> device proxy -> GitHub API),
   // deduplicated latest-per-asset rendering + batch install controls.
@@ -543,7 +550,7 @@
       const dedupeKey = name.toLowerCase().replace(/-v\d+\.\d+\.\d+/, '');
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
-      assets.push({ tag: a.tag || 'release', name, title: a.title || '', desc: a.desc || '', platforms: Array.isArray(a.platforms) ? a.platforms : [], size: a.size || 0, url: a.url || '' });
+      assets.push({ tag: a.tag || 'release', name, title: a.title || '', name_en: a.name_en || '', desc: a.desc || '', desc_en: a.desc_en || '', kind: a.kind || '', platforms: Array.isArray(a.platforms) ? a.platforms : [], size: a.size || 0, url: a.url || '' });
     }
     // Sort cores first, then alphabetically
     assets.sort((a, b) => {
