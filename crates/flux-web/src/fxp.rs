@@ -21,6 +21,7 @@ pub enum FxpKind {
     Core,
     Platform,
     Theme,
+    Sync,
 }
 
 impl FxpKind {
@@ -29,8 +30,22 @@ impl FxpKind {
             Self::Core => "core",
             Self::Platform => "platform",
             Self::Theme => "theme",
+            Self::Sync => "sync",
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FxpSyncProvider {
+    pub driver: String,
+    #[serde(default)]
+    pub default_config_path: String,
+    #[serde(default)]
+    pub supports_diagnose: bool,
+    #[serde(default)]
+    pub supports_playtime: bool,
+    #[serde(default)]
+    pub platforms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +99,8 @@ pub struct FxpManifest {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<FxpCoreGuide>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_provider: Option<FxpSyncProvider>,
     pub files: Vec<FxpFileEntry>,
 }
 
@@ -97,6 +114,8 @@ pub struct InstalledFxpRecord {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<FxpCoreGuide>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_provider: Option<FxpSyncProvider>,
     pub installed_at_unix: u64,
     pub files_installed: Vec<String>,
 }
@@ -255,6 +274,7 @@ fn resolve_fxp_dest(
         (FxpKind::Platform, "Mods") if parts.len() >= 3 && parts[1] == pack_id => (&roots.mods_dir, false),
         (FxpKind::Theme, "Mods") if parts.len() >= 3 && parts[1] == pack_id => (&roots.mods_dir, false),
         (FxpKind::Theme, "Themes") if parts.len() >= 3 && parts[1] == pack_id => (&roots.themes_dir, false),
+        (FxpKind::Sync, "Mods") if parts.len() >= 3 && parts[1] == pack_id => (&roots.mods_dir, false),
         _ => {
             return Err(format!(
                 "fxp dest '{raw_dest}' is not permitted for kind '{}'",
@@ -508,6 +528,7 @@ pub fn install_fxp_package_with_opts(
         kind: manifest.kind,
         description: manifest.description.clone(),
         guide: manifest.guide.clone().filter(|g| !g.is_empty()),
+        sync_provider: manifest.sync_provider.clone(),
         installed_at_unix: now_unix(),
         files_installed: installed_rels.clone(),
     });
@@ -649,6 +670,7 @@ mod tests {
             kind: FxpKind::Platform,
             description: "test".into(),
             guide: None,
+            sync_provider: None,
             files: vec![
                 FxpFileEntry {
                     src: "payload/psx.toml".into(),
@@ -716,6 +738,7 @@ mod tests {
             kind: FxpKind::Core,
             description: "RPG Maker 2000/2003".into(),
             guide: None,
+            sync_provider: None,
             files: vec![
                 FxpFileEntry {
                     src: "payload/easyrpg_libretro.so".into(),
@@ -770,6 +793,7 @@ mod tests {
             kind: FxpKind::Core,
             description: "".into(),
             guide: None,
+            sync_provider: None,
             files: vec![FxpFileEntry {
                 src: "payload/x86_libretro.so".into(),
                 dest: "Cores/x86_libretro.so".into(),
@@ -803,6 +827,7 @@ mod tests {
             kind: FxpKind::Core,
             description: "".into(),
             guide: None,
+            sync_provider: None,
             files: vec![FxpFileEntry {
                 src: "payload/test_libretro.so".into(),
                 dest: "Cores/test_libretro.so".into(),
@@ -839,6 +864,7 @@ mod tests {
                 kind: FxpKind::Theme,
                 description: "".into(),
                 guide: None,
+                sync_provider: None,
                 files: vec![FxpFileEntry {
                     src: "payload/f".into(),
                     dest: bad_dest.into(),
@@ -851,6 +877,87 @@ mod tests {
             build_fxp(&fxp_path, &manifest, &[("payload/f", data)]);
             assert!(install_fxp_package(&fxp_path, &roots).is_err(), "should reject {bad_dest}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_pack_install_preserves_user_config_and_uninstalls() {
+        let root = temp_dir("sync_pack");
+        let roots = make_roots(&root);
+        let cfg_bytes = br#"{"mode":"diagnose"}"#;
+        let readme_bytes = b"# SaveDeck Sync";
+
+        let manifest = FxpManifest {
+            schema_version: 1,
+            id: "sync-savedeck-bridge".into(),
+            name: "SaveDeck 电池存档桥".into(),
+            version: "1.5.0".into(),
+            kind: FxpKind::Sync,
+            description: "WebDAV SaveDeck bridge".into(),
+            guide: None,
+            sync_provider: Some(FxpSyncProvider {
+                driver: "savedeck_webdav".into(),
+                default_config_path: "Mods/sync-savedeck-bridge/config.json".into(),
+                supports_diagnose: true,
+                supports_playtime: false,
+                platforms: vec!["GBA".into(), "GB".into(), "GBC".into()],
+            }),
+            files: vec![
+                FxpFileEntry {
+                    src: "payload/config.json".into(),
+                    dest: "Mods/sync-savedeck-bridge/config.json".into(),
+                    size: cfg_bytes.len() as u64,
+                    sha256: Sha256::digest_hex(cfg_bytes),
+                    no_overwrite: true,
+                },
+                FxpFileEntry {
+                    src: "payload/README.md".into(),
+                    dest: "Mods/sync-savedeck-bridge/README.md".into(),
+                    size: readme_bytes.len() as u64,
+                    sha256: Sha256::digest_hex(readme_bytes),
+                    no_overwrite: false,
+                },
+            ],
+        };
+        let fxp_path = root.join("fluxos-sync-savedeck-bridge-v1.5.0.fxp");
+        build_fxp(
+            &fxp_path,
+            &manifest,
+            &[
+                ("payload/config.json", cfg_bytes),
+                ("payload/README.md", readme_bytes),
+            ],
+        );
+
+        let report = install_fxp_package(&fxp_path, &roots).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.kind, "sync");
+        assert_eq!(report.files_installed, 2);
+
+        // User edits config.json; re-installing must not overwrite it.
+        let cfg_dest = roots.mods_dir.join("sync-savedeck-bridge/config.json");
+        fs::write(&cfg_dest, br#"{"mode":"two-way"}"#).unwrap();
+        let report2 = install_fxp_package(&fxp_path, &roots).unwrap();
+        assert_eq!(
+            report2.skipped_existing,
+            vec!["Mods/sync-savedeck-bridge/config.json"]
+        );
+        assert_eq!(fs::read_to_string(&cfg_dest).unwrap(), r#"{"mode":"two-way"}"#);
+
+        let store = InstalledFxpStore::load(&roots.installed_json_path);
+        assert_eq!(store.packages.len(), 1);
+        assert_eq!(
+            store.packages[0]
+                .sync_provider
+                .as_ref()
+                .map(|s| s.driver.as_str()),
+            Some("savedeck_webdav")
+        );
+
+        let removed = uninstall_fxp_package("sync-savedeck-bridge", &roots).unwrap();
+        assert_eq!(removed, 1); // README removed, user-edited config preserved
+        assert!(cfg_dest.is_file());
+
         let _ = fs::remove_dir_all(&root);
     }
 }
