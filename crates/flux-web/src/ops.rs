@@ -2667,7 +2667,14 @@ mod tests {
         assert!(!used_lan);
         assert_eq!(direct, lan);
 
-        let dir = temp_dir("gh_mirror_cfg");
+        let dir = std::env::temp_dir().join(format!(
+            "fluxui_gh_mirror_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         assert_eq!(load_github_mirror(&dir), "");
         assert_eq!(
             save_github_mirror(&dir, "https://ghfast.top").unwrap(),
