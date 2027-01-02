@@ -1273,6 +1273,264 @@ fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, p
             let _ = fs::remove_file(&tmp_fxp);
             let _ = req.respond(resp);
         }
+        (Method::Get, "/api/extensions/mirror") => {
+            let mirror = ops::load_github_mirror(&config_dir_of(ctx));
+            let _ = req.respond(json_response(200, json!({ "mirror_prefix": mirror })));
+        }
+        (Method::Post, "/api/extensions/mirror") => {
+            let body = match read_body_limited(&mut req, 8 * 1024) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = req.respond(err_response(400, &e));
+                    return;
+                }
+            };
+            #[derive(Deserialize)]
+            struct MirrorReq {
+                #[serde(default)]
+                mirror_prefix: String,
+            }
+            let parsed: MirrorReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = req.respond(err_response(400, &format!("invalid JSON: {e}")));
+                    return;
+                }
+            };
+            match ops::save_github_mirror(&config_dir_of(ctx), &parsed.mirror_prefix) {
+                Ok(mirror) => {
+                    let _ = req.respond(json_response(
+                        200,
+                        json!({ "ok": true, "mirror_prefix": mirror }),
+                    ));
+                }
+                Err(e) => {
+                    let _ = req.respond(err_response(400, &e));
+                }
+            }
+        }
+        (Method::Post, "/api/extensions/install-url") => {
+            let body = match read_body_limited(&mut req, 16 * 1024) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = req.respond(err_response(400, &e));
+                    return;
+                }
+            };
+            #[derive(Deserialize)]
+            struct InstallUrlReq {
+                url: String,
+                #[serde(default)]
+                mirror_prefix: Option<String>,
+                #[serde(default)]
+                save_mirror: bool,
+                #[serde(default)]
+                filename: Option<String>,
+            }
+            let parsed: InstallUrlReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = req.respond(err_response(400, &format!("invalid JSON: {e}")));
+                    return;
+                }
+            };
+            let cfg_dir = config_dir_of(ctx);
+            let active_mirror = match parsed.mirror_prefix {
+                Some(ref raw) => {
+                    if parsed.save_mirror {
+                        match ops::save_github_mirror(&cfg_dir, raw) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                let _ = req.respond(err_response(400, &e));
+                                return;
+                            }
+                        }
+                    } else {
+                        match ops::normalize_mirror_prefix(raw) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                let _ = req.respond(err_response(400, &e));
+                                return;
+                            }
+                        }
+                    }
+                }
+                None => ops::load_github_mirror(&cfg_dir),
+            };
+            let (effective_url, mirror_used) =
+                match ops::apply_github_mirror(&parsed.url, &active_mirror) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = req.respond(err_response(400, &e));
+                        return;
+                    }
+                };
+            let raw_name = parsed
+                .filename
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let clean = parsed
+                        .url
+                        .trim()
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("");
+                    let last = clean.rsplit('/').next().unwrap_or("");
+                    url_decode(last)
+                });
+            let Some(name) = sanitize_plain_filename(&raw_name) else {
+                let _ = req.respond(err_response(
+                    400,
+                    "无法从链接识别合法文件名（请提供 .fxp / *_libretro.so / .zip 直链）",
+                ));
+                return;
+            };
+            let lower = name.to_ascii_lowercase();
+            let max_bytes = if lower.ends_with(".fxp") {
+                fxp::MAX_FXP_UPLOAD_BYTES
+            } else if lower.ends_with("_libretro.so") {
+                MAX_CORE_UPLOAD_BYTES as u64
+            } else if lower.ends_with(".zip") {
+                modzip::MAX_ZIP_UPLOAD_BYTES
+            } else {
+                let _ = req.respond(err_response(
+                    400,
+                    "仅支持 .fxp、*_libretro.so 或 .zip 扩展直链",
+                ));
+                return;
+            };
+
+            let tmp_dir = cfg_dir.join("fxp");
+            let _ = fs::create_dir_all(&tmp_dir);
+            let tmp_file = tmp_dir.join(format!(
+                ".url_dl_{}.tmp",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let resp = match ops::download_file_to_with_label(&effective_url, &tmp_file, "扩展包") {
+                Err(e) => err_response(400, &e),
+                Ok(()) => {
+                    let dl_len = fs::metadata(&tmp_file).map(|m| m.len()).unwrap_or(0);
+                    if dl_len == 0 {
+                        err_response(400, "下载文件为空，请检查链接或加速源是否有效")
+                    } else if dl_len > max_bytes {
+                        err_response(400, "下载文件超出大小限制")
+                    } else if lower.ends_with(".fxp") {
+                        let roots = build_fxp_roots(ctx);
+                        match fxp::install_fxp_package(&tmp_file, &roots) {
+                            Ok(report) => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "route": "fxp",
+                                        "id": report.id,
+                                        "name": report.name,
+                                        "version": report.version,
+                                        "kind": report.kind,
+                                        "files_installed": report.files_installed,
+                                        "effective_url": effective_url,
+                                        "mirror_used": mirror_used,
+                                    }),
+                                )
+                            }
+                            Err(e) => err_response(400, &e),
+                        }
+                    } else if lower.ends_with("_libretro.so") {
+                        let strict_arch = cfg!(target_arch = "aarch64");
+                        match fs::read(&tmp_file) {
+                            Err(e) => err_response(500, &format!("read downloaded core failed: {e}")),
+                            Ok(bytes) => {
+                                if bytes.len() < 20 || &bytes[0..4] != b"\x7FELF" {
+                                    err_response(400, "无效的 ELF 文件：仅支持合法的 *_libretro.so 核心")
+                                } else {
+                                    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+                                    if strict_arch && e_machine != 183 {
+                                        err_response(
+                                            400,
+                                            &format!("仅支持 aarch64 (ARM64) 核心，检测到架构码 {e_machine}"),
+                                        )
+                                    } else {
+                                        let user_cores_dir = modzip::default_user_cores_dir();
+                                        if let Err(e) = fs::create_dir_all(&user_cores_dir) {
+                                            err_response(500, &format!("create user cores dir failed: {e}"))
+                                        } else {
+                                            let dest = user_cores_dir.join(&name);
+                                            let tmp_dest = user_cores_dir.join(format!(".{name}.tmp"));
+                                            match fs::write(&tmp_dest, &bytes)
+                                                .and_then(|_| fs::rename(&tmp_dest, &dest))
+                                            {
+                                                Ok(()) => {
+                                                    ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                                    json_response(
+                                                        200,
+                                                        json!({
+                                                            "ok": true,
+                                                            "route": "so",
+                                                            "kind": "core",
+                                                            "name": name,
+                                                            "files_installed": 1,
+                                                            "path": dest.to_string_lossy(),
+                                                            "arch": if e_machine == 183 { "aarch64" } else { "other" },
+                                                            "effective_url": effective_url,
+                                                            "mirror_used": mirror_used,
+                                                        }),
+                                                    )
+                                                }
+                                                Err(e) => {
+                                                    let _ = fs::remove_file(&tmp_dest);
+                                                    err_response(500, &format!("install core failed: {e}"))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let user_mods_dir = ctx
+                            .mods_roots
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/Mods"));
+                        let user_cores_dir = modzip::default_user_cores_dir();
+                        match modzip::install_zip_package(
+                            &tmp_file,
+                            &name,
+                            &user_mods_dir,
+                            &user_cores_dir,
+                            &ctx.bezels_dir,
+                        ) {
+                            Ok(res) => {
+                                ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                json_response(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "route": "zip",
+                                        "kind": res.kind.as_str(),
+                                        "name": res.name,
+                                        "files_installed": res.files_installed,
+                                        "path": res.target_path.to_string_lossy(),
+                                        "effective_url": effective_url,
+                                        "mirror_used": mirror_used,
+                                    }),
+                                )
+                            }
+                            Err(e) => err_response(400, &e),
+                        }
+                    }
+                }
+            };
+            let _ = fs::remove_file(&tmp_file);
+            let _ = req.respond(resp);
+        }
         (Method::Delete, p) if p.starts_with("/api/fxp/") => {
             let pack_id = url_decode(&p["/api/fxp/".len()..]);
             let roots = build_fxp_roots(ctx);
@@ -1435,6 +1693,7 @@ fn handle_request(
     }
     if path.starts_with("/api/collections/")
         || path.starts_with("/api/fxp/")
+        || path.starts_with("/api/extensions/")
         || path.starts_with("/api/mods/scripts")
     {
         handle_m16_request(req, ctx, &raw_url, path);
