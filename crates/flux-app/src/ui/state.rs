@@ -4736,7 +4736,10 @@ impl AppState {
         self.bg_cache.clear();
         self.modal_backdrop = None;
         self.save_user_prefs();
-        self.refresh_wallpaper();
+        self.active_wallpaper_key = self.active_wallpaper_spec();
+        if self.needs_static_wallpaper_now() {
+            self.load_active_wallpaper_only();
+        }
         self.wallpaper_label()
     }
 
@@ -4808,7 +4811,11 @@ impl AppState {
         self.theme_idx = self.theme_idx.min(self.themes.len().saturating_sub(1));
         self.fonts = discover_fonts(&self.fonts_dir);
         self.apply_theme_assets(canvas);
-        self.refresh_wallpaper();
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        self.active_wallpaper_key = self.active_wallpaper_spec();
+        if self.needs_static_wallpaper_now() {
+            self.load_active_wallpaper_only();
+        }
         super::hwctrl::apply_backlight_pct(self.user_prefs.effective_brightness_pct());
         super::hwctrl::apply_perf_profile_for_context(
             self.user_prefs.perf_profile,
