@@ -3960,7 +3960,8 @@ impl AppState {
         let rom_key = removed.row.game.rom_path.to_string_lossy().to_string();
         if let Some(entry) = self.play_stats.entries.get_mut(&rom_key) {
             entry.last_played_unix = 0;
-            self.invalidate_browse_cache();
+            self.browse_cache_epoch = self.browse_cache_epoch.wrapping_add(1);
+            self.browse_cache.borrow_mut().take();
         }
         if let Some(ref p) = self.play_stats_path {
             let _ = self.play_stats.save(p);
