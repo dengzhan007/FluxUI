@@ -435,13 +435,26 @@
         ? '<span class="badge overlay">核心</span>'
         : '<span class="badge">扩展</span>';
       const instBadge = installed ? ' <span class="badge ok">已安装</span>' : '';
+      const displayTitle = a.title || a.name;
+      const plats = Array.isArray(a.platforms) ? a.platforms : [];
+      const platBadges = plats.length
+        ? ' ' + plats.slice(0, 6).map(p => `<span class="badge" style="font-size:10.5px;padding:1px 6px">${esc(p.toUpperCase())}</span>`).join(' ')
+          + (plats.length > 6 ? ` <span class="badge" style="font-size:10.5px;padding:1px 6px">+${plats.length - 6}</span>` : '')
+        : '';
+      const descHtml = a.desc
+        ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;line-height:1.45">${esc(a.desc)}</div>`
+        : '';
+      const fileHtml = a.title && a.title !== a.name
+        ? `<div style="font-size:11px;color:var(--text-subtle);font-family:var(--font-mono);margin-top:2px">${esc(a.name)}</div>`
+        : '';
+      const sizeText = a.size > 0 ? esc(fmtBytes(a.size)) : '--';
       return `<tr>
         <td style="width:32px;text-align:center"><input type="checkbox" class="ext-repo-chk" data-idx="${idx}" onchange="updateRepoSelectionSummary()"></td>
-        <td><strong>${esc(a.name)}</strong>${instBadge}</td>
-        <td>${kindBadge}</td>
-        <td><span class="badge">${esc(a.tag)}</span></td>
-        <td style="font-size:12px;color:var(--text-subtle)">${esc(fmtBytes(a.size))}</td>
-        <td><button type="button" class="btn-sm ${installed ? '' : 'btn-primary'}" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>${installed ? '重装/更新' : '安装'}</button></td>
+        <td><div><strong>${esc(displayTitle)}</strong>${instBadge}${platBadges}</div>${descHtml}${fileHtml}</td>
+        <td style="white-space:nowrap">${kindBadge}</td>
+        <td style="white-space:nowrap"><span class="badge">${esc(a.tag)}</span></td>
+        <td style="font-size:12px;color:var(--text-subtle);white-space:nowrap">${sizeText}</td>
+        <td style="white-space:nowrap"><button type="button" class="btn-sm ${installed ? '' : 'btn-primary'}" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>${installed ? '重装/更新' : '安装'}</button></td>
       </tr>`;
     }).join('');
     box.innerHTML = `
@@ -457,7 +470,7 @@
       </div>
       <div class="prog-wrap" id="ext-repo-prog-wrap"><div class="prog-bar" id="ext-repo-prog"></div></div>
       <div id="ext-repo-batch-status" style="font-size:12px;color:var(--text-muted);margin:6px 0 8px"></div>
-      <div style="overflow-x:auto"><table><thead><tr><th style="width:32px;text-align:center">选</th><th>扩展文件</th><th>类型</th><th>版本</th><th>大小</th><th>操作</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+      <div style="overflow-x:auto"><table><thead><tr><th style="width:32px;text-align:center">选</th><th>核心 / 扩展与简介</th><th>类型</th><th>版本</th><th>大小</th><th>操作</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
     `;
     updateRepoSelectionSummary();
   }
@@ -530,7 +543,7 @@
       const dedupeKey = name.toLowerCase().replace(/-v\d+\.\d+\.\d+/, '');
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
-      assets.push({ tag: a.tag || 'release', name, title: a.title || '', desc: a.desc || '', size: a.size || 0, url: a.url || '' });
+      assets.push({ tag: a.tag || 'release', name, title: a.title || '', desc: a.desc || '', platforms: Array.isArray(a.platforms) ? a.platforms : [], size: a.size || 0, url: a.url || '' });
     }
     // Sort cores first, then alphabetically
     assets.sort((a, b) => {
