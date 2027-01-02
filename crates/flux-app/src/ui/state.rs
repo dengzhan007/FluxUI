@@ -16,8 +16,8 @@ use crate::canvas::{
 };
 use flux_core::{
     GameEntry, PlayStatsStore, PlatformCatalog, PlatformCategory, PlatformDef, PlatformLibrary,
-    default_play_stats_path, find_platform_dir, game_rel_dir, match_score, now_unix_secs,
-    scan_library,
+    default_play_stats_path, find_platform_dir, game_rel_dir, load_library_cache, match_score,
+    now_unix_secs, save_library_cache, scan_library,
 };
 use flux_led::{LedClient, nearest_led_color};
 use flux_mod::{
@@ -1115,6 +1115,19 @@ pub struct DeferredBootInitResult {
     pub usb_otg_mode: UsbOtgMode,
     pub wallpapers: Vec<PathBuf>,
     pub fonts: Option<Vec<PathBuf>>,
+    pub refreshed_libraries: Option<Vec<PlatformLibrary>>,
+}
+
+fn default_library_cache_path(games_dir: &Path) -> PathBuf {
+    if let Some(dir) = std::env::var_os("FLUXUI_INSTANCE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("library_cache.json");
+        }
+    }
+    games_dir
+        .parent()
+        .map(|p| p.join(".fluxui/library_cache.json"))
+        .unwrap_or_else(|| PathBuf::from("/mnt/sdcard/.fluxui/library_cache.json"))
 }
 
 pub struct AppState {
@@ -1387,7 +1400,9 @@ impl AppState {
         let t_all = Instant::now();
 
         let t0 = Instant::now();
-        let mut libraries = scan_library(&catalog, &games_dir);
+        let cache_path = default_library_cache_path(&games_dir);
+        let mut libraries = load_library_cache(&cache_path, &games_dir)
+            .unwrap_or_else(|| scan_library(&catalog, &games_dir));
         let scan_ms = t0.elapsed().as_millis() as u64;
 
         let t0 = Instant::now();
@@ -1607,7 +1622,10 @@ impl AppState {
         }
         self.deferred_boot_init_done = true;
 
+        let catalog = self.catalog.clone();
+        let games_dir = self.games_dir.clone();
         let libraries = self.libraries.clone();
+        let cache_path = default_library_cache_path(&self.games_dir);
         let wallpapers_dir = self.wallpapers_dir.clone();
         let fonts_dir = self.fonts_dir.clone();
         let need_fonts = self.fonts.is_empty();
@@ -1616,10 +1634,16 @@ impl AppState {
         let _ = std::thread::Builder::new()
             .name("fluxui-deferred-init".to_string())
             .spawn(move || {
+                let fresh_libraries = scan_library(&catalog, &games_dir);
+                let changed = fresh_libraries != libraries;
+                if changed || !cache_path.is_file() {
+                    save_library_cache(&cache_path, &games_dir, &fresh_libraries);
+                }
+                let effective_libs = if changed { &fresh_libraries } else { &libraries };
                 ensure_platform_media_dirs(
                     &flux_libretro::default_cheats_dir(),
                     &super::ingame::default_bezels_dir(),
-                    &libraries,
+                    effective_libs,
                 );
                 let pkg_dir = std::env::var("FLUXOS_PACKAGE_DIR")
                     .map(PathBuf::from)
@@ -1646,6 +1670,7 @@ impl AppState {
                     usb_otg_mode,
                     wallpapers,
                     fonts,
+                    refreshed_libraries: changed.then_some(fresh_libraries),
                 });
             });
 
@@ -1667,6 +1692,41 @@ impl AppState {
         if let Some(fonts) = res.fonts {
             if self.fonts.is_empty() {
                 self.fonts = fonts;
+            }
+        }
+        if let Some(fresh) = res.refreshed_libraries {
+            let prev_plat_id = self
+                .libraries
+                .get(self.platform_idx)
+                .map(|l| l.platform.id.clone());
+            let prev_game_id = self
+                .libraries
+                .get(self.platform_idx)
+                .and_then(|l| l.games.get(self.game_idx))
+                .map(|g| g.id.clone());
+            self.libraries = fresh;
+            if let Some(pid) = prev_plat_id {
+                if let Some(p_idx) = self.libraries.iter().position(|l| l.platform.id == pid) {
+                    self.platform_idx = p_idx;
+                    if let Some(gid) = prev_game_id {
+                        if let Some(g_idx) =
+                            self.libraries[p_idx].games.iter().position(|g| g.id == gid)
+                        {
+                            self.game_idx = g_idx;
+                        }
+                    }
+                }
+            }
+            if self.platform_idx >= self.libraries.len() {
+                self.platform_idx = 0;
+            }
+            let cur_len = self
+                .libraries
+                .get(self.platform_idx)
+                .map(|l| l.games.len())
+                .unwrap_or(0);
+            if self.game_idx >= cur_len {
+                self.game_idx = 0;
             }
         }
     }
