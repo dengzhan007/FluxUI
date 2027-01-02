@@ -978,6 +978,94 @@ pub fn validate_aisupd_tar(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Inspect an uploaded `.zip` archive for a bundled `.aisupd` system update
+/// (such as GitHub Actions `fluxos-pocket-ais-update-*.zip` artifacts). If one
+/// is found, stream-extract and validate it directly onto `sd_root`.
+pub fn try_extract_aisupd_from_zip(
+    zip_path: &Path,
+    sd_root: &Path,
+    nanos: u128,
+) -> Result<Option<(String, PathBuf, u64)>, String> {
+    let file = File::open(zip_path).map_err(|e| format!("open ota zip failed: {e}"))?;
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return Ok(None);
+    };
+
+    let mut found: Option<(usize, String)> = None;
+    for i in 0..archive.len().min(MAX_OTA_ENTRIES) {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry error: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(rel) = sanitize_zip_rel_path(entry.name()) else {
+            continue;
+        };
+        if rel.components().next() == Some(Component::Normal("__MACOSX".as_ref())) {
+            continue;
+        }
+        let Some(base) = rel.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if base.starts_with("._") || !base.to_ascii_lowercase().ends_with(".aisupd") {
+            continue;
+        }
+        if is_zip_symlink(&entry) {
+            return Err(format!("symlink in ota zip blocked: {}", entry.name()));
+        }
+        found = Some((i, base.to_string()));
+        break;
+    }
+
+    let Some((idx, raw_base)) = found else {
+        return Ok(None);
+    };
+
+    if !sd_root.is_dir() {
+        return Err("未检测到可写的 TF 卡根目录".to_string());
+    }
+
+    let safe_name = sanitize_plain_filename(&raw_base)
+        .filter(|n| n.to_ascii_lowercase().ends_with(".aisupd"))
+        .unwrap_or_else(|| "fluxos-update.aisupd".to_string());
+    let tmp_path = sd_root.join(format!(".{safe_name}.{nanos}.tmp"));
+    let dest_path = sd_root.join(&safe_name);
+
+    let extract_res = (|| -> Result<u64, String> {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("zip entry error: {e}"))?;
+        if entry.size() > MAX_OTA_ZIP_BYTES {
+            return Err("OTA package exceeds 512 MiB limit".to_string());
+        }
+        let out_file =
+            File::create(&tmp_path).map_err(|e| format!("create tmp aisupd failed: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        let mut limited = (&mut entry).take(MAX_OTA_ZIP_BYTES + 1);
+        let written = std::io::copy(&mut limited, &mut writer)
+            .map_err(|e| format!("extract .aisupd from zip failed: {e}"))?;
+        writer.flush().map_err(|e| format!("flush failed: {e}"))?;
+        if written == 0 {
+            return Err("压缩包内的 .aisupd 文件为空".to_string());
+        }
+        if written > MAX_OTA_ZIP_BYTES {
+            return Err("OTA package exceeds 512 MiB limit".to_string());
+        }
+        validate_aisupd_tar(&tmp_path)?;
+        fs::rename(&tmp_path, &dest_path).map_err(|e| format!("commit .aisupd failed: {e}"))?;
+        Ok(written)
+    })();
+
+    match extract_res {
+        Ok(written) => Ok(Some((safe_name, dest_path, written))),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
 /// Schedule a clean system reboot after 400ms so `baseos-update` can apply a staged `.aisupd`.
 pub fn schedule_system_reboot() {
     std::thread::spawn(|| {
@@ -1641,16 +1729,23 @@ pub(crate) fn handle_ops_request(
                 let _ = fs::remove_file(&tmp_path);
                 out
             } else {
-                let Some(pkg_dir) = resolve_package_dir() else {
+                let sd_root = resolve_storage_target_dir(ctx);
+                let pkg_dir = resolve_package_dir();
+                // Stage uploaded ZIP on the TF card storage partition (`/mnt/sdcard`)
+                // instead of `pkg_dir` (`/opt/fluxui` on the 256 MiB rootfs) or `/tmp`
+                // tmpfs so 130+ MiB GitHub Actions `.zip` archives never hit ENOSPC.
+                let stage_dir = if sd_root.is_dir() {
+                    sd_root.clone()
+                } else if let Some(ref pkg) = pkg_dir {
+                    pkg.clone()
+                } else {
                     let _ = req.respond(err_resp(
                         400,
-                        "未检测到可写的 FluxOS 安装目录（FLUXOS_PACKAGE_DIR / bin/fluxui）",
+                        "未检测到可写的 TF 卡根目录或 FluxOS 安装目录",
                     ));
                     return;
                 };
-                // Stage uploaded ZIP on TF card inside `pkg_dir` instead of `/tmp` tmpfs
-                // so 130+ MiB packages never exhaust RAM on 2 GB devices.
-                let tmp_zip = pkg_dir.join(format!(".ota_upload_{nanos}.zip"));
+                let tmp_zip = stage_dir.join(format!(".ota_upload_{nanos}.zip"));
                 let write_res = (|| -> Result<u64, String> {
                     let file = File::create(&tmp_zip)
                         .map_err(|e| format!("create tmp ota zip failed: {e}"))?;
@@ -1665,18 +1760,37 @@ pub(crate) fn handle_ops_request(
                     Ok(written)
                 })();
                 let out = match write_res {
-                    Ok(_) => match apply_ota_zip(&tmp_zip, &pkg_dir) {
-                        Ok(res) => json_resp(
+                    Ok(_) => match try_extract_aisupd_from_zip(&tmp_zip, &sd_root, nanos) {
+                        Ok(Some((safe_name, dest_path, written))) => json_resp(
                             200,
                             json!({
                                 "ok": true,
-                                "kind": "fluxui_zip",
-                                "files_updated": res.files_updated,
-                                "binary_arch": res.binary_arch,
-                                "backed_up": res.backed_up,
-                                "package_dir": res.package_dir,
+                                "kind": "aisupd",
+                                "filename": safe_name,
+                                "dest_path": dest_path.to_string_lossy(),
+                                "size_bytes": written,
                             }),
                         ),
+                        Ok(None) => match pkg_dir {
+                            Some(pkg_dir) => match apply_ota_zip(&tmp_zip, &pkg_dir) {
+                                Ok(res) => json_resp(
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "kind": "fluxui_zip",
+                                        "files_updated": res.files_updated,
+                                        "binary_arch": res.binary_arch,
+                                        "backed_up": res.backed_up,
+                                        "package_dir": res.package_dir,
+                                    }),
+                                ),
+                                Err(e) => err_resp(400, &e),
+                            },
+                            None => err_resp(
+                                400,
+                                "未检测到可写的 FluxOS 安装目录（FLUXOS_PACKAGE_DIR / bin/fluxui）",
+                            ),
+                        },
                         Err(e) => err_resp(400, &e),
                     },
                     Err(e) => err_resp(400, &e),
@@ -2911,6 +3025,69 @@ mod tests {
         let not_tar = root.join("garbage.aisupd");
         fs::write(&not_tar, vec![0x42u8; 1024]).unwrap();
         assert!(validate_aisupd_tar(&not_tar).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_wrapped_aisupd_auto_extracts_and_validates() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_ops_zip_aisupd_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sd_root = root.join("sdcard");
+        fs::create_dir_all(&sd_root).unwrap();
+
+        let valid_tar = make_ustar_bytes(&[
+            ("manifest", b"version=0.1.0\n"),
+            ("rootfs.ext4", b"payload"),
+        ]);
+        let good_zip = root.join("fluxos-pocket-ais-update-789.zip");
+        {
+            let f = File::create(&good_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("SHA256SUMS", opts).unwrap();
+            zw.write_all(b"deadbeef  fluxos-pocket-ais.aisupd\n")
+                .unwrap();
+            zw.start_file("fluxos-pocket-ais.aisupd", opts).unwrap();
+            zw.write_all(&valid_tar).unwrap();
+            zw.finish().unwrap();
+        }
+        let extracted = try_extract_aisupd_from_zip(&good_zip, &sd_root, 12345)
+            .unwrap()
+            .expect("should detect bundled .aisupd");
+        assert_eq!(extracted.0, "fluxos-pocket-ais.aisupd");
+        assert_eq!(extracted.1, sd_root.join("fluxos-pocket-ais.aisupd"));
+        assert_eq!(extracted.2, valid_tar.len() as u64);
+        assert!(validate_aisupd_tar(&extracted.1).is_ok());
+
+        let fluxui_zip = root.join("fluxui-pocket-ais.zip");
+        {
+            let f = File::create(&fluxui_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("fluxui/bin/fluxui", opts).unwrap();
+            zw.write_all(b"\x7FELF").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(try_extract_aisupd_from_zip(&fluxui_zip, &sd_root, 12346)
+            .unwrap()
+            .is_none());
+
+        let bad_zip = root.join("bad-aisupd.zip");
+        {
+            let f = File::create(&bad_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("broken.aisupd", opts).unwrap();
+            zw.write_all(&make_ustar_bytes(&[("rootfs.ext4", b"no-manifest")]))
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(try_extract_aisupd_from_zip(&bad_zip, &sd_root, 12347).is_err());
+        assert!(!sd_root.join("broken.aisupd").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
