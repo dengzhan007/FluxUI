@@ -1,0 +1,614 @@
+<style>
+.bios-scan-summary{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.bios-alert-banner{margin-top:12px;padding:12px 14px;border-radius:var(--radius-md);border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.09);font-size:12.5px}
+.bios-alert-banner.req{border-color:rgba(239,68,68,0.48);background:rgba(239,68,68,0.09)}
+.bios-alert-banner h4{font-size:13px;font-weight:700;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.bios-alert-list{display:flex;flex-direction:column;gap:4px;margin:6px 0 8px}
+.bios-alert-item{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:4px 0;border-top:1px dashed var(--hairline);font-size:12px}
+.ext-batch-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px;padding:10px 12px;border-radius:var(--radius-sm);background:var(--card);border:1px solid var(--hairline)}
+.ext-batch-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.ext-repo-chk{width:15px;height:15px;cursor:pointer;vertical-align:middle}
+</style>
+<script>
+(function initBiosScanAndBatchCoreInstall(){
+  if (window.__fluxBiosScanBatchInit) return;
+  window.__fluxBiosScanBatchInit = true;
+
+  // ---------- 1. BIOS Management: Missing BIOS Scanner (Built-in + Extension Cores) & Unified Upload ----------
+  function mountBiosScanAndUnifiedUpload() {
+    const sub = document.getElementById('sub-lib-bios');
+    if (!sub || document.getElementById('bios-scan-card')) return;
+
+    // Insert Missing BIOS Scan card right after the first card (Boot Anim toggle) or at top.
+    const scanCard = document.createElement('div');
+    scanCard.className = 'card';
+    scanCard.id = 'bios-scan-card';
+    scanCard.innerHTML = `
+      <h2>
+        缺失 BIOS 扫描（内置核心 + 扩展核心）
+        <span class="row" style="gap:6px">
+          <span class="badge" id="bios-scan-core-badge">未扫描</span>
+          <button type="button" class="btn-sm btn-primary" id="bios-scan-btn" onclick="scanMissingBios(true)">扫描当前缺失 BIOS</button>
+        </span>
+      </h2>
+      <div class="card-sub" style="margin-bottom:10px">
+        同时扫描 <strong>eMMC 内置核心</strong> 与 <strong>TF 卡扩展安装核心（.fxp / Cores/*.so / Mod）</strong>，汇总缺失或异常的 BIOS 文件；请在下方统一上传入口批量上传，系统会自动按文件名归类到对应子目录。
+      </div>
+      <div class="bios-scan-summary" id="bios-scan-summary"></div>
+      <div id="bios-scan-result" style="font-size:12.5px;color:var(--text-muted)">正在扫描已安装核心所需的 BIOS...</div>
+    `;
+    const firstCard = sub.querySelector('.card');
+    if (firstCard && firstCard.nextSibling) {
+      sub.insertBefore(scanCard, firstCard.nextSibling);
+    } else {
+      sub.prepend(scanCard);
+    }
+
+    // Enhance existing BIOS upload card into the single unified upload entry with auto-routing + dropzone.
+    const subdirSel = document.getElementById('bios-upload-subdir');
+    if (subdirSel && !subdirSel.querySelector('option[value="auto"]')) {
+      const autoOpt = document.createElement('option');
+      autoOpt.value = 'auto';
+      autoOpt.textContent = '自动归类（推荐：dc/ · neocd/ · PPSSPP/ 等自动匹配目录）';
+      subdirSel.insertBefore(autoOpt, subdirSel.firstChild);
+      const extraDirs = [
+        ['neocd', 'neocd/ (Neo Geo CD)'],
+        ['PPSSPP', 'PPSSPP/ (PPSSPP libretro 资源)'],
+      ];
+      for (const [val, txt] of extraDirs) {
+        if (!subdirSel.querySelector(`option[value="${val}"]`)) {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = txt;
+          subdirSel.appendChild(opt);
+        }
+      }
+      subdirSel.value = 'auto';
+    }
+
+    const uploadStatus = document.getElementById('bios-upload-status');
+    const uploadCard = uploadStatus ? uploadStatus.closest('.card') : null;
+    if (uploadCard && !document.getElementById('bios-unified-drop')) {
+      const h2 = uploadCard.querySelector('h2');
+      if (h2) {
+        h2.textContent = '统一 BIOS 上传入口（支持多选 / 拖拽 · 自动归类目录）';
+      }
+      const dz = document.createElement('div');
+      dz.className = 'dropzone';
+      dz.id = 'bios-unified-drop';
+      dz.innerHTML = '将任意一个或多个 BIOS 文件拖拽到此处，或点击上方选择文件（默认自动归类到 <code>BIOS/</code> 根目录或 <code>dc/</code>、<code>neocd/</code>、<code>PPSSPP/</code> 等对应子目录）';
+      dz.onclick = () => {
+        const inp = document.getElementById('bios-upload-files');
+        if (inp) inp.click();
+      };
+      dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
+      dz.ondragleave = () => dz.classList.remove('drag');
+      dz.ondrop = (e) => {
+        e.preventDefault();
+        dz.classList.remove('drag');
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          uploadBiosFilesUnified(e.dataTransfer.files);
+        }
+      };
+      uploadCard.insertBefore(dz, uploadStatus);
+    }
+  }
+
+  async function scanMissingBios(showToast) {
+    const btn = document.getElementById('bios-scan-btn');
+    const coreBadge = document.getElementById('bios-scan-core-badge');
+    const sumBox = document.getElementById('bios-scan-summary');
+    const resBox = document.getElementById('bios-scan-result');
+    if (!resBox) return;
+    if (btn) { btn.disabled = true; btn.textContent = '扫描中...'; }
+    try {
+      const data = await api('/api/bios/scan');
+      const total = data.scanned_cores_total || 0;
+      const bi = data.builtin_cores_count || 0;
+      const ext = data.extension_cores_count || 0;
+      const reqMiss = data.required_missing_count || 0;
+      const optMiss = data.optional_missing_count || 0;
+      const inv = data.invalid_count || 0;
+      const items = Array.isArray(data.missing_items) ? data.missing_items : [];
+
+      if (coreBadge) {
+        coreBadge.textContent = `已扫描 ${total} 个核心（内置 ${bi} · 扩展 ${ext}）`;
+        coreBadge.className = 'badge overlay';
+      }
+      if (sumBox) {
+        const pills = [];
+        if (inv > 0) pills.push(`<span class="badge err">文件异常 ${inv}</span>`);
+        if (reqMiss > 0) pills.push(`<span class="badge err">缺失必需 ${reqMiss}</span>`);
+        if (optMiss > 0) pills.push(`<span class="badge warn">缺失可选 ${optMiss}</span>`);
+        if (!items.length) pills.push('<span class="badge ok">全部已扫描核心 BIOS 就绪 ✓</span>');
+        sumBox.innerHTML = pills.join('');
+      }
+
+      if (!items.length) {
+        resBox.innerHTML = `<div style="color:var(--ok)">当前已扫描的 ${total} 个核心（内置 ${bi} · 扩展 ${ext}）均未发现缺失或异常的 BIOS 文件。</div>`;
+      } else {
+        const rowsHtml = items.map(it => {
+          const isBad = it.state === 'empty' || it.state === 'invalid_size';
+          const levelBadge = isBad
+            ? `<span class="badge err">${it.state === 'empty' ? '空文件' : '大小不符'}</span>`
+            : (it.required ? '<span class="badge err">必需</span>' : '<span class="badge warn">可选</span>');
+          const names = (it.accepted_filenames || []).slice(0, 3).map(n => `<code>${esc(n)}</code>`).join(' / ');
+          const moreCount = (it.accepted_filenames || []).length - 3;
+          const coresHtml = (it.cores || []).map(c => {
+            const cls = c.source === 'extension' ? 'badge overlay' : 'badge';
+            return `<span class="${cls}" title="${esc(c.core_so)}">${esc(c.core_name)} · ${esc(c.source_label)}</span>`;
+          }).join(' ');
+          return `<tr>
+            <td><strong>${esc(it.platform_name)}</strong><div style="font-size:11px;color:var(--text-muted)">${esc(it.label)}</div></td>
+            <td>${levelBadge}</td>
+            <td style="font-size:12px">${names}${moreCount > 0 ? ` <span style="color:var(--text-muted)">等 ${moreCount + 3} 选 1</span>` : ''}</td>
+            <td><div class="row" style="gap:4px">${coresHtml}</div></td>
+          </tr>`;
+        }).join('');
+        resBox.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>平台 / BIOS</th><th>状态</th><th>所需文件（放入 BIOS 目录）</th><th>关联核心（内置 / 扩展）</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+      }
+      if (showToast) {
+        toast(items.length
+          ? `BIOS 扫描完成：缺失必需 ${reqMiss}，异常 ${inv}，可选 ${optMiss}`
+          : 'BIOS 扫描完成：所有已安装核心 BIOS 均已就绪');
+      }
+    } catch (e) {
+      resBox.innerHTML = `<div style="color:var(--danger)">扫描失败：${esc(e.message)}</div>`;
+      if (showToast) toast('BIOS 扫描失败: ' + e.message);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '扫描当前缺失 BIOS'; }
+    }
+  }
+  window.scanMissingBios = scanMissingBios;
+
+  async function uploadBiosFilesUnified(explicitFiles) {
+    const inp = document.getElementById('bios-upload-files');
+    const sub = document.getElementById('bios-upload-subdir')?.value ?? 'auto';
+    const st = document.getElementById('bios-upload-status');
+    const list = Array.from(explicitFiles || inp?.files || []);
+    if (!list.length) { toast('请先选择至少一个 BIOS 文件'); return; }
+    let ok = 0, fail = 0;
+    const routedNotes = [];
+    for (const f of list) {
+      if (st) st.textContent = `正在上传 ${f.name}...`;
+      try {
+        const headers = { 'X-Filename': f.name };
+        if (sub) headers['X-Subdir'] = sub;
+        const res = await fetch('/api/bios/upload', { method: 'POST', headers, body: f });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) throw new Error(data.error || res.statusText);
+        ok++;
+        if (data.rel_path) {
+          routedNotes.push(data.auto_routed ? `${f.name} → ${data.rel_path}（自动归类）` : data.rel_path);
+        }
+      } catch (e) {
+        fail++;
+        toast(`${f.name} 上传失败: ${e.message}`);
+      }
+    }
+    if (inp) inp.value = '';
+    if (st) {
+      const detail = routedNotes.length ? ` · ${routedNotes.slice(0, 4).join('，')}${routedNotes.length > 4 ? ` 等 ${routedNotes.length} 个` : ''}` : '';
+      st.textContent = `上传完成：成功 ${ok}，失败 ${fail}${detail}`;
+    }
+    toast(`BIOS 上传完成 (+${ok})`);
+    if (typeof window.loadBiosStatus === 'function') await window.loadBiosStatus();
+    await scanMissingBios(false);
+  }
+  window.uploadBiosFiles = () => uploadBiosFilesUnified(null);
+
+  const origLoadBiosStatus = window.loadBiosStatus;
+  if (typeof origLoadBiosStatus === 'function') {
+    window.loadBiosStatus = async function() {
+      mountBiosScanAndUnifiedUpload();
+      await origLoadBiosStatus();
+      await scanMissingBios(false);
+    };
+  }
+
+  // ---------- 2. Core Install Missing BIOS Alert Banner ----------
+  function dedupeMissingBios(items) {
+    const map = new Map();
+    for (const it of (items || [])) {
+      if (!it || !it.platform_id || !it.entry_id) continue;
+      const key = `${it.platform_id}::${it.entry_id}`;
+      if (!map.has(key)) {
+        map.set(key, Object.assign({}, it, { cores: Array.isArray(it.cores) ? [...it.cores] : [] }));
+      } else {
+        const prev = map.get(key);
+        for (const c of (it.cores || [])) {
+          if (!prev.cores.some(x => x.core_so === c.core_so)) prev.cores.push(c);
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => (b.required ? 1 : 0) - (a.required ? 1 : 0));
+  }
+
+  function showCoreInstallBiosAlert(missingItems, biosDir, targetContainerId) {
+    const items = dedupeMissingBios(missingItems);
+    const id = targetContainerId || 'ext-bios-alert';
+    let box = document.getElementById(id);
+    if (!box) {
+      const anchor = id === 'core-bios-alert'
+        ? document.getElementById('core-batch-summary')
+        : document.getElementById('ext-url-status');
+      if (!anchor || !anchor.parentNode) return;
+      box = document.createElement('div');
+      box.id = id;
+      anchor.parentNode.insertBefore(box, anchor.nextSibling);
+    }
+    if (!items.length) {
+      box.innerHTML = '';
+      box.style.display = 'none';
+      return;
+    }
+    const reqCount = items.filter(i => i.required).length;
+    const optCount = items.length - reqCount;
+    box.style.display = 'block';
+    box.className = 'bios-alert-banner' + (reqCount > 0 ? ' req' : '');
+    const listHtml = items.map(it => {
+      const tag = it.required ? '<span class="badge err">必需</span>' : '<span class="badge warn">可选</span>';
+      const files = (it.accepted_filenames || []).slice(0, 3).map(f => `<code>${esc(f)}</code>`).join(' / ');
+      const cores = (it.cores || []).map(c => c.core_name || c.core_so).join(', ');
+      return `<div class="bios-alert-item"><span>${tag} <strong>${esc(it.platform_name)}</strong>：${files}</span><span style="color:var(--text-muted)">${esc(cores || it.label)}</span></div>`;
+    }).join('');
+    box.innerHTML = `
+      <h4>
+        <span>⚠ 新安装的核心缺少 BIOS 文件（必需 ${reqCount} · 可选 ${optCount}）</span>
+        <span class="row" style="gap:6px">
+          <button type="button" class="btn-sm btn-primary" onclick="switchSection('library','sub-lib-bios')">前往 BIOS 管理统一上传 →</button>
+          <button type="button" class="btn-sm" onclick="document.getElementById('${id}').style.display='none'">关闭提示</button>
+        </span>
+      </h4>
+      <div style="font-size:12px;color:var(--text-subtle)">目标 BIOS 目录：<code>${esc(biosDir || '/mnt/sdcard/Bios')}</code>（上传时选择「自动归类」即可自动放入对应子目录）</div>
+      <div class="bios-alert-list">${listHtml}</div>
+    `;
+  }
+  window.showCoreInstallBiosAlert = showCoreInstallBiosAlert;
+
+  // ---------- 3. Official Extension Repo: One-Click Install All + Manual Checkbox Batch Install ----------
+  let gRepoAssets = [];
+  let gRepoBatchRunning = false;
+  let gRepoBatchCancel = false;
+
+  function isCoreRepoAsset(asset) {
+    const n = String(asset?.name || '').toLowerCase();
+    return n.endsWith('.fxp') && n.includes('-core-');
+  }
+
+  function isRepoAssetInstalled(asset) {
+    const name = String(asset?.name || '').toLowerCase();
+    const installed = Array.isArray(window.gUnifiedExtensions) ? window.gUnifiedExtensions : (typeof gUnifiedExtensions !== 'undefined' ? gUnifiedExtensions : []);
+    for (const it of installed) {
+      if (it.source !== 'fxp') continue;
+      const id = String(it.id || '').toLowerCase();
+      if (id && name.includes(id)) return true;
+    }
+    return false;
+  }
+
+  function updateRepoSelectionSummary() {
+    const chks = [...document.querySelectorAll('#ext-repo-list input.ext-repo-chk')];
+    const selected = chks.filter(c => c.checked).length;
+    const btnSel = document.getElementById('ext-repo-install-sel-btn');
+    if (btnSel) {
+      btnSel.textContent = `批量安装已选 (${selected})`;
+      btnSel.disabled = gRepoBatchRunning || selected === 0;
+    }
+    const uninstalledCores = gRepoAssets.filter(a => isCoreRepoAsset(a) && !isRepoAssetInstalled(a)).length;
+    const btnAll = document.getElementById('ext-repo-install-all-btn');
+    if (btnAll) {
+      btnAll.textContent = uninstalledCores > 0
+        ? `一键安装全部未装核心 (${uninstalledCores})`
+        : '全部核心已安装（重新全量安装）';
+      btnAll.disabled = gRepoBatchRunning || gRepoAssets.filter(isCoreRepoAsset).length === 0;
+    }
+  }
+  window.updateRepoSelectionSummary = updateRepoSelectionSummary;
+
+  window.selectOfficialRepoCores = function(mode) {
+    const chks = [...document.querySelectorAll('#ext-repo-list input.ext-repo-chk')];
+    for (const c of chks) {
+      const idx = Number(c.dataset.idx);
+      const a = gRepoAssets[idx];
+      if (!a) continue;
+      if (mode === 'uninstalled_cores') {
+        c.checked = isCoreRepoAsset(a) && !isRepoAssetInstalled(a);
+      } else if (mode === 'all_cores') {
+        c.checked = isCoreRepoAsset(a);
+      } else {
+        c.checked = false;
+      }
+    }
+    updateRepoSelectionSummary();
+  };
+
+  async function installSingleRepoAssetViaPcOrFallback(asset, mirror) {
+    const fileName = inferFileNameFromUrl(asset.url, asset.name);
+    const route = detectExtensionRoute(fileName);
+    const { effective, mirrored } = applyGithubMirrorUrl(asset.url, mirror);
+    if (route.kind !== 'unsupported') {
+      try {
+        const dlRes = await fetch(effective, { mode: 'cors', redirect: 'follow' });
+        if (!dlRes.ok) throw new Error('HTTP ' + dlRes.status);
+        const blob = await dlRes.blob();
+        if (!blob.size) throw new Error('下载内容为空');
+        const headers = route.kind === 'so'
+          ? { 'Content-Type': 'application/octet-stream' }
+          : { 'X-Filename': encodeURIComponent(fileName) };
+        const upRes = await fetch(route.url, { method: 'POST', headers, body: blob });
+        const upData = await upRes.json().catch(() => ({}));
+        if (!upRes.ok || !upData.ok) throw new Error(upData.error || ('上传失败 HTTP ' + upRes.status));
+        return Object.assign({ via: mirrored ? '电脑代理+加速源' : '电脑网络' }, upData);
+      } catch (_pcErr) {
+        // Fallback to handheld download when browser CORS blocks direct fetch
+      }
+    }
+    const res = await api('/api/extensions/install-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: asset.url, mirror_prefix: mirror, save_mirror: true }),
+    });
+    return Object.assign({ via: res.mirror_used ? '掌机+加速源' : '掌机直连' }, res);
+  }
+
+  window.runOfficialRepoBatchInstall = async function(mode) {
+    if (gRepoBatchRunning) return;
+    let targets = [];
+    if (mode === 'all_cores') {
+      const uninstalled = gRepoAssets.filter(a => isCoreRepoAsset(a) && !isRepoAssetInstalled(a));
+      targets = uninstalled.length ? uninstalled : gRepoAssets.filter(isCoreRepoAsset);
+      if (!targets.length) { toast('官方目录中暂无核心扩展包'); return; }
+      if (!confirm(`确认通过电脑网络一键批量安装 ${targets.length} 个核心扩展包？`)) return;
+    } else {
+      const chks = [...document.querySelectorAll('#ext-repo-list input.ext-repo-chk:checked')];
+      targets = chks.map(c => gRepoAssets[Number(c.dataset.idx)]).filter(Boolean);
+      if (!targets.length) { toast('请先勾选至少一个要安装的核心或扩展包'); return; }
+    }
+
+    const mirInp = document.getElementById('ext-mirror-input');
+    const mirror = String(mirInp?.value || '').trim();
+    const wrap = document.getElementById('ext-repo-prog-wrap');
+    const bar = document.getElementById('ext-repo-prog');
+    const st = document.getElementById('ext-repo-batch-status');
+    const stopBtn = document.getElementById('ext-repo-stop-btn');
+
+    gRepoBatchRunning = true;
+    gRepoBatchCancel = false;
+    if (wrap) wrap.style.display = 'block';
+    if (bar) bar.style.width = '0%';
+    if (stopBtn) stopBtn.style.display = 'inline-flex';
+    updateRepoSelectionSummary();
+
+    let ok = 0, fail = 0, done = 0;
+    const allMissingBios = [];
+    let lastBiosDir = '';
+
+    for (const asset of targets) {
+      if (gRepoBatchCancel) {
+        if (st) st.textContent = `已停止批量安装：已完成 ${done}/${targets.length}（成功 ${ok}，失败 ${fail}）`;
+        break;
+      }
+      if (st) st.textContent = `正在安装 (${done + 1}/${targets.length})：${asset.name} ...`;
+      try {
+        const res = await installSingleRepoAssetViaPcOrFallback(asset, mirror);
+        ok++;
+        if (Array.isArray(res.missing_bios) && res.missing_bios.length) {
+          allMissingBios.push(...res.missing_bios);
+        }
+        if (res.bios_dir) lastBiosDir = res.bios_dir;
+      } catch (e) {
+        fail++;
+        toast(`${asset.name} 安装失败: ${e.message}`);
+      }
+      done++;
+      if (bar) bar.style.width = Math.round((done / targets.length) * 100) + '%';
+    }
+
+    gRepoBatchRunning = false;
+    if (stopBtn) stopBtn.style.display = 'none';
+    if (!gRepoBatchCancel && st) {
+      st.textContent = `批量安装完成：共 ${targets.length} 个，成功 ${ok}，失败 ${fail}${allMissingBios.length ? ' · 检测到缺失 BIOS，请查看下方提示' : ''}`;
+    }
+    toast(`批量安装完成：成功 ${ok}，失败 ${fail}`);
+    try {
+      await Promise.all([loadUnifiedExtensions(), refreshAll()]);
+    } catch (_) {}
+    renderOfficialRepoTable();
+    if (allMissingBios.length) {
+      showCoreInstallBiosAlert(allMissingBios, lastBiosDir, 'ext-bios-alert');
+    }
+  };
+
+  window.stopOfficialRepoBatchInstall = function() {
+    gRepoBatchCancel = true;
+    toast('将在当前扩展包安装完成后停止队列');
+  };
+
+  function renderOfficialRepoTable() {
+    const box = document.getElementById('ext-repo-list');
+    if (!box || !gRepoAssets.length) return;
+    const rowsHtml = gRepoAssets.map((a, idx) => {
+      const installed = isRepoAssetInstalled(a);
+      const isCore = isCoreRepoAsset(a);
+      const kindBadge = isCore
+        ? '<span class="badge overlay">核心</span>'
+        : '<span class="badge">扩展</span>';
+      const instBadge = installed ? ' <span class="badge ok">已安装</span>' : '';
+      return `<tr>
+        <td style="width:32px;text-align:center"><input type="checkbox" class="ext-repo-chk" data-idx="${idx}" onchange="updateRepoSelectionSummary()"></td>
+        <td><strong>${esc(a.name)}</strong>${instBadge}</td>
+        <td>${kindBadge}</td>
+        <td><span class="badge">${esc(a.tag)}</span></td>
+        <td style="font-size:12px;color:var(--text-subtle)">${esc(fmtBytes(a.size))}</td>
+        <td><button type="button" class="btn-sm ${installed ? '' : 'btn-primary'}" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>${installed ? '重装/更新' : '安装'}</button></td>
+      </tr>`;
+    }).join('');
+    box.innerHTML = `
+      <div class="ext-batch-bar">
+        <div class="ext-batch-actions">
+          <button type="button" class="btn-sm btn-primary" id="ext-repo-install-all-btn" onclick="runOfficialRepoBatchInstall('all_cores')">一键安装全部未装核心</button>
+          <button type="button" class="btn-sm" id="ext-repo-install-sel-btn" onclick="runOfficialRepoBatchInstall('selected')" disabled>批量安装已选 (0)</button>
+          <button type="button" class="btn-sm" onclick="selectOfficialRepoCores('uninstalled_cores')">全选未装核心</button>
+          <button type="button" class="btn-sm" onclick="selectOfficialRepoCores('none')">取消全选</button>
+          <button type="button" class="btn-sm btn-danger" id="ext-repo-stop-btn" style="display:none" onclick="stopOfficialRepoBatchInstall()">停止队列</button>
+        </div>
+        <div style="font-size:12px;color:var(--text-muted)">共 ${gRepoAssets.length} 个扩展包（非原厂系统可一键全装或按需勾选）</div>
+      </div>
+      <div class="prog-wrap" id="ext-repo-prog-wrap"><div class="prog-bar" id="ext-repo-prog"></div></div>
+      <div id="ext-repo-batch-status" style="font-size:12px;color:var(--text-muted);margin:6px 0 8px"></div>
+      <div style="overflow-x:auto"><table><thead><tr><th style="width:32px;text-align:center">选</th><th>扩展文件</th><th>类型</th><th>版本</th><th>大小</th><th>操作</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+    `;
+    updateRepoSelectionSummary();
+  }
+
+  // Override loadOfficialExtensionRepo with deduplicated latest-per-asset rendering + batch install controls
+  window.loadOfficialExtensionRepo = async function(force) {
+    const box = document.getElementById('ext-repo-list');
+    if (!box) return;
+    if (gRepoAssets.length && !force) {
+      renderOfficialRepoTable();
+      return;
+    }
+    box.innerHTML = '<span style="color:var(--text-muted)">正在通过电脑网络拉取官方扩展仓库目录...</span>';
+    try {
+      const r = await fetch(`https://api.github.com/repos/${OFFICIAL_FXP_REPO}/releases?per_page=8`, {
+        headers: { 'Accept': 'application/vnd.github+json' }
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const releases = await r.json();
+      const seen = new Set();
+      const assets = [];
+      for (const rel of (Array.isArray(releases) ? releases : [])) {
+        const tag = rel.tag_name || rel.name || 'release';
+        for (const a of (rel.assets || [])) {
+          const name = String(a.name || '');
+          if (!/\.(fxp|zip|so)$/i.test(name)) continue;
+          // Deduplicate by logical package stem (strip -vX.Y.Z suffix) keeping newest release first
+          const dedupeKey = name.toLowerCase().replace(/-v\d+\.\d+\.\d+/, '');
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+          assets.push({ tag, name, size: a.size || 0, url: a.browser_download_url || '' });
+        }
+      }
+      // Sort cores first, then alphabetically
+      assets.sort((a, b) => {
+        const ac = isCoreRepoAsset(a) ? 0 : 1;
+        const bc = isCoreRepoAsset(b) ? 0 : 1;
+        return ac - bc || a.name.localeCompare(b.name);
+      });
+      gRepoAssets = assets;
+      if (!assets.length) {
+        box.innerHTML = '<div style="color:var(--text-muted)">官方仓库暂未发布可下载的 .fxp 资产，可点击右上角打开 GitHub Releases 查看。</div>';
+        return;
+      }
+      renderOfficialRepoTable();
+    } catch (e) {
+      box.innerHTML = `<div style="color:var(--text-muted)">拉取官方目录失败（${esc(e.message)}）。请确认电脑网络可访问 GitHub API，或直接点击右上角「打开 GitHub Releases」复制 <code>.fxp</code> 链接粘贴至上方安装。</div>`;
+    }
+  };
+
+  // Enhance single URL install to display missing_bios banner immediately after install
+  window.installExtensionFromUrl = async function(overrideUrl, overrideName) {
+    const urlInp = document.getElementById('ext-url-input');
+    const mirInp = document.getElementById('ext-mirror-input');
+    const btn = document.getElementById('ext-url-install-btn');
+    const st = document.getElementById('ext-url-status');
+    const url = String(overrideUrl || urlInp?.value || '').trim();
+    const mirror = String(mirInp?.value || '').trim();
+    if (!url) { toast('请先输入扩展下载链接'); return; }
+    const fileName = inferFileNameFromUrl(url, overrideName);
+    if (btn) { btn.disabled = true; btn.textContent = '下载并安装中...'; }
+    if (st) st.textContent = `正在通过电脑网络拉取并安装 ${fileName}...`;
+    try {
+      const res = await installSingleRepoAssetViaPcOrFallback({ url, name: fileName }, mirror);
+      if (st) st.textContent = `安装完成（${res.via || '在线'}）：${res.name || res.id || fileName}（${res.files_installed || 1} 个文件）`;
+      if (!overrideUrl && urlInp) urlInp.value = '';
+      toast(`安装完成：${res.name || res.id || fileName}`);
+      if (Array.isArray(res.missing_bios) && res.missing_bios.length) {
+        showCoreInstallBiosAlert(res.missing_bios, res.bios_dir, 'ext-bios-alert');
+      }
+      await Promise.all([loadUnifiedExtensions(), refreshAll()]);
+      if (gRepoAssets.length) renderOfficialRepoTable();
+    } catch (e) {
+      if (st) st.textContent = '在线安装失败：' + e.message;
+      toast('安装失败: ' + e.message);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '在线下载并安装'; }
+    }
+  };
+
+  // Enhance local batch drag-and-drop install to also aggregate and prompt missing_bios
+  window.installExtensionsBatch = async function(fileList, ui) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const ids = ui || { wrap: 'ext-prog-wrap', bar: 'ext-prog', sum: 'ext-summary', qWrap: 'ext-queue', tb: 'ext-queue-tbody', inp: 'ext-file' };
+    const wrap = document.getElementById(ids.wrap), bar = document.getElementById(ids.bar), sum = document.getElementById(ids.sum), qWrap = document.getElementById(ids.qWrap), tb = document.getElementById(ids.tb), inp = document.getElementById(ids.inp);
+    if (wrap) wrap.style.display = 'block';
+    if (bar) bar.style.width = '0%';
+    if (qWrap) qWrap.style.display = 'block';
+    const rows = files.map(f => ({ file: f, route: detectExtensionRoute(f.name), state: 'wait', detail: '等待上传' }));
+    const badgeMap = { wait: '<span class="badge">等待</span>', uploading: '<span class="badge overlay">安装中</span>', ok: '<span class="badge ok">成功</span>', fail: '<span class="badge err">失败</span>' };
+    const render = () => { if (!tb) return; tb.innerHTML = rows.map(r => `<tr><td>${esc(r.file.name)}</td><td><span class="badge ${r.route.kind === 'fxp' ? 'overlay' : ''}">${esc(r.route.label)}</span></td><td>${esc(fmtBytes(r.file.size))}</td><td>${badgeMap[r.state] || ''}</td><td style="font-size:12px;color:${r.state === 'fail' ? 'var(--danger)' : 'var(--text-muted)'}">${esc(r.detail)}</td></tr>`).join(''); };
+    render();
+    let done = 0, ok = 0, fail = 0;
+    const missingBiosAll = [];
+    let lastBiosDir = '';
+    for (const row of rows) {
+      if (row.route.kind === 'unsupported') {
+        fail++; row.state = 'fail'; row.detail = '仅支持 .fxp / *_libretro.so / .zip'; done++; render(); continue;
+      }
+      row.state = 'uploading'; row.detail = '正在上传...'; render();
+      if (sum) sum.textContent = `完成 ${done} / ${rows.length} · 正在安装 ${row.file.name}...`;
+      try {
+        const res = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', row.route.url);
+          if (row.route.kind === 'so') xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          else xhr.setRequestHeader('X-Filename', encodeURIComponent(row.file.name));
+          xhr.upload.onprogress = e => { if (e.lengthComputable) { const fPct = e.loaded / e.total; if (bar) bar.style.width = Math.round(((done + fPct) / rows.length) * 100) + '%'; row.detail = `上传中 ${Math.round(fPct * 100)}%`; render(); } };
+          xhr.onload = () => { let data = null; try { data = JSON.parse(xhr.responseText); } catch (_) {} if (xhr.status >= 200 && xhr.status < 300 && data && data.ok) resolve(data); else reject(new Error((data && data.error) || xhr.responseText || xhr.statusText)); };
+          xhr.onerror = () => reject(new Error('网络错误'));
+          xhr.send(row.file);
+        });
+        ok++; row.state = 'ok';
+        if (Array.isArray(res.missing_bios) && res.missing_bios.length) {
+          missingBiosAll.push(...res.missing_bios);
+        }
+        if (res.bios_dir) lastBiosDir = res.bios_dir;
+        const biosHint = (Array.isArray(res.missing_bios) && res.missing_bios.length)
+          ? ` · ⚠ 缺 ${res.missing_bios.length} 个 BIOS`
+          : '';
+        if (row.route.kind === 'fxp') {
+          row.detail = `已安装 [${res.kind}] ${res.name || res.id} v${res.version || ''} (${res.files_installed || 0} 个文件)${biosHint}`;
+        } else if (row.route.kind === 'so') {
+          row.detail = res.kind === 'zip' ? `已安装 zip (${res.summary?.files_installed || 0} 个文件)` : `已保存 (${res.path || res.name}, arch=${res.arch})${biosHint}`;
+        } else {
+          row.detail = `已安装 [${res.kind || 'mod'}] ${res.name || row.file.name} (${res.files_installed || 0} 个文件)`;
+        }
+      } catch (e) {
+        fail++; row.state = 'fail'; row.detail = e.message || '安装失败';
+      }
+      done++;
+      if (bar) bar.style.width = Math.round((done / rows.length) * 100) + '%';
+      render();
+    }
+    if (sum) sum.textContent = `完成 ${done} / ${rows.length} · 成功 ${ok}，失败 ${fail}`;
+    if (inp) inp.value = '';
+    toast(`扩展安装完成：成功 ${ok}，失败 ${fail}`);
+    const alertId = ids.sum === 'core-batch-summary' ? 'core-bios-alert' : 'ext-bios-alert';
+    if (missingBiosAll.length) {
+      showCoreInstallBiosAlert(missingBiosAll, lastBiosDir, alertId);
+    }
+    try {
+      await Promise.all([loadUnifiedExtensions(), refreshAll()]);
+      if (gRepoAssets.length) renderOfficialRepoTable();
+    } catch (_) {}
+  };
+
+  window.addEventListener('DOMContentLoaded', () => {
+    mountBiosScanAndUnifiedUpload();
+  });
+  mountBiosScanAndUnifiedUpload();
+})();
+</script>
