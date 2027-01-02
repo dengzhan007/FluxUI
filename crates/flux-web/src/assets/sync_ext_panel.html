@@ -1,0 +1,275 @@
+<style>
+#fluxSyncExtCard{margin-top:16px}
+.se-item{border:1px solid var(--border);border-radius:10px;padding:14px;background:rgba(255,255,255,.02);margin-bottom:12px}
+.se-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.se-title{font-weight:600;font-size:15px}
+.se-badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:rgba(56,189,248,.16);color:#7dd3fc}
+.se-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:10px}
+.se-field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.se-field input,.se-field select,.se-field textarea{width:100%;box-sizing:border-box}
+.se-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.se-log{margin-top:10px;max-height:220px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px;background:rgba(0,0,0,.22)}
+.se-log-row{display:flex;gap:8px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.05)}
+.se-log-row:last-child{border-bottom:none}
+.se-act{min-width:74px;font-weight:600}
+.se-act-pull,.se-act-push{color:#4ade80}
+.se-act-would_pull,.se-act-would_push{color:#7dd3fc}
+.se-act-conflict{color:#fbbf24}
+.se-act-in_sync,.se-act-skip,.se-act-unmatched{color:var(--muted)}
+</style>
+<script>
+(function(){
+  function esc(s){
+    return String(s == null ? '' : s)
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  function mapToLines(obj){
+    if(!obj || typeof obj !== 'object') return '';
+    return Object.keys(obj).map(function(k){ return k + ' = ' + obj[k]; }).join('\n');
+  }
+
+  function linesToMap(text){
+    var out = {};
+    String(text || '').split(/\r?\n/).forEach(function(line){
+      var t = line.trim();
+      if(!t || t.startsWith('#')) return;
+      var idx = t.indexOf('=');
+      if(idx > 0){
+        var k = t.slice(0, idx).trim();
+        var v = t.slice(idx + 1).trim();
+        if(k && v) out[k] = v;
+      }
+    });
+    return out;
+  }
+
+  function mountSyncExtCard(){
+    var host = document.getElementById('sub-cloud-sync');
+    if(!host || document.getElementById('fluxSyncExtCard')) return;
+    var card = document.createElement('div');
+    card.className = 'card';
+    card.id = 'fluxSyncExtCard';
+    card.innerHTML =
+      '<div class="se-head">' +
+        '<div>' +
+          '<h3 style="margin:0 0 4px 0">同步扩展（按需安装）</h3>' +
+          '<div class="hint" style="margin:0">通过 .fxp 扩展按需接入 SaveDeck、GBAStation 等第三方电池存档同步协议，不占用基础系统空间。</div>' +
+        '</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+          '<button class="btn" id="seRefreshBtn">刷新扩展</button>' +
+          '<button class="btn btn-primary" id="seGoExtBtn">前往扩展中心安装</button>' +
+        '</div>' +
+      '</div>' +
+      '<div id="seListBody" class="hint">正在检查已安装的同步扩展...</div>';
+    host.appendChild(card);
+
+    document.getElementById('seRefreshBtn').addEventListener('click', loadSyncExtensions);
+    document.getElementById('seGoExtBtn').addEventListener('click', function(){
+      if(typeof switchSec === 'function'){ switchSec('ext'); }
+    });
+    loadSyncExtensions();
+  }
+
+  async function loadSyncExtensions(){
+    var body = document.getElementById('seListBody');
+    if(!body) return;
+    try{
+      var r = await fetch('/api/sync-ext/installed');
+      var d = await r.json();
+      var items = d.items || [];
+      var profiles = d.webdav_profiles || [];
+      if(!items.length){
+        body.innerHTML =
+          '<div class="hint" style="padding:10px 0">尚未安装任何同步扩展。点击右上角「前往扩展中心安装」，即可按需一键安装 <b>SaveDeck 电池存档桥</b> 或 <b>GBAStation 电池存档同步</b>。</div>';
+        return;
+      }
+      body.innerHTML = items.map(function(item){ return renderExtItem(item, profiles); }).join('');
+      items.forEach(function(item){ bindExtEvents(item); });
+    }catch(e){
+      body.innerHTML = '<div class="hint">加载同步扩展失败：' + esc(e.message || e) + '</div>';
+    }
+  }
+
+  function renderExtItem(item, profiles){
+    var id = item.id;
+    var c = item.config || {};
+    var formHtml = '';
+    if(item.driver === 'savedeck_webdav'){
+      var profOpts = '<option value="">手动填写独立 WebDAV</option>' +
+        profiles.map(function(p){
+          var sel = (c.profile_id === p.id) ? ' selected' : '';
+          return '<option value="' + esc(p.id) + '"' + sel + '>复用配置档：' + esc(p.name) + ' (' + esc(p.endpoint) + ')</option>';
+        }).join('');
+      formHtml =
+        '<div class="se-grid">' +
+          '<div class="se-field"><label>WebDAV 来源</label><select id="se-prof-' + esc(id) + '">' + profOpts + '</select></div>' +
+          '<div class="se-field"><label>远端 SaveDeck 目录</label><input id="se-root-' + esc(id) + '" value="' + esc(c.remote_root || 'SaveDeck') + '" placeholder="SaveDeck"></div>' +
+          '<div class="se-field"><label>独立 WebDAV 地址（未选配置档时）</label><input id="se-url-' + esc(id) + '" value="' + esc(c.webdav_url || '') + '" placeholder="https://dav.example.com/dav"></div>' +
+          '<div class="se-field"><label>用户名</label><input id="se-user-' + esc(id) + '" value="' + esc(c.username || '') + '"></div>' +
+          '<div class="se-field"><label>密码' + (c.has_password ? '（已保存，留空保持不变）' : '') + '</label><input type="password" id="se-pass-' + esc(id) + '" placeholder="' + (c.has_password ? '••••••••' : '输入密码') + '"></div>' +
+          '<div class="se-field"><label>冲突策略</label><select id="se-conf-' + esc(id) + '">' +
+            ['newest','remote','local','skip'].map(function(v){
+              var labels = {newest:'按最新修改时间',remote:'以 SaveDeck 远端为准',local:'以掌机本地为准',skip:'冲突时跳过'};
+              return '<option value="' + v + '"' + ((c.on_conflict||'newest')===v?' selected':'') + '>' + labels[v] + '</option>';
+            }).join('') +
+          '</select></div>' +
+        '</div>' +
+        '<div class="se-grid">' +
+          '<div class="se-field"><label>平台映射（每行：SaveDeck平台 = 本地平台）</label><textarea rows="2" id="se-pmap-' + esc(id) + '">' + esc(mapToLines(c.platform_map)) + '</textarea></div>' +
+          '<div class="se-field"><label>游戏别名映射（每行：GBA/中文名 = 英文Rom名）</label><textarea rows="2" id="se-alias-' + esc(id) + '">' + esc(mapToLines(c.aliases)) + '</textarea></div>' +
+        '</div>';
+    } else if(item.driver === 'gbastation_http'){
+      formHtml =
+        '<div class="se-grid">' +
+          '<div class="se-field"><label>GBAStation 局域网地址</label><input id="se-baseurl-' + esc(id) + '" value="' + esc(c.base_url || '') + '" placeholder="http://192.168.1.23:8080"></div>' +
+          '<div class="se-field"><label>首次同步策略</label><select id="se-first-' + esc(id) + '">' +
+            ['remote','local','skip'].map(function(v){
+              var labels = {remote:'优先拉取远端',local:'优先推送本地',skip:'跳过冲突'};
+              return '<option value="' + v + '"' + ((c.first_sync||'remote')===v?' selected':'') + '>' + labels[v] + '</option>';
+            }).join('') +
+          '</select></div>' +
+          '<div class="se-field"><label>双向冲突策略</label><select id="se-conf-' + esc(id) + '">' +
+            ['skip','remote','local'].map(function(v){
+              var labels = {skip:'跳过并保留本地',remote:'以 GBAStation 远端为准',local:'以掌机本地为准'};
+              return '<option value="' + v + '"' + ((c.on_conflict||'skip')===v?' selected':'') + '>' + labels[v] + '</option>';
+            }).join('') +
+          '</select></div>' +
+          '<div class="se-field"><label>覆盖前备份 & 上传后 SHA-256 校验</label><select id="se-verify-' + esc(id) + '">' +
+            '<option value="1"' + (c.verify !== false ? ' selected' : '') + '>开启（推荐）</option>' +
+            '<option value="0"' + (c.verify === false ? ' selected' : '') + '>关闭校验</option>' +
+          '</select></div>' +
+        '</div>' +
+        '<div class="se-field"><label>可选游戏映射（每行：本地存档名 = 远端ID或名称）</label><textarea rows="2" id="se-gmap-' + esc(id) + '">' + esc(mapToLines(c.games)) + '</textarea></div>';
+    }
+
+    return (
+      '<div class="se-item" data-pack="' + esc(id) + '">' +
+        '<div class="se-head">' +
+          '<div>' +
+            '<span class="se-title">' + esc(item.name) + '</span> ' +
+            '<span class="se-badge">v' + esc(item.version) + ' · ' + esc(item.driver) + '</span>' +
+            '<div class="hint" style="margin:4px 0 0 0">' + esc(item.description || '') + '</div>' +
+          '</div>' +
+        '</div>' +
+        formHtml +
+        '<div class="se-actions">' +
+          '<button class="btn" id="se-save-' + esc(id) + '">保存配置</button>' +
+          '<button class="btn" id="se-test-' + esc(id) + '">测试连接</button>' +
+          '<button class="btn" id="se-diag-' + esc(id) + '">只读诊断预演</button>' +
+          '<button class="btn btn-primary" id="se-sync-' + esc(id) + '">双向同步</button>' +
+          '<button class="btn" id="se-pull-' + esc(id) + '">仅拉取</button>' +
+          '<button class="btn" id="se-push-' + esc(id) + '">仅推送</button>' +
+          '<span class="hint" id="se-st-' + esc(id) + '" style="margin:0"></span>' +
+        '</div>' +
+        '<div class="se-log" id="se-log-' + esc(id) + '" style="display:none"></div>' +
+      '</div>'
+    );
+  }
+
+  function collectPayload(item){
+    var id = item.id;
+    if(item.driver === 'savedeck_webdav'){
+      return {
+        profile_id: document.getElementById('se-prof-' + id).value,
+        remote_root: document.getElementById('se-root-' + id).value.trim(),
+        webdav_url: document.getElementById('se-url-' + id).value.trim(),
+        username: document.getElementById('se-user-' + id).value.trim(),
+        password: document.getElementById('se-pass-' + id).value,
+        on_conflict: document.getElementById('se-conf-' + id).value,
+        platform_map: linesToMap(document.getElementById('se-pmap-' + id).value),
+        aliases: linesToMap(document.getElementById('se-alias-' + id).value),
+        backup: true,
+        match_by_name: true
+      };
+    }
+    return {
+      base_url: document.getElementById('se-baseurl-' + id).value.trim(),
+      first_sync: document.getElementById('se-first-' + id).value,
+      on_conflict: document.getElementById('se-conf-' + id).value,
+      verify: document.getElementById('se-verify-' + id).value === '1',
+      games: linesToMap(document.getElementById('se-gmap-' + id).value),
+      backup: true
+    };
+  }
+
+  function bindExtEvents(item){
+    var id = item.id;
+    var st = document.getElementById('se-st-' + id);
+    var logBox = document.getElementById('se-log-' + id);
+
+    async function saveCfg(){
+      st.textContent = '正在保存配置...';
+      var r = await fetch('/api/sync-ext/' + encodeURIComponent(id) + '/config', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(collectPayload(item))
+      });
+      var d = await r.json();
+      if(!r.ok) throw new Error(d.error || '保存失败');
+      st.textContent = '配置已保存';
+    }
+
+    document.getElementById('se-save-' + id).addEventListener('click', function(){
+      saveCfg().catch(function(e){ st.textContent = '错误：' + e.message; });
+    });
+
+    document.getElementById('se-test-' + id).addEventListener('click', async function(){
+      try{
+        await saveCfg();
+        st.textContent = '正在测试连接...';
+        var r = await fetch('/api/sync-ext/' + encodeURIComponent(id) + '/test', {method:'POST'});
+        var d = await r.json();
+        if(!r.ok) throw new Error(d.error || '连接失败');
+        st.textContent = d.message || '连接成功';
+      }catch(e){
+        st.textContent = '连接失败：' + e.message;
+      }
+    });
+
+    function runMode(mode){
+      return async function(){
+        try{
+          await saveCfg();
+          st.textContent = '正在执行 ' + mode + ' ...';
+          var r = await fetch('/api/sync-ext/' + encodeURIComponent(id) + '/run', {
+            method: 'POST',
+            headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({mode: mode})
+          });
+          var d = await r.json();
+          if(!r.ok) throw new Error(d.error || '执行失败');
+          st.textContent =
+            '完成：匹配 ' + d.matched + ' · ↑' + d.uploaded + ' · ↓' + d.downloaded +
+            ' · 备份 ' + d.backups + ' · 冲突 ' + d.conflicts +
+            (d.errors && d.errors.length ? (' · 错误 ' + d.errors.length) : '');
+          var rows = (d.items || []).map(function(it){
+            return '<div class="se-log-row">' +
+              '<span class="se-act se-act-' + esc(it.action) + '">' + esc(it.action) + '</span>' +
+              '<span>[' + esc(it.platform) + '] ' + esc(it.game) + ' — ' + esc(it.detail) + '</span>' +
+            '</div>';
+          });
+          (d.errors || []).forEach(function(err){
+            rows.push('<div class="se-log-row"><span class="se-act" style="color:#f87171">error</span><span>' + esc(err) + '</span></div>');
+          });
+          logBox.innerHTML = rows.length ? rows.join('') : '<div class="hint">无可处理项</div>';
+          logBox.style.display = 'block';
+        }catch(e){
+          st.textContent = '失败：' + e.message;
+        }
+      };
+    }
+
+    document.getElementById('se-diag-' + id).addEventListener('click', runMode('diagnose'));
+    document.getElementById('se-sync-' + id).addEventListener('click', runMode('two-way'));
+    document.getElementById('se-pull-' + id).addEventListener('click', runMode('pull'));
+    document.getElementById('se-push-' + id).addEventListener('click', runMode('push'));
+  }
+
+  if(document.readyState === 'loading'){
+    document.addEventListener('DOMContentLoaded', mountSyncExtCard);
+  } else {
+    mountSyncExtCard();
+  }
+})();
+</script>
