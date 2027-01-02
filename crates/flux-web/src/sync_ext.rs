@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_http::{Method, Request};
@@ -415,7 +417,7 @@ fn inspect_savedeck_zip(zip_path: &Path) -> Result<(SaveDeckGameMeta, String, Ve
     let mut archive = ZipArchive::new(f).map_err(|e| format!("invalid zip: {e}"))?;
 
     let meta: SaveDeckGameMeta = {
-        let mut entry = archive
+        let entry = archive
             .by_name("_savedeck/game.json")
             .map_err(|_| "缺少 _savedeck/game.json".to_string())?;
         let mut raw = Vec::new();
@@ -855,8 +857,10 @@ fn fetch_gbastation_games(agent: &ureq::Agent, base_url: &str) -> Result<Vec<Gba
         .get(&url)
         .call()
         .map_err(|e| format!("GET /api/games 失败: {e}"))?;
-    let val: Value = resp
-        .into_json()
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("读取 /api/games 响应失败: {e}"))?;
+    let val: Value = serde_json::from_str(&text)
         .map_err(|e| format!("解析 /api/games JSON 失败: {e}"))?;
     let arr = if let Some(a) = val.as_array() {
         a.as_slice()
@@ -924,8 +928,10 @@ fn fetch_gbastation_battery_entry(
         .get(&url)
         .call()
         .map_err(|e| format!("GET /api/game/{game_id}/saves 失败: {e}"))?;
-    let val: Value = resp
-        .into_json()
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("读取远端存档列表失败: {e}"))?;
+    let val: Value = serde_json::from_str(&text)
         .map_err(|e| format!("解析远端存档列表失败: {e}"))?;
     let Some(arr) = val.get("battery").and_then(|v| v.as_array()) else {
         return Ok(None);
@@ -992,18 +998,22 @@ fn upload_gbastation_battery(
         "{base}/api/game/{}/save/start",
         percent_encode_query(game_id)
     );
+    let start_payload = json!({
+        "name": upload_name,
+        "size": data.len(),
+        "type": "battery",
+        "slot": 0,
+    })
+    .to_string();
     let start_resp = agent
         .post(&start_url)
         .set("Content-Type", "application/json")
-        .send_json(json!({
-            "name": upload_name,
-            "size": data.len(),
-            "type": "battery",
-            "slot": 0,
-        }))
+        .send_string(&start_payload)
         .map_err(|e| format!("启动上传失败: {e}"))?;
-    let start_data: Value = start_resp
-        .into_json()
+    let start_text = start_resp
+        .into_string()
+        .map_err(|e| format!("读取上传 token 响应失败: {e}"))?;
+    let start_data: Value = serde_json::from_str(&start_text)
         .map_err(|e| format!("解析上传 token 失败: {e}"))?;
     let token = start_data
         .get("token")
@@ -1022,10 +1032,11 @@ fn upload_gbastation_battery(
 
     let cancel_upload = |tok: &str| {
         let cancel_url = format!("{base}/api/upload/cancel");
+        let cancel_payload = json!({ "token": tok }).to_string();
         let _ = agent
             .post(&cancel_url)
             .set("Content-Type", "application/json")
-            .send_json(json!({ "token": tok }));
+            .send_string(&cancel_payload);
     };
 
     let chunk_url = format!(
@@ -1043,10 +1054,11 @@ fn upload_gbastation_battery(
 
     // Never call cancel on finish failure: chunk already wrote target file.
     let finish_url = format!("{base}/api/upload/finish");
+    let finish_payload = json!({ "token": token }).to_string();
     let finish_resp = agent
         .post(&finish_url)
         .set("Content-Type", "application/json")
-        .send_json(json!({ "token": token }))
+        .send_string(&finish_payload)
         .map_err(|e| format!("上传完成确认失败（数据可能已写入远端）: {e}"))?;
     let _ = finish_resp.into_string();
     Ok(target_path)
