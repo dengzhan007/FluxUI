@@ -1037,10 +1037,7 @@ pub(crate) fn build_fxp_roots(ctx: &WebServerContext) -> fxp::FxpTargetRoots {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| cfg_dir.clone());
-    let bios_dir = std::env::var_os("FLUXUI_BIOS_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| sd_root.join("BIOS"));
+    let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
     let dat_dir = std::env::var_os("FLUXUI_DAT_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -1753,7 +1750,7 @@ fn handle_request(
 
     let resp = match (method, path) {
         (Method::Get, "/") => html_response(&serve_index_html()),
-        (Method::Get, "/favicon.ico") => {
+        (Method::Get | Method::Head, "/favicon.ico") => {
             const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0F172A"/><stop offset="100%" stop-color="#1E1B4B"/></linearGradient><linearGradient id="wv" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#A855F7"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#bg)"/><rect x="3.5" y="7.5" width="25" height="17" rx="4.5" fill="none" stroke="url(#wv)" stroke-width="2"/><rect x="10" y="10.5" width="12" height="11" rx="2" fill="#0B1220" stroke="#38BDF8" stroke-opacity=".45" stroke-width="1"/><path d="M11 17.5c1.8-2.8 3.6-2.8 5 0s3.2 2.8 5 0" fill="none" stroke="url(#wv)" stroke-width="1.8" stroke-linecap="round"/><path d="M6.8 14v4M5 16h3.6" stroke="#E2E8F0" stroke-width="1.5" stroke-linecap="round"/><circle cx="25.2" cy="14.7" r="1.15" fill="#38BDF8"/><circle cx="23.4" cy="17.2" r="1.15" fill="#A855F7"/></svg>"##;
             let mut r = Response::from_data(FAVICON_SVG.to_vec()).with_status_code(StatusCode(200));
             if let Ok(h) = Header::from_bytes("Content-Type", "image/svg+xml") {
