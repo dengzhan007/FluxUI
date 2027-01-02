@@ -4736,7 +4736,10 @@ impl AppState {
         self.bg_cache.clear();
         self.modal_backdrop = None;
         self.save_user_prefs();
-        self.refresh_wallpaper();
+        self.active_wallpaper_key = self.active_wallpaper_spec();
+        if self.needs_static_wallpaper_now() {
+            self.load_active_wallpaper_only();
+        }
         self.wallpaper_label()
     }
 
@@ -4808,7 +4811,11 @@ impl AppState {
         self.theme_idx = self.theme_idx.min(self.themes.len().saturating_sub(1));
         self.fonts = discover_fonts(&self.fonts_dir);
         self.apply_theme_assets(canvas);
-        self.refresh_wallpaper();
+        self.wallpapers = discover_wallpapers(&self.wallpapers_dir);
+        self.active_wallpaper_key = self.active_wallpaper_spec();
+        if self.needs_static_wallpaper_now() {
+            self.load_active_wallpaper_only();
+        }
         super::hwctrl::apply_backlight_pct(self.user_prefs.effective_brightness_pct());
         super::hwctrl::apply_perf_profile_for_context(
             self.user_prefs.perf_profile,
@@ -6549,5 +6556,23 @@ mod tests {
         assert_eq!(state.cover_fade, 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_wallpaper_skips_static_decode_while_dynamic_shader_active() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        // Simulate cold-boot state where dynamic shader is active and static wallpaper was skipped.
+        state.wallpaper_image = None;
+        assert!(state.has_active_dynamic_bg_shader());
+
+        // Cycling between dynamic shaders (Waves -> Crt) must not decode static wallpaper.
+        let crt_lbl = state.cycle_wallpaper(1);
+        assert!(crt_lbl.starts_with("动态"));
+        assert!(state.wallpaper_image.is_none());
+
+        // Cycling onto the built-in static wallpaper loads it cleanly on demand.
+        let static_lbl = state.cycle_wallpaper(1);
+        assert_eq!(static_lbl, "静态 · 内置深空光带");
+        assert!(state.wallpaper_image.is_some());
     }
 }
