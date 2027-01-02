@@ -1,0 +1,699 @@
+<!-- Unified Multi-Platform .zip & TF-Card Pack Importer Panel -->
+<style>
+#flux-pack-importer-card {
+  margin-bottom: 14px;
+}
+#flux-pack-importer-card .pi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+#flux-pack-importer-card .pi-box {
+  border: 1px dashed var(--border, rgba(148,163,184,.35));
+  border-radius: 12px;
+  padding: 14px;
+  background: rgba(15, 23, 42, 0.25);
+  transition: border-color .15s, background .15s;
+}
+#flux-pack-importer-card .pi-box.dragover {
+  border-color: var(--accent, #3b82f6);
+  background: rgba(59, 130, 246, 0.12);
+}
+#flux-pack-importer-card .pi-title {
+  font-weight: 600;
+  font-size: 14px;
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#flux-pack-importer-card .pi-sub {
+  font-size: 12px;
+  color: var(--muted, #94a3b8);
+  line-height: 1.5;
+  margin-bottom: 10px;
+}
+#flux-pack-importer-card .pi-progress-wrap {
+  margin-top: 10px;
+  display: none;
+}
+#flux-pack-importer-card .pi-progress-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(148,163,184,.2);
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+#flux-pack-importer-card .pi-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #3b82f6, #06b6d4);
+  transition: width .15s ease;
+}
+#flux-pack-importer-card .pi-browser {
+  margin-top: 12px;
+  border: 1px solid var(--border, rgba(148,163,184,.25));
+  border-radius: 10px;
+  padding: 10px;
+  background: rgba(15, 23, 42, 0.45);
+  display: none;
+}
+#flux-pack-importer-card .pi-roots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+#flux-pack-importer-card .pi-pathbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+#flux-pack-importer-card .pi-pathbar code {
+  flex: 1;
+  min-width: 160px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(0,0,0,.25);
+  word-break: break-all;
+}
+#flux-pack-importer-card .pi-dirlist {
+  max-height: 230px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 6px;
+}
+#flux-pack-importer-card .pi-dirent {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148,163,184,.2);
+  background: rgba(30,41,59,.55);
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+#flux-pack-importer-card .pi-dirent:hover {
+  border-color: var(--accent, #3b82f6);
+  background: rgba(59,130,246,.14);
+}
+#flux-pack-importer-card .pi-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#flux-pack-importer-card .pi-badge-esde { background: rgba(59,130,246,.2); color: #93c5fd; }
+#flux-pack-importer-card .pi-badge-pegasus { background: rgba(168,85,247,.2); color: #d8b4fe; }
+#flux-pack-importer-card .pi-badge-raw { background: rgba(16,185,129,.2); color: #6ee7b7; }
+#flux-pack-importer-card .pi-badge-hint { background: rgba(245,158,11,.2); color: #fcd34d; }
+#flux-pack-importer-card .pi-table-wrap {
+  margin-top: 12px;
+  overflow-x: auto;
+  display: none;
+}
+#flux-pack-importer-card table.pi-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+#flux-pack-importer-card table.pi-table th,
+#flux-pack-importer-card table.pi-table td {
+  padding: 8px 6px;
+  border-bottom: 1px solid rgba(148,163,184,.18);
+  text-align: left;
+  vertical-align: middle;
+}
+#flux-pack-importer-card .pi-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+}
+#flux-pack-importer-card .pi-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--muted, #94a3b8);
+}
+#flux-pack-importer-card .pi-opts label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+#flux-pack-importer-card .pi-result {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(16,185,129,.12);
+  border: 1px solid rgba(16,185,129,.35);
+  font-size: 12px;
+  line-height: 1.6;
+  display: none;
+}
+#flux-pack-importer-card .pi-err {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(239,68,68,.14);
+  border: 1px solid rgba(239,68,68,.38);
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.6;
+  display: none;
+}
+details.pi-legacy-wrap {
+  margin-top: 10px;
+  border: 1px solid rgba(148,163,184,.2);
+  border-radius: 12px;
+  padding: 8px 12px;
+}
+details.pi-legacy-wrap > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--muted, #94a3b8);
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  if (window.__fluxPackImporterMounted) return;
+  window.__fluxPackImporterMounted = true;
+
+  let cachedPlatforms = [];
+  let currentReport = null;
+  let currentBrowsePath = '';
+  let currentBrowseParent = null;
+  let uploading = false;
+
+  function hEsc(s) {
+    if (typeof window.esc === 'function') return window.esc(s);
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function hBytes(n) {
+    if (typeof window.fmtBytes === 'function') return window.fmtBytes(n);
+    const v = Number(n || 0);
+    if (v >= 1073741824) return (v / 1073741824).toFixed(2) + ' GB';
+    if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB';
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KB';
+    return v + ' B';
+  }
+  function hToast(msg, ok) {
+    if (typeof window.toast === 'function') window.toast(msg, ok);
+  }
+
+  async function ensurePlatforms() {
+    if (cachedPlatforms.length) return cachedPlatforms;
+    try {
+      const r = await fetch('/api/platforms');
+      const d = await r.json();
+      cachedPlatforms = d.platforms || d || [];
+    } catch (_) {}
+    return cachedPlatforms;
+  }
+
+  function showErr(msg) {
+    const el = document.getElementById('pi-err');
+    const res = document.getElementById('pi-result');
+    if (res) res.style.display = 'none';
+    if (!el) return;
+    if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
+    el.textContent = msg;
+    el.style.display = 'block';
+  }
+
+  function showResult(html) {
+    const el = document.getElementById('pi-result');
+    const err = document.getElementById('pi-err');
+    if (err) err.style.display = 'none';
+    if (!el) return;
+    el.innerHTML = html;
+    el.style.display = 'block';
+  }
+
+  function setProgress(pct, text) {
+    const wrap = document.getElementById('pi-progress-wrap');
+    const fill = document.getElementById('pi-progress-fill');
+    const lbl = document.getElementById('pi-progress-text');
+    if (!wrap) return;
+    if (pct == null) {
+      wrap.style.display = 'none';
+      return;
+    }
+    wrap.style.display = 'block';
+    fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    lbl.textContent = text || '';
+  }
+
+  async function cleanupPreviousSession() {
+    if (currentReport && currentReport.session_id) {
+      const sid = currentReport.session_id;
+      currentReport = null;
+      try {
+        await fetch('/api/pack-import/session/' + encodeURIComponent(sid), { method: 'DELETE' });
+      } catch (_) {}
+    }
+  }
+
+  async function uploadZipFile(file) {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      showErr('目前仅支持 .zip 格式的整合包压缩文件。');
+      return;
+    }
+    if (uploading) return;
+    uploading = true;
+    showErr('');
+    await ensurePlatforms();
+    await cleanupPreviousSession();
+
+    try {
+      setProgress(2, '正在初始化上传会话...');
+      const initResp = await fetch('/api/pack-import/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, total_size: file.size })
+      });
+      const initData = await initResp.json();
+      if (!initResp.ok || !initData.ok) {
+        throw new Error(initData.error || '初始化上传失败');
+      }
+      const sid = initData.session_id;
+      const chunkSize = initData.chunk_size || (8 * 1024 * 1024);
+
+      let offset = 0;
+      while (offset < file.size) {
+        const end = Math.min(file.size, offset + chunkSize);
+        const slice = file.slice(offset, end);
+        const chunkResp = await fetch(
+          '/api/pack-import/upload/chunk?session_id=' + encodeURIComponent(sid) + '&offset=' + offset,
+          { method: 'POST', body: slice }
+        );
+        const chunkData = await chunkResp.json();
+        if (!chunkResp.ok || !chunkData.ok) {
+          throw new Error(chunkData.error || '分片上传失败');
+        }
+        offset = end;
+        const pct = Math.round((offset / file.size) * 80);
+        setProgress(pct, '上传中：' + hBytes(offset) + ' / ' + hBytes(file.size) + ' (' + Math.round((offset / file.size) * 100) + '%)');
+      }
+
+      setProgress(88, '上传完成，正在掌机 TF 卡解压并自动识别多平台...');
+      const incVid = !!document.getElementById('pi-opt-videos')?.checked;
+      const incShot = !!document.getElementById('pi-opt-shots')?.checked;
+      const inspResp = await fetch('/api/pack-import/upload/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sid, include_videos: incVid, include_screenshots: incShot })
+      });
+      const inspData = await inspResp.json();
+      if (!inspResp.ok || !inspData.ok) {
+        throw new Error(inspData.error || '解压扫描失败');
+      }
+      setProgress(100, '扫描完成！');
+      renderScanReport(inspData.report);
+      hToast('整合包识别完成：发现 ' + (inspData.report.platforms || []).length + ' 个平台', true);
+    } catch (e) {
+      showErr(e.message || String(e));
+      setProgress(null);
+    } finally {
+      uploading = false;
+    }
+  }
+
+  async function browseTfDir(path) {
+    showErr('');
+    const box = document.getElementById('pi-browser');
+    if (box) box.style.display = 'block';
+    const listEl = document.getElementById('pi-dirlist');
+    if (listEl) listEl.innerHTML = '<div style="font-size:12px;color:var(--muted)">正在读取 TF 卡目录...</div>';
+    try {
+      const q = path ? ('?path=' + encodeURIComponent(path)) : '';
+      const r = await fetch('/api/pack-import/browse' + q);
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '读取目录失败');
+      currentBrowsePath = d.path || '';
+      currentBrowseParent = d.parent || null;
+
+      const pathCode = document.getElementById('pi-cur-path');
+      if (pathCode) pathCode.textContent = currentBrowsePath;
+      const upBtn = document.getElementById('pi-btn-up');
+      if (upBtn) upBtn.disabled = !currentBrowseParent;
+
+      const rootsEl = document.getElementById('pi-roots');
+      if (rootsEl) {
+        rootsEl.innerHTML = (d.roots || []).map(rt =>
+          '<button type="button" class="btn btn-sm" data-pi-jump="' + hEsc(rt.path) + '">' + hEsc(rt.label) + '</button>'
+        ).join('');
+      }
+
+      const itemsHtml = [];
+      for (const dir of (d.dirs || [])) {
+        const hint = dir.hint ? '<span class="pi-badge pi-badge-hint">' + hEsc(dir.hint) + '</span>' : '';
+        itemsHtml.push(
+          '<button type="button" class="pi-dirent" data-pi-dir="' + hEsc(dir.path) + '">' +
+            '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📁 ' + hEsc(dir.name) + '</span>' +
+            hint +
+          '</button>'
+        );
+      }
+      for (const z of (d.zips || [])) {
+        itemsHtml.push(
+          '<button type="button" class="pi-dirent" data-pi-zip="' + hEsc(z.path) + '">' +
+            '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🗜️ ' + hEsc(z.name) + '</span>' +
+            '<span style="color:var(--muted);white-space:nowrap">' + hBytes(z.size_bytes) + '</span>' +
+          '</button>'
+        );
+      }
+      if (!itemsHtml.length) {
+        itemsHtml.push('<div style="font-size:12px;color:var(--muted);padding:6px">该目录下没有子文件夹或 .zip 压缩包，可直接点击上方「扫描当前目录」。</div>');
+      }
+      if (listEl) listEl.innerHTML = itemsHtml.join('');
+    } catch (e) {
+      showErr(e.message || String(e));
+    }
+  }
+
+  async function scanTfPath(srcPath) {
+    if (!srcPath) {
+      showErr('请先在 TF 卡目录浏览器中选择一个目录或 .zip 压缩包');
+      return;
+    }
+    showErr('');
+    await ensurePlatforms();
+    await cleanupPreviousSession();
+    const isZip = srcPath.toLowerCase().endsWith('.zip');
+    setProgress(45, isZip ? '正在解压 TF 卡上的压缩包并识别多平台...' : '正在扫描目录并自动识别多平台...');
+    try {
+      const incVid = !!document.getElementById('pi-opt-videos')?.checked;
+      const incShot = !!document.getElementById('pi-opt-shots')?.checked;
+      const r = await fetch('/api/pack-import/scan-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_dir: srcPath, include_videos: incVid, include_screenshots: incShot })
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '扫描失败');
+      setProgress(100, '扫描完成！');
+      renderScanReport(d.report);
+      hToast('已识别 ' + (d.report.platforms || []).length + ' 个平台', true);
+    } catch (e) {
+      showErr(e.message || String(e));
+      setProgress(null);
+    }
+  }
+
+  function renderScanReport(report) {
+    currentReport = report;
+    const wrap = document.getElementById('pi-table-wrap');
+    const summaryEl = document.getElementById('pi-scan-summary');
+    const tbody = document.getElementById('pi-tbody');
+    if (!wrap || !tbody) return;
+
+    const plats = report.platforms || [];
+    if (!plats.length) {
+      wrap.style.display = 'none';
+      showErr((report.warnings && report.warnings.join('；')) || '未检测到可导入的平台整合包。');
+      return;
+    }
+
+    summaryEl.innerHTML =
+      '已识别 <b>' + plats.length + '</b> 个平台（自动匹配 <b>' + report.matched_platforms + '</b> 个），共 <b>' + report.total_games + '</b> 个可导入 ROM。' +
+      (report.unmatched_platforms > 0 ? ' <span style="color:#fcd34d">有 ' + report.unmatched_platforms + ' 个未自动匹配，请在下拉框中手动指定平台。</span>' : '');
+
+    tbody.innerHTML = plats.map((p, idx) => {
+      const checked = (p.platform_id && p.rom_count > 0) ? 'checked' : '';
+      const badgeCls = p.kind === 'esde' ? 'pi-badge-esde' : (p.kind === 'pegasus' ? 'pi-badge-pegasus' : 'pi-badge-raw');
+      const badgeTxt = p.kind === 'esde' ? 'ES-DE' : (p.kind === 'pegasus' ? '天马' : 'ROM目录');
+      const opts = ['<option value="">-- 请选择目标平台 --</option>'].concat(
+        cachedPlatforms.map(cp =>
+          '<option value="' + hEsc(cp.id) + '"' + (cp.id === p.platform_id ? ' selected' : '') + '>' +
+            hEsc(cp.name) + ' (' + hEsc(cp.rom_dir) + ')' +
+          '</option>'
+        )
+      ).join('');
+      const samples = (p.sample_titles || []).slice(0, 3).map(hEsc).join('、');
+      const warn = p.warning ? '<div style="color:#fcd34d;margin-top:2px">⚠ ' + hEsc(p.warning) + '</div>' : '';
+      return (
+        '<tr>' +
+          '<td><input type="checkbox" class="pi-row-chk" data-idx="' + idx + '" ' + checked + '></td>' +
+          '<td>' +
+            '<span class="pi-badge ' + badgeCls + '">' + badgeTxt + '</span> ' +
+            '<b>' + hEsc(p.detected_label) + '</b>' +
+            (samples ? '<div style="color:var(--muted);margin-top:2px">' + samples + '</div>' : '') +
+            warn +
+          '</td>' +
+          '<td><select class="pi-row-plat" data-idx="' + idx + '" style="min-width:165px">' + opts + '</select></td>' +
+          '<td><b>' + p.rom_count + '</b>' + (p.missing_roms ? ' <span style="color:#fca5a5">(缺' + p.missing_roms + ')</span>' : '') + '</td>' +
+          '<td>封面 ' + p.cover_count + ' / 截图 ' + p.screenshot_count + ' / 视频 ' + p.video_count + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+
+    wrap.style.display = 'block';
+    updateSelectedCount();
+  }
+
+  function updateSelectedCount() {
+    const chks = document.querySelectorAll('#flux-pack-importer-card .pi-row-chk');
+    let n = 0;
+    chks.forEach(c => { if (c.checked) n++; });
+    const btn = document.getElementById('pi-btn-execute');
+    if (btn) {
+      btn.textContent = n > 0 ? ('一键导入已选 ' + n + ' 个平台') : '请先勾选要导入的平台';
+      btn.disabled = n === 0;
+    }
+  }
+
+  async function executeBatchImport() {
+    if (!currentReport) return;
+    const chks = document.querySelectorAll('#flux-pack-importer-card .pi-row-chk');
+    const entries = [];
+    for (const c of chks) {
+      if (!c.checked) continue;
+      const idx = Number(c.dataset.idx);
+      const item = currentReport.platforms[idx];
+      const sel = document.querySelector('#flux-pack-importer-card .pi-row-plat[data-idx="' + idx + '"]');
+      const platId = sel ? sel.value : (item.platform_id || '');
+      if (!platId) {
+        showErr('已勾选的「' + item.detected_label + '」尚未选择目标平台，请在右侧下拉框选择后再导入。');
+        return;
+      }
+      entries.push({
+        kind: item.kind,
+        source_dir: item.source_dir,
+        platform_id: platId,
+        roms_dir: item.roms_dir || null,
+        media_dir: item.media_dir || null
+      });
+    }
+    if (!entries.length) {
+      showErr('请至少勾选一个平台。');
+      return;
+    }
+
+    showErr('');
+    const btn = document.getElementById('pi-btn-execute');
+    if (btn) { btn.disabled = true; btn.textContent = '正在批量导入中，请勿关闭页面...'; }
+    setProgress(70, '正在批量复制 ROM、封面、截图、视频与元数据到掌机 TF 卡...');
+
+    try {
+      const r = await fetch('/api/pack-import/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: currentReport.session_id || null,
+          cleanup_session: true,
+          overwrite: !!document.getElementById('pi-opt-overwrite')?.checked,
+          include_videos: !!document.getElementById('pi-opt-videos')?.checked,
+          include_screenshots: !!document.getElementById('pi-opt-shots')?.checked,
+          entries
+        })
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || '批量导入失败');
+
+      currentReport = null;
+      setProgress(100, '全部导入完成！');
+      const lines = (d.results || []).map(res => {
+        if (res.ok) {
+          return '✅ <b>' + hEsc(res.platform_name || res.platform_id) + '</b>：ROM +' + res.roms_copied +
+            (res.roms_skipped ? '（跳过 ' + res.roms_skipped + '）' : '') +
+            '，封面 +' + res.covers_copied +
+            (res.screenshots_copied ? '，截图 +' + res.screenshots_copied : '') +
+            (res.videos_copied ? '，视频 +' + res.videos_copied : '');
+        }
+        return '❌ <b>' + hEsc(res.platform_name || res.platform_id) + '</b>：' + hEsc(res.error || '失败');
+      });
+      showResult(
+        '<div><b>批量导入完成！</b> 成功 <b>' + d.platforms_imported + '</b> 个平台' +
+        (d.platforms_failed ? '，失败 ' + d.platforms_failed + ' 个' : '') +
+        ' · 共复制 ROM <b>' + d.total_roms_copied + '</b> 个、封面 <b>' + d.total_covers_copied + '</b> 张' +
+        (d.total_screenshots_copied ? '、截图 <b>' + d.total_screenshots_copied + '</b> 张' : '') +
+        (d.total_videos_copied ? '、视频 <b>' + d.total_videos_copied + '</b> 个' : '') +
+        '。</div><div style="margin-top:6px">' + lines.join('<br>') + '</div>'
+      );
+      hToast('整合包批量导入完成！共导入 ' + d.total_roms_copied + ' 个 ROM', true);
+      if (typeof window.loadLibrary === 'function') {
+        try { window.loadLibrary(); } catch (_) {}
+      }
+    } catch (e) {
+      showErr(e.message || String(e));
+      setProgress(null);
+    } finally {
+      updateSelectedCount();
+    }
+  }
+
+  function mount() {
+    const container = document.getElementById('sub-lib-col');
+    if (!container || document.getElementById('flux-pack-importer-card')) return;
+
+    // Wrap legacy manual-path cards into a collapsible section so the unified importer is front and center
+    const existingChildren = Array.from(container.children);
+    const legacyWrap = document.createElement('details');
+    legacyWrap.className = 'pi-legacy-wrap';
+    legacyWrap.innerHTML = '<summary>高级：旧版单平台手动路径导入（天马 G / ES-DE）</summary>';
+    existingChildren.forEach(ch => legacyWrap.appendChild(ch));
+
+    const card = document.createElement('div');
+    card.id = 'flux-pack-importer-card';
+    card.className = 'card';
+    card.innerHTML =
+      '<div class="card-h">' +
+        '<div>' +
+          '<h3 style="margin:0">整合包一键导入（支持 .zip 压缩包 &amp; 多平台全选）</h3>' +
+          '<div class="pi-sub" style="margin:4px 0 0">无需手输路径或逐个选平台：直接从电脑选 <code>.zip</code> 整合包，或点选掌机 TF 卡目录/压缩包，自动识别 ES-DE / 天马 / 多平台 ROM 文件夹，一键全选导入。</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="pi-grid">' +
+        '<div class="pi-box" id="pi-dropzone">' +
+          '<div class="pi-title">📦 从电脑直接上传 .zip 整合包</div>' +
+          '<div class="pi-sub">支持拖拽或点击选择电脑上的多平台整合包 <code>.zip</code>（8MB 分片流式写入 TF 卡，大包不爆内存，导入后自动清理临时文件）。</div>' +
+          '<input type="file" id="pi-zip-input" accept=".zip,application/zip" style="display:none">' +
+          '<button type="button" class="btn btn-primary" id="pi-btn-pick-zip">选择电脑 .zip 整合包</button>' +
+        '</div>' +
+        '<div class="pi-box">' +
+          '<div class="pi-title">💾 点选掌机 TF 卡目录 / 压缩包</div>' +
+          '<div class="pi-sub">如果整合包或 <code>.zip</code> 已经拷在掌机 TF 卡里，直接点选即可，无需手动输入路径（注意：掌机不能直接读取电脑 <code>C:\\</code> 路径）。</div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button type="button" class="btn" id="pi-btn-browse">浏览 TF 卡目录</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="pi-progress-wrap" id="pi-progress-wrap">' +
+        '<div class="pi-progress-bar"><div class="pi-progress-fill" id="pi-progress-fill"></div></div>' +
+        '<div id="pi-progress-text" style="font-size:12px;color:var(--muted)"></div>' +
+      '</div>' +
+      '<div class="pi-browser" id="pi-browser">' +
+        '<div class="pi-roots" id="pi-roots"></div>' +
+        '<div class="pi-pathbar">' +
+          '<button type="button" class="btn btn-sm" id="pi-btn-up">⬆ 上级</button>' +
+          '<code id="pi-cur-path">/mnt/sdcard</code>' +
+          '<button type="button" class="btn btn-sm btn-primary" id="pi-btn-scan-cur">扫描当前目录</button>' +
+        '</div>' +
+        '<div class="pi-dirlist" id="pi-dirlist"></div>' +
+      '</div>' +
+      '<div class="pi-err" id="pi-err"></div>' +
+      '<div class="pi-result" id="pi-result"></div>' +
+      '<div class="pi-table-wrap" id="pi-table-wrap">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+          '<div id="pi-scan-summary" style="font-size:13px"></div>' +
+          '<div style="display:flex;gap:6px">' +
+            '<button type="button" class="btn btn-sm" id="pi-btn-sel-all">全选</button>' +
+            '<button type="button" class="btn btn-sm" id="pi-btn-sel-none">取消全选</button>' +
+          '</div>' +
+        '</div>' +
+        '<table class="pi-table">' +
+          '<thead><tr><th style="width:34px">选</th><th>检测到的整合包 / 平台</th><th>导入目标平台（可改选）</th><th>ROM 数</th><th>媒体资源</th></tr></thead>' +
+          '<tbody id="pi-tbody"></tbody>' +
+        '</table>' +
+        '<div class="pi-actions">' +
+          '<div class="pi-opts">' +
+            '<label><input type="checkbox" id="pi-opt-overwrite"> 覆盖已存在的同名 ROM/封面</label>' +
+            '<label><input type="checkbox" id="pi-opt-shots" checked> 导入截图</label>' +
+            '<label><input type="checkbox" id="pi-opt-videos" checked> 导入预览视频</label>' +
+          '</div>' +
+          '<button type="button" class="btn btn-primary" id="pi-btn-execute">一键导入已选平台</button>' +
+        '</div>' +
+      '</div>';
+
+    container.appendChild(card);
+    container.appendChild(legacyWrap);
+
+    const zipInput = document.getElementById('pi-zip-input');
+    const dropzone = document.getElementById('pi-dropzone');
+    document.getElementById('pi-btn-pick-zip').addEventListener('click', () => zipInput.click());
+    zipInput.addEventListener('change', () => {
+      if (zipInput.files && zipInput.files[0]) {
+        uploadZipFile(zipInput.files[0]);
+        zipInput.value = '';
+      }
+    });
+    dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('dragover'); });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', e => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) uploadZipFile(f);
+    });
+
+    document.getElementById('pi-btn-browse').addEventListener('click', () => browseTfDir(currentBrowsePath));
+    document.getElementById('pi-btn-up').addEventListener('click', () => {
+      if (currentBrowseParent) browseTfDir(currentBrowseParent);
+    });
+    document.getElementById('pi-btn-scan-cur').addEventListener('click', () => scanTfPath(currentBrowsePath));
+
+    document.getElementById('pi-browser').addEventListener('click', e => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.piJump) browseTfDir(btn.dataset.piJump);
+      else if (btn.dataset.piDir) browseTfDir(btn.dataset.piDir);
+      else if (btn.dataset.piZip) scanTfPath(btn.dataset.piZip);
+    });
+
+    document.getElementById('pi-btn-sel-all').addEventListener('click', () => {
+      document.querySelectorAll('#flux-pack-importer-card .pi-row-chk').forEach(c => { c.checked = true; });
+      updateSelectedCount();
+    });
+    document.getElementById('pi-btn-sel-none').addEventListener('click', () => {
+      document.querySelectorAll('#flux-pack-importer-card .pi-row-chk').forEach(c => { c.checked = false; });
+      updateSelectedCount();
+    });
+    document.getElementById('pi-tbody').addEventListener('change', e => {
+      if (e.target.classList.contains('pi-row-chk')) updateSelectedCount();
+      if (e.target.classList.contains('pi-row-plat') && e.target.value) {
+        const chk = document.querySelector('#flux-pack-importer-card .pi-row-chk[data-idx="' + e.target.dataset.idx + '"]');
+        if (chk) chk.checked = true;
+        updateSelectedCount();
+      }
+    });
+    document.getElementById('pi-btn-execute').addEventListener('click', executeBatchImport);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();
+</script>
