@@ -581,6 +581,18 @@ window.addEventListener('DOMContentLoaded',()=>setTimeout(loadUsbMode,450));
 <div class="prog-wrap" id="ext-prog-wrap"><div class="prog-bar" id="ext-prog"></div></div>
 <div id="ext-summary" style="font-size:12px;color:var(--text-muted);margin-top:6px"></div>
 <div id="ext-queue" style="margin-top:10px;display:none;overflow-x:auto"><table><thead><tr><th>文件名</th><th>路由</th><th>大小</th><th>状态</th><th>详情</th></tr></thead><tbody id="ext-queue-tbody"></tbody></table></div>
+<div class="subpanel" style="margin-top:14px"><h3>在线链接安装与 GitHub 加速源<span class="badge" id="ext-mirror-badge">直连 GitHub</span></h3>
+<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
+<input type="text" id="ext-mirror-input" placeholder="GitHub 加速前缀（留空直连；如 https://ghfast.top/ 或自建反代，PortMaster 亦会自动共用）" style="flex:1;min-width:240px;font-family:var(--font-mono);font-size:12px">
+<button type="button" class="btn-sm" onclick="saveExtensionMirror(false)">保存加速源</button>
+<button type="button" class="btn-sm" onclick="saveExtensionMirror(true)">清空</button>
+</div>
+<div class="row" style="gap:8px;flex-wrap:wrap">
+<input type="text" id="ext-url-input" placeholder="粘贴扩展直链（.fxp / *_libretro.so / .zip，GitHub 链接会自动套用上方加速源）" style="flex:1;min-width:240px;font-family:var(--font-mono);font-size:12px">
+<button type="button" class="btn-sm btn-primary" id="ext-url-install-btn" onclick="installExtensionFromUrl()">在线下载并安装</button>
+</div>
+<div id="ext-url-status" style="font-size:12px;color:var(--text-muted);margin-top:6px"></div>
+</div>
 <div class="subpanel" style="margin-top:16px"><h3>已安装扩展（.fxp 扩展包 / 手动核心 / Mod）<span class="row" style="gap:6px"><select id="ext-filter" style="width:auto;padding:4px 10px;font-size:12px" onchange="renderUnifiedExtensions()"><option value="all">全部类型</option><option value="fxp">仅 .fxp 扩展包</option><option value="core">仅核心</option><option value="mod">仅 Mod / 主题 / 边框</option></select><span class="badge overlay" id="ext-installed-count">0</span></span></h3>
 <div style="overflow-x:auto"><table><thead><tr><th>名称</th><th>类型</th><th>版本 / 规格</th><th>操作</th></tr></thead><tbody id="ext-installed-tbody"></tbody></table></div>
 </div>
@@ -907,7 +919,66 @@ function detectExtensionRoute(fileName){
   if(lower.endsWith('.zip'))return {kind:'zip',label:'兼容 .zip',url:'/api/mods/install'};
   return {kind:'unsupported',label:'不支持',url:''};
 }
+async function loadExtensionMirror(){
+  try{
+    const data=await api('/api/extensions/mirror');
+    const prefix=String(data.mirror_prefix||'');
+    const inp=document.getElementById('ext-mirror-input');
+    const badge=document.getElementById('ext-mirror-badge');
+    if(inp&&!inp.matches(':focus'))inp.value=prefix;
+    if(badge){
+      badge.textContent=prefix?'已配置加速源':'直连 GitHub';
+      badge.className=prefix?'badge ok':'badge';
+    }
+  }catch(_){}
+}
+async function saveExtensionMirror(clear){
+  const inp=document.getElementById('ext-mirror-input');
+  const st=document.getElementById('ext-url-status');
+  const val=clear?'':String(inp?.value||'').trim();
+  try{
+    const res=await api('/api/extensions/mirror',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mirror_prefix:val})});
+    const saved=String(res.mirror_prefix||'');
+    if(inp)inp.value=saved;
+    const badge=document.getElementById('ext-mirror-badge');
+    if(badge){
+      badge.textContent=saved?'已配置加速源':'直连 GitHub';
+      badge.className=saved?'badge ok':'badge';
+    }
+    if(st)st.textContent=saved?`已保存 GitHub 加速前缀：${saved}（扩展在线安装与 PortMaster 自动共用）`:'已清空加速前缀，恢复直连 GitHub。';
+    toast(saved?'GitHub 加速源已保存':'已恢复直连 GitHub');
+  }catch(e){
+    if(st)st.textContent='保存加速源失败：'+e.message;
+    toast('保存失败: '+e.message);
+  }
+}
+async function installExtensionFromUrl(){
+  const urlInp=document.getElementById('ext-url-input');
+  const mirInp=document.getElementById('ext-mirror-input');
+  const btn=document.getElementById('ext-url-install-btn');
+  const st=document.getElementById('ext-url-status');
+  const url=String(urlInp?.value||'').trim();
+  const mirror=String(mirInp?.value||'').trim();
+  if(!url){toast('请先输入扩展下载链接');return;}
+  if(btn){btn.disabled=true;btn.textContent='下载安装中...';}
+  if(st)st.textContent='正在通过掌机端拉取并校验扩展包，请稍候...';
+  try{
+    const res=await api('/api/extensions/install-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,mirror_prefix:mirror,save_mirror:true})});
+    const via=res.mirror_used?'（已走加速源）':'（直连）';
+    if(st)st.textContent=`安装完成${via}：${res.name||res.id}（${res.files_installed||0} 个文件）· 实际地址：${res.effective_url||url}`;
+    if(urlInp)urlInp.value='';
+    toast(`在线安装完成：${res.name||res.id}`);
+    loadExtensionMirror();
+    loadUnifiedExtensions();
+  }catch(e){
+    if(st)st.textContent='在线安装失败：'+e.message;
+    toast('安装失败: '+e.message);
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent='在线下载并安装';}
+  }
+}
 async function loadUnifiedExtensions(){
+  loadExtensionMirror();
   const tb=document.getElementById('ext-installed-tbody');
   try{
     const [fxpRes,modRes]=await Promise.all([
