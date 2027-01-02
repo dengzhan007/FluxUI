@@ -1937,7 +1937,7 @@ fn handle_request(
         }
         (Method::Get, "/api/i18n") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
-            let mods_dir = fxp_target_roots(ctx).mods_dir;
+            let mods_dir = build_fxp_roots(ctx).mods_dir;
             let active = flux_core::normalize_locale_code(&prefs.effective_language());
             let locales = flux_core::list_available_locales(Some(&mods_dir));
             let strings = flux_core::load_locale_strings(&active, Some(&mods_dir));
@@ -1958,7 +1958,7 @@ fn handle_request(
                         .and_then(|x| x.as_str())
                         .unwrap_or_default();
                     let norm = flux_core::normalize_locale_code(raw);
-                    let mods_dir = fxp_target_roots(ctx).mods_dir;
+                    let mods_dir = build_fxp_roots(ctx).mods_dir;
                     let locales = flux_core::list_available_locales(Some(&mods_dir));
                     if !locales.iter().any(|l| l.code.eq_ignore_ascii_case(&norm)) {
                         err_response(400, &format!("unsupported locale: {norm}"))
