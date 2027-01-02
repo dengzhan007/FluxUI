@@ -542,6 +542,7 @@ pub fn install_fxp_package_with_opts(
         version: manifest.version,
         kind: manifest.kind.as_str().to_string(),
         files_installed: installed_rels.len(),
+        installed_files: installed_rels,
         skipped_bios,
         skipped_existing,
     })
