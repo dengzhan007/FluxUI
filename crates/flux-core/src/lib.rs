@@ -53,6 +53,7 @@ pub use save_guard::{
     retroarch_auto_state_path, verify_resume_guard, write_resume_guard,
 };
 pub use scanner::{
-    GameEntry, PlatformLibrary, find_platform_dir, game_rel_dir, scan_library, scan_platform,
+    GameEntry, PlatformLibrary, find_platform_dir, game_rel_dir, load_library_cache,
+    save_library_cache, scan_library, scan_platform,
 };
 pub use search::{hanzi_pinyin_initial, match_score, matches_query, text_initials};
