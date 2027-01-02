@@ -1544,7 +1544,10 @@ impl AppState {
         s.restore_last_nav_state();
 
         let t0 = Instant::now();
-        s.load_active_wallpaper_only();
+        s.active_wallpaper_key = s.active_wallpaper_spec();
+        if s.needs_static_wallpaper_now() {
+            s.load_active_wallpaper_only();
+        }
         let wp_ms = t0.elapsed().as_millis() as u64;
 
         let timing = AppStateBootTiming {
@@ -2327,6 +2330,7 @@ impl AppState {
         if next == AnimationSpeed::Off {
             self.page_transition = None;
             self.carousel_offset = 0.0;
+            self.ensure_static_wallpaper_if_needed();
         }
         self.save_user_prefs();
         next
@@ -2454,6 +2458,7 @@ impl AppState {
 
     pub fn cycle_accent_mode(&mut self, dir: i8) {
         self.user_prefs.accent_mode = self.user_prefs.accent_mode.cycle(dir);
+        self.ensure_static_wallpaper_if_needed();
         self.bg_cache.clear();
         self.save_user_prefs();
     }
@@ -3167,6 +3172,7 @@ impl AppState {
 
     pub fn cycle_led_color_source(&mut self, dir: i8) -> LedColorSource {
         self.user_prefs.led_color_source = self.user_prefs.led_color_source.cycle(dir);
+        self.ensure_static_wallpaper_if_needed();
         self.save_user_prefs();
         self.user_prefs.led_color_source
     }
@@ -3480,6 +3486,28 @@ impl AppState {
     pub fn has_active_dynamic_bg_shader(&self) -> bool {
         self.effective_anim_speed() != AnimationSpeed::Off
             && self.effective_dynamic_bg_shader().is_active()
+    }
+
+    /// Returns `true` when the active background has a visual backdrop (either a decoded
+    /// static wallpaper or a live GPU dynamic background shader) so readability scrims stay
+    /// consistent even when static wallpaper decode is deferred at cold boot.
+    pub fn has_backdrop_visual(&self) -> bool {
+        self.wallpaper_image.is_some() || self.has_active_dynamic_bg_shader()
+    }
+
+    /// Returns `true` when the static wallpaper image (or its dominant color) is actively
+    /// needed right now; false when a GPU dynamic shader renders the backdrop and neither
+    /// accent nor LED color follows the wallpaper.
+    fn needs_static_wallpaper_now(&self) -> bool {
+        !self.has_active_dynamic_bg_shader()
+            || self.user_prefs.accent_mode == AccentColorMode::FollowWallpaper
+            || self.user_prefs.led_color_source == LedColorSource::FollowWallpaper
+    }
+
+    fn ensure_static_wallpaper_if_needed(&mut self) {
+        if self.wallpaper_image.is_none() && self.needs_static_wallpaper_now() {
+            self.load_active_wallpaper_only();
+        }
     }
 
     /// Darkening veil opacity (`0.0..=0.85`) applied over animated backgrounds for UI contrast.
@@ -4575,7 +4603,9 @@ impl AppState {
         let spec = self.active_wallpaper_spec();
         if spec != self.active_wallpaper_key {
             self.active_wallpaper_key = spec.clone();
-            self.load_wallpaper_for_spec(spec.as_deref());
+            if self.needs_static_wallpaper_now() {
+                self.load_wallpaper_for_spec(spec.as_deref());
+            }
         }
     }
 
@@ -6246,8 +6276,19 @@ mod tests {
 
         let (mut state, timing) = AppState::new_for_boot(catalog, tmp.clone());
         assert!(!state.deferred_boot_init_done);
-        assert!(state.wallpaper_image.is_some());
+        // Default Aurora dynamic shader is active and neither accent nor LED follows
+        // the wallpaper, so static wallpaper decode is deferred off the cold-boot path.
+        assert!(state.has_active_dynamic_bg_shader());
+        assert!(state.has_backdrop_visual());
+        assert!(state.wallpaper_image.is_none());
         assert!(timing.total_ms < 60_000);
+
+        // Switching off animations immediately loads the static fallback wallpaper on demand.
+        while state.effective_anim_speed() != AnimationSpeed::Off {
+            state.cycle_animation_speed(1);
+        }
+        assert!(!state.has_active_dynamic_bg_shader());
+        assert!(state.wallpaper_image.is_some());
 
         state.finish_deferred_boot_init();
         assert!(state.deferred_boot_init_done);
