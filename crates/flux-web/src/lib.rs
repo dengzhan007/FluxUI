@@ -1749,7 +1749,7 @@ fn handle_request(
     }
 
     let resp = match (method, path) {
-        (Method::Get, "/") => html_response(&serve_index_html()),
+        (Method::Get | Method::Head, "/") => html_response(&serve_index_html()),
         (Method::Get | Method::Head, "/favicon.ico") => {
             const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0F172A"/><stop offset="100%" stop-color="#1E1B4B"/></linearGradient><linearGradient id="wv" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#A855F7"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#bg)"/><rect x="3.5" y="7.5" width="25" height="17" rx="4.5" fill="none" stroke="url(#wv)" stroke-width="2"/><rect x="10" y="10.5" width="12" height="11" rx="2" fill="#0B1220" stroke="#38BDF8" stroke-opacity=".45" stroke-width="1"/><path d="M11 17.5c1.8-2.8 3.6-2.8 5 0s3.2 2.8 5 0" fill="none" stroke="url(#wv)" stroke-width="1.8" stroke-linecap="round"/><path d="M6.8 14v4M5 16h3.6" stroke="#E2E8F0" stroke-width="1.5" stroke-linecap="round"/><circle cx="25.2" cy="14.7" r="1.15" fill="#38BDF8"/><circle cx="23.4" cy="17.2" r="1.15" fill="#A855F7"/></svg>"##;
             let mut r = Response::from_data(FAVICON_SVG.to_vec()).with_status_code(StatusCode(200));
@@ -6969,6 +6969,50 @@ core = "mgba_libretro.so"
             matches!(status, "captured" | "timeout" | "unavailable" | "busy"),
             "unexpected capture status: {body}"
         );
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn head_root_returns_200_ok_without_body() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxui_web_head_root_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base_plat = root.join("platforms.toml");
+        fs::write(&base_plat, "platforms = []\n").unwrap();
+
+        let ctx = WebServerContext {
+            version: "0.1.0-test".into(),
+            reload_seq: Arc::new(AtomicU64::new(0)),
+            user_prefs_path: root.join("user.toml"),
+            play_stats_path: root.join("play_stats.toml"),
+            wallpapers_dir: root.join("Wallpapers"),
+            fonts_dir: root.join("Fonts"),
+            platforms_overlay_dir: root.join("platforms.d"),
+            base_platforms_path: base_plat,
+            themes_root: root.join("themes"),
+            mods_roots: vec![root.join("Mods")],
+            games_dir: root.join("Games"),
+            cloud_config_path: root.join("cloud_sync.toml"),
+            saves_dir: root.join("Saves"),
+            bezels_dir: root.join("Bezels"),
+            cheats_dir: root.join("Cheats"),
+            suspended_game: Arc::new(Mutex::new(None)),
+            active_platform: Arc::new(Mutex::new(None)),
+            debug_screenshot: None,
+            debug_input_tx: None,
+            net_services: None,
+            netplay: NetplayManager::new(),
+        };
+
+        let handle = spawn_server_bind(ctx, "127.0.0.1:0").expect("spawn web server");
+        let (code, body) = http_call_bytes(handle.port, "HEAD", "/", &[], &[]);
+        assert_eq!(code, 200, "HEAD / should return 200 OK");
+        assert!(body.is_empty(), "HEAD / must not return a response body");
 
         drop(handle);
         let _ = fs::remove_dir_all(&root);
