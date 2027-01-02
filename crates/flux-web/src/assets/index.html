@@ -952,24 +952,98 @@ async function saveExtensionMirror(clear){
     toast('保存失败: '+e.message);
   }
 }
-async function installExtensionFromUrl(){
+const OFFICIAL_FXP_REPO='dengzhan007/FluxOS-Extensions';
+let gOfficialRepoLoaded=false;
+function applyGithubMirrorUrl(url,mirror){
+  const u=String(url||'').trim(),m=String(mirror||'').trim().replace(/\/+$/,'');
+  if(!m||!u)return {effective:u,mirrored:false};
+  if(u.startsWith(m+'/'))return {effective:u,mirrored:true};
+  if(/^https?:\/\/(github\.com|raw\.githubusercontent\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)\//i.test(u)){
+    return {effective:`${m}/${u}`,mirrored:true};
+  }
+  return {effective:u,mirrored:false};
+}
+function inferFileNameFromUrl(url,overrideName){
+  if(overrideName&&String(overrideName).trim())return String(overrideName).trim();
+  try{
+    const p=new URL(url).pathname;
+    const seg=decodeURIComponent(p.split('/').filter(Boolean).pop()||'');
+    if(seg)return seg;
+  }catch(_){}
+  return String(url||'').split('?')[0].split('/').pop()||'extension.fxp';
+}
+async function loadOfficialExtensionRepo(force){
+  const box=document.getElementById('ext-repo-list');
+  if(!box)return;
+  if(gOfficialRepoLoaded&&!force)return;
+  box.innerHTML='<span style="color:var(--text-muted)">正在通过电脑网络拉取官方扩展仓库目录...</span>';
+  try{
+    const r=await fetch(`https://api.github.com/repos/${OFFICIAL_FXP_REPO}/releases?per_page=6`,{headers:{'Accept':'application/vnd.github+json'}});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const releases=await r.json();
+    const assets=[];
+    for(const rel of (Array.isArray(releases)?releases:[])){
+      const tag=rel.tag_name||rel.name||'release';
+      for(const a of (rel.assets||[])){
+        const name=String(a.name||'');
+        if(/\.(fxp|zip|so)$/i.test(name)){
+          assets.push({tag,name,size:a.size||0,url:a.browser_download_url||''});
+        }
+      }
+    }
+    gOfficialRepoLoaded=true;
+    if(!assets.length){
+      box.innerHTML='<div style="color:var(--text-muted)">官方仓库暂未发布可下载的 .fxp 资产，可点击右上角打开 GitHub Releases 查看。</div>';
+      return;
+    }
+    box.innerHTML='<div style="overflow-x:auto"><table><thead><tr><th>扩展文件</th><th>版本</th><th>大小</th><th>操作</th></tr></thead><tbody>'+assets.map(a=>`<tr><td><strong>${esc(a.name)}</strong></td><td><span class="badge overlay">${esc(a.tag)}</span></td><td style="font-size:12px;color:var(--text-subtle)">${esc(fmtBytes(a.size))}</td><td><button type="button" class="btn-sm btn-primary" onclick='installExtensionFromUrl(${JSON.stringify(a.url)},${JSON.stringify(a.name)})'>电脑下载并安装</button></td></tr>`).join('')+'</tbody></table></div>';
+  }catch(e){
+    box.innerHTML=`<div style="color:var(--text-muted)">拉取官方目录失败（${esc(e.message)}）。请确认电脑网络可访问 GitHub API，或直接点击右上角「打开 GitHub Releases」复制 <code>.fxp</code> 链接粘贴至上方安装。</div>`;
+  }
+}
+async function installExtensionFromUrl(overrideUrl,overrideName){
   const urlInp=document.getElementById('ext-url-input');
   const mirInp=document.getElementById('ext-mirror-input');
   const btn=document.getElementById('ext-url-install-btn');
   const st=document.getElementById('ext-url-status');
-  const url=String(urlInp?.value||'').trim();
+  const url=String(overrideUrl||urlInp?.value||'').trim();
   const mirror=String(mirInp?.value||'').trim();
   if(!url){toast('请先输入扩展下载链接');return;}
-  if(btn){btn.disabled=true;btn.textContent='下载安装中...';}
-  if(st)st.textContent='正在通过掌机端拉取并校验扩展包，请稍候...';
+  const fileName=inferFileNameFromUrl(url,overrideName);
+  const route=detectExtensionRoute(fileName);
+  const {effective,mirrored}=applyGithubMirrorUrl(url,mirror);
+  if(btn){btn.disabled=true;btn.textContent='电脑端下载中...';}
+  if(st)st.textContent=`优先通过当前电脑网络下载 ${fileName}${mirrored?'（已走加速源）':''}：${effective} ...`;
   try{
+    if(route.kind!=='unsupported'){
+      try{
+        const dlRes=await fetch(effective,{mode:'cors',redirect:'follow'});
+        if(!dlRes.ok)throw new Error('HTTP '+dlRes.status);
+        const blob=await dlRes.blob();
+        if(!blob.size)throw new Error('下载内容为空');
+        if(btn)btn.textContent='正在上传至掌机...';
+        if(st)st.textContent=`电脑端下载完成（${fmtBytes(blob.size)}），正在上传并安装至掌机...`;
+        const headers=route.kind==='so'?{'Content-Type':'application/octet-stream'}:{'X-Filename':encodeURIComponent(fileName)};
+        const upRes=await fetch(route.url,{method:'POST',headers,body:blob});
+        const upData=await upRes.json().catch(()=>({}));
+        if(!upRes.ok||!upData.ok)throw new Error(upData.error||('上传失败 HTTP '+upRes.status));
+        if(st)st.textContent=`已通过电脑网络下载并安装完成${mirrored?'（已走加速源）':''}：${upData.name||upData.id||fileName}（${upData.files_installed||1} 个文件）`;
+        if(!overrideUrl&&urlInp)urlInp.value='';
+        toast(`电脑端安装完成：${upData.name||upData.id||fileName}`);
+        await Promise.all([loadUnifiedExtensions(),refreshAll()]);
+        return;
+      }catch(pcErr){
+        if(btn)btn.textContent='回退掌机下载中...';
+        if(st)st.textContent=`电脑端直拉受限（${pcErr.message}），已自动回退掌机端下载并校验...`;
+      }
+    }
     const res=await api('/api/extensions/install-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,mirror_prefix:mirror,save_mirror:true})});
     const via=res.mirror_used?'（已走加速源）':'（直连）';
-    if(st)st.textContent=`安装完成${via}：${res.name||res.id}（${res.files_installed||0} 个文件）· 实际地址：${res.effective_url||url}`;
-    if(urlInp)urlInp.value='';
+    if(st)st.textContent=`掌机端安装完成${via}：${res.name||res.id}（${res.files_installed||0} 个文件）· 实际地址：${res.effective_url||url}`;
+    if(!overrideUrl&&urlInp)urlInp.value='';
     toast(`在线安装完成：${res.name||res.id}`);
     loadExtensionMirror();
-    loadUnifiedExtensions();
+    await Promise.all([loadUnifiedExtensions(),refreshAll()]);
   }catch(e){
     if(st)st.textContent='在线安装失败：'+e.message;
     toast('安装失败: '+e.message);
@@ -979,6 +1053,7 @@ async function installExtensionFromUrl(){
 }
 async function loadUnifiedExtensions(){
   loadExtensionMirror();
+  loadOfficialExtensionRepo(false);
   const tb=document.getElementById('ext-installed-tbody');
   try{
     const [fxpRes,modRes]=await Promise.all([
@@ -1101,9 +1176,6 @@ function loadInstalledFxp(){return loadUnifiedExtensions();}
 function loadInstalledMods(){return loadUnifiedExtensions();}
 function uploadFxpBatch(files){return installExtensionsBatch(files);}
 function uninstallFxp(id){return uninstallUnifiedExt('fxp','core',id,id);}
-async function loadScriptMods(){const box=document.getElementById('lua-mods-list');if(!box)return;try{const data=await (await fetch('/api/mods/scripts')).json(),items=data.items||[],allPerms=data.all_permissions||[];if(!items.length){box.innerHTML='<div style="font-size:12.5px;color:var(--text-muted)">未发现包含 action.json 的脚本 Mod</div>';return;}box.innerHTML=items.map(m=>{const permsHtml=allPerms.map(p=>`<label style="display:inline-flex;align-items:center;gap:4px;margin:2px 10px 2px 0;font-size:12px"><input type="checkbox" class="lua-perm-${esc(m.id)}" value="${esc(p)}" ${(m.granted||[]).includes(p)?'checked':''}>${esc(p)}${(m.permissions||[]).includes(p)?' *':''}</label>`).join('');const actsHtml=(m.manual_actions||[]).map(a=>`<button class="btn-sm" ${m.enabled?'':'disabled'} onclick='runLuaAction(${JSON.stringify(m.id)},${JSON.stringify(a.id)},${!!a.confirm})'>${esc(a.label)}</button>`).join(' ');return `<div style="border:1px solid var(--hairline);border-radius:var(--radius-sm);padding:12px;margin-bottom:10px;background:var(--surface)"><div class="row" style="justify-content:space-between"><div><strong>${esc(m.name)}</strong> <span class="badge">${esc(m.id)} v${esc(m.version)}</span><div style="font-size:12px;color:var(--text-muted)">${esc(m.description||'')}</div></div><label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="lua-en-${esc(m.id)}" ${m.enabled?'checked':''}> 启用</label></div><div style="margin-top:8px">${permsHtml}</div><div class="row" style="gap:8px;margin-top:8px"><button class="btn-sm btn-primary" onclick='saveLuaPerms(${JSON.stringify(m.id)})'>保存权限</button>${actsHtml}</div></div>`;}).join('');}catch(e){box.innerHTML=`<div style="color:var(--danger)">${esc(e.message)}</div>`;}}
-async function saveLuaPerms(modId){const enabled=!!document.getElementById(`lua-en-${modId}`)?.checked,granted=Array.from(document.querySelectorAll(`.lua-perm-${modId}:checked`)).map(el=>el.value);const res=await fetch('/api/mods/scripts/permissions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mod_id:modId,enabled,granted})}),data=await res.json().catch(()=>({}));if(res.ok&&data.ok){toast(`已保存 ${modId} 权限`);loadScriptMods();}else toast('保存失败: '+(data.error||res.statusText));}
-async function runLuaAction(modId,actionId,needConfirm){if(needConfirm&&!confirm(`确认执行动作 ${modId} -> ${actionId}？`))return;const logEl=document.getElementById('lua-run-log');if(logEl){logEl.style.display='block';logEl.textContent=`运行 ${modId}:${actionId}...`;}const res=await fetch('/api/mods/scripts/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mod_id:modId,action_id:actionId})}),data=await res.json().catch(()=>({}));if(logEl)logEl.textContent=JSON.stringify(data,null,2);toast(data.ok?`执行成功 (${data.duration_ms}ms)`:('执行失败: '+(data.error||res.statusText)));}
 (function initLanNetplayCard(){const card=document.getElementById('lan-netplay-card');if(!card)return;const $=id=>document.getElementById(id);async function npRefresh(){try{const [stRes,rmRes]=await Promise.all([fetch('/api/netplay/status'),fetch('/api/netplay/rooms')]),st=await stRes.json(),rm=await rmRes.json();$('np-state-badge').textContent=st.state||'idle';$('np-guard-cheats').style.display=st.cheats_disabled?'inline-flex':'none';$('np-guard-cloud').style.display=st.cloud_sync_disabled?'inline-flex':'none';$('np-status-detail').textContent=st.state==='idle'?'当前未联机。':`房间 ${st.room_id||'-'} | 模式 ${st.mode} | 座位 ${st.local_seat??'-'} | 帧 ${st.frame} | 核心 ${st.core_name||'-'} | 事件 ${st.last_event||'-'}`;const rooms=Array.isArray(rm.rooms)?rm.rooms:[];if(!rooms.length)$('np-rooms-list').innerHTML='<span style="color:var(--text-muted)">未扫描到局域网房间。</span>';else{$('np-rooms-list').innerHTML=rooms.map(r=>{const b=r.beacon||{};return `<div class="row" style="justify-content:space-between;padding:8px 0;border-top:1px solid var(--hairline)"><span>${esc(b.game_title||b.platform_id||'Room')} @ ${esc(r.host_ip)}:${esc(b.tcp_port)} (${esc(b.players_count)}/${esc(b.max_players)} · ${esc(b.core_name||'')})</span><button type="button" class="btn-sm btn-primary np-join-btn" data-ip="${esc(r.host_ip)}" data-port="${esc(b.tcp_port)}" data-sha="${esc(b.rom_sha256||'')}" data-core="${esc(b.core_name||'')}">加入</button></div>`;}).join('');card.querySelectorAll('.np-join-btn').forEach(btn=>{btn.onclick=async()=>{const res=await fetch('/api/netplay/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host_ip:btn.dataset.ip,tcp_port:Number(btn.dataset.port||55436),nickname:$('np-in-nick').value||'Player',rom_sha256:$('np-in-sha').value||btn.dataset.sha||'',core_name:$('np-in-core').value||btn.dataset.core||''})}),data=await res.json().catch(()=>({}));toast(res.ok?'已加入联机房间':('加入失败: '+(data.reason||data.error||res.status)));npRefresh();};});}}catch(_){}}window.npRefresh=npRefresh;$('np-btn-refresh').onclick=npRefresh;$('np-btn-host').onclick=async()=>{const res=await fetch('/api/netplay/host',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({platform_id:$('np-in-platform').value||'fc',core_name:$('np-in-core').value||'fceumm_libretro.so',rom_sha256:$('np-in-sha').value||'',nickname:$('np-in-nick').value||'Host',max_players:Number($('np-in-players').value||2)})}),data=await res.json().catch(()=>({}));toast(res.ok?'已创建联机主机':('建房失败: '+(data.error||res.status)));npRefresh();};$('np-btn-stop').onclick=async()=>{await fetch('/api/netplay/stop',{method:'POST'});toast('已关闭/退出联机房间');npRefresh();};npRefresh();})();
 refreshAll().then(()=>loadLibrary()).catch(e=>toast('加载失败: '+e.message));
 setTimeout(()=>{loadCloudConfig();loadCloudConflicts();loadStorageHealth();},400);
@@ -1191,7 +1263,7 @@ async function deleteBiosFile(relPath){
     loadBiosStatus();
   }catch(e){toast('删除失败: '+e.message);}
 }
-setTimeout(()=>{loadUnifiedExtensions();loadScriptMods();loadBiosStatus();},700);
+setTimeout(()=>{loadUnifiedExtensions();loadBiosStatus();},700);
 </script>
 </body>
 </html>
