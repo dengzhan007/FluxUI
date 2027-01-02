@@ -1428,6 +1428,9 @@ pub fn execute_launch_plan_cancellable_with_opts(
     }
     let mut cmd = Command::new(&plan.command.program);
     if plan.platform_id == "ports" && plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
+        if Path::new("/mnt/sdcard/Mods/portmaster-runtime/runtime.sqfs").is_file() {
+            cmd.env("FLUXOS_PM_RUNTIME", "1");
+        }
         let pm_cfg = crate::portmaster::PortMasterConfig::load(
             &crate::portmaster::PortMasterConfig::default_path(),
         );
