@@ -2,6 +2,7 @@ pub mod bios;
 pub mod bios_scan;
 pub mod fast_resume;
 pub mod history;
+pub mod i18n;
 pub mod launcher;
 pub mod pegasus;
 pub mod platform;
@@ -30,6 +31,11 @@ pub use fast_resume::{
 };
 pub use history::{
     GamePlayMeta, PlayStatsStore, default_play_stats_path, format_play_duration, now_unix_secs,
+};
+pub use i18n::{
+    BUILTIN_I18N_ENTRIES, DEFAULT_LOCALE, EN_LOCALE, ExternalLocaleFile, LocalePackInfo,
+    builtin_en_strings, builtin_zh_strings, list_available_locales, load_locale_strings,
+    normalize_locale_code, tr,
 };
 pub use launcher::{
     LaunchCommand, LaunchHook, LaunchPlan, NoopLaunchHook, RetroarchAutoStateOpts,

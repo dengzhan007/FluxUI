@@ -2915,6 +2915,9 @@ pub struct UserPrefs {
     /// Optional per-platform BIOS file override (`platform_id -> relative path in Bios/`).
     #[serde(default)]
     pub platform_bios_files: BTreeMap<String, String>,
+    /// Active UI locale code (`"zh-CN"`, `"en-US"`, or an installed external `.fxp` locale code).
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl Default for UserPrefs {
@@ -3000,6 +3003,7 @@ impl Default for UserPrefs {
             ssh_enabled: false,
             bios_boot_anim: false,
             platform_bios_files: BTreeMap::new(),
+            language: None,
         }
     }
 }
@@ -3025,6 +3029,19 @@ impl UserPrefs {
 
     pub fn effective_wallpaper_dim(&self) -> f32 {
         self.wallpaper_dim.unwrap_or(0.62).clamp(0.0, 0.85)
+    }
+
+    /// Return the active UI locale code (`"zh-CN"` default, `"en-US"`, or external locale code).
+    pub fn effective_language(&self) -> String {
+        let raw = self.language.as_deref().unwrap_or("").trim().replace('_', "-");
+        if raw.is_empty() {
+            return "zh-CN".to_string();
+        }
+        match raw.to_ascii_lowercase().as_str() {
+            "zh" | "zh-cn" | "zh-hans" | "cn" => "zh-CN".to_string(),
+            "en" | "en-us" | "en-gb" => "en-US".to_string(),
+            _ => raw,
+        }
     }
 
     /// Resolve effective custom wallpaper spec for `platform_id`:

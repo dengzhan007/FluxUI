@@ -22,6 +22,7 @@ pub enum FxpKind {
     Platform,
     Theme,
     Sync,
+    Locale,
 }
 
 impl FxpKind {
@@ -31,6 +32,7 @@ impl FxpKind {
             Self::Platform => "platform",
             Self::Theme => "theme",
             Self::Sync => "sync",
+            Self::Locale => "locale",
         }
     }
 }
@@ -276,6 +278,11 @@ fn resolve_fxp_dest(
         (FxpKind::Theme, "Mods") if parts.len() >= 3 && parts[1] == pack_id => (&roots.mods_dir, false),
         (FxpKind::Theme, "Themes") if parts.len() >= 3 && parts[1] == pack_id => (&roots.themes_dir, false),
         (FxpKind::Sync, "Mods") if parts.len() >= 3 && parts[1] == pack_id => (&roots.mods_dir, false),
+        (FxpKind::Locale, "Mods")
+            if parts.len() >= 3 && (parts[1] == "i18n" || parts[1] == pack_id) =>
+        {
+            (&roots.mods_dir, false)
+        }
         _ => {
             return Err(format!(
                 "fxp dest '{raw_dest}' is not permitted for kind '{}'",
@@ -959,6 +966,47 @@ mod tests {
         let removed = uninstall_fxp_package("sync-savedeck-bridge", &roots).unwrap();
         assert_eq!(removed, 1); // README removed, user-edited config preserved
         assert!(cfg_dest.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_and_uninstall_locale_fxp_pack() {
+        let root = temp_dir("locale_pack");
+        let roots = make_roots(&root);
+
+        let locale_json = r#"{"code":"ja-JP","name":"Japanese","native_name":"日本語","strings":{"nav.overview":"概要"}}"#.as_bytes();
+        let manifest = FxpManifest {
+            schema_version: 1,
+            id: "locale-ja-jp".into(),
+            name: "Japanese Locale Pack".into(),
+            version: "1.0.0".into(),
+            kind: FxpKind::Locale,
+            description: "Japanese UI translation".into(),
+            guide: None,
+            sync_provider: None,
+            files: vec![FxpFileEntry {
+                src: "i18n/ja-JP.json".into(),
+                dest: "Mods/i18n/ja-JP.json".into(),
+                size: locale_json.len() as u64,
+                sha256: Sha256::digest_hex(locale_json),
+                no_overwrite: false,
+            }],
+        };
+
+        let fxp_path = root.join("fluxos-locale-ja-jp-v1.0.0.fxp");
+        build_fxp(&fxp_path, &manifest, &[("i18n/ja-JP.json", locale_json)]);
+
+        let report = install_fxp_package(&fxp_path, &roots).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.kind, "locale");
+        assert_eq!(report.files_installed, 1);
+        let installed_file = roots.mods_dir.join("i18n/ja-JP.json");
+        assert!(installed_file.is_file());
+
+        let removed = uninstall_fxp_package("locale-ja-jp", &roots).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!installed_file.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
