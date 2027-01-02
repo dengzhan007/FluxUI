@@ -5883,16 +5883,17 @@ fn launch_game_now_opts(
     // the transition so Menu/paging presses while the exit toast is visible take effect immediately.
     sdl_slot.as_mut().unwrap().drain_inputs(axis_state, 0);
     let exit_anim_speed = state.effective_anim_speed();
-    if launch_transition_duration_ms(exit_anim_speed) > 0 {
+    let exit_dur_ms = launch_transition_duration_ms(exit_anim_speed) / 2;
+    if exit_dur_ms > 0 {
         if let Some(launch_style) =
             resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
         {
             render_frame(canvas, state, sys);
-            play_launch_transition_with_style(
+            play_launch_transition_with_duration_ms(
                 sdl_slot.as_mut().unwrap(),
                 canvas,
                 launch_style,
-                exit_anim_speed,
+                exit_dur_ms,
                 menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
@@ -6199,16 +6200,17 @@ fn finish_ingame_return(
     let bgm_ms = bgm_t0.elapsed().as_secs_f32() * 1000.0;
     let anim_t0 = Instant::now();
     let exit_anim_speed = state.effective_anim_speed();
-    if launch_transition_duration_ms(exit_anim_speed) > 0 {
+    let exit_dur_ms = launch_transition_duration_ms(exit_anim_speed) / 2;
+    if exit_dur_ms > 0 {
         if let Some(launch_style) =
             resolve_theme_launch_style(state, LaunchTransitionStyle::HandheldLcd)
         {
             render_frame(canvas, state, sys);
-            play_launch_transition_with_style(
+            play_launch_transition_with_duration_ms(
                 sdl,
                 canvas,
                 launch_style,
-                exit_anim_speed,
+                exit_dur_ms,
                 menu_return_transition_dir(launch_style),
                 state.current_display_accent(Instant::now()),
                 true,
