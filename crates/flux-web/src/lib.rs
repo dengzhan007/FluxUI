@@ -1330,6 +1330,53 @@ fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, p
                 }
             }
         }
+        (Method::Get, "/api/extensions/official-catalog") => {
+            const OFFICIAL_CATALOG_URL: &str =
+                "https://github.com/dengzhan007/FluxOS-Extensions/releases/latest/download/catalog.json";
+            let cfg_dir = config_dir_of(ctx);
+            let active_mirror = ops::load_github_mirror(&cfg_dir);
+            let (effective_url, mirror_used) =
+                match ops::apply_github_mirror(OFFICIAL_CATALOG_URL, &active_mirror) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = req.respond(err_response(400, &e));
+                        return;
+                    }
+                };
+            let tmp_dir = cfg_dir.join("fxp");
+            let _ = fs::create_dir_all(&tmp_dir);
+            let tmp_file = tmp_dir.join(format!(
+                ".catalog_dl_{}.tmp",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let resp = match ops::download_file_to_with_label(
+                &effective_url,
+                &tmp_file,
+                "官方扩展目录",
+            ) {
+                Err(e) => err_response(502, &e),
+                Ok(()) => match fs::read(&tmp_file) {
+                    Err(e) => err_response(500, &format!("读取目录缓存失败: {e}")),
+                    Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Err(e) => err_response(502, &format!("官方目录 JSON 解析失败: {e}")),
+                        Ok(catalog) => json_response(
+                            200,
+                            json!({
+                                "ok": true,
+                                "source": "device_catalog",
+                                "mirror_used": mirror_used,
+                                "catalog": catalog,
+                            }),
+                        ),
+                    },
+                },
+            };
+            let _ = fs::remove_file(&tmp_file);
+            let _ = req.respond(resp);
+        }
         (Method::Post, "/api/extensions/install-url") => {
             let body = match read_body_limited(&mut req, 16 * 1024) {
                 Ok(b) => b,
