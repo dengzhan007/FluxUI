@@ -453,7 +453,7 @@ fn render_frame_with_net_inner(
             let visible = theme.visible_rows.clamp(4, 6);
             let list_y = content_y + 92;
             let row_h = ((content_h - 94) / visible as i32).clamp(74, 86);
-            let (start, end) = visible_window(browse_len, state.game_idx, visible);
+            let (start, end) = state.game_list_window(browse_len, visible);
             let browse_window = state.active_browse_window(start, end);
 
             if browse_len == 0 && is_virtual {
@@ -3253,7 +3253,7 @@ fn render_layout_game_list_vertical(
 
     let visible = el.visible_rows.clamp(2, 12);
     let row_h = (h / visible as i32).max(40);
-    let (start, end) = visible_window(browse_items.len(), state.game_idx, visible);
+    let (start, end) = state.game_list_window(browse_items.len(), visible);
     let is_virtual = state.is_virtual_tab();
     let damping = rapid_scrolling && el.rapid_scroll_damping;
     let has_wallpaper = state.has_backdrop_visual();
