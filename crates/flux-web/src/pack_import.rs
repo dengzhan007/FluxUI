@@ -25,10 +25,12 @@ use zip::ZipArchive;
 
 /// Maximum bytes per chunked upload request (8 MiB, safe for 2 GB RAM RK3562).
 pub const MAX_PACK_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum total `.zip` archive size (16 GiB).
+/// Maximum total `.zip` archive size for server-side upload (16 GiB; FAT32 caps a single file at 4 GiB - 1).
 pub const MAX_PACK_ZIP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// Maximum extracted uncompressed size (32 GiB).
-pub const MAX_PACK_EXTRACTED_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Maximum extracted uncompressed size across a pack session (128 GiB).
+pub const MAX_PACK_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+/// FAT32 maximum single-file size (4 GiB - 1 byte).
+pub const FAT32_MAX_FILE_BYTES: u64 = u32::MAX as u64;
 /// Maximum entries allowed in a single game-pack `.zip`.
 pub const MAX_PACK_ZIP_ENTRIES: usize = 100_000;
 
