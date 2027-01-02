@@ -3523,7 +3523,7 @@ impl AppState {
     /// 1. Explicit user choice in Settings (`user_prefs.dynamic_bg_shader`, including `None`).
     /// 2. Active theme's `[background].shader` if set.
     /// 3. `None` when a theme GIF/APNG, theme static `bg_image`, or user custom wallpaper is active.
-    /// 4. Built-in default: `BgShaderPreset::Aurora` (follows active platform accent color).
+    /// 4. Built-in default: `BgShaderPreset::Waves` (丝带波浪, follows active platform accent color).
     pub fn effective_dynamic_bg_shader(&self) -> flux_mod::BgShaderPreset {
         if let Some(preset) = self.user_prefs.dynamic_bg_shader {
             return preset;
@@ -3538,7 +3538,7 @@ impl AppState {
         {
             return flux_mod::BgShaderPreset::None;
         }
-        flux_mod::BgShaderPreset::Aurora
+        flux_mod::BgShaderPreset::Waves
     }
 
     /// Returns `true` when a GPU dynamic background shader is active
@@ -6010,16 +6010,18 @@ mod tests {
     fn default_wallpaper_loads_automatically_when_no_custom_set() {
         let mut state = AppState::new_for_snapshot(test_catalog());
         assert!(state.wallpaper_image.is_some());
-        // Default background is Aurora dynamic shader (WYSIWYG label)
-        let aurora_lbl = format!("动态 · {}", flux_mod::BgShaderPreset::Aurora.label());
-        assert_eq!(state.wallpaper_label(), aurora_lbl);
-        // Cycling backwards once wraps cleanly to static built-in wallpaper without Aurora re-activating
-        let lbl = state.cycle_wallpaper(-1);
+        // Default background is Waves (丝带波浪) dynamic shader (WYSIWYG label)
+        let waves_lbl = format!("动态 · {}", flux_mod::BgShaderPreset::Waves.label());
+        let crt_lbl = format!("动态 · {}", flux_mod::BgShaderPreset::Crt.label());
+        assert_eq!(state.wallpaper_label(), waves_lbl);
+        // Cycling forwards: Waves (3) -> Crt (4) -> static built-in wallpaper (5) without default re-activating
+        assert_eq!(state.cycle_wallpaper(1), crt_lbl);
+        let lbl = state.cycle_wallpaper(1);
         assert_eq!(lbl, "静态 · 内置深空光带");
         assert_eq!(state.effective_dynamic_bg_shader(), flux_mod::BgShaderPreset::None);
         assert!(!state.has_active_dynamic_bg_shader());
-        // Cycling forwards returns to Aurora
-        assert_eq!(state.cycle_wallpaper(1), aurora_lbl);
+        // Cycling backwards returns to Crt dynamic shader
+        assert_eq!(state.cycle_wallpaper(-1), crt_lbl);
         assert!(state.has_active_dynamic_bg_shader());
     }
 
@@ -6366,13 +6368,13 @@ mod tests {
         state.dynamic_bg_epoch = t0;
         state.dynamic_bg_last_tick = t0;
 
-        // Built-in default activates platform-accent Aurora shader when no static wallpaper is set.
+        // Built-in default activates platform-accent Waves (丝带波浪) shader when no static wallpaper is set.
         assert_eq!(
             state.effective_dynamic_bg_shader(),
-            flux_mod::BgShaderPreset::Aurora
+            flux_mod::BgShaderPreset::Waves
         );
         assert!(state.has_active_dynamic_bg_shader());
-        assert_eq!(state.dynamic_bg_uniforms(t0 + Duration::from_secs(1)).preset, 1);
+        assert_eq!(state.dynamic_bg_uniforms(t0 + Duration::from_secs(1)).preset, 4);
 
         // Explicitly disabling dynamic background via user_prefs yields zero ticks & inactive uniforms.
         state.user_prefs.dynamic_bg_shader = Some(flux_mod::BgShaderPreset::None);
