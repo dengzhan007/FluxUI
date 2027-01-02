@@ -1131,6 +1131,9 @@ pub fn handle_pack_import_request(
         (Method::Post, "/api/pack-import/upload/chunk") => {
             handle_upload_chunk(&mut req, ctx, raw_url)
         }
+        (Method::Post, "/api/pack-import/upload/file") => {
+            handle_upload_extracted_file(&mut req, ctx, raw_url)
+        }
         (Method::Post, "/api/pack-import/upload/inspect") => handle_upload_inspect(&mut req, ctx),
         (Method::Post, "/api/pack-import/scan-dir") => handle_scan_dir(&mut req, ctx),
         (Method::Post, "/api/pack-import/execute") => handle_execute(&mut req, ctx),
@@ -1263,19 +1266,31 @@ fn handle_upload_init(
     };
     #[derive(Deserialize)]
     struct InitReq {
+        #[serde(default)]
         filename: String,
+        #[serde(default)]
         total_size: u64,
+        #[serde(default)]
+        mode: Option<String>,
     }
     let body: InitReq = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => return err_response(400, &format!("invalid json: {e}")),
     };
+    let extracted_mode = body
+        .mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("extracted"));
     let fname = body.filename.trim();
-    if !fname.to_ascii_lowercase().ends_with(".zip") {
-        return err_response(400, "目前仅支持 .zip 格式的整合包压缩文件");
-    }
-    if body.total_size == 0 || body.total_size > MAX_PACK_ZIP_BYTES {
-        return err_response(400, "文件大小无效或超过 16 GiB 上限");
+    if !extracted_mode {
+        if !fname.to_ascii_lowercase().ends_with(".zip") {
+            return err_response(400, "目前仅支持 .zip 格式的整合包压缩文件");
+        }
+        if body.total_size == 0 || body.total_size > MAX_PACK_ZIP_BYTES {
+            return err_response(400, "文件大小无效或超过 16 GiB 上限");
+        }
+    } else if body.total_size > MAX_PACK_EXTRACTED_BYTES {
+        return err_response(400, "整合包解压总大小超过 128 GiB 上限");
     }
 
     let sid = new_session_id();
@@ -1283,13 +1298,22 @@ fn handle_upload_init(
     if let Err(e) = fs::create_dir_all(&session_dir) {
         return err_response(500, &format!("创建暂存目录失败: {e}"));
     }
-    if let Err(e) = fs::File::create(session_dir.join("upload.zip")) {
+    if extracted_mode {
+        if let Err(e) = fs::create_dir_all(session_dir.join("extracted")) {
+            let _ = fs::remove_dir_all(&session_dir);
+            return err_response(500, &format!("创建解压暂存目录失败: {e}"));
+        }
+    } else if let Err(e) = fs::File::create(session_dir.join("upload.zip")) {
         let _ = fs::remove_dir_all(&session_dir);
         return err_response(500, &format!("创建暂存压缩包失败: {e}"));
     }
     let meta = PackUploadMeta {
         session_id: sid.clone(),
-        filename: fname.to_string(),
+        filename: if fname.is_empty() {
+            "pc_extracted".to_string()
+        } else {
+            fname.to_string()
+        },
         total_size: body.total_size,
         received: 0,
     };
@@ -1303,8 +1327,111 @@ fn handle_upload_init(
             "ok": true,
             "session_id": sid,
             "chunk_size": MAX_PACK_CHUNK_BYTES,
+            "mode": if extracted_mode { "extracted" } else { "zip" },
         }),
     )
+}
+
+/// Write a chunk of a PC-extracted pack file into `extracted_dir/<rel_path>`.
+/// Returns `Ok(true)` if written, or `Ok(false)` if skipped (e.g. `__MACOSX` / `.DS_Store`).
+pub fn write_extracted_session_file(
+    extracted_dir: &Path,
+    rel_path: &str,
+    offset: u64,
+    chunk: &[u8],
+) -> Result<bool, String> {
+    let parts = validate_zip_entry_path(rel_path)?;
+    if parts.is_empty() {
+        return Ok(false);
+    }
+    if parts
+        .first()
+        .is_some_and(|p| p.eq_ignore_ascii_case("__MACOSX"))
+        || parts
+            .last()
+            .is_some_and(|f| f == ".DS_Store" || f.starts_with("._"))
+    {
+        return Ok(false);
+    }
+    let end_offset = offset.saturating_add(chunk.len() as u64);
+    if end_offset > FAT32_MAX_FILE_BYTES {
+        return Err(format!(
+            "单个文件超过 FAT32 的 4 GiB 单文件上限，无法写入 TF 卡: {rel_path}"
+        ));
+    }
+
+    let mut target = extracted_dir.to_path_buf();
+    for seg in &parts {
+        target.push(seg);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建子目录失败: {e}"))?;
+    }
+
+    let mut f = if offset == 0 {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&target)
+            .map_err(|e| format!("创建文件失败（请检查 TF 卡空间或文件名）: {e}"))?
+    } else {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&target)
+            .map_err(|e| format!("打开文件失败: {e}"))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("定位文件分片偏移失败: {e}"))?;
+        f
+    };
+    if !chunk.is_empty() {
+        f.write_all(chunk)
+            .map_err(|e| format!("写入文件失败（请检查 TF 卡剩余空间）: {e}"))?;
+    }
+    Ok(true)
+}
+
+fn handle_upload_extracted_file(
+    req: &mut Request,
+    ctx: &WebServerContext,
+    raw_url: &str,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let Some(sid) = query_param(raw_url, "session_id") else {
+        return err_response(400, "missing session_id");
+    };
+    if !is_valid_session_id(&sid) {
+        return err_response(400, "invalid session_id");
+    }
+    let Some(rel_path) = query_param(raw_url, "path") else {
+        return err_response(400, "missing path");
+    };
+    let offset: u64 = query_param(raw_url, "offset")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let extracted_dir = pack_tmp_root(ctx).join(&sid).join("extracted");
+    if !extracted_dir.is_dir() {
+        return err_response(404, "upload session not found");
+    }
+
+    let chunk = match read_body_limited(req, MAX_PACK_CHUNK_BYTES) {
+        Ok(b) => b,
+        Err(e) => return err_response(413, e),
+    };
+
+    match write_extracted_session_file(&extracted_dir, &rel_path, offset, &chunk) {
+        Ok(written) => json_response(
+            200,
+            json!({
+                "ok": true,
+                "session_id": sid,
+                "skipped": !written,
+                "written": offset.saturating_add(chunk.len() as u64),
+            }),
+        ),
+        Err(e) => err_response(400, &e),
+    }
 }
 
 fn handle_upload_chunk(
@@ -1911,6 +2038,33 @@ core = "pcsx_rearmed_libretro.so"
         }
         let err = extract_pack_zip(&zip_path, &extracted).unwrap_err();
         assert!(err.contains("Zip Slip"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writes_pc_extracted_files_chunked_and_blocks_zip_slip() {
+        let root = temp_dir("pc_extracted");
+        let extracted = root.join("extracted");
+        fs::create_dir_all(&extracted).unwrap();
+
+        // Multi-chunk write for a ROM file
+        assert!(write_extracted_session_file(&extracted, "Pack/Roms/GBA/test.gba", 0, b"HELLO_").unwrap());
+        assert!(write_extracted_session_file(&extracted, "Pack/Roms/GBA/test.gba", 6, b"WORLD").unwrap());
+        assert_eq!(
+            fs::read(extracted.join("Pack/Roms/GBA/test.gba")).unwrap(),
+            b"HELLO_WORLD"
+        );
+
+        // macOS junk is skipped cleanly
+        assert!(!write_extracted_session_file(&extracted, "__MACOSX/._test.gba", 0, b"junk").unwrap());
+
+        // Zip Slip and >4GiB FAT32 single-file writes are rejected
+        assert!(write_extracted_session_file(&extracted, "../evil.gba", 0, b"x").is_err());
+        assert!(
+            write_extracted_session_file(&extracted, "Pack/Roms/PS/huge.iso", FAT32_MAX_FILE_BYTES, b"x")
+                .is_err()
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }
