@@ -472,7 +472,7 @@ fn render_frame_with_net_inner(
                 );
             }
 
-            let has_wallpaper = state.wallpaper_image.is_some();
+            let has_wallpaper = state.has_backdrop_visual();
             if browse_len > 0 {
                 let pill_y = list_y + (state.cursor_y_anim * row_h as f32).round() as i32;
                 let pill_h = row_h - 8;
@@ -823,7 +823,7 @@ fn render_frame_with_net_inner(
                         // Editorial Spec Plate below showcase (compact Play Record + Hardware Watermark).
                         let t_stage_spec = timing.as_ref().map(|_| Instant::now());
                         // Adapts cleanly to Dark/Light themes and protects readability over bright/busy wallpapers.
-                        let has_wp = state.wallpaper_image.is_some();
+                        let has_wp = state.has_backdrop_visual();
                         let meta_y = content_y + 458;
                         let col_w = right_w / 3;
                         let lbl_sz = theme.scaled_font(15);
@@ -3002,7 +3002,7 @@ fn render_layout_spec_plate(
     };
     let game = &row.game;
     let plat = &row.platform;
-    let has_wp = state.wallpaper_image.is_some() && el.show_backdrop;
+    let has_wp = state.has_backdrop_visual() && el.show_backdrop;
     if has_wp {
         let tint_rgb = if is_light { 0x00F6_F4EE } else { 0x0008_0A0E };
         let max_a = if is_light { 120 } else { 110 };
@@ -3251,7 +3251,7 @@ fn render_layout_game_list_vertical(
     let (start, end) = visible_window(browse_items.len(), state.game_idx, visible);
     let is_virtual = state.is_virtual_tab();
     let damping = rapid_scrolling && el.rapid_scroll_damping;
-    let has_wallpaper = state.wallpaper_image.is_some();
+    let has_wallpaper = state.has_backdrop_visual();
 
     let sel_y = y + (state.cursor_y_anim * row_h as f32).round() as i32;
     let pill_h = (row_h - 8).max(28);
