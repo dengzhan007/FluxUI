@@ -4260,6 +4260,7 @@ pub fn run_ui(
                         if state.is_virtual_tab() {
                             state.virtual_platform_filter = Some(chosen_id);
                             state.game_idx = 0;
+                            state.game_scroll = 0;
                             state.cursor_y_anim = 0.0;
                             state.carousel_offset = 0.0;
                             state.cover_fade = 0.2;
@@ -4275,6 +4276,7 @@ pub fn run_ui(
                             {
                                 state.platform_idx = pos;
                                 state.game_idx = 0;
+                                state.game_scroll = 0;
                                 state.cursor_y_anim = 0.0;
                                 state.carousel_offset = 0.0;
                                 state.cover_fade = 0.2;
@@ -4444,6 +4446,7 @@ pub fn run_ui(
                     state.current_folder = None;
                     state.virtual_platform_filter = None;
                     state.game_idx = 0;
+                    state.game_scroll = 0;
                     state.cursor_y_anim = 0.0;
                     state.carousel_offset = 0.0;
                     state.cover_fade = 0.25;
@@ -4473,6 +4476,7 @@ pub fn run_ui(
                     state.current_folder = None;
                     state.virtual_platform_filter = None;
                     state.game_idx = 0;
+                    state.game_scroll = 0;
                     state.cursor_y_anim = 0.0;
                     state.carousel_offset = 0.0;
                     state.cover_fade = 0.25;
@@ -4525,6 +4529,7 @@ pub fn run_ui(
                             };
                             state.current_folder = None;
                             state.game_idx = 0;
+                            state.game_scroll = 0;
                             state.cursor_y_anim = 0.0;
                             state.carousel_offset = 0.0;
                             state.cover_fade = 0.25;
@@ -4554,15 +4559,23 @@ pub fn run_ui(
                         let count = state.active_browse_len();
                         if count > 0 {
                             trigger_sfx(&state, &mut audio, SfxKind::Tick);
+                            let prev_idx = state.game_idx;
+                            let wrapped = count > 1
+                                && ((dir < 0 && prev_idx == 0)
+                                    || (dir > 0 && prev_idx + 1 >= count));
                             state.game_idx = if dir < 0 {
-                                if state.game_idx == 0 {
+                                if prev_idx == 0 {
                                     count - 1
                                 } else {
-                                    state.game_idx - 1
+                                    prev_idx - 1
                                 }
                             } else {
-                                (state.game_idx + 1) % count
+                                (prev_idx + 1) % count
                             };
+                            state.sync_game_scroll();
+                            if wrapped {
+                                state.cursor_y_anim = visible_selected_row(&state) as f32;
+                            }
                             if is_carousel && count > 1 {
                                 state.nudge_carousel(dir as f32);
                             }
@@ -4709,6 +4722,7 @@ pub fn run_ui(
                         let from_accent = state.current_display_accent(Instant::now());
                         state.virtual_platform_filter = None;
                         state.game_idx = 0;
+                        state.game_scroll = 0;
                         state.cursor_y_anim = 0.0;
                         state.carousel_offset = 0.0;
                         state.cover_fade = 0.25;
@@ -6255,6 +6269,7 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
     state.show_grid = false;
     state.platform_idx = 0;
     state.game_idx = 0;
+    state.game_scroll = 0;
     state.cursor_y_anim = 0.0;
     render_frame(&mut canvas, &mut state, &sys);
     let p1 = out_dir.join("01-dark-main.png");
@@ -6289,6 +6304,7 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
     for (plat_idx, progress, filename) in launch_cases {
         state.platform_idx = plat_idx.min(state.libraries.len().saturating_sub(1));
         state.game_idx = 0;
+        state.game_scroll = 0;
         state.cursor_y_anim = 0.0;
         render_frame(&mut canvas, &mut state, &sys);
         if let Some(lib) = state.active_library().cloned() {
@@ -6312,6 +6328,8 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
             .map(|l| l.games.len().saturating_sub(1))
             .unwrap_or(0),
     );
+    state.game_scroll = 0;
+    state.sync_game_scroll();
     state.carousel_offset = 0.0;
     state.cursor_y_anim = 0.0;
     render_frame(&mut canvas, &mut state, &sys);
@@ -6355,6 +6373,7 @@ pub fn dump_frames(catalog: PlatformCatalog, out_dir: &Path) -> Result<Vec<PathB
     });
     state.platform_idx = state.libraries.len() - 1;
     state.game_idx = 0;
+    state.game_scroll = 0;
     render_frame(&mut canvas, &mut state, &sys);
     let theme = state.theme().clone();
     render_launch_fx(&mut canvas, &theme, &ports_plat, "Celeste 64", None, 0.55);
