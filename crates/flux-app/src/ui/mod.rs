@@ -3769,6 +3769,14 @@ pub fn run_ui(
                                     state.save_user_prefs();
                                     trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                                 }
+                                SysMenuItem::Language => {
+                                    let lbl = state.cycle_language(dir);
+                                    trigger_sfx(&state, &mut audio, SfxKind::Toggle);
+                                    let prefix = state
+                                        .t("settings.language_saved", "语言已切换")
+                                        .to_string();
+                                    state.set_toast(format!("{prefix}: {lbl}"));
+                                }
                                 SysMenuItem::ThemeSelect => {
                                     let len = state.themes.len().max(1);
                                     let next = if dir < 0 {
