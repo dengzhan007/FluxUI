@@ -2,9 +2,10 @@ use crate::pegasus::PegasusMetaEntry;
 use crate::platform::{PlatformCatalog, PlatformDef};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameEntry {
     pub id: String,
     pub title: String,
@@ -13,10 +14,52 @@ pub struct GameEntry {
     pub disc_paths: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformLibrary {
     pub platform: PlatformDef,
     pub games: Vec<GameEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LibraryCacheEnvelope {
+    version: u32,
+    games_root: PathBuf,
+    libraries: Vec<PlatformLibrary>,
+}
+
+const LIBRARY_CACHE_VERSION: u32 = 1;
+
+/// Load a previously persisted ROM library snapshot when schema version and `games_root` match.
+pub fn load_library_cache(cache_path: &Path, games_root: &Path) -> Option<Vec<PlatformLibrary>> {
+    let raw = fs::read(cache_path).ok()?;
+    let env: LibraryCacheEnvelope = serde_json::from_slice(&raw).ok()?;
+    if env.version != LIBRARY_CACHE_VERSION || env.games_root != games_root {
+        return None;
+    }
+    Some(env.libraries)
+}
+
+/// Atomically persist the scanned ROM library snapshot so subsequent cold boots skip
+/// synchronous TF-card directory scans and refresh in the background instead.
+pub fn save_library_cache(cache_path: &Path, games_root: &Path, libraries: &[PlatformLibrary]) {
+    let Some(parent) = cache_path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let env = LibraryCacheEnvelope {
+        version: LIBRARY_CACHE_VERSION,
+        games_root: games_root.to_path_buf(),
+        libraries: libraries.to_vec(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&env) else {
+        return;
+    };
+    let tmp = cache_path.with_extension("json.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, cache_path);
+    }
 }
 
 #[derive(Debug, Default)]
