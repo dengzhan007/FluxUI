@@ -1931,9 +1931,61 @@ fn handle_request(
                     "accent_mode": prefs.accent_mode,
                     "accent_color": prefs.normalized_accent_hex(),
                     "wallpaper_dim": prefs.effective_wallpaper_dim(),
+                    "language": prefs.effective_language(),
                 }),
             )
         }
+        (Method::Get, "/api/i18n") => {
+            let prefs = UserPrefs::load(&ctx.user_prefs_path);
+            let mods_dir = fxp_target_roots(ctx).mods_dir;
+            let active = flux_core::normalize_locale_code(&prefs.effective_language());
+            let locales = flux_core::list_available_locales(Some(&mods_dir));
+            let strings = flux_core::load_locale_strings(&active, Some(&mods_dir));
+            json_response(
+                200,
+                json!({
+                    "active": active,
+                    "locales": locales,
+                    "strings": strings,
+                }),
+            )
+        }
+        (Method::Post, "/api/i18n") => match read_body_limited(&mut req, 16 * 1024) {
+            Ok(body) => match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(v) => {
+                    let raw = v
+                        .get("locale")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default();
+                    let norm = flux_core::normalize_locale_code(raw);
+                    let mods_dir = fxp_target_roots(ctx).mods_dir;
+                    let locales = flux_core::list_available_locales(Some(&mods_dir));
+                    if !locales.iter().any(|l| l.code.eq_ignore_ascii_case(&norm)) {
+                        err_response(400, &format!("unsupported locale: {norm}"))
+                    } else {
+                        let mut prefs = UserPrefs::load(&ctx.user_prefs_path);
+                        prefs.language = Some(norm.clone());
+                        if let Err(e) = save_prefs_atomic(&prefs, &ctx.user_prefs_path) {
+                            err_response(500, &e)
+                        } else {
+                            ctx.reload_seq.fetch_add(1, Ordering::Release);
+                            let strings = flux_core::load_locale_strings(&norm, Some(&mods_dir));
+                            json_response(
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "active": norm,
+                                    "locales": locales,
+                                    "strings": strings,
+                                }),
+                            )
+                        }
+                    }
+                }
+                Err(e) => err_response(400, &format!("invalid json: {e}")),
+            },
+            Err(e) => err_response(400, &e),
+        },
         (Method::Get, "/api/system/hardware") => {
             let prefs = UserPrefs::load(&ctx.user_prefs_path);
             json_response(200, hardware_json(&prefs))
