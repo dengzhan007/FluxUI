@@ -2747,6 +2747,7 @@ pub fn run_ui(
                         });
                         if let Some((pid, rom_str, title)) = toggle_info {
                             let fav = state.play_stats.toggle_favorite(&pid, &rom_str, &title);
+                            state.invalidate_browse_cache();
                             state.save_play_stats();
                             trigger_sfx(&state, &mut audio, SfxKind::Toggle);
                             state.set_toast(if fav {
@@ -4953,7 +4954,9 @@ fn launch_game_now_opts(
         .and_then(|cp| state.get_cover(cp))
         .cloned();
     let base_pixels = if total_ms > 0 {
+        state.hide_selected_cover_for_launch = true;
         render_frame(canvas, state, sys);
+        state.hide_selected_cover_for_launch = false;
         canvas.pixels.clone()
     } else {
         Vec::new()
