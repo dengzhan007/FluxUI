@@ -34,6 +34,7 @@ pub const EMMC_OFFLINE_PORTMASTER_ZIP_CANDIDATES: &[&str] = &[
 pub const DEFAULT_PORTMASTER_DIRS: &[&str] = &[
     "/mnt/sdcard/Roms/ports/PortMaster",
     "/mnt/sdcard/Roms/PORTS/PortMaster",
+    "/mnt/sdcard/Roms/Ports/PortMaster",
     "/mnt/sdcard/Games/Ports/PortMaster",
     "/run/emmc-storage/roms/ports/PortMaster",
 ];
@@ -333,6 +334,8 @@ pub fn portmaster_launch_env(cfg: &PortMasterConfig) -> Vec<(String, String)> {
             "SDL_GAMECONTROLLERCONFIG".to_string(),
             rk3562_gamecontroller_line(cfg.swap_ab).to_string(),
         ),
+        ("CFW_NAME".to_string(), "ROCKNIX".to_string()),
+        ("OS_NAME".to_string(), "ROCKNIX".to_string()),
         ("DISPLAY_WIDTH".to_string(), "1024".to_string()),
         ("DISPLAY_HEIGHT".to_string(), "768".to_string()),
         ("DISPLAY_ORIENTATION".to_string(), "0".to_string()),
@@ -385,9 +388,15 @@ pub fn patch_device_info(raw: &str) -> String {
     let mut seen_ax = false;
     let mut seen_ay = false;
     let mut seen_sticks = false;
+    let mut seen_cfw = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with("CFW_NAME=") {
+            out.push_str("CFW_NAME=\"ROCKNIX\"\n");
+            seen_cfw = true;
+            continue;
+        }
         if trimmed.starts_with("RESOLUTION=") && trimmed.contains("sdl_resolution.") {
             out.push_str("RESOLUTION=\"1024x768\"\n");
             seen_res = true;
@@ -453,6 +462,9 @@ pub fn patch_device_info(raw: &str) -> String {
     }
     if !seen_sticks {
         missing.push("ANALOG_STICKS=2");
+    }
+    if !seen_cfw {
+        missing.push("CFW_NAME=\"ROCKNIX\"");
     }
     if !missing.is_empty() {
         out.push_str("# FluxUI Pocket AIS 1024x768 4:3 display geometry\n");

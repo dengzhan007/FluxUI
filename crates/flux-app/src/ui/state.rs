@@ -1107,6 +1107,21 @@ pub enum DynamicBgTick {
     AnimatedImage,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowseCacheKey {
+    category: CategoryTab,
+    platform_idx: usize,
+    virtual_platform_filter: Option<String>,
+    current_folder: Option<String>,
+    browse_mode: BrowseMode,
+    game_list_sort: GameListSort,
+    libraries_ptr: usize,
+    libraries_len: usize,
+    active_games_len: usize,
+    play_stats_len: usize,
+    browse_epoch: u64,
+}
+
 pub struct DeferredBootInitResult {
     pub core_mods: Vec<DiscoveredCoreMod>,
     pub cloud_config: flux_cloud::CloudSyncConfig,
@@ -1188,6 +1203,10 @@ pub struct AppState {
     pub disc_select: Option<DiscSelectState>,
     pub jump_osd: Option<(String, Instant)>,
     pub cover_cache: HashMap<PathBuf, Option<DecodedImage>>,
+    cover_cache_lru: std::collections::VecDeque<PathBuf>,
+    browse_cache: std::cell::RefCell<Option<(BrowseCacheKey, std::sync::Arc<Vec<BrowseItem>>)>>,
+    browse_cache_epoch: u64,
+    pub hide_selected_cover_for_launch: bool,
     cover_worker: Option<CoverWorkerHandle>,
     cover_rx: Option<Receiver<(PathBuf, Option<DecodedImage>)>>,
     cover_pending: HashSet<PathBuf>,
@@ -1509,6 +1528,10 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            cover_cache_lru: std::collections::VecDeque::new(),
+            browse_cache: std::cell::RefCell::new(None),
+            browse_cache_epoch: 0,
+            hide_selected_cover_for_launch: false,
             cover_worker: None,
             cover_rx: None,
             cover_pending: HashSet::new(),
@@ -1705,6 +1728,7 @@ impl AppState {
                 .and_then(|l| l.games.get(self.game_idx))
                 .map(|g| g.id.clone());
             self.libraries = fresh;
+            self.invalidate_browse_cache();
             if let Some(pid) = prev_plat_id {
                 if let Some(p_idx) = self.libraries.iter().position(|l| l.platform.id == pid) {
                     self.platform_idx = p_idx;
@@ -1871,6 +1895,10 @@ impl AppState {
             disc_select: None,
             jump_osd: None,
             cover_cache: HashMap::new(),
+            cover_cache_lru: std::collections::VecDeque::new(),
+            browse_cache: std::cell::RefCell::new(None),
+            browse_cache_epoch: 0,
+            hide_selected_cover_for_launch: false,
             cover_worker: None,
             cover_rx: None,
             cover_pending: HashSet::new(),
@@ -3932,6 +3960,8 @@ impl AppState {
         let rom_key = removed.row.game.rom_path.to_string_lossy().to_string();
         if let Some(entry) = self.play_stats.entries.get_mut(&rom_key) {
             entry.last_played_unix = 0;
+            self.browse_cache_epoch = self.browse_cache_epoch.wrapping_add(1);
+            self.browse_cache.borrow_mut().take();
         }
         if let Some(ref p) = self.play_stats_path {
             let _ = self.play_stats.save(p);
@@ -4246,7 +4276,51 @@ impl AppState {
         out
     }
 
-    /// Fast count of visible browse items without cloning every `GameEntry` in `BrowseMode::Flat`.
+    /// Invalidate the memoized browse list projection after library or play-stats mutations.
+    pub fn invalidate_browse_cache(&mut self) {
+        self.browse_cache_epoch = self.browse_cache_epoch.wrapping_add(1);
+        self.browse_cache.borrow_mut().take();
+    }
+
+    fn current_browse_cache_key(&self) -> BrowseCacheKey {
+        let active_games_len = if self.is_virtual_tab() {
+            0
+        } else {
+            self.active_library().map(|l| l.games.len()).unwrap_or(0)
+        };
+        BrowseCacheKey {
+            category: self.current_category(),
+            platform_idx: self.platform_idx,
+            virtual_platform_filter: self.virtual_platform_filter.clone(),
+            current_folder: self.current_folder.clone(),
+            browse_mode: self.user_prefs.browse_mode,
+            game_list_sort: self.game_list_sort,
+            libraries_ptr: self.libraries.as_ptr() as usize,
+            libraries_len: self.libraries.len(),
+            active_games_len,
+            play_stats_len: self.play_stats.entries.len(),
+            browse_epoch: self.browse_cache_epoch,
+        }
+    }
+
+    /// Return a cached `Arc<Vec<BrowseItem>>` for the active platform/tab/folder/sort.
+    /// Avoids O(N) deep-cloning 1,000+ `GameEntry` structs on every 60 FPS frame.
+    pub fn active_browse_items_arc(&self) -> std::sync::Arc<Vec<BrowseItem>> {
+        let key = self.current_browse_cache_key();
+        {
+            let guard = self.browse_cache.borrow();
+            if let Some((cached_key, cached_items)) = guard.as_ref() {
+                if *cached_key == key {
+                    return std::sync::Arc::clone(cached_items);
+                }
+            }
+        }
+        let items = std::sync::Arc::new(self.active_browse_items());
+        *self.browse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&items)));
+        items
+    }
+
+    /// Fast count of visible browse items without cloning every `GameEntry` per frame.
     pub fn active_browse_len(&self) -> usize {
         if !self.is_virtual_tab()
             && self.user_prefs.browse_mode == BrowseMode::Flat
@@ -4254,11 +4328,10 @@ impl AppState {
         {
             return self.active_library().map(|lib| lib.games.len()).unwrap_or(0);
         }
-        self.active_browse_items().len()
+        self.active_browse_items_arc().len()
     }
 
-    /// Clone only the visible `[start..end)` slice of browse items in `BrowseMode::Flat`
-    /// (5–6 rows instead of hundreds/thousands per frame at 60 FPS).
+    /// Clone only the visible `[start..end)` slice of browse items (5–6 rows per frame).
     pub fn active_browse_window(&self, start: usize, end: usize) -> Vec<BrowseItem> {
         if !self.is_virtual_tab()
             && self.user_prefs.browse_mode == BrowseMode::Flat
@@ -4282,10 +4355,13 @@ impl AppState {
                 })
                 .collect();
         }
-        let all = self.active_browse_items();
+        let all = self.active_browse_items_arc();
         let lo = start.min(all.len());
         let hi = end.min(all.len());
-        all.into_iter().skip(lo).take(hi.saturating_sub(lo)).collect()
+        if lo >= hi {
+            return Vec::new();
+        }
+        all[lo..hi].to_vec()
     }
 
     /// Fetch a single browse item at `idx` without cloning the entire platform library.
@@ -4301,7 +4377,7 @@ impl AppState {
                 game: g.clone(),
             }));
         }
-        self.active_browse_items().into_iter().nth(idx)
+        self.active_browse_items_arc().get(idx).cloned()
     }
 
     pub fn active_selected_browse_item(&self) -> Option<BrowseItem> {
@@ -4472,12 +4548,13 @@ impl AppState {
         let fav = self
             .play_stats
             .toggle_favorite(&row.platform.id, &rom_str, &row.game.title);
+        self.invalidate_browse_cache();
         self.save_play_stats();
         if self.current_category() == CategoryTab::Favorite && !fav {
-            if self.virtual_platform_filter.is_some() && self.active_browse_items().is_empty() {
+            if self.virtual_platform_filter.is_some() && self.active_browse_items_arc().is_empty() {
                 self.virtual_platform_filter = None;
             }
-            let new_len = self.active_browse_items().len();
+            let new_len = self.active_browse_items_arc().len();
             self.game_idx = if new_len == 0 {
                 0
             } else {
@@ -4499,6 +4576,7 @@ impl AppState {
             duration_secs,
             now_unix_secs(),
         );
+        self.invalidate_browse_cache();
         self.save_play_stats();
     }
 
@@ -4789,6 +4867,7 @@ impl AppState {
             self.virtual_platform_filter = None;
         }
         self.cover_cache.clear();
+        self.cover_cache_lru.clear();
         self.cover_pending.clear();
         if let Some(worker) = self.cover_worker.as_ref() {
             worker.clear_pending();
@@ -4834,6 +4913,7 @@ impl AppState {
             );
             self.catalog = new_catalog;
             self.libraries = new_libraries;
+            self.invalidate_browse_cache();
             ensure_platform_media_dirs(
                 &flux_libretro::default_cheats_dir(),
                 &super::ingame::default_bezels_dir(),
@@ -5068,7 +5148,7 @@ impl AppState {
             if decoded.is_some() && selected_cover.as_deref() == Some(path.as_path()) {
                 selected_loaded = true;
             }
-            self.cover_cache.insert(path, decoded);
+            self.insert_cover_cache_entry(path, decoded);
         }
         if selected_loaded {
             self.cover_fade = if self.effective_anim_speed() == AnimationSpeed::Off {
@@ -5080,27 +5160,52 @@ impl AppState {
         any_finished
     }
 
+    fn insert_cover_cache_entry(&mut self, path: PathBuf, decoded: Option<DecodedImage>) {
+        const MAX_COVER_CACHE_IMAGES: usize = 96;
+        const MAX_COVER_CACHE_TOTAL: usize = 512;
+        if let Some(pos) = self.cover_cache_lru.iter().position(|p| p == &path) {
+            self.cover_cache_lru.remove(pos);
+        }
+        if decoded.is_some() {
+            self.cover_cache_lru.push_back(path.clone());
+        }
+        self.cover_cache.insert(path, decoded);
+        while self.cover_cache_lru.len() > MAX_COVER_CACHE_IMAGES {
+            if let Some(oldest) = self.cover_cache_lru.pop_front() {
+                self.cover_cache.remove(&oldest);
+            }
+        }
+        if self.cover_cache.len() > MAX_COVER_CACHE_TOTAL {
+            self.cover_cache.retain(|_, v| v.is_some());
+        }
+    }
+
     pub fn get_cover(&mut self, path: &Path) -> Option<&DecodedImage> {
         if self.cover_cache.contains_key(path) {
+            if self.cover_cache.get(path).is_some_and(Option::is_some)
+                && self.cover_cache_lru.back().map(PathBuf::as_path) != Some(path)
+            {
+                if let Some(pos) = self.cover_cache_lru.iter().position(|p| p.as_path() == path) {
+                    if let Some(p) = self.cover_cache_lru.remove(pos) {
+                        self.cover_cache_lru.push_back(p);
+                    }
+                }
+            }
             return self.cover_cache.get(path).and_then(|o| o.as_ref());
         }
         let force_sync = self.sync_cover_decode
             || std::env::var_os("FLUXUI_SYNC_COVERS").is_some_and(|v| v == "1");
         if force_sync {
-            self.cover_cache.insert(
-                path.to_path_buf(),
-                load_image(path).map(|img| img.downscale_max_dim(400)),
-            );
+            let decoded = load_image(path).map(|img| img.downscale_max_dim(400));
+            self.insert_cover_cache_entry(path.to_path_buf(), decoded);
             return self.cover_cache.get(path).and_then(|o| o.as_ref());
         }
         if self.enqueue_cover(path, true) {
             return None;
         }
         // Fallback to sync only if spawning the worker thread failed.
-        self.cover_cache.insert(
-            path.to_path_buf(),
-            load_image(path).map(|img| img.downscale_max_dim(400)),
-        );
+        let decoded = load_image(path).map(|img| img.downscale_max_dim(400));
+        self.insert_cover_cache_entry(path.to_path_buf(), decoded);
         self.cover_cache.get(path).and_then(|o| o.as_ref())
     }
 

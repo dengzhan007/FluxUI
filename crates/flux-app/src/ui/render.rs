@@ -724,6 +724,7 @@ fn render_frame_with_net_inner(
                         state.prefetch_adjacent_covers();
 
                         let t_stage_media = timing.as_ref().map(|_| Instant::now());
+                        if !state.hide_selected_cover_for_launch {
                         if let Some(ptr) = cover_ptr {
                             let img = unsafe { &*ptr };
                             if state.user_prefs.cover_presentation == CoverPresentation::Framed {
@@ -786,6 +787,7 @@ fn render_frame_with_net_inner(
                             );
                         }
 
+                        }
                         if let (Some(t), Some(t0)) = (timing.as_deref_mut(), t_stage_media) {
                             t.stage_media_ms += t0.elapsed().as_millis() as u64;
                         }
@@ -793,7 +795,7 @@ fn render_frame_with_net_inner(
                         // Top-right cover badge when highlighted game is suspended in background or has `.resume.state`
                         let t_stage_resume = timing.as_ref().map(|_| Instant::now());
                         let has_resume = !is_susp && state.selected_has_resume_state(&plat.id, &game.rom_path);
-                        if is_susp || has_resume {
+                        if !state.hide_selected_cover_for_launch && (is_susp || has_resume) {
                             let (btxt, bcol) = if is_susp {
                                 ("● HOME 秒回", green_live)
                             } else {
@@ -2120,7 +2122,7 @@ fn render_declarative_layout(
         ..*pal
     };
 
-    let browse_items = state.active_browse_items();
+    let browse_items = state.active_browse_items_arc();
     let tpl_ctx = build_layout_template_ctx(state, theme, sys, &browse_items);
     let order = layout.sorted_element_indices();
     let anim_enabled = state.effective_anim_speed() != AnimationSpeed::Off;
@@ -3112,6 +3114,9 @@ fn render_layout_media_stage(
             );
         }
         Some(BrowseItem::Game(row)) => {
+            if state.hide_selected_cover_for_launch {
+                return;
+            }
             let game = &row.game;
             let plat = &row.platform;
             let is_susp = state.is_suspended_rom(&game.rom_path);
@@ -3657,6 +3662,9 @@ fn render_layout_game_list_grid(
     for (slot, item) in browse_items.iter().skip(page_offset).take(per_page).enumerate() {
         let abs_idx = page_offset + slot;
         let selected = abs_idx == clamped_idx;
+        if selected && state.hide_selected_cover_for_launch {
+            continue;
+        }
         let col = (slot % cols) as i32;
         let row = (slot / cols) as i32;
         let cx = x + col * (cell_w + gap);
@@ -3791,6 +3799,9 @@ fn render_layout_game_list_carousel(
 
         let focus_weight = (1.0 - abs_d).clamp(0.0, 1.0);
         let selected = abs_d < 0.5;
+        if selected && state.hide_selected_cover_for_launch {
+            continue;
+        }
 
         let veil_alpha = if is_light {
             (abs_d * 34.0).clamp(0.0, 95.0).round() as u8

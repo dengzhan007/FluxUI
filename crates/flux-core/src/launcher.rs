@@ -1389,7 +1389,27 @@ pub fn execute_launch_plan_cancellable_with_opts(
                     }
                 }
             }
-            for pm_dir in crate::portmaster::detect_portmaster_dirs(None) {
+            let detected_pm_dirs = crate::portmaster::detect_portmaster_dirs(None);
+            #[cfg(unix)]
+            if let Some(primary_pm_dir) = detected_pm_dirs.first() {
+                let chroot_pm_dir = map_host_rom_to_chroot(primary_pm_dir);
+                let xdg_share = Path::new("/run/emmc-storage/.local/share");
+                let _ = std::fs::create_dir_all(xdg_share);
+                let xdg_pm_link = xdg_share.join("PortMaster");
+                let needs_link = std::fs::read_link(&xdg_pm_link).ok().as_deref()
+                    != Some(Path::new(&chroot_pm_dir));
+                if needs_link {
+                    if let Ok(meta) = std::fs::symlink_metadata(&xdg_pm_link) {
+                        if meta.file_type().is_symlink() || meta.is_file() {
+                            let _ = std::fs::remove_file(&xdg_pm_link);
+                        } else if meta.is_dir() {
+                            let _ = std::fs::remove_dir_all(&xdg_pm_link);
+                        }
+                    }
+                    let _ = std::os::unix::fs::symlink(&chroot_pm_dir, &xdg_pm_link);
+                }
+            }
+            for pm_dir in &detected_pm_dirs {
                 let mod_empty = pm_dir.join("mod_.txt");
                 if let Ok(raw) = std::fs::read_to_string(&mod_empty) {
                     if raw.contains("mod_${CFW_NAME}.txt") {
@@ -1408,6 +1428,9 @@ pub fn execute_launch_plan_cancellable_with_opts(
     }
     let mut cmd = Command::new(&plan.command.program);
     if plan.platform_id == "ports" && plan.command.program == Path::new(EMMC_BRIDGE_BIN) {
+        if Path::new("/mnt/sdcard/Mods/portmaster-runtime/runtime.sqfs").is_file() {
+            cmd.env("FLUXOS_PM_RUNTIME", "1");
+        }
         let pm_cfg = crate::portmaster::PortMasterConfig::load(
             &crate::portmaster::PortMasterConfig::default_path(),
         );
