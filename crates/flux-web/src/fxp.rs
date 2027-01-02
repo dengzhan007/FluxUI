@@ -979,7 +979,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let roots = make_roots(&root);
 
-        let locale_json = br#"{"code":"ja-JP","name":"Japanese","native_name":"日本語","strings":{"nav.overview":"概要"}}"#;
+        let locale_json = r#"{"code":"ja-JP","name":"Japanese","native_name":"日本語","strings":{"nav.overview":"概要"}}"#.as_bytes();
         let manifest = FxpManifest {
             format: "fluxos-pack".to_string(),
             schema_version: 1,
