@@ -196,6 +196,7 @@ fn should_skip_subdir(name: &str) -> bool {
                 | "savestates"
                 | "cheats"
                 | "system"
+                | "portmaster"
         )
 }
 
