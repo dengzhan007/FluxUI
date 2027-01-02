@@ -986,7 +986,8 @@ function parseOfficialCatalogPackages(cat){
       name,
       title:String(p.name||'').trim(),
       desc:String(p.description||'').trim(),
-      size:Number(p.fxp_size||0),
+      platforms:Array.isArray(p.platforms)?p.platforms.map(x=>String(x).trim()).filter(Boolean):[],
+      size:Number(p.fxp_size||p.size||0),
       url,
     });
   }
