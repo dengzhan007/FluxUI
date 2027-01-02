@@ -12,6 +12,7 @@ pub mod hotkey_capture;
 pub mod modzip;
 pub mod ops;
 pub mod services;
+pub mod sync_ext;
 
 pub use fan::{FanPatch, FanPresetUpsert, FanSnapshot};
 pub use services::{NetServicesManager, ServiceStatus, ServicesSnapshot, ServicesUpdate};
@@ -58,6 +59,7 @@ const CHARGE_ANIM_PANEL_HTML: &str = include_str!("assets/charge_anim_panel.html
 const BIOS_BOOT_ANIM_PANEL_HTML: &str = include_str!("assets/bios_boot_anim_panel.html");
 const HOTKEY_STUDIO_HTML: &str = include_str!("assets/hotkey_studio.html");
 const CORE_GUIDE_PANEL_HTML: &str = include_str!("assets/core_guide_panel.html");
+const SYNC_EXT_PANEL_HTML: &str = include_str!("assets/sync_ext_panel.html");
 const POCKET_AIS_DUAL_B64: &str = include_str!("assets/pocket_ais_dual.b64");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const MAX_FONT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -97,7 +99,8 @@ fn serve_index_html() -> String {
                 + BIOS_BOOT_ANIM_PANEL_HTML.len()
                 + hotkey_html.len()
                 + CORE_GUIDE_PANEL_HTML.len()
-                + 10,
+                + SYNC_EXT_PANEL_HTML.len()
+                + 12,
         );
         out.push_str(&INDEX_HTML[..pos]);
         out.push('\n');
@@ -111,11 +114,13 @@ fn serve_index_html() -> String {
         out.push('\n');
         out.push_str(CORE_GUIDE_PANEL_HTML);
         out.push('\n');
+        out.push_str(SYNC_EXT_PANEL_HTML);
+        out.push('\n');
         out.push_str(&INDEX_HTML[pos..]);
         out
     } else {
         format!(
-            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{hotkey_html}\n{CORE_GUIDE_PANEL_HTML}"
+            "{INDEX_HTML}\n{ACCENT_PANEL_HTML}\n{CHARGE_ANIM_PANEL_HTML}\n{BIOS_BOOT_ANIM_PANEL_HTML}\n{hotkey_html}\n{CORE_GUIDE_PANEL_HTML}\n{SYNC_EXT_PANEL_HTML}"
         )
     }
 }
@@ -421,7 +426,7 @@ pub fn spawn_server_bind(ctx: WebServerContext, bind_addr: &str) -> Option<WebSe
     })
 }
 
-fn json_response(status: u16, value: serde_json::Value) -> Response<std::io::Cursor<Vec<u8>>> {
+pub(crate) fn json_response(status: u16, value: serde_json::Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
     if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
@@ -430,7 +435,7 @@ fn json_response(status: u16, value: serde_json::Value) -> Response<std::io::Cur
     resp
 }
 
-fn err_response(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+pub(crate) fn err_response(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     json_response(status, json!({ "error": msg }))
 }
 
@@ -507,7 +512,7 @@ fn find_platform<'a>(catalog: &'a PlatformCatalog, id: &str) -> Option<&'a Platf
     catalog.platforms.iter().find(|p| p.id == id)
 }
 
-fn url_decode(input: &str) -> String {
+pub(crate) fn url_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -527,7 +532,7 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_body_limited(req: &mut Request, limit: usize) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn read_body_limited(req: &mut Request, limit: usize) -> Result<Vec<u8>, &'static str> {
     let mut buf = Vec::new();
     let reader = req.as_reader();
     let mut limited = reader.take((limit + 1) as u64);
@@ -1016,7 +1021,7 @@ fn build_lua_paths(ctx: &WebServerContext) -> SandboxRuntimePaths {
     }
 }
 
-fn build_fxp_roots(ctx: &WebServerContext) -> fxp::FxpTargetRoots {
+pub(crate) fn build_fxp_roots(ctx: &WebServerContext) -> fxp::FxpTargetRoots {
     let cfg_dir = config_dir_of(ctx);
     let sd_root = ctx
         .games_dir
@@ -1689,6 +1694,10 @@ fn handle_request(
     }
     if path.starts_with("/api/ops/") {
         ops::handle_ops_request(req, ctx, &raw_url, path);
+        return;
+    }
+    if path.starts_with("/api/sync-ext/") {
+        sync_ext::handle_sync_ext_request(req, ctx, &raw_url, path);
         return;
     }
     if path.starts_with("/api/collections/")
