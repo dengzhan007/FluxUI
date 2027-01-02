@@ -1703,7 +1703,7 @@ fn handle_request(
     let resp = match (method, path) {
         (Method::Get, "/") => html_response(&serve_index_html()),
         (Method::Get, "/favicon.ico") => {
-            const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1e88e5"/><path d="M9 11h14v3h-5v9h-4v-9H9z" fill="#fff"/></svg>"##;
+            const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0F172A"/><stop offset="100%" stop-color="#1E1B4B"/></linearGradient><linearGradient id="wv" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#A855F7"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#bg)"/><rect x="3.5" y="7.5" width="25" height="17" rx="4.5" fill="none" stroke="url(#wv)" stroke-width="2"/><rect x="10" y="10.5" width="12" height="11" rx="2" fill="#0B1220" stroke="#38BDF8" stroke-opacity=".45" stroke-width="1"/><path d="M11 17.5c1.8-2.8 3.6-2.8 5 0s3.2 2.8 5 0" fill="none" stroke="url(#wv)" stroke-width="1.8" stroke-linecap="round"/><path d="M6.8 14v4M5 16h3.6" stroke="#E2E8F0" stroke-width="1.5" stroke-linecap="round"/><circle cx="25.2" cy="14.7" r="1.15" fill="#38BDF8"/><circle cx="23.4" cy="17.2" r="1.15" fill="#A855F7"/></svg>"##;
             let mut r = Response::from_data(FAVICON_SVG.to_vec()).with_status_code(StatusCode(200));
             if let Ok(h) = Header::from_bytes("Content-Type", "image/svg+xml") {
                 r.add_header(h);
@@ -1954,7 +1954,7 @@ fn handle_request(
             let mode = fs::read_to_string("/run/usb-role-mode")
                 .ok()
                 .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| matches!(s.as_str(), "adb" | "ums" | "host"))
+                .filter(|s| matches!(s.as_str(), "adb" | "host"))
                 .unwrap_or_else(|| "adb".to_string());
             let supported = Path::new("/usr/sbin/fluxos-usb-role").exists();
             json_response(
@@ -1964,7 +1964,6 @@ fn handle_request(
                     "supported": supported,
                     "options": [
                         { "id": "adb", "label": "充电与 ADB（默认）" },
-                        { "id": "ums", "label": "独占 UMS（U 盘模式）" },
                         { "id": "host", "label": "OTG 主机（外接手柄/键鼠）" }
                     ]
                 }),
@@ -1979,8 +1978,8 @@ fn handle_request(
                         .unwrap_or("")
                         .trim()
                         .to_ascii_lowercase();
-                    if !matches!(mode.as_str(), "adb" | "ums" | "host") {
-                        json_response(400, json!({ "error": "invalid usb mode (expected adb|ums|host)" }))
+                    if !matches!(mode.as_str(), "adb" | "host") {
+                        json_response(400, json!({ "error": "invalid usb mode (expected adb|host)" }))
                     } else if !Path::new("/usr/sbin/fluxos-usb-role").exists() {
                         json_response(501, json!({ "error": "fluxos-usb-role not installed on host" }))
                     } else {

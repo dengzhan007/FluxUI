@@ -23,6 +23,7 @@
   let gCoreFilter='multi';
   let gCoreQuery='';
   let gExpandedCompare={};
+  let gLastCoresData=null;
 
   function sourceBadgeClass(src){
     if(src==='user_override')return 'badge overlay';
@@ -78,17 +79,17 @@
 
   window.cgSetFilter=function(f){
     gCoreFilter=f;
-    window.renderCoreGuidePanel(window.gCores||{});
+    window.renderCoreGuidePanel(gLastCoresData||window.gCores||{});
   };
 
   window.cgSetQuery=function(q){
     gCoreQuery=String(q||'').trim().toLowerCase();
-    window.renderCoreGuidePanel(window.gCores||{});
+    window.renderCoreGuidePanel(gLastCoresData||window.gCores||{});
   };
 
   window.cgToggleCompare=function(pid){
     gExpandedCompare[pid]=!gExpandedCompare[pid];
-    window.renderCoreGuidePanel(window.gCores||{});
+    window.renderCoreGuidePanel(gLastCoresData||window.gCores||{});
   };
 
   window.cgSelectPlatformCore=async function(pid,coreId){
@@ -127,6 +128,8 @@
     }
     const overviews=Array.isArray(cores&&cores.platform_defaults)?cores.platform_defaults:[];
     if(!overviews.length)return;
+    gLastCoresData=cores;
+    window.gCores=cores;
     box.className='';
 
     const multiCount=overviews.filter(o=>(o.options||[]).length>1||o.tf_shadow_installed).length;
