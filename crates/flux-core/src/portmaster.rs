@@ -34,6 +34,7 @@ pub const EMMC_OFFLINE_PORTMASTER_ZIP_CANDIDATES: &[&str] = &[
 pub const DEFAULT_PORTMASTER_DIRS: &[&str] = &[
     "/mnt/sdcard/Roms/ports/PortMaster",
     "/mnt/sdcard/Roms/PORTS/PortMaster",
+    "/mnt/sdcard/Roms/Ports/PortMaster",
     "/mnt/sdcard/Games/Ports/PortMaster",
     "/run/emmc-storage/roms/ports/PortMaster",
 ];
