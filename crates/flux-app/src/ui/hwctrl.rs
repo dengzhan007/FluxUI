@@ -1477,7 +1477,6 @@ pub fn read_gpu_freq_info() -> (String, Option<u32>) {
 pub enum UsbOtgMode {
     #[default]
     Adb,
-    Ums,
     Host,
 }
 
@@ -1485,14 +1484,12 @@ impl UsbOtgMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Adb => "adb",
-            Self::Ums => "ums",
             Self::Host => "host",
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "ums" | "storage" => Self::Ums,
             "host" | "otg" => Self::Host,
             _ => Self::Adb,
         }
@@ -1501,13 +1498,12 @@ impl UsbOtgMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Adb => "充电与 ADB",
-            Self::Ums => "独占 UMS",
             Self::Host => "OTG 主机",
         }
     }
 
     pub fn cycle(self, dir: i8) -> Self {
-        const ORDER: [UsbOtgMode; 3] = [UsbOtgMode::Adb, UsbOtgMode::Ums, UsbOtgMode::Host];
+        const ORDER: [UsbOtgMode; 2] = [UsbOtgMode::Adb, UsbOtgMode::Host];
         let idx = ORDER.iter().position(|&m| m == self).unwrap_or(0) as i32;
         let next = (idx + if dir < 0 { -1 } else { 1 }).rem_euclid(ORDER.len() as i32) as usize;
         ORDER[next]
