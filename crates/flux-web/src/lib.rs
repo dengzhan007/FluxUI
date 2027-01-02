@@ -1271,10 +1271,20 @@ fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, p
                 Ok(_) => match fxp::install_fxp_package(&tmp_fxp, &roots) {
                     Ok(report) => {
                         ctx.reload_seq.fetch_add(1, Ordering::Release);
-                        json_response(
-                            200,
-                            serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": true })),
-                        )
+                        let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+                        let missing_bios = flux_core::inspect_missing_bios_for_core_files(
+                            &bios_dir,
+                            &report.installed_files,
+                            "extension",
+                            "扩展核心 (.fxp)",
+                        );
+                        let mut val = serde_json::to_value(&report)
+                            .unwrap_or_else(|_| json!({ "ok": true }));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("missing_bios".into(), json!(missing_bios));
+                            obj.insert("bios_dir".into(), json!(bios_dir.to_string_lossy()));
+                        }
+                        json_response(200, val)
                     }
                     Err(e) => err_response(400, &e),
                 },
@@ -1435,6 +1445,13 @@ fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, p
                         match fxp::install_fxp_package(&tmp_file, &roots) {
                             Ok(report) => {
                                 ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+                                let missing_bios = flux_core::inspect_missing_bios_for_core_files(
+                                    &bios_dir,
+                                    &report.installed_files,
+                                    "extension",
+                                    "扩展核心 (.fxp)",
+                                );
                                 json_response(
                                     200,
                                     json!({
@@ -1445,6 +1462,9 @@ fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, p
                                         "version": report.version,
                                         "kind": report.kind,
                                         "files_installed": report.files_installed,
+                                        "installed_files": report.installed_files,
+                                        "missing_bios": missing_bios,
+                                        "bios_dir": bios_dir.to_string_lossy(),
                                         "effective_url": effective_url,
                                         "mirror_used": mirror_used,
                                     }),
@@ -1478,6 +1498,13 @@ fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, p
                                             {
                                                 Ok(()) => {
                                                     ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                                    let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+                                                    let missing_bios = flux_core::inspect_missing_bios_for_core_files(
+                                                        &bios_dir,
+                                                        &[name.clone()],
+                                                        "extension",
+                                                        "扩展核心 (.so)",
+                                                    );
                                                     json_response(
                                                         200,
                                                         json!({
@@ -1488,6 +1515,8 @@ fn handle_m16_request(mut req: Request, ctx: &WebServerContext, raw_url: &str, p
                                                             "files_installed": 1,
                                                             "path": dest.to_string_lossy(),
                                                             "arch": if e_machine == 183 { "aarch64" } else { "other" },
+                                                            "missing_bios": missing_bios,
+                                                            "bios_dir": bios_dir.to_string_lossy(),
                                                             "effective_url": effective_url,
                                                             "mirror_used": mirror_used,
                                                         }),
@@ -4370,6 +4399,121 @@ fn handle_request(
                 }),
             )
         }
+        (Method::Get, "/api/bios/scan") => {
+            let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+            let roots = build_fxp_roots(ctx);
+            let fxp_store = fxp::InstalledFxpStore::load(&roots.installed_json_path);
+            let discovered_mods = discover_all_core_mods(&ctx.mods_roots);
+            let catalog = load_effective_catalog(ctx).unwrap_or_default();
+            let emmc_cores = discover_emmc_cores(&[]);
+            let user_cores_dir = modzip::default_user_cores_dir();
+
+            let mut probes: Vec<flux_core::CoreBiosProbe> = Vec::new();
+
+            // 1. Built-in eMMC cores present on device
+            for so in &emmc_cores {
+                let plats: Vec<String> = catalog
+                    .platforms
+                    .iter()
+                    .filter(|p| p.core.eq_ignore_ascii_case(so))
+                    .map(|p| p.id.clone())
+                    .collect();
+                let name = core_guide::lookup_core_guide_with_fxp(so, &fxp_store)
+                    .map(|g| g.name)
+                    .unwrap_or_else(|| {
+                        so.strip_suffix("_libretro.so")
+                            .or_else(|| so.strip_suffix(".so"))
+                            .unwrap_or(so)
+                            .to_string()
+                    });
+                probes.push(flux_core::CoreBiosProbe {
+                    core_so: so.clone(),
+                    core_name: name,
+                    source: "builtin".into(),
+                    source_label: "内置核心".into(),
+                    platforms: plats,
+                });
+            }
+
+            // 2. Discovered core mods (built-in alt cores + TF .fxp extension cores + custom Mod cores)
+            for m in &discovered_mods {
+                if !m.entry.core_so.to_ascii_lowercase().ends_with(".so") {
+                    continue;
+                }
+                let (source, source_label) = if m.mod_id == flux_mod::BUILTIN_ALT_CORE_MOD_ID {
+                    ("builtin", "内置核心")
+                } else if m.mod_id == flux_mod::TF_EXTENSION_CORE_MOD_ID {
+                    ("extension", "扩展核心 (.fxp)")
+                } else {
+                    ("extension", "自定义 Mod 核心")
+                };
+                probes.push(flux_core::CoreBiosProbe {
+                    core_so: m.entry.core_so.clone(),
+                    core_name: m.entry.name.clone(),
+                    source: source.into(),
+                    source_label: source_label.into(),
+                    platforms: m.entry.platforms.clone(),
+                });
+            }
+
+            // 3. Installed .fxp core packages from installed.json
+            for rec in &fxp_store.packages {
+                for rel in &rec.files_installed {
+                    let lower = rel.to_ascii_lowercase();
+                    if !lower.starts_with("cores/") || !lower.ends_with(".so") {
+                        continue;
+                    }
+                    let Some(so) = Path::new(rel).file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    probes.push(flux_core::CoreBiosProbe {
+                        core_so: so.to_string(),
+                        core_name: rec.name.clone(),
+                        source: "extension".into(),
+                        source_label: "扩展核心 (.fxp)".into(),
+                        platforms: Vec::new(),
+                    });
+                }
+            }
+
+            // 4. Direct *_libretro.so files placed in TF user Cores/ directory
+            if let Ok(entries) = fs::read_dir(&user_cores_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if !fname.to_ascii_lowercase().ends_with(".so") {
+                        continue;
+                    }
+                    let name = core_guide::lookup_core_guide_with_fxp(fname, &fxp_store)
+                        .map(|g| g.name)
+                        .unwrap_or_else(|| {
+                            fname
+                                .strip_suffix("_libretro.so")
+                                .or_else(|| fname.strip_suffix(".so"))
+                                .unwrap_or(fname)
+                                .to_string()
+                        });
+                    probes.push(flux_core::CoreBiosProbe {
+                        core_so: fname.to_string(),
+                        core_name: name,
+                        source: "extension".into(),
+                        source_label: "扩展核心".into(),
+                        platforms: Vec::new(),
+                    });
+                }
+            }
+
+            let report = flux_core::inspect_missing_bios_for_cores(&bios_dir, &probes);
+            json_response(
+                200,
+                serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+            )
+        }
         (Method::Post, "/api/bios/upload") => {
             let raw_name = query_param(&raw_url, "filename")
                 .or_else(|| header_val(&req, "X-Filename"))
@@ -4379,10 +4523,17 @@ fn handle_request(
                 .unwrap_or_default();
             let clean_sub = raw_subdir.trim().trim_matches('/');
             let clean_name = raw_name.trim();
-            let rel_path = if clean_sub.is_empty() {
-                clean_name.to_string()
+            let auto_route = clean_sub.eq_ignore_ascii_case("auto")
+                || query_param(&raw_url, "auto_route")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || header_val(&req, "X-Auto-Route")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let (rel_path, auto_routed) = if auto_route {
+                flux_core::resolve_auto_bios_rel_path(clean_name)
+            } else if clean_sub.is_empty() {
+                (clean_name.to_string(), false)
             } else {
-                format!("{clean_sub}/{clean_name}")
+                (format!("{clean_sub}/{clean_name}"), false)
             };
             if !flux_core::is_safe_bios_rel_path(&rel_path) {
                 err_response(400, "invalid BIOS filename or subdir")
@@ -4412,6 +4563,7 @@ fn handle_request(
                                 json!({
                                     "ok": true,
                                     "rel_path": rel_path,
+                                    "auto_routed": auto_routed,
                                     "size_bytes": body.len(),
                                     "bios_dir": bios_dir.to_string_lossy(),
                                 }),
@@ -4652,6 +4804,13 @@ fn handle_request(
                         match write_res {
                             Ok(()) => {
                                 ctx.reload_seq.fetch_add(1, Ordering::Release);
+                                let bios_dir = flux_core::resolve_bios_dir_from_games(&ctx.games_dir);
+                                let missing_bios = flux_core::inspect_missing_bios_for_core_files(
+                                    &bios_dir,
+                                    &[name.clone()],
+                                    "extension",
+                                    "扩展核心 (.so)",
+                                );
                                 json_response(
                                     200,
                                     json!({
@@ -4661,6 +4820,8 @@ fn handle_request(
                                         "size": bytes.len(),
                                         "arch": e_machine,
                                         "path": dest.to_string_lossy(),
+                                        "missing_bios": missing_bios,
+                                        "bios_dir": bios_dir.to_string_lossy(),
                                     }),
                                 )
                             }
