@@ -284,6 +284,7 @@ fn find_platform_save_dir(saves_root: &Path, platform: &str) -> PathBuf {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct LocalBatterySave {
     platform: String,
     stem: String,
@@ -1562,7 +1563,7 @@ mod tests {
             debug_screenshot: None,
             debug_input_tx: None,
             net_services: None,
-            netplay: flux_core::NetplayManager::new(),
+            netplay: flux_libretro::NetplayManager::new(),
         };
         (root, ctx)
     }
