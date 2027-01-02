@@ -729,6 +729,184 @@ impl Drop for MenuPerfWorker {
     }
 }
 
+/// Background ROM page-cache warmer modeled on `linkslot::rom_warm`:
+/// after the cursor rests on a game for 500ms, a single low-priority (`nice +10`)
+/// thread streams ROM files (`<= 32 MiB`) into the Linux OS page cache in 256 KiB
+/// chunks so pressing A launches almost instantaneously. Any cursor move, overlay,
+/// sleep, or game launch bumps the atomic `turn` counter so an in-flight read
+/// aborts within one 256 KiB chunk without competing for TF-card I/O.
+const ROM_WARM_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+const ROM_WARM_CHUNK_BYTES: usize = 256 * 1024;
+const ROM_WARM_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const ROM_WARM_MAX_SEEN: usize = 256;
+
+struct RomWarmJob {
+    path: PathBuf,
+    mine: u64,
+}
+
+#[derive(Default)]
+struct RomWarmShared {
+    pending: Option<RomWarmJob>,
+    shutdown: bool,
+}
+
+struct RomPageCacheWarmer {
+    shared: Arc<(Mutex<RomWarmShared>, std::sync::Condvar)>,
+    turn: Arc<AtomicU64>,
+    focused: Option<PathBuf>,
+    focused_since: Instant,
+    dispatched_for_focus: bool,
+    warmed: std::collections::HashSet<PathBuf>,
+}
+
+impl RomPageCacheWarmer {
+    fn spawn() -> Self {
+        let shared = Arc::new((
+            Mutex::new(RomWarmShared::default()),
+            std::sync::Condvar::new(),
+        ));
+        let turn = Arc::new(AtomicU64::new(0));
+        let worker_shared = Arc::clone(&shared);
+        let worker_turn = Arc::clone(&turn);
+        let _ = std::thread::Builder::new()
+            .name("fluxui-rom-warm".to_string())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                }
+                let mut buf = vec![0u8; ROM_WARM_CHUNK_BYTES];
+                loop {
+                    let job = {
+                        let (lock, cv) = &*worker_shared;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        while guard.pending.is_none() && !guard.shutdown {
+                            guard = match cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                        }
+                        if guard.shutdown {
+                            return;
+                        }
+                        guard.pending.take()
+                    };
+                    if let Some(job) = job {
+                        Self::warm_file(&job.path, job.mine, &worker_turn, &mut buf);
+                    }
+                }
+            });
+        Self {
+            shared,
+            turn,
+            focused: None,
+            focused_since: Instant::now(),
+            dispatched_for_focus: false,
+            warmed: std::collections::HashSet::new(),
+        }
+    }
+
+    fn warm_file(path: &Path, mine: u64, turn: &AtomicU64, buf: &mut [u8]) -> bool {
+        use std::io::Read;
+        if turn.load(Ordering::Relaxed) != mine {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > ROM_WARM_MAX_BYTES {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        while turn.load(Ordering::Relaxed) == mine {
+            match file.read(buf) {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    fn cancel(&mut self) {
+        if self.focused.is_none() && !self.dispatched_for_focus {
+            return;
+        }
+        self.turn.fetch_add(1, Ordering::Relaxed);
+        self.focused = None;
+        self.dispatched_for_focus = false;
+        let (lock, _) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.pending = None;
+    }
+
+    fn tick(&mut self, selected_rom: Option<&Path>, now: Instant) -> bool {
+        let Some(rom_path) = selected_rom else {
+            if self.focused.is_some() {
+                self.cancel();
+            }
+            return false;
+        };
+        if self.focused.as_deref() != Some(rom_path) {
+            self.turn.fetch_add(1, Ordering::Relaxed);
+            self.focused = Some(rom_path.to_path_buf());
+            self.focused_since = now;
+            self.dispatched_for_focus = false;
+            let (lock, _) = &*self.shared;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.pending = None;
+            return false;
+        }
+        if self.dispatched_for_focus || self.warmed.contains(rom_path) {
+            return false;
+        }
+        if now.saturating_duration_since(self.focused_since) < ROM_WARM_DEBOUNCE {
+            return false;
+        }
+        self.dispatched_for_focus = true;
+        if self.warmed.len() >= ROM_WARM_MAX_SEEN {
+            self.warmed.clear();
+        }
+        let owned = rom_path.to_path_buf();
+        self.warmed.insert(owned.clone());
+        let mine = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
+        let (lock, cv) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.pending = Some(RomWarmJob { path: owned, mine });
+        cv.notify_one();
+        true
+    }
+}
+
+impl Drop for RomPageCacheWarmer {
+    fn drop(&mut self) {
+        self.turn.fetch_add(1, Ordering::Relaxed);
+        let (lock, cv) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.pending = None;
+        guard.shutdown = true;
+        cv.notify_all();
+    }
+}
+
 fn spawn_boot_audio_load(
     state: &AppState,
 ) -> std::sync::mpsc::Receiver<(usize, String, BootAudioAssets)> {
@@ -1263,6 +1441,7 @@ pub fn run_ui(
 
     let mut last_tick = Instant::now();
     let menu_perf_worker = MenuPerfWorker::spawn();
+    let mut rom_warmer = RomPageCacheWarmer::spawn();
     let mut menu_perf_ctx: Option<hwctrl::PerfContext> = None;
     let mut menu_anim_hold_until: Option<Instant> = None;
     let mut was_led_preview_locked = false;
@@ -1273,6 +1452,7 @@ pub fn run_ui(
     let ui_loop_started_at = Instant::now();
     loop {
         if state.sleeping {
+            rom_warmer.cancel();
             let mut wake_actions = sdl_slot.as_mut().unwrap().poll_actions(&mut axis_state);
             if let Some(ref rx) = debug_input_rx {
                 while let Ok(raw) = rx.try_recv() {
@@ -1727,6 +1907,12 @@ pub fn run_ui(
             state.closing_overlay_key = 0;
             state.popup_anim.clear();
             dirty_frames = dirty_frames.max(2);
+        }
+        if state.active_overlay_key == 0 && !state.sleeping {
+            let selected_rom = state.active_selected_row().map(|r| r.game.rom_path);
+            rom_warmer.tick(selected_rom.as_deref(), now_tick);
+        } else {
+            rom_warmer.cancel();
         }
         let mut cloud_sfx: Option<SfxKind> = None;
         let mut cloud_finished = false;
@@ -2569,6 +2755,7 @@ pub fn run_ui(
                             .and_then(|sw| sw.cards.into_iter().nth(sw.selected_idx))
                             .map(|c| c.row);
                         if let Some(row) = chosen {
+                            rom_warmer.cancel();
                             if launch_or_resume_row(
                                 row,
                                 &mut state,
@@ -2784,6 +2971,7 @@ pub fn run_ui(
                                 platform: detail.platform,
                                 game: detail.game,
                             };
+                            rom_warmer.cancel();
                             if launch_or_resume_row(
                                 row,
                                 &mut state,
@@ -2985,6 +3173,7 @@ pub fn run_ui(
                                     if let Some(row) = state.pick_random_game() {
                                         let title = row.game.title.clone();
                                         state.set_toast(format!("随机抽选: {title}"));
+                                        rom_warmer.cancel();
                                         if launch_or_resume_row(
                                             row,
                                             &mut state,
@@ -3217,6 +3406,7 @@ pub fn run_ui(
                     state.search_modal = None;
                 }
                 if let Some(row) = launch_row {
+                    rom_warmer.cancel();
                     if launch_or_resume_row(
                         row,
                         &mut state,
@@ -4466,6 +4656,7 @@ pub fn run_ui(
                             state.enter_folder(rel_path);
                         }
                         Some(BrowseItem::Game(row)) => {
+                            rom_warmer.cancel();
                             if launch_or_resume_row(
                                 row,
                                 &mut state,
@@ -6316,5 +6507,51 @@ mod tests {
         assert!(guard.update_and_should_block(t0 + Duration::from_millis(600), true));
         // Observing release clears require_release and unblocks immediately (cooldown expired)
         assert!(!guard.update_and_should_block(t0 + Duration::from_millis(610), false));
+    }
+
+    #[test]
+    fn rom_page_cache_warmer_debounces_dedups_and_cancels() {
+        use super::RomPageCacheWarmer;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let base = std::env::temp_dir().join(format!(
+            "fluxui_rom_warm_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let rom_a = base.join("game_a.gba");
+        let rom_b = base.join("game_b.gba");
+        std::fs::write(&rom_a, vec![0xA5u8; 4096]).unwrap();
+        std::fs::write(&rom_b, vec![0x5Au8; 4096]).unwrap();
+
+        let t0 = Instant::now();
+        let mut warmer = RomPageCacheWarmer::spawn();
+        // Focusing rom_a arms the 500ms debounce without dispatching yet
+        assert!(!warmer.tick(Some(&rom_a), t0));
+        assert!(!warmer.tick(Some(&rom_a), t0 + std::time::Duration::from_millis(499)));
+        // At 500ms it dispatches once and marks rom_a warmed for this boot
+        assert!(warmer.tick(Some(&rom_a), t0 + std::time::Duration::from_millis(500)));
+        assert!(!warmer.tick(Some(&rom_a), t0 + std::time::Duration::from_millis(900)));
+
+        // Moving to rom_b bumps turn and restarts debounce; returning to rom_a won't re-warm
+        let t1 = t0 + std::time::Duration::from_millis(1000);
+        let turn_before = warmer.turn.load(Ordering::Relaxed);
+        assert!(!warmer.tick(Some(&rom_b), t1));
+        assert!(warmer.turn.load(Ordering::Relaxed) > turn_before);
+        warmer.cancel();
+        assert!(warmer.focused.is_none());
+        let t2 = t1 + std::time::Duration::from_millis(100);
+        assert!(!warmer.tick(Some(&rom_a), t2));
+        assert!(!warmer.tick(Some(&rom_a), t2 + std::time::Duration::from_millis(600)));
+
+        // Direct warm_file guard rejects directories and honors stale turns
+        let mut buf = vec![0u8; 1024];
+        let turn = AtomicU64::new(7);
+        assert!(!RomPageCacheWarmer::warm_file(&base, 7, &turn, &mut buf));
+        assert!(!RomPageCacheWarmer::warm_file(&rom_a, 6, &turn, &mut buf));
+        assert!(RomPageCacheWarmer::warm_file(&rom_a, 7, &turn, &mut buf));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
