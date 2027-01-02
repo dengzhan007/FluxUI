@@ -6557,4 +6557,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cycle_wallpaper_skips_static_decode_while_dynamic_shader_active() {
+        let mut state = AppState::new_for_snapshot(test_catalog());
+        // Simulate cold-boot state where dynamic shader is active and static wallpaper was skipped.
+        state.wallpaper_image = None;
+        assert!(state.has_active_dynamic_bg_shader());
+
+        // Cycling between dynamic shaders (Waves -> Crt) must not decode static wallpaper.
+        let crt_lbl = state.cycle_wallpaper(1);
+        assert!(crt_lbl.starts_with("动态"));
+        assert!(state.wallpaper_image.is_none());
+
+        // Cycling onto the built-in static wallpaper loads it cleanly on demand.
+        let static_lbl = state.cycle_wallpaper(1);
+        assert_eq!(static_lbl, "静态 · 内置深空光带");
+        assert!(state.wallpaper_image.is_some());
+    }
 }
