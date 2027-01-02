@@ -2304,8 +2304,8 @@ fn default_stick_deadzone_pct() -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LedEffect {
-    #[default]
     Solid,
+    #[default]
     Breath,
     Rainbow,
     RainbowBreath,
@@ -2451,7 +2451,7 @@ fn default_led_custom_color() -> String {
 }
 
 fn default_led_brightness() -> u8 {
-    3
+    4
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2875,7 +2875,7 @@ pub struct UserPrefs {
     pub browse_mode: BrowseMode,
     #[serde(default)]
     pub display_color: DisplayColorPrefs,
-    /// Optional user override for the GPU dynamic background shader (`None` = auto/default Aurora).
+    /// Optional user override for the GPU dynamic background shader (`None` = auto/default Waves).
     #[serde(default)]
     pub dynamic_bg_shader: Option<BgShaderPreset>,
     /// Automatically switch the RK3562 LCD refresh rate to match each game/platform's
@@ -2969,8 +2969,8 @@ impl Default for UserPrefs {
             volume_headphone: None,
             led_enabled: true,
             led_off_in_game: false,
-            led_brightness: 3,
-            led_effect: LedEffect::Solid,
+            led_brightness: 4,
+            led_effect: LedEffect::Breath,
             led_bgm_mode: LedBgmMode::Off,
             dpad_debounce: DpadDebounceTier::Off,
             trigger_digital: false,
