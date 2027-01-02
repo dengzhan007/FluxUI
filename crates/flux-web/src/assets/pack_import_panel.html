@@ -273,10 +273,248 @@ details.pi-legacy-wrap > summary {
     }
   }
 
+  const FAT32_MAX_FILE = 4294967295; // 4 GiB - 1
+
+  function decodeZipName(bytes, isUtf8) {
+    if (isUtf8) return new TextDecoder('utf-8').decode(bytes);
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (_) {
+      try {
+        return new TextDecoder('gb18030').decode(bytes);
+      } catch (__) {
+        return new TextDecoder('utf-8').decode(bytes);
+      }
+    }
+  }
+
+  function isIgnoredPackPath(relPath) {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm || norm.endsWith('/')) return true;
+    const parts = norm.split('/').filter(Boolean);
+    if (!parts.length) return true;
+    if (parts[0].toLowerCase() === '__macosx') return true;
+    const last = parts[parts.length - 1];
+    if (last === '.DS_Store' || last.startsWith('._')) return true;
+    return false;
+  }
+
+  async function parseZipEntries(file) {
+    const tailSize = Math.min(file.size, 65557);
+    const tailStart = file.size - tailSize;
+    const tailBuf = await file.slice(tailStart, file.size).arrayBuffer();
+    const tailDv = new DataView(tailBuf);
+
+    let eocdPos = -1;
+    for (let i = tailBuf.byteLength - 22; i >= 0; i--) {
+      if (tailDv.getUint32(i, true) === 0x06054b50) {
+        const cLen = tailDv.getUint16(i + 20, true);
+        if (i + 22 + cLen === tailBuf.byteLength) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos < 0) {
+      throw new Error('无效的 .zip 文件（未找到中央目录结束标记 EOCD）');
+    }
+
+    let cdEntries = tailDv.getUint16(eocdPos + 10, true);
+    let cdSize = tailDv.getUint32(eocdPos + 12, true);
+    let cdOffset = tailDv.getUint32(eocdPos + 16, true);
+
+    // Check for ZIP64 End of Central Directory Locator (20 bytes before EOCD)
+    const locPos = eocdPos - 20;
+    if (locPos >= 0 && tailDv.getUint32(locPos, true) === 0x07064b50) {
+      const z64Off = Number(tailDv.getBigUint64(locPos + 8, true));
+      const z64Buf = await file.slice(z64Off, z64Off + 56).arrayBuffer();
+      const z64Dv = new DataView(z64Buf);
+      if (z64Buf.byteLength >= 56 && z64Dv.getUint32(0, true) === 0x06064b50) {
+        cdEntries = Number(z64Dv.getBigUint64(32, true));
+        cdSize = Number(z64Dv.getBigUint64(40, true));
+        cdOffset = Number(z64Dv.getBigUint64(48, true));
+      }
+    }
+
+    const cdBuf = await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
+    const cdDv = new DataView(cdBuf);
+    const cdBytes = new Uint8Array(cdBuf);
+    const entries = [];
+    let pos = 0;
+
+    for (let idx = 0; idx < cdEntries && pos + 46 <= cdBuf.byteLength; idx++) {
+      if (cdDv.getUint32(pos, true) !== 0x02014b50) {
+        throw new Error('ZIP 中央目录格式损坏');
+      }
+      const flags = cdDv.getUint16(pos + 8, true);
+      const method = cdDv.getUint16(pos + 10, true);
+      let compSize = cdDv.getUint32(pos + 20, true);
+      let uncompSize = cdDv.getUint32(pos + 24, true);
+      const nameLen = cdDv.getUint16(pos + 28, true);
+      const extraLen = cdDv.getUint16(pos + 30, true);
+      const commentLen = cdDv.getUint16(pos + 32, true);
+      const extAttr = cdDv.getUint32(pos + 38, true);
+      let localOffset = cdDv.getUint32(pos + 42, true);
+
+      const nameBytes = cdBytes.subarray(pos + 46, pos + 46 + nameLen);
+      const name = decodeZipName(nameBytes, (flags & 0x0800) !== 0).replace(/\\/g, '/');
+
+      // Parse ZIP64 extra field (headerId 0x0001)
+      let exPos = pos + 46 + nameLen;
+      const exEnd = exPos + extraLen;
+      while (exPos + 4 <= exEnd) {
+        const hdrId = cdDv.getUint16(exPos, true);
+        const hdrSize = cdDv.getUint16(exPos + 2, true);
+        exPos += 4;
+        if (hdrId === 0x0001) {
+          let zPos = exPos;
+          if (uncompSize === 0xffffffff && zPos + 8 <= exPos + hdrSize) {
+            uncompSize = Number(cdDv.getBigUint64(zPos, true));
+            zPos += 8;
+          }
+          if (compSize === 0xffffffff && zPos + 8 <= exPos + hdrSize) {
+            compSize = Number(cdDv.getBigUint64(zPos, true));
+            zPos += 8;
+          }
+          if (localOffset === 0xffffffff && zPos + 8 <= exPos + hdrSize) {
+            localOffset = Number(cdDv.getBigUint64(zPos, true));
+            zPos += 8;
+          }
+        }
+        exPos += hdrSize;
+      }
+      pos += 46 + nameLen + extraLen + commentLen;
+
+      const isSymlink = ((extAttr >>> 16) & 0o170000) === 0o120000;
+      if (isSymlink || isIgnoredPackPath(name)) continue;
+
+      entries.push({ name, flags, method, compSize, uncompSize, localOffset });
+    }
+    return entries;
+  }
+
+  async function postExtractedChunk(sid, relPath, offset, body) {
+    const r = await fetch(
+      '/api/pack-import/upload/file?session_id=' + encodeURIComponent(sid) +
+      '&path=' + encodeURIComponent(relPath) + '&offset=' + offset,
+      { method: 'POST', body }
+    );
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      throw new Error(d.error || ('上传文件失败: ' + relPath));
+    }
+  }
+
+  async function uploadBlobAsFile(sid, relPath, blob, chunkSize, onBytes) {
+    if (blob.size === 0) {
+      await postExtractedChunk(sid, relPath, 0, new Uint8Array(0));
+      return;
+    }
+    let off = 0;
+    while (off < blob.size) {
+      const end = Math.min(blob.size, off + chunkSize);
+      await postExtractedChunk(sid, relPath, off, blob.slice(off, end));
+      onBytes(end - off);
+      off = end;
+    }
+  }
+
+  async function uploadDeflateEntry(sid, relPath, compBlob, chunkSize, onBytes) {
+    const ds = new DecompressionStream('deflate-raw');
+    const reader = compBlob.stream().pipeThrough(ds).getReader();
+    let offset = 0;
+    let parts = [];
+    let buffered = 0;
+
+    async function flush() {
+      if (buffered === 0) return;
+      const body = parts.length === 1 ? parts[0] : new Blob(parts);
+      await postExtractedChunk(sid, relPath, offset, body);
+      offset += buffered;
+      onBytes(buffered);
+      parts = [];
+      buffered = 0;
+    }
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        let sliceOff = 0;
+        while (sliceOff < value.byteLength) {
+          const room = chunkSize - buffered;
+          const take = Math.min(room, value.byteLength - sliceOff);
+          parts.push(value.subarray(sliceOff, sliceOff + take));
+          buffered += take;
+          sliceOff += take;
+          if (buffered >= chunkSize) {
+            await flush();
+          }
+        }
+      }
+    }
+    if (buffered > 0) {
+      await flush();
+    } else if (offset === 0) {
+      await postExtractedChunk(sid, relPath, 0, new Uint8Array(0));
+    }
+  }
+
+  async function finishExtractedInspect(sid) {
+    setProgress(94, '上传完成，正在掌机端自动识别多平台...');
+    const incVid = !!document.getElementById('pi-opt-videos')?.checked;
+    const incShot = !!document.getElementById('pi-opt-shots')?.checked;
+    const inspResp = await fetch('/api/pack-import/upload/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sid, include_videos: incVid, include_screenshots: incShot })
+    });
+    const inspData = await inspResp.json();
+    if (!inspResp.ok || !inspData.ok) {
+      throw new Error(inspData.error || '目录扫描失败');
+    }
+    setProgress(100, '扫描完成！');
+    renderScanReport(inspData.report);
+    hToast('整合包识别完成：发现 ' + (inspData.report.platforms || []).length + ' 个平台', true);
+  }
+
+  async function uploadZipLegacy(file) {
+    setProgress(2, '正在初始化上传会话...');
+    const initResp = await fetch('/api/pack-import/upload/init', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, total_size: file.size })
+    });
+    const initData = await initResp.json();
+    if (!initResp.ok || !initData.ok) {
+      throw new Error(initData.error || '初始化上传失败');
+    }
+    const sid = initData.session_id;
+    const chunkSize = initData.chunk_size || (8 * 1024 * 1024);
+
+    let offset = 0;
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + chunkSize);
+      const slice = file.slice(offset, end);
+      const chunkResp = await fetch(
+        '/api/pack-import/upload/chunk?session_id=' + encodeURIComponent(sid) + '&offset=' + offset,
+        { method: 'POST', body: slice }
+      );
+      const chunkData = await chunkResp.json();
+      if (!chunkResp.ok || !chunkData.ok) {
+        throw new Error(chunkData.error || '分片上传失败');
+      }
+      offset = end;
+      const pct = Math.round((offset / file.size) * 80);
+      setProgress(pct, '上传中：' + hBytes(offset) + ' / ' + hBytes(file.size) + ' (' + Math.round((offset / file.size) * 100) + '%)');
+    }
+    await finishExtractedInspect(sid);
+  }
+
   async function uploadZipFile(file) {
     if (!file) return;
     if (!file.name.toLowerCase().endsWith('.zip')) {
-      showErr('目前仅支持 .zip 格式的整合包压缩文件。');
+      showErr('目前仅支持 .zip 格式的整合包压缩文件（其他格式请先解压后点击「选择电脑文件夹」）。');
       return;
     }
     if (uploading) return;
@@ -285,53 +523,158 @@ details.pi-legacy-wrap > summary {
     await ensurePlatforms();
     await cleanupPreviousSession();
 
+    let sid = null;
     try {
-      setProgress(2, '正在初始化上传会话...');
+      const canClientDecompress = typeof DecompressionStream === 'function';
+      if (!canClientDecompress) {
+        if (file.size > FAT32_MAX_FILE) {
+          throw new Error('当前浏览器不支持内置解压，无法直接上传 4GB 以上 .zip。请升级 Chrome/Edge/Firefox，或先在电脑解压后点击「选择电脑文件夹」。');
+        }
+        await uploadZipLegacy(file);
+        return;
+      }
+
+      setProgress(1, '正在电脑端读取 .zip 整合包目录（支持 4GB+ ZIP64，不占大内存）...');
+      const entries = await parseZipEntries(file);
+      if (!entries.length) {
+        throw new Error('压缩包内没有可导入的文件。');
+      }
+
+      let totalBytes = 0;
+      for (const e of entries) {
+        if ((e.flags & 0x0001) !== 0) {
+          throw new Error('暂不支持加密压缩包，请先在电脑解压后点击「选择电脑文件夹」上传。');
+        }
+        if (e.uncompSize > FAT32_MAX_FILE) {
+          throw new Error('包内单个文件「' + e.name + '」(' + hBytes(e.uncompSize) + ') 超过 TF 卡 FAT32 单文件 4GB 上限。');
+        }
+        if (e.method !== 0 && e.method !== 8) {
+          if (file.size <= FAT32_MAX_FILE) {
+            await uploadZipLegacy(file);
+            return;
+          }
+          throw new Error('文件「' + e.name + '」使用了非标准压缩算法 (method=' + e.method + ')，请先在电脑解压后点击「选择电脑文件夹」上传。');
+        }
+        totalBytes += e.uncompSize;
+      }
+
+      setProgress(3, '正在初始化传输会话（共 ' + entries.length + ' 个文件，解压后 ' + hBytes(totalBytes) + '）...');
       const initResp = await fetch('/api/pack-import/upload/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: file.name, total_size: file.size })
+        body: JSON.stringify({ filename: file.name, total_size: totalBytes, mode: 'extracted' })
+      });
+      const initData = await initResp.json();
+      if (!initResp.ok || !initData.ok) {
+        throw new Error(initData.error || '初始化上传会话失败');
+      }
+      sid = initData.session_id;
+      const chunkSize = initData.chunk_size || (8 * 1024 * 1024);
+
+      let uploadedBytes = 0;
+      let doneFiles = 0;
+      const denom = Math.max(1, totalBytes);
+      const updateUi = () => {
+        const pct = Math.min(92, 3 + Math.round((uploadedBytes / denom) * 89));
+        setProgress(
+          pct,
+          '电脑端解压并上传：' + doneFiles + ' / ' + entries.length + ' 个文件 · ' +
+          hBytes(uploadedBytes) + ' / ' + hBytes(totalBytes) + ' (' + Math.round((uploadedBytes / denom) * 100) + '%)'
+        );
+      };
+
+      for (const e of entries) {
+        const lfhBuf = await file.slice(e.localOffset, e.localOffset + 30).arrayBuffer();
+        const lfhDv = new DataView(lfhBuf);
+        if (lfhBuf.byteLength < 30 || lfhDv.getUint32(0, true) !== 0x04034b50) {
+          throw new Error('ZIP 文件头损坏: ' + e.name);
+        }
+        const dataOffset = e.localOffset + 30 + lfhDv.getUint16(26, true) + lfhDv.getUint16(28, true);
+        const compBlob = file.slice(dataOffset, dataOffset + e.compSize);
+
+        if (e.method === 0) {
+          await uploadBlobAsFile(sid, e.name, compBlob, chunkSize, n => { uploadedBytes += n; updateUi(); });
+        } else {
+          await uploadDeflateEntry(sid, e.name, compBlob, chunkSize, n => { uploadedBytes += n; updateUi(); });
+        }
+        doneFiles++;
+        updateUi();
+      }
+
+      await finishExtractedInspect(sid);
+      sid = null;
+    } catch (e) {
+      if (sid) {
+        try { await fetch('/api/pack-import/session/' + encodeURIComponent(sid), { method: 'DELETE' }); } catch (_) {}
+      }
+      showErr(e.message || String(e));
+      setProgress(null);
+    } finally {
+      uploading = false;
+    }
+  }
+
+  async function uploadPcFolder(fileList) {
+    const rawFiles = Array.from(fileList || []);
+    const files = rawFiles.filter(f => !isIgnoredPackPath(f.webkitRelativePath || f.name));
+    if (!files.length) {
+      showErr('所选文件夹中没有可导入的文件。');
+      return;
+    }
+    if (uploading) return;
+    uploading = true;
+    showErr('');
+    await ensurePlatforms();
+    await cleanupPreviousSession();
+
+    let sid = null;
+    try {
+      let totalBytes = 0;
+      for (const f of files) {
+        if (f.size > FAT32_MAX_FILE) {
+          throw new Error('文件「' + (f.webkitRelativePath || f.name) + '」(' + hBytes(f.size) + ') 超过 TF 卡 FAT32 单文件 4GB 上限。');
+        }
+        totalBytes += f.size;
+      }
+
+      setProgress(2, '正在初始化文件夹上传（共 ' + files.length + ' 个文件，' + hBytes(totalBytes) + '）...');
+      const initResp = await fetch('/api/pack-import/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: 'pc_folder', total_size: totalBytes, mode: 'extracted' })
       });
       const initData = await initResp.json();
       if (!initResp.ok || !initData.ok) {
         throw new Error(initData.error || '初始化上传失败');
       }
-      const sid = initData.session_id;
+      sid = initData.session_id;
       const chunkSize = initData.chunk_size || (8 * 1024 * 1024);
 
-      let offset = 0;
-      while (offset < file.size) {
-        const end = Math.min(file.size, offset + chunkSize);
-        const slice = file.slice(offset, end);
-        const chunkResp = await fetch(
-          '/api/pack-import/upload/chunk?session_id=' + encodeURIComponent(sid) + '&offset=' + offset,
-          { method: 'POST', body: slice }
+      let uploadedBytes = 0;
+      let doneFiles = 0;
+      const denom = Math.max(1, totalBytes);
+      const updateUi = () => {
+        const pct = Math.min(92, 3 + Math.round((uploadedBytes / denom) * 89));
+        setProgress(
+          pct,
+          '正在上传文件夹：' + doneFiles + ' / ' + files.length + ' 个文件 · ' +
+          hBytes(uploadedBytes) + ' / ' + hBytes(totalBytes) + ' (' + Math.round((uploadedBytes / denom) * 100) + '%)'
         );
-        const chunkData = await chunkResp.json();
-        if (!chunkResp.ok || !chunkData.ok) {
-          throw new Error(chunkData.error || '分片上传失败');
-        }
-        offset = end;
-        const pct = Math.round((offset / file.size) * 80);
-        setProgress(pct, '上传中：' + hBytes(offset) + ' / ' + hBytes(file.size) + ' (' + Math.round((offset / file.size) * 100) + '%)');
+      };
+
+      for (const f of files) {
+        const rel = (f.webkitRelativePath || f.name).replace(/\\/g, '/');
+        await uploadBlobAsFile(sid, rel, f, chunkSize, n => { uploadedBytes += n; updateUi(); });
+        doneFiles++;
+        updateUi();
       }
 
-      setProgress(88, '上传完成，正在掌机 TF 卡解压并自动识别多平台...');
-      const incVid = !!document.getElementById('pi-opt-videos')?.checked;
-      const incShot = !!document.getElementById('pi-opt-shots')?.checked;
-      const inspResp = await fetch('/api/pack-import/upload/inspect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sid, include_videos: incVid, include_screenshots: incShot })
-      });
-      const inspData = await inspResp.json();
-      if (!inspResp.ok || !inspData.ok) {
-        throw new Error(inspData.error || '解压扫描失败');
-      }
-      setProgress(100, '扫描完成！');
-      renderScanReport(inspData.report);
-      hToast('整合包识别完成：发现 ' + (inspData.report.platforms || []).length + ' 个平台', true);
+      await finishExtractedInspect(sid);
+      sid = null;
     } catch (e) {
+      if (sid) {
+        try { await fetch('/api/pack-import/session/' + encodeURIComponent(sid), { method: 'DELETE' }); } catch (_) {}
+      }
       showErr(e.message || String(e));
       setProgress(null);
     } finally {
@@ -571,7 +914,7 @@ details.pi-legacy-wrap > summary {
     const existingChildren = Array.from(container.children);
     const legacyWrap = document.createElement('details');
     legacyWrap.className = 'pi-legacy-wrap';
-    legacyWrap.innerHTML = '<summary>高级：旧版单平台手动路径导入（天马 G / ES-DE）</summary>';
+    legacyWrap.innerHTML = '<summary>高级：单平台手动路径导入（天马 G / ES-DE）</summary>';
     existingChildren.forEach(ch => legacyWrap.appendChild(ch));
 
     const card = document.createElement('div');
@@ -586,10 +929,14 @@ details.pi-legacy-wrap > summary {
       '</div>' +
       '<div class="pi-grid">' +
         '<div class="pi-box" id="pi-dropzone">' +
-          '<div class="pi-title">📦 从电脑直接上传 .zip 整合包</div>' +
-          '<div class="pi-sub">支持拖拽或点击选择电脑上的多平台整合包 <code>.zip</code>（8MB 分片流式写入 TF 卡，大包不爆内存，导入后自动清理临时文件）。</div>' +
+          '<div class="pi-title">📦 从电脑上传整合包（支持 4GB+ 大包）</div>' +
+          '<div class="pi-sub">支持拖拽或选择 <code>.zip</code> 整合包（<b>电脑端自动流式解压后上传</b>，突破 TF 卡 FAT32 单文件 4GB 限制，大包不爆内存），也可直接选择电脑已解压文件夹。</div>' +
           '<input type="file" id="pi-zip-input" accept=".zip,application/zip" style="display:none">' +
-          '<button type="button" class="btn btn-primary" id="pi-btn-pick-zip">选择电脑 .zip 整合包</button>' +
+          '<input type="file" id="pi-dir-input" webkitdirectory multiple style="display:none">' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button type="button" class="btn btn-primary" id="pi-btn-pick-zip">选择电脑 .zip 整合包</button>' +
+            '<button type="button" class="btn" id="pi-btn-pick-dir">选择电脑文件夹</button>' +
+          '</div>' +
         '</div>' +
         '<div class="pi-box">' +
           '<div class="pi-title">💾 点选掌机 TF 卡目录 / 压缩包</div>' +
@@ -640,12 +987,20 @@ details.pi-legacy-wrap > summary {
     container.appendChild(legacyWrap);
 
     const zipInput = document.getElementById('pi-zip-input');
+    const dirInput = document.getElementById('pi-dir-input');
     const dropzone = document.getElementById('pi-dropzone');
     document.getElementById('pi-btn-pick-zip').addEventListener('click', () => zipInput.click());
+    document.getElementById('pi-btn-pick-dir').addEventListener('click', () => dirInput.click());
     zipInput.addEventListener('change', () => {
       if (zipInput.files && zipInput.files[0]) {
         uploadZipFile(zipInput.files[0]);
         zipInput.value = '';
+      }
+    });
+    dirInput.addEventListener('change', () => {
+      if (dirInput.files && dirInput.files.length) {
+        uploadPcFolder(dirInput.files);
+        dirInput.value = '';
       }
     });
     dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('dragover'); });
